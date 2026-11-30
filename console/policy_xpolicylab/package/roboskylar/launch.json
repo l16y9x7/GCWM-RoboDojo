@@ -1,0 +1,14 @@
+{
+  "python": "/home/skylar/miniconda3/envs/roboskylar/bin/python",
+  "command": [
+    "bash",
+    "-lc",
+    "source /home/skylar/miniconda3/etc/profile.d/conda.sh && exec bash {package_dir}/setup_eval_policy_server.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 /home/skylar/miniconda3/envs/roboskylar {policy_port} 127.0.0.1"
+  ],
+  "host": "127.0.0.1",
+  "port": 50053,
+  "port_count": 1,
+  "max_instances": 1,
+  "ready_timeout_s": 1200,
+  "log_path": "var/policy_instances/roboskylar.log"
+}
