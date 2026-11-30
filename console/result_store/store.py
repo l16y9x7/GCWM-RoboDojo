@@ -1,0 +1,1021 @@
+"""Idempotent result manifests and streamed artifact files.
+
+Records use the legacy batch layout: ``<root>/<batch_id>/results/<result_id>``.
+The native RoboDojo verdict is copied to ``result.json`` and identity metadata
+to ``robodojo.json`` so existing result readers can inspect the same records.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from bisect import bisect_right
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import threading
+from typing import Any, BinaryIO
+
+from core.task_catalog import TASK_GROUPS
+
+from .history import HistoryCatalog, contained
+
+
+_SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_FILENAME = re.compile(r"^[A-Za-z0-9_.-]{1,200}$")
+_IDENTITY_FIELDS = ("batch_id", "item_id", "execution_id", "simulation_run_id")
+_OPTIONAL_IDENTITY_FIELDS = (
+    "node_id", "resource_pool_id", "workstation_id", "process_id", "gpu_id",
+    "policy_id", "policy_instance_id", "policy_session_id", "config_version",
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class ResultStoreError(ValueError):
+    def __init__(self, code: str, message: str, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+class ResultStore:
+    def __init__(self, root: str | Path, max_artifact_bytes: int = 16 * 1024**3, *,
+                 history_root: str | Path | None = None, video_root: str | Path | None = None,
+                 agent_results_root: str | Path | None = None):
+        self.root = Path(root).expanduser().resolve()
+        self.max_artifact_bytes = max_artifact_bytes
+        self._lock = threading.RLock()
+        self.shared_archive = bool(history_root and self.root == Path(history_root).expanduser().resolve())
+        self.history = (HistoryCatalog(history_root or self.root, video_root,
+                                       agent_results_root=agent_results_root)
+                        if history_root or video_root or agent_results_root else None)
+        if self.history and self.root != self.history.root and (
+                self.root in self.history.root.parents or self.history.root in self.root.parents):
+            raise ValueError("results and history roots may be shared, but must not nest")
+
+    @staticmethod
+    def _component(value: Any, name: str) -> str:
+        if not isinstance(value, str) or value in {".", ".."} or not _SAFE.fullmatch(value):
+            raise ResultStoreError("invalid_identity", f"{name} must be a safe non-empty identifier")
+        return value
+
+    def record_dir(self, batch_id: str, result_id: str) -> Path:
+        batch = self._component(batch_id, "batch_id")
+        result = self._component(result_id, "result_id")
+        return self.root / batch / "results" / result
+
+    def create(self, body: dict[str, Any]) -> dict[str, Any]:
+        identity = body.get("identity")
+        if not isinstance(identity, dict):
+            raise ResultStoreError("invalid_result", "identity object is required")
+        for name in _IDENTITY_FIELDS:
+            self._component(identity.get(name), name)
+        identity_document = {key: identity[key] for key in _IDENTITY_FIELDS}
+        for name in _OPTIONAL_IDENTITY_FIELDS:
+            if identity.get(name) is not None:
+                identity_document[name] = self._component(identity[name], name)
+        result_id = self._component(body.get("result_id") or identity["simulation_run_id"], "result_id")
+        if result_id != identity["simulation_run_id"]:
+            raise ResultStoreError("invalid_result", "result_id must equal simulation_run_id")
+        task_name = self._component(body.get("task_name"), "task_name")
+        policy_id = self._component(body.get("policy_id"), "policy_id")
+        if identity_document.get("policy_id", policy_id) != policy_id:
+            raise ResultStoreError("identity_conflict", "identity.policy_id does not match policy_id")
+        seed = body.get("seed")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ResultStoreError("invalid_result", "seed must be an integer")
+        result = body.get("result")
+        if result is not None and (not isinstance(result, dict) or not isinstance(result.get("success"), bool)):
+            raise ResultStoreError("invalid_result", "result must contain a boolean success field")
+
+        metadata = {
+            "schema_version": "v1",
+            "owner": "robodojo_go",
+            "result_id": result_id,
+            "identity": identity_document,
+            "task_name": task_name,
+            "policy_id": policy_id,
+            "seed": seed,
+            "created_at": body.get("created_at") or utc_now(),
+            "updated_at": utc_now(),
+            "report_path": "",
+            "simulation_status": "finished" if result is not None else "unknown",
+            "result": result,
+            "artifact_status": "pending",
+            "artifacts": [],
+        }
+        directory = self.record_dir(identity["batch_id"], result_id)
+        metadata["report_path"] = str(directory / "_result.json")
+        metadata["source_report_path"] = str(body.get("report_path") or "")
+        with self._lock:
+            directory.mkdir(parents=True, exist_ok=True)
+            manifest_path = directory / "manifest.json"
+            current = self._read_json(manifest_path)
+            if current:
+                if current.get("identity") != metadata["identity"]:
+                    raise ResultStoreError("identity_conflict", "result_id is already bound to another execution", 409)
+                # The simulation result is immutable once present. A duplicate
+                # create may enrich metadata but cannot change its verdict.
+                old_result = current.get("result")
+                if old_result is not None and result is not None and old_result != result:
+                    raise ResultStoreError("result_conflict", "result_id already has a different verdict", 409)
+                metadata["created_at"] = current.get("created_at") or metadata["created_at"]
+                existing_artifacts = current.get("artifacts", [])
+                preserved_status = {
+                    key: current[key]
+                    for key in ("artifact_status", "artifact_error", "video_status", "started_at", "finished_at", "duration_seconds")
+                    if key in current
+                }
+                current.update({key: value for key, value in metadata.items() if value is not None})
+                current["artifacts"] = existing_artifacts
+                current.update(preserved_status)
+                current["result"] = old_result if old_result is not None else result
+                current["report_path"] = str(directory / "_result.json")
+                current["source_report_path"] = str(body.get("report_path") or current.get("source_report_path", ""))
+                current["simulation_status"] = "finished" if current["result"] is not None else "unknown"
+                metadata = current
+            self._write_json(manifest_path, metadata)
+            self._write_json(directory / "robodojo.json", {
+                **metadata["identity"], "evaluation_id": result_id, "run_id": result_id,
+                "task_name": task_name, "policy_id": policy_id,
+                "seed": seed, "result_id": result_id,
+            })
+            if metadata.get("result") is not None:
+                self._write_json(directory / "result.json", metadata["result"])
+        return self._public(metadata, directory)
+
+    def put_artifact(
+        self,
+        batch_id: str,
+        result_id: str,
+        filename: str,
+        source: BinaryIO,
+        length: int,
+        *,
+        kind: str,
+        content_type: str,
+        source_name: str | None = None,
+        camera: str | None = None,
+    ) -> dict[str, Any]:
+        if not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json"}:
+            raise ResultStoreError("invalid_filename", "artifact filename is invalid")
+        if kind not in {"result", "video", "log", "sample", "other"}:
+            raise ResultStoreError("invalid_artifact", "unsupported artifact kind")
+        if length < 0 or length > self.max_artifact_bytes:
+            raise ResultStoreError("artifact_too_large", "artifact exceeds the configured size limit", 413)
+        directory = self.record_dir(batch_id, result_id)
+        with self._lock:
+            manifest_path = directory / "manifest.json"
+            manifest = self._read_json(manifest_path)
+            if not manifest:
+                raise ResultStoreError("result_not_found", "result record must be registered before upload", 404)
+            if kind == "video":
+                if camera not in {"head", "left_wrist", "right_wrist"}:
+                    raise ResultStoreError(
+                        "invalid_video_camera", "video camera must be head, left_wrist, or right_wrist",
+                    )
+                if not self.history or not self.history.video_root:
+                    raise ResultStoreError("video_storage_unavailable", "VIDEO_STORAGE_DIR is not configured", 503)
+                identity = manifest.get("identity") or {}
+                task = self._component(manifest.get("task_name"), "task_name")
+                group = self._task_group(task)
+                if Path(filename).suffix.lower() not in {".mp4", ".webm", ".mov", ".mkv"}:
+                    raise ResultStoreError("invalid_video_filename", "video artifact must use a supported video extension")
+                video_relative = Path(group) / task / result_id / filename
+                destination = self.history.video_root / video_relative
+                storage_root = self.history.video_root
+            else:
+                identity = manifest.get("identity") or {}
+                task = manifest.get("task_name")
+                group = None
+                video_relative = None
+                destination = directory / filename
+                storage_root = self.root
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(f".{destination.name}.{os.getpid()}.uploading")
+            digest = hashlib.sha256()
+            written = 0
+            try:
+                with temporary.open("wb") as output:
+                    while written < length:
+                        chunk = source.read(min(1024 * 1024, length - written))
+                        if not chunk:
+                            raise ResultStoreError("incomplete_upload", "request ended before Content-Length bytes")
+                        output.write(chunk)
+                        digest.update(chunk)
+                        written += len(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+            except Exception:
+                temporary.unlink(missing_ok=True)
+                raise
+            sha256 = digest.hexdigest()
+            previous = next((item for item in manifest["artifacts"] if item.get("filename") == filename), None)
+            if previous and previous.get("kind") != kind:
+                temporary.unlink(missing_ok=True)
+                raise ResultStoreError("artifact_conflict", "filename is already registered with another kind", 409)
+            if kind == "video":
+                previous_camera = next((item for item in manifest["artifacts"]
+                                        if item.get("kind") == "video" and item.get("camera") == camera), None)
+                if previous_camera and previous_camera.get("filename") != filename:
+                    temporary.unlink(missing_ok=True)
+                    raise ResultStoreError("artifact_conflict", "camera already has a different video filename", 409)
+            if previous and previous.get("sha256") == sha256 and destination.is_file():
+                temporary.unlink(missing_ok=True)
+                if kind == "video":
+                    self._write_video_manifest(
+                        storage_root, video_relative, identity=identity,
+                        task=task, group=group, artifact=previous,
+                    )
+                return previous
+            if previous and previous.get("sha256") != sha256:
+                temporary.unlink(missing_ok=True)
+                raise ResultStoreError("artifact_conflict", "filename already contains different artifact data", 409)
+            os.replace(temporary, destination)
+            artifact = {
+                "artifact_id": f"art_{sha256[:20]}", "kind": kind,
+                "filename": filename, "source_filename": source_name or filename,
+                "relative_path": video_relative.as_posix() if video_relative else filename,
+                "content_type": content_type or "application/octet-stream",
+                "size_bytes": written, "sha256": sha256, "uploaded_at": utc_now(),
+            }
+            if camera:
+                artifact["camera"] = camera
+            manifest["artifacts"].append(artifact)
+            if kind == "video":
+                manifest["video_status"] = "uploading"
+                self._write_video_manifest(
+                    storage_root, video_relative, identity=identity,
+                    task=task, group=group, artifact=artifact,
+                )
+            else:
+                manifest["artifact_status"] = "uploading"
+            manifest["updated_at"] = utc_now()
+            self._write_json(manifest_path, manifest)
+            return artifact
+
+    def finalize(self, batch_id: str, result_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        directory = self.record_dir(batch_id, result_id)
+        with self._lock:
+            manifest_path = directory / "manifest.json"
+            manifest = self._read_json(manifest_path)
+            if not manifest:
+                raise ResultStoreError("result_not_found", "result record does not exist", 404)
+            status = body.get("artifact_status", "complete")
+            if status not in {"complete", "partial", "pending", "failed", "disabled"}:
+                raise ResultStoreError("invalid_artifact_status", "unsupported artifact_status")
+            video_status = body.get("video_status", manifest.get("video_status", "none"))
+            if video_status not in {"complete", "partial", "failed", "pending", "none"}:
+                raise ResultStoreError("invalid_video_status", "unsupported video_status")
+            if "result" in body:
+                result = body["result"]
+                if not isinstance(result, dict) or not isinstance(result.get("success"), bool):
+                    raise ResultStoreError("invalid_result", "result must contain a boolean success field")
+                if manifest.get("result") not in (None, result):
+                    raise ResultStoreError("result_conflict", "final result conflicts with registered result", 409)
+                manifest["result"] = result
+                manifest["simulation_status"] = "finished"
+            manifest["artifact_status"] = status
+            manifest["video_status"] = video_status
+            manifest["artifact_error"] = str(body.get("artifact_error") or "")[:2000]
+            manifest["started_at"] = body.get("started_at") or manifest.get("started_at")
+            manifest["finished_at"] = body.get("finished_at") or manifest.get("finished_at") or utc_now()
+            manifest["duration_seconds"] = body.get("duration_seconds")
+            manifest["updated_at"] = utc_now()
+            self._write_json(manifest_path, manifest)
+            if manifest.get("result") is not None:
+                self._write_json(directory / "result.json", manifest["result"])
+            self._write_json(directory / "batch_runtime.json", {
+                **manifest["identity"], "result_id": result_id,
+                "simulation_run_id": result_id,
+                "episode_started_at": body.get("started_at"),
+                "episode_finished_at": manifest.get("finished_at"),
+                "duration_seconds": manifest.get("duration_seconds"),
+                "episode_duration_seconds": manifest.get("duration_seconds"),
+                "episode_timing_source": "robodojo_lifecycle",
+                "video_status": video_status,
+            })
+            return self._public(manifest, directory)
+
+    def finalize_video(self, batch_id: str, result_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        directory = self.record_dir(batch_id, result_id)
+        with self._lock:
+            manifest_path = directory / "manifest.json"
+            manifest = self._read_json(manifest_path)
+            if not manifest:
+                raise ResultStoreError("result_not_found", "result record does not exist", 404)
+            status = body.get("video_status")
+            if status not in {"complete", "partial", "failed", "pending", "none"}:
+                raise ResultStoreError("invalid_video_status", "unsupported video_status")
+            manifest["video_status"] = status
+            manifest["video_error"] = str(body.get("video_error") or "")[:2000]
+            manifest["updated_at"] = utc_now()
+            self._write_json(manifest_path, manifest)
+            return self._public(manifest, directory)
+
+    def get(self, batch_id: str, result_id: str, *, include_all_artifacts: bool = False) -> dict[str, Any]:
+        directory = self.record_dir(batch_id, result_id)
+        manifest = self._read_json(directory / "manifest.json")
+        if not manifest:
+            historical = self.history.get(batch_id, result_id) if self.history else None
+            if historical is not None:
+                if include_all_artifacts:
+                    return self.history.get_all(batch_id, result_id) or historical
+                return historical
+            raise ResultStoreError("result_not_found", "result record does not exist", 404)
+        result = self._public(manifest, directory)
+        if include_all_artifacts:
+            if self.history:
+                identity = result.get("identity") or {}
+                run = identity.get("simulation_run_id")
+                if run:
+                    agent_artifacts, _ = self.history.agent_artifacts(batch_id, run)
+                    existing = {row.get("filename") for row in result.get("artifacts", [])}
+                    result["artifacts"].extend(
+                        artifact for name, artifact in agent_artifacts.items() if name not in existing
+                    )
+        else:
+            result = self._summary(result)
+        return result
+
+    def list_batch(self, batch_id: str) -> dict[str, Any]:
+        batch = self._component(batch_id, "batch_id")
+        root = self.root / batch / "results"
+        items = []
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                if entry.is_dir():
+                    manifest = self._read_json(entry / "manifest.json")
+                    if manifest:
+                        items.append(self._summary(self._public(manifest, entry)))
+        if self.history:
+            known = {row["result_id"] for row in items}
+            items.extend(row for row in self.history.list()
+                         if row["identity"]["batch_id"] == batch and row["result_id"] not in known)
+        return {"batch_id": batch, "results": items, "count": len(items)}
+
+    def list_all(self, limit: int = 500) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 2000:
+            raise ResultStoreError("invalid_limit", "limit must be between 1 and 2000")
+        items = []
+        if self.root.is_dir():
+            for batch_dir in self.root.iterdir():
+                if not batch_dir.is_dir() or batch_dir.is_symlink():
+                    continue
+                results_dir = batch_dir / "results"
+                if not results_dir.is_dir() or results_dir.is_symlink():
+                    continue
+                for entry in results_dir.iterdir():
+                    if not entry.is_dir() or entry.is_symlink():
+                        continue
+                    manifest = self._read_json(entry / "manifest.json")
+                    if manifest:
+                        items.append(self._summary(self._public(manifest, entry)))
+        if self.history:
+            known = {(row["identity"]["batch_id"], row["result_id"]) for row in items}
+            items.extend(row for row in self.history.list()
+                         if (row["identity"]["batch_id"], row["result_id"]) not in known)
+        items.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
+        return {"results": items[:limit], "count": len(items), "has_more": len(items) > limit}
+
+    def list_agent_result_directories(self):
+        if not self.history:
+            return []
+        return self.history.agent_result_directories()
+
+    def batch_metrics(self, batch_id: str, batch: dict[str, Any]) -> dict[str, Any]:
+        from .analytics import batch_metrics
+
+        return batch_metrics(self, self._component(batch_id, "batch_id"), batch)
+
+    def delete_record(self, batch_id: str, result_id: str) -> dict[str, int]:
+        """Permanently remove a result record and its run-associated video files."""
+        metadata = self.get(batch_id, result_id)
+        identity = metadata.get("identity") or {}
+        runs = [identity.get(key) for key in ("simulation_run_id", "evaluation_id", "run_id")
+                if identity.get(key)]
+        directory = self.record_dir(batch_id, result_id)
+        with self._lock:
+            removed_results = 0
+            if directory.is_dir() and not directory.is_symlink():
+                try:
+                    directory.resolve().relative_to(self.root)
+                except ValueError as exc:
+                    raise ResultStoreError("invalid_result_path", "result path is outside configured storage", 400) from exc
+                shutil.rmtree(directory)
+                removed_results = 1
+            for parent in (directory.parent, directory.parent.parent):
+                if parent.is_dir() and not parent.is_symlink():
+                    try:
+                        parent.resolve().relative_to(self.root)
+                        parent.rmdir()
+                    except (OSError, ValueError):
+                        pass
+            legacy = self.history.delete_record(batch_id, result_id, simulation_run_ids=runs) if self.history else {}
+        return {"result_directories": removed_results + legacy.get("result_directories", 0),
+                "video_directories": legacy.get("video_directories", 0)}
+
+    def delete_batch(self, batch_id: str) -> dict[str, int]:
+        """Permanently remove all stored records and videos for one batch."""
+        batch = self._component(batch_id, "batch_id")
+        rows = self.list_batch(batch)
+        runs = {
+            str(row.get("identity", {}).get(key))
+            for row in rows.get("results", [])
+            for key in ("simulation_run_id", "evaluation_id", "run_id")
+            if row.get("identity", {}).get(key)
+        }
+        directory = self.root / batch
+        with self._lock:
+            removed_results = 0
+            if directory.is_dir() and not directory.is_symlink():
+                try:
+                    directory.resolve().relative_to(self.root)
+                except ValueError as exc:
+                    raise ResultStoreError("invalid_result_path", "batch path is outside configured storage", 400) from exc
+                shutil.rmtree(directory)
+                removed_results = 1
+            legacy = self.history.delete_batch(batch, simulation_run_ids=runs) if self.history else {}
+        return {"records": len(rows.get("results", [])),
+                "result_directories": removed_results + legacy.get("result_directories", 0),
+                "video_directories": legacy.get("video_directories", 0)}
+
+    def artifact_path(self, batch_id: str, result_id: str, filename: str) -> tuple[Path, dict[str, Any]]:
+        if not _FILENAME.fullmatch(filename) or filename in {".", ".."}:
+            raise ResultStoreError("invalid_filename", "artifact filename is invalid")
+        directory = self.record_dir(batch_id, result_id)
+        manifest = self._read_json(directory / "manifest.json")
+        if not manifest:
+            historical = self.history.artifact_path(batch_id, result_id, filename) if self.history else None
+            if historical is not None:
+                return historical
+            raise ResultStoreError("artifact_not_found", "artifact file is missing or not registered", 404)
+        artifact = next((row for row in manifest.get("artifacts", []) if row.get("filename") == filename), None)
+        if artifact is None:
+            if self.history:
+                identity = manifest.get("identity") or {}
+                run = identity.get("simulation_run_id")
+                if run:
+                    agent_artifacts, agent_files = self.history.agent_artifacts(batch_id, run)
+                    artifact = agent_artifacts.get(filename)
+                    path = agent_files.get(filename)
+                    if artifact and path and path.is_file():
+                        return path, artifact
+            raise ResultStoreError("artifact_not_found", "artifact is not registered", 404)
+        root = self.history.video_root if artifact.get("kind") == "video" and self.history else directory
+        path = (root / artifact.get("relative_path", filename)).resolve()
+        try:
+            path.relative_to(root.resolve())
+        except ValueError as exc:
+            raise ResultStoreError("invalid_artifact", "artifact path is invalid", 400) from exc
+        if not path.is_file():
+            raise ResultStoreError("artifact_not_found", "artifact file is missing", 404)
+        return path, artifact
+
+    def replay(self, batch_id: str, result_id: str) -> dict[str, Any]:
+        manifest = self.get(batch_id, result_id, include_all_artifacts=True)
+        registered = {row.get("filename") for row in manifest.get("artifacts", [])}
+
+        def read_json_artifact(filename: str, default: Any) -> Any:
+            if filename not in registered:
+                return default
+            path, _ = self.artifact_path(batch_id, result_id, filename)
+            try:
+                if path.stat().st_size > 8 * 1024 * 1024:
+                    return default
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                return default
+
+        messages = read_json_artifact("messages.json", [])
+        turns = read_json_artifact("tool_turns.json", [])
+        runtime_events: list[dict[str, Any]] = []
+        if "openai_events.jsonl" in registered:
+            path, _ = self.artifact_path(batch_id, result_id, "openai_events.jsonl")
+            try:
+                if path.stat().st_size <= 8 * 1024 * 1024:
+                    runtime_events = [
+                        row for row in (
+                            self._json_line(line)
+                            for line in path.read_text(encoding="utf-8").splitlines()
+                        ) if row
+                    ]
+            except (OSError, UnicodeError):
+                runtime_events = []
+        calls: Any = []
+        if "calls.jsonl" in registered:
+            path, _ = self.artifact_path(batch_id, result_id, "calls.jsonl")
+            try:
+                if path.stat().st_size <= 8 * 1024 * 1024:
+                    calls = [self._json_line(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            except (OSError, UnicodeError):
+                calls = []
+        if not isinstance(messages, list):
+            messages = []
+        if not isinstance(turns, list):
+            turns = []
+        if not isinstance(calls, list):
+            calls = []
+        turn_by_index = {row.get("index", i): row for i, row in enumerate(turns) if isinstance(row, dict)}
+        usage_by_index = {
+            index: row.get("usage")
+            for index, row in enumerate(row for row in runtime_events if row.get("type") == "assistant")
+            if isinstance(row.get("usage"), dict)
+        }
+        tool_by_index = {
+            index: row
+            for index, row in enumerate(row for row in runtime_events if row.get("type") == "tool")
+        }
+        steps_by_index = self._group_calls(calls, runtime_events)
+        cell_files = sorted(name for name in registered
+                            if isinstance(name, str) and re.fullmatch(r'cell_\d+\.py', name))
+
+        def cell_code(index: int) -> str:
+            if index >= len(cell_files):
+                return ''
+            try:
+                path, _ = self.artifact_path(batch_id, result_id, cell_files[index])
+                return path.read_text(encoding='utf-8') if path.stat().st_size <= 1024 * 1024 else ''
+            except (ResultStoreError, OSError, UnicodeError):
+                return ''
+
+        image_urls: dict[str, str] = {}
+        image_names: dict[str, list[str]] = {}
+        record_root = Path(manifest.get("record_path") or self.record_dir(batch_id, result_id)).resolve()
+        for artifact in manifest.get("artifacts", []):
+            if artifact.get("kind") != "image":
+                continue
+            filename = artifact.get("filename")
+            if not isinstance(filename, str):
+                continue
+            try:
+                image_path, _ = self.artifact_path(batch_id, result_id, filename)
+            except (ResultStoreError, ValueError, OSError):
+                continue
+            url = f"/api/results/{batch_id}/{result_id}/artifacts/{filename}"
+            references = [str(image_path)]
+            try:
+                relative = image_path.relative_to(record_root).as_posix()
+                references.extend((relative, f"/{relative}"))
+            except ValueError:
+                source_relative = artifact.get("source_relative_path")
+                if isinstance(source_relative, str):
+                    references.extend((source_relative, f"/{source_relative}"))
+            for reference in references:
+                image_urls[reference.replace("\\", "/")] = url
+            image_names.setdefault(image_path.name, []).append(url)
+
+        def image_url(source: str) -> str | None:
+            value = source.strip().replace("\\", "/")
+            if value.startswith(("data:image/", "https://", "http://")):
+                return value
+            if value in image_urls:
+                return image_urls[value]
+            normalized = value.lstrip("./")
+            if normalized in image_urls:
+                return image_urls[normalized]
+            name = Path(value).name
+            matches = image_names.get(name, [])
+            return matches[0] if len(matches) == 1 else None
+
+        def image_refs(value: Any) -> list[dict[str, str]]:
+            found: list[dict[str, str]] = []
+
+            def add_source(source: Any, alt: str) -> None:
+                if isinstance(source, list):
+                    for child in source:
+                        add_source(child, alt)
+                    return
+                if isinstance(source, dict):
+                    source = source.get("src") or source.get("url") or source.get("path") or source.get("data")
+                if isinstance(source, str):
+                    resolved = image_url(source)
+                    if resolved:
+                        found.append({"src": resolved, "alt": alt})
+
+            def visit(item: Any) -> None:
+                if isinstance(item, list):
+                    for child in item:
+                        if isinstance(child, str):
+                            add_source(child, "原语结果图片")
+                        else:
+                            visit(child)
+                    return
+                if not isinstance(item, dict):
+                    return
+                kind = item.get("type")
+                if kind in {"image", "image_url"}:
+                    source = item.get("image_url", item.get("image", item.get("url")))
+                    add_source(source, str(item.get("alt") or "策略输入图片"))
+                for key in ("image_url", "image", "screenshot", "image_ref", "images", "observation_images"):
+                    if key in item:
+                        add_source(item[key], str(item.get("alt") or "原语结果图片"))
+                for key, child in item.items():
+                    if key not in {"image_url", "image", "screenshot", "image_ref", "images", "observation_images"}:
+                        visit(child)
+
+            visit(value)
+            unique, seen = [], set()
+            for image in found:
+                if image["src"] not in seen:
+                    seen.add(image["src"])
+                    unique.append(image)
+            return unique
+
+        events = []
+        call_index = 0
+        observation_index = 0
+
+        def replay_steps(index: int) -> list[dict[str, Any]]:
+            nonlocal observation_index
+            output = []
+            for step in steps_by_index.get(index, []):
+                row = dict(step)
+                if row.get("stateful"):
+                    observation_index += 1
+                    row["observation_step"] = observation_index
+                    references = row.get("observation_images") or [
+                        f"steps/{observation_index:04d}/{camera}.png"
+                        for camera in ("cam_head", "cam_left_wrist", "cam_right_wrist")
+                    ]
+                    row["observation_images"] = image_refs(references)
+                row["images"] = image_refs(row)
+                output.append(row)
+            return output
+
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role == "user":
+                content = message.get("content") or []
+                text = "\n".join(
+                    item.get("text", "") for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ).strip() if isinstance(content, list) else str(content)
+                images = image_refs(message)
+                if text or images:
+                    events.append({"type": "user", "text": text, "images": images})
+            elif role == "assistant":
+                tool_calls = message.get("tool_calls") or []
+                if not tool_calls and message.get("content"):
+                    events.append({"type": "assistant", "text": str(message["content"]),
+                                   "reasoning": message.get("reasoning_content") or message.get("reasoning") or ""})
+                for tool_call in tool_calls:
+                    if not isinstance(tool_call, dict):
+                        continue
+                    function = tool_call.get("function") or {}
+                    try:
+                        arguments = json.loads(function.get("arguments", "{}"))
+                    except (TypeError, json.JSONDecodeError):
+                        arguments = {}
+                    turn = dict(turn_by_index.get(call_index, {}))
+                    runtime_turn = tool_by_index.get(call_index, {})
+                    if call_index in usage_by_index:
+                        turn["usage"] = usage_by_index[call_index]
+                    if runtime_turn.get("elapsed_s") is not None:
+                        turn.setdefault("elapsed_s", runtime_turn["elapsed_s"])
+                    if runtime_turn.get("ok") is not None:
+                        turn.setdefault("ok", runtime_turn["ok"])
+                    events.append({
+                        "type": "function_call", "index": call_index,
+                        "tool": function.get("name", "python"),
+                        "code": (arguments.get("code", "") if isinstance(arguments, dict) else "") or cell_code(call_index),
+                        "text": message.get('content') or '',
+                        "reasoning": message.get("reasoning_content") or message.get("reasoning") or "",
+                        "call_id": tool_call.get("id"), "turn": turn,
+                        "steps": replay_steps(call_index),
+                        "images": image_refs([step for step in steps_by_index.get(call_index, [])
+                                              if not step.get("stateful")]),
+                    })
+                    call_index += 1
+            elif role == "tool":
+                try:
+                    payload = json.loads(message.get("content", "{}"))
+                except (TypeError, json.JSONDecodeError):
+                    payload = {"stdout": str(message.get("content", ""))}
+                if not isinstance(payload, dict):
+                    payload = {"stdout": str(payload)}
+                text = payload.get("stdout") or payload.get("stderr") or payload.get("error") or ""
+                cell = payload.get("cell")
+                turn_index = int(cell) - 1 if str(cell).isdigit() else None
+                turn = dict(turn_by_index.get(turn_index, {})) if turn_index is not None else {}
+                runtime_turn = tool_by_index.get(turn_index, {}) if turn_index is not None else {}
+                if runtime_turn.get("elapsed_s") is not None:
+                    turn.setdefault("elapsed_s", runtime_turn["elapsed_s"])
+                events.append({"type": "tool_output", "index": cell, "text": str(text), "turn": turn,
+                               "images": image_refs(payload)})
+
+        if not messages:
+            fallback_call_index = 0
+            result_call_ids = {row.get('call_id') for row in runtime_events
+                               if row.get('type') == 'tool_result' and row.get('call_id')}
+            for row in runtime_events:
+                if row.get("type") == "assistant":
+                    for offset, tool_call in enumerate(row.get("tool_calls") or []):
+                        if isinstance(tool_call, str):
+                            ids = row.get('tool_call_ids') or []
+                            tool_call = {'function': {'name': tool_call},
+                                         'id': ids[offset] if offset < len(ids) else None}
+                        if not isinstance(tool_call, dict):
+                            continue
+                        function = tool_call.get("function") or {}
+                        try:
+                            arguments = json.loads(function.get("arguments", "{}"))
+                        except (TypeError, json.JSONDecodeError):
+                            arguments = {}
+                        steps = replay_steps(fallback_call_index)
+                        events.append({
+                            "type": "function_call", "index": fallback_call_index,
+                            "tool": function.get("name", "python"),
+                            "code": (arguments.get("code", "") if isinstance(arguments, dict) else "") or cell_code(fallback_call_index),
+                            "reasoning": row.get("reasoning_content") or row.get("reasoning") or "",
+                            "call_id": tool_call.get("id"),
+                            "turn": {
+                                **turn_by_index.get(fallback_call_index, {}),
+                                **({"usage": row["usage"]} if isinstance(row.get("usage"), dict) else {}),
+                            },
+                            "steps": steps,
+                            "images": image_refs([step for step in steps if not step.get("stateful")]),
+                        })
+                        fallback_call_index += 1
+                elif row.get("type") in {"tool", "tool_result"}:
+                    if row.get('type') == 'tool' and row.get('call_id') in result_call_ids:
+                        continue
+                    content = row.get("content") or ""
+                    try:
+                        payload = json.loads(content) if isinstance(content, str) else content
+                    except json.JSONDecodeError:
+                        payload = {"stdout": content}
+                    if not isinstance(payload, dict):
+                        payload = {"stdout": str(payload)}
+                    text = payload.get("stdout") or payload.get("stderr") or payload.get("error") or content
+                    turn = {key: row[key] for key in ('elapsed_s', 'ok', 'env_steps', 'terminated') if key in row}
+                    events.append({
+                        "type": "tool_output", "index": fallback_call_index,
+                        "text": str(text), "turn": turn, "images": image_refs(payload),
+                    })
+                elif row.get("type") == "context_refresh":
+                    events.append({"type": "context_refresh", "text": row.get("text", "环境信息已更新")})
+
+        result = manifest.get("result")
+        if isinstance(result, dict):
+            error = result.get("error")
+            reason = result.get("reason")
+            if not reason and isinstance(error, dict):
+                reason = error.get("message") or error.get("type")
+            events.append({
+                "type": "episode_result", "success": result.get("success") is True,
+                "status": result.get("status"), "reason": reason or "",
+                "elapsed_s": result.get("total_wall_s") or manifest.get("duration_seconds"),
+                "env_steps": result.get("env_steps_total", result.get("env_steps")),
+            })
+        return {
+            "task": manifest.get("task_name"),
+            "available": any(event['type'] != 'episode_result' for event in events),
+            "reason": "" if messages or runtime_events else "结果目录尚未登记策略交互记录；当前运行日志和已登记产物仍可查看。",
+            "events": events, "turns": turns,
+        }
+
+    def simulation_frames(self, batch_id: str, result_id: str, observation_index: int) -> dict[str, Any]:
+        if (isinstance(observation_index, bool) or not isinstance(observation_index, int) or
+                not 1 <= observation_index <= 100000):
+            raise ResultStoreError("invalid_observation_step", "observation step must be between 1 and 100000")
+        manifest = self.get(batch_id, result_id, include_all_artifacts=True)
+        record_root = Path(manifest.get("record_path") or self.record_dir(batch_id, result_id)).resolve()
+        allowed_roots = [record_root]
+        if self.history and self.history.agent_results_root:
+            allowed_roots.append(self.history.agent_results_root)
+        frame_dir = f"{observation_index:04d}"
+        frames_path = None
+        image_urls: dict[tuple[str, str], str] = {}
+        for artifact in manifest.get("artifacts", []):
+            filename = artifact.get("filename")
+            if artifact.get("kind") != "image" or not isinstance(filename, str):
+                continue
+            source = artifact.get("source_relative_path") or artifact.get("storage_path")
+            if not isinstance(source, str):
+                continue
+            source_path = Path(source.replace("\\", "/"))
+            if (source_path.parent.name == "." or
+                    source_path.parent.name == frame_dir or
+                    source_path.parent.parent.name != frame_dir or
+                    not source_path.parent.name.startswith("sim_")):
+                continue
+            try:
+                image_path, _ = self.artifact_path(batch_id, result_id, filename)
+            except (ResultStoreError, OSError, ValueError):
+                continue
+            if (image_path.parent.name.startswith("sim_") and
+                    image_path.parent.parent.name == frame_dir and
+                    any(contained(image_path, root) for root in allowed_roots)):
+                frames_path = image_path.parent.parent / "frames.json"
+                image_urls[(image_path.parent.name, image_path.stem)] = (
+                    f"/api/results/{batch_id}/{result_id}/artifacts/{filename}"
+                )
+        if (not frames_path or not frames_path.is_file() or
+                not any(contained(frames_path, root) for root in allowed_roots)):
+            return {"observation_step": observation_index, "frames": []}
+        try:
+            if frames_path.stat().st_size > 1024 * 1024:
+                return {"observation_step": observation_index, "frames": []}
+            entries = json.loads(frames_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return {"observation_step": observation_index, "frames": []}
+        if not isinstance(entries, list):
+            return {"observation_step": observation_index, "frames": []}
+        resolved = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sim_step = entry.get("sim_step")
+            name = entry.get("name")
+            if (isinstance(sim_step, bool) or not isinstance(sim_step, int) or
+                    not re.fullmatch(r"sim_[A-Za-z0-9_-]{1,64}", name or "")):
+                continue
+            cameras = entry.get("cameras")
+            if not isinstance(cameras, list):
+                continue
+            images = {}
+            for camera in cameras:
+                if (isinstance(camera, str) and
+                        re.fullmatch(r"cam_[A-Za-z0-9_-]{1,64}", camera) and
+                        (url := image_urls.get((name, camera)))):
+                    images[camera] = url
+            if images:
+                resolved.append({"sim_step": sim_step, "images": images})
+        return {"observation_step": observation_index, "frames": resolved}
+
+    @staticmethod
+    def _json_line(line: str) -> dict[str, Any]:
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _group_calls(calls: list[Any], runtime_events: list[dict]) -> dict[int, list[dict]]:
+        """Use cell IDs or recorded wall-clock windows; never guess by task name."""
+        result: dict[int, list[dict]] = {}
+        starts = {row.get('call_id'): row.get('wall_time') for row in runtime_events
+                  if row.get('type') == 'tool_start' and row.get('call_id')}
+        windows = []
+        for index, row in enumerate(r for r in runtime_events if r.get('type') == 'tool'):
+            try:
+                end = float(row['wall_time'])
+                start = float(starts.get(row.get('call_id')) or (end - float(row['elapsed_s'])))
+                windows.append((start, end, index))
+            except (KeyError, TypeError, ValueError):
+                continue
+        windows.sort()
+        beginnings = [window[0] for window in windows]
+        for row in calls:
+            if not isinstance(row, dict):
+                continue
+            try:
+                if row.get('cell') is not None:
+                    index = max(0, int(row['cell']) - 1)
+                elif row.get('cell_index', row.get('turn_index')) is not None:
+                    index = int(row.get('cell_index', row.get('turn_index')))
+                else:
+                    at = float(row['started_at'])
+                    pos = bisect_right(beginnings, at) - 1
+                    if pos < 0 or at > windows[pos][1] + 0.01:
+                        continue
+                    index = windows[pos][2]
+            except (KeyError, TypeError, ValueError):
+                continue
+            result.setdefault(index, []).append(row)
+        return result
+
+    def clear_records(self) -> int:
+        """Delete records and uploaded artifacts under the configured results root."""
+        removed = 0
+        with self._lock:
+            if self.shared_archive and self.history:
+                owned = []
+                if self.root.is_dir():
+                    for batch_dir in self.root.iterdir():
+                        results_dir = batch_dir / "results"
+                        if not batch_dir.is_dir() or batch_dir.is_symlink() or not results_dir.is_dir():
+                            continue
+                        for record_dir in results_dir.iterdir():
+                            if not record_dir.is_dir() or record_dir.is_symlink():
+                                continue
+                            metadata = self._read_json(record_dir / "manifest.json")
+                            if metadata.get("owner") == "robodojo_go" or metadata.get("schema_version") == "v1":
+                                owned.append((batch_dir.name, record_dir.name))
+                for batch_id, result_id in owned:
+                    self.delete_record(batch_id, result_id)
+                    removed += 1
+                video_root = self.history.video_root
+                if video_root and video_root.is_dir():
+                    for video_manifest in video_root.glob("*/*/*/manifest.json"):
+                        if self._read_json(video_manifest).get("owner") != "robodojo_go":
+                            continue
+                        directory = video_manifest.parent
+                        if directory.is_symlink():
+                            continue
+                        try:
+                            directory.resolve().relative_to(video_root.resolve())
+                        except ValueError:
+                            continue
+                        if directory.is_dir():
+                            shutil.rmtree(directory)
+                            removed += 1
+                self.history.invalidate()
+                return removed
+            self.root.mkdir(parents=True, exist_ok=True)
+            for entry in self.root.iterdir():
+                if entry.is_symlink() or entry.is_file():
+                    entry.unlink()
+                    removed += 1
+                elif entry.is_dir():
+                    shutil.rmtree(entry)
+                    removed += 1
+        return removed
+
+    @staticmethod
+    def _read_json(path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _write_json(path: Path, value: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+
+    @staticmethod
+    def _summary(value: dict[str, Any]) -> dict[str, Any]:
+        return {**value, "artifacts": [artifact for artifact in value.get("artifacts", [])
+                                       if artifact.get("kind") in {"video", "result", "log"}]}
+
+    @staticmethod
+    def _task_group(task_name: str) -> str:
+        return next((group for group, tasks in TASK_GROUPS.items() if task_name in tasks), "open")
+
+    @staticmethod
+    def _write_video_manifest(video_root: Path, relative: Path, *, identity: dict[str, Any],
+                              task: str, group: str, artifact: dict[str, Any]) -> None:
+        directory = (video_root / relative).parent
+        manifest_path = directory / "manifest.json"
+        current = ResultStore._read_json(manifest_path)
+        camera = artifact["camera"]
+        videos = [row for row in current.get("videos", [])
+                  if isinstance(row, dict) and row.get("camera") != camera]
+        videos.append({"camera": camera, "filename": artifact["filename"],
+                       "sha256": artifact["sha256"]})
+        current.update({
+            "run_id": identity.get("simulation_run_id"),
+            "simulation_run_id": identity.get("simulation_run_id"),
+            "robodojo_run_id": identity.get("simulation_run_id"),
+            "batch_id": identity.get("batch_id"),
+            "item_id": identity.get("item_id"),
+            "execution_id": identity.get("execution_id"),
+            "owner": "robodojo_go",
+            "group": group,
+            "task": task,
+            "record": identity.get("simulation_run_id"),
+            "videos": videos,
+        })
+        ResultStore._write_json(manifest_path, current)
+
+    def _public(self, manifest: dict[str, Any], directory: Path) -> dict[str, Any]:
+        value = dict(manifest)
+        identity = value.get("identity") or {}
+        run_id = identity.get("simulation_run_id")
+        if self.history and run_id:
+            agent_result_dir = self.history.agent_result_directory(
+                str(identity.get("batch_id") or ""), str(run_id),
+            )
+            if agent_result_dir:
+                value["agent_result_dir"] = agent_result_dir
+        public_artifacts = []
+        for artifact in value.get("artifacts", []):
+            filename = artifact.get("filename")
+            if not filename:
+                continue
+            root = self.history.video_root if artifact.get("kind") == "video" and self.history else directory
+            path = (root / artifact.get("relative_path", filename)).resolve()
+            try:
+                path.relative_to(root.resolve())
+            except ValueError:
+                path = directory / filename
+            public_artifacts.append({**artifact, "storage_path": str(path)})
+        value["artifacts"] = public_artifacts
+        runtime = ResultStore._read_json(directory / "batch_runtime.json")
+        if not value.get("started_at"):
+            value["started_at"] = runtime.get("episode_started_at")
+        if value.get("duration_seconds") is None:
+            value["duration_seconds"] = runtime.get("episode_duration_seconds")
+        return {**value, "record_path": str(directory)}

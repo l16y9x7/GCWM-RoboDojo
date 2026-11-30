@@ -1,0 +1,503 @@
+import json
+import socket
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from io import BytesIO
+from unittest.mock import patch
+
+from policy_xpolicylab.src.access_service import PolicyAccessService
+from policy_xpolicylab.src.http_api import create_http_server as create_policy_server
+from policy_xpolicylab.src.instance_manager import PolicyInstanceManager
+from result_store import ResultStore
+from task_scheduler.http_api import create_http_server as create_scheduler_server
+from task_scheduler.service import SchedulerService
+from web.server import create_http_server as create_web_server
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class WebAPITests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.scheduler_service = SchedulerService(f"{self.temp.name}/scheduler.sqlite3")
+        self.result_store = ResultStore(
+            f"{self.temp.name}/results", video_root=f"{self.temp.name}/videos",
+        )
+        self.policy_service = PolicyAccessService(instance_manager=PolicyInstanceManager(ready_probe=lambda _instance: True))
+        self.scheduler = create_scheduler_server(
+            "127.0.0.1", 0, self.scheduler_service, token="scheduler-secret", result_store=self.result_store,
+        )
+        self.policy = create_policy_server("127.0.0.1", 0, self.policy_service, token="policy-secret")
+        self.threads = []
+        for server in (self.scheduler, self.policy):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+        self.web = create_web_server(
+            "127.0.0.1", 0,
+            scheduler_url=f"http://127.0.0.1:{self.scheduler.server_port}",
+            scheduler_token="scheduler-secret",
+            policy_url=f"http://127.0.0.1:{self.policy.server_port}",
+            policy_token="policy-secret",
+        )
+        web_thread = threading.Thread(target=self.web.serve_forever, daemon=True)
+        web_thread.start()
+        self.threads.append(web_thread)
+        self.base = f"http://127.0.0.1:{self.web.server_port}"
+
+    def tearDown(self):
+        for server in (self.web, self.policy, self.scheduler):
+            server.shutdown()
+            server.server_close()
+        for thread in self.threads:
+            thread.join(timeout=2)
+        self.policy_service.close()
+        self.scheduler_service.close()
+        self.temp.cleanup()
+
+    def request(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(
+            self.base + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"} if body is not None else {},
+        )
+        with urllib.request.urlopen(request, timeout=3) as response:
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else {}
+
+    def test_browser_api_keeps_tokens_server_side_and_connects_policy_batch_flows(self):
+        status, health = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(health["status"], "ok")
+
+        status, registered = self.request("POST", "/api/policies", {
+            "policy_id": "thin-smoke",
+            "policy_name": "Thin Smoke",
+            "interface_name": "xpolicylab.robodojo",
+            "interface_version": "v1",
+            "entrypoint": "model:Model",
+            "config_ref": "thin_smoke/deploy.yml",
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(registered["scheduler"]["state"], "ready")
+        status, repeated_registration = self.request("POST", "/api/policies", {
+            "policy_id": "thin-smoke",
+            "policy_name": "Thin Smoke",
+            "interface_name": "xpolicylab.robodojo",
+            "interface_version": "v1",
+            "entrypoint": "model:Model",
+            "config_ref": "thin_smoke/deploy.yml",
+        })
+        self.assertEqual(status, 201)
+        self.assertTrue(repeated_registration["policy"]["already_registered"])
+
+        status, policies = self.request("GET", "/api/policies")
+        self.assertEqual(status, 200)
+        self.assertEqual(policies["policies"][0]["policy_id"], "thin-smoke")
+        self.assertTrue(policies["policies"][0]["access_registered"])
+
+        status, batch = self.request("POST", "/api/batches", {
+            "name": "web-api-smoke",
+            "allocation_mode": "auto",
+            "min_concurrency": 1,
+            "max_concurrency": 2,
+            "gpu_safety_reserve_mib": 8192,
+            "task_plan": [{"task_name": "stack_blocks", "seed": 2, "repeat_count": 2}],
+        })
+        self.assertEqual(status, 201)
+        batch_id = batch["batch_id"]
+        self.assertEqual(len(batch["items"]), 2)
+        self.assertIsNone(batch["policy_id"])
+        self.assertTrue(all(item["policy_id"] is None for item in batch["items"]))
+        with self.assertRaises(urllib.error.HTTPError) as missing_policy:
+            self.request("POST", f"/api/batches/{batch_id}/start", {})
+        self.assertEqual(missing_policy.exception.code, 409)
+
+        status, started = self.request("POST", f"/api/batches/{batch_id}/start", {"policy_id": "thin-smoke"})
+        self.assertEqual(status, 200)
+        self.assertIn(started["state"], {"queued", "running"})
+        self.assertEqual(started["policy_id"], "thin-smoke")
+        self.assertTrue(all(item["policy_id"] == "thin-smoke" for item in started["items"]))
+        with self.assertRaises(urllib.error.HTTPError) as changed_policy:
+            self.request("POST", f"/api/batches/{batch_id}/start", {"policy_id": "another-policy"})
+        self.assertEqual(changed_policy.exception.code, 409)
+        status, run_status = self.request("GET", f"/api/batches/{batch_id}/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(run_status["is_running"])
+        status, listed = self.request("GET", "/api/batches?limit=10")
+        self.assertEqual(status, 200)
+        self.assertEqual(listed["batches"][0]["batch_id"], batch_id)
+        status, detail = self.request("GET", f"/api/batches/{batch_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["items"][0]["item_id"], batch["items"][0]["item_id"])
+
+        status, stopped = self.request("POST", f"/api/batches/{batch_id}/stop", {})
+        self.assertEqual(status, 200)
+        self.assertIn(stopped["state"], {"stopping", "stopped"})
+
+        with urllib.request.urlopen(self.base + "/", timeout=3) as response:
+            self.assertEqual(response.status, 200)
+            static_page = response.read()
+        self.assertIn(b"/app.js", static_page)
+        with urllib.request.urlopen(self.base + "/app.js", timeout=3) as response:
+            javascript = response.read().decode("utf-8")
+        self.assertNotIn("scheduler-secret", javascript)
+        self.assertNotIn("policy-secret", javascript)
+
+    def test_task_catalog_exposes_all_canonical_tasks(self):
+        status, catalog = self.request("GET", "/api/tasks")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["canonical_count"], 54)
+        self.assertEqual(sum(map(len, catalog["groups"].values())), 54)
+        self.assertIn("stack_bowls", catalog["groups"]["generalization"])
+        self.assertIn("stack_blocks_random", catalog["groups"]["generalization"])
+        official = catalog["official_standard"]
+        self.assertEqual(official["episode_count"], 6300)
+        self.assertEqual(sum(item["repeat_count"] for item in official["task_plan"]), 6300)
+        self.assertEqual(
+            next(item["repeat_count"] for item in official["task_plan"]
+                 if item["task_name"] == "stack_blocks" and item["seed"] == 0),
+            25,
+        )
+        self.assertEqual(
+            next(item["repeat_count"] for item in official["task_plan"]
+                 if item["task_name"] == "cover_blocks" and item["seed"] == 0),
+            50,
+        )
+
+    def test_policy_catalog_api_returns_discovery_results(self):
+        packages = [{"policy_id": "candidate", "available": True, "max_instances": 1}]
+        with patch("web.server.discover_packages", return_value=packages) as discover:
+            status, catalog = self.request("GET", "/api/policy-catalog?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["packages"], packages)
+        discover.assert_called_once_with(force=True)
+
+    def test_workstation_pool_config_is_scheduler_backed_and_refuses_active_batch_changes(self):
+        status, initial = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(status, 200)
+        self.assertEqual(initial["configured"], 1)
+        self.assertEqual(initial["occupied"], 0)
+
+        status, updated = self.request("POST", "/api/workstation-pool", {"size": 4})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["configured"], 4)
+
+        self.scheduler_service.register_node({
+            "node_id": "node-pool", "resource_pools": [{
+                "resource_pool_id": "node-pool-gpu-3", "gpu_id": "3",
+                "memory_total_mib": 24576, "memory_free_mib": 20000,
+            }],
+            "workstations": [{
+                "workstation_id": "node-pool-gpu-3-ws-01", "resource_pool_id": "node-pool-gpu-3",
+                "state": "idle",
+            }],
+        })
+        status, persisted = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(persisted["configured"], 4)
+        self.assertEqual(persisted["registered"], 1)
+        self.assertEqual([slot["status"] for slot in persisted["slots"]], ["idle"] * 4)
+        self.assertTrue(persisted["slots"][0]["registered"])
+        self.assertFalse(persisted["slots"][1]["registered"])
+        self.scheduler_service.heartbeat("node-pool", {
+            "resource_pools": [{"resource_pool_id": "node-pool-gpu-3", "memory_free_mib": 20000}],
+            "workstations": [{"workstation_id": "node-pool-gpu-3-ws-01", "state": "running"}],
+        })
+        _status, occupied = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(occupied["occupied"], 1)
+        self.assertEqual(occupied["slots"][0]["status"], "busy")
+        self.assertEqual(occupied["slots"][1]["status"], "idle")
+        self.scheduler_service.heartbeat("node-pool", {
+            "resource_pools": [{"resource_pool_id": "node-pool-gpu-3", "memory_free_mib": 20000}],
+            "workstations": [{"workstation_id": "node-pool-gpu-3-ws-01", "state": "error"}],
+        })
+        _status, failed = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(failed["slots"][0]["status"], "error")
+
+        self.scheduler_service.register_policy("pool-policy", ready=True)
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "pool-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 1}],
+        })
+        self.scheduler_service.start_batch(batch["batch_id"])
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("POST", "/api/workstation-pool", {"size": 2})
+        self.assertEqual(error.exception.code, 409)
+
+    def test_workstation_pool_slots_include_their_scheduler_assignment_identity(self):
+        self.scheduler_service.register_node({
+            "node_id": "node-slot", "resource_pools": [{
+                "resource_pool_id": "node-slot-gpu-3", "gpu_id": "3",
+                "memory_total_mib": 24576, "memory_free_mib": 20000,
+            }],
+            "workstations": [{
+                "workstation_id": "node-slot-gpu-3-ws-01", "resource_pool_id": "node-slot-gpu-3",
+                "state": "idle",
+            }],
+        })
+        self.scheduler_service.register_policy("slot-policy", ready=True)
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "slot-policy", "max_concurrency": 1,
+            "task_plan": [{"task_name": "stack_blocks", "seed": 2}],
+        })
+        self.scheduler_service.start_batch(batch["batch_id"])
+
+        status, snapshot = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(status, 200)
+        slot = snapshot["slots"][0]
+        self.assertEqual(slot["workstation_id"], "node-slot-gpu-3-ws-01")
+        self.assertEqual(slot["status"], "busy")
+        self.assertEqual(slot["assignment"]["batch_id"], batch["batch_id"])
+        self.assertEqual(slot["assignment"]["policy_id"], "slot-policy")
+
+    def test_clear_records_requires_confirmation_and_removes_batch_and_result_records(self):
+        self.scheduler_service.register_policy("cleanup-policy")
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "cleanup-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 1}],
+        })
+        result_dir = self.result_store.root / batch["batch_id"] / "results" / "sim-old"
+        result_dir.mkdir(parents=True)
+        (result_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+        status, cleared = self.request("POST", "/api/records/clear", {"confirm": True})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared["cleared"]["batches"], 1)
+        self.assertEqual(cleared["cleared"]["result_directories"], 1)
+        self.assertEqual(self.scheduler_service.list_batches(), [])
+        self.assertFalse(result_dir.exists())
+        self.assertEqual(self.scheduler_service.list_policies()[0]["policy_id"], "cleanup-policy")
+
+    def test_clear_records_rejects_active_batches(self):
+        self.scheduler_service.register_policy("active-policy")
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "active-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 1}],
+        })
+        self.scheduler_service.start_batch(batch["batch_id"])
+
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("POST", "/api/records/clear", {"confirm": True})
+        self.assertEqual(error.exception.code, 409)
+
+    def test_episode_api_proxies_real_result_replay_and_video_ranges(self):
+        status, directories = self.request("GET", "/api/agent-result-directories")
+        self.assertEqual(status, 200)
+        self.assertEqual(directories["directories"], [])
+        identity = {
+            "batch_id": "batch-episode", "item_id": "item-episode",
+            "execution_id": "exec-episode", "simulation_run_id": "sim-episode",
+            "workstation_id": "node-gpu-2-ws-01", "gpu_id": "2",
+        }
+        registered = self.result_store.create({
+            "identity": identity, "result_id": "sim-episode", "task_name": "stack_blocks",
+            "policy_id": "roboskylar", "seed": 3,
+            "result": {"success": True, "status": "complete", "environment_success": True},
+        })
+        messages = json.dumps([
+            {"role": "user", "content": [{"type": "text", "text": "stack blocks"}]},
+            {"role": "assistant", "reasoning_content": "pick then place", "tool_calls": [
+                {"id": "call-episode", "function": {"name": "python", "arguments": "{\"code\": \"robo.pick()\"}"}},
+            ]},
+            {"role": "tool", "content": "{\"stdout\": \"grasped\", \"cell\": 1}"},
+        ]).encode()
+        self.result_store.put_artifact("batch-episode", "sim-episode", "messages.json", BytesIO(messages), len(messages),
+                                       kind="other", content_type="application/json")
+        video = b"0123456789"
+        self.result_store.put_artifact("batch-episode", "sim-episode", "front.mp4", BytesIO(video), len(video),
+                                       kind="video", content_type="video/mp4", camera="head")
+
+        status, catalog = self.request("GET", "/api/results?limit=10")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["count"], 1)
+        status, detail = self.request("GET", "/api/results/batch-episode/sim-episode")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["result_id"], registered["result_id"])
+        status, replay = self.request("GET", "/api/results/batch-episode/sim-episode/replay")
+        self.assertEqual(status, 200)
+        self.assertTrue(replay["available"])
+        self.assertEqual(replay["events"][1]["code"], "robo.pick()")
+        status, frames = self.request("GET", "/api/results/batch-episode/sim-episode/frames/1")
+        self.assertEqual(status, 200)
+        self.assertEqual(frames["frames"], [])
+        request = urllib.request.Request(self.base + "/api/results/batch-episode/sim-episode/artifacts/front.mp4",
+                                         headers={"Range": "bytes=2-5"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers["Content-Range"], "bytes 2-5/10")
+            self.assertEqual(response.read(), b"2345")
+
+    def test_history_records_and_separate_video_storage_work_through_browser_api(self):
+        from pathlib import Path
+        from result_store.history import HistoryCatalog
+
+        root = Path(self.temp.name) / 'history'
+        videos = Path(self.temp.name) / 'videos'
+        record_id = 'stack_blocks_l0_s3-1795433605'
+        directory = root / 'batch-history' / 'results' / record_id
+        directory.mkdir(parents=True)
+        (directory / 'result.json').write_text(json.dumps({'task': 'stack_blocks', 'environment_success': True}))
+        (directory / 'batch_runtime.json').write_text(json.dumps({'simulation_run_id': 'sim-history'}))
+        video_dir = videos / 'generalization' / 'stack_blocks' / 'sim-history'
+        video_dir.mkdir(parents=True)
+        (video_dir / 'head.mp4').write_bytes(b'0123456789')
+        (video_dir / 'manifest.json').write_text(json.dumps({
+            'simulation_run_id': 'sim-history', 'batch_id': 'batch-history',
+            'videos': [{'filename': 'head.mp4'}],
+        }))
+        self.result_store.history = HistoryCatalog(root, videos)
+        _, catalog = self.request('GET', '/api/results')
+        self.assertEqual(catalog['count'], 1)
+        _, row = self.request('GET', f'/api/results/batch-history/{record_id}')
+        self.assertEqual(row['seed'], 3)
+        self.assertTrue(row['result']['success'])
+        video = next(a for a in row['artifacts'] if a['kind'] == 'video')
+        request = urllib.request.Request(
+            self.base + f'/api/results/batch-history/{record_id}/artifacts/' + video['filename'],
+            headers={'Range': 'bytes=2-5'},
+        )
+        with urllib.request.urlopen(request, timeout=3) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.read(), b'2345')
+        _, replay = self.request('GET', f'/api/results/batch-history/{record_id}/replay')
+        self.assertFalse(replay['available'])
+        self.assertFalse((directory / 'manifest.json').exists())
+
+    def test_delete_result_removes_artifacts_but_keeps_batch_item(self):
+        self.scheduler_service.register_policy("delete-policy")
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "delete-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 2}],
+        })
+        item_id = batch["items"][0]["item_id"]
+        result = self.result_store.create({
+            "identity": {"batch_id": batch["batch_id"], "item_id": item_id,
+                         "execution_id": "exec-delete", "simulation_run_id": "sim-delete"},
+            "result_id": "sim-delete", "task_name": "stack_blocks", "policy_id": "delete-policy",
+            "seed": 4, "result": {"success": True},
+        })
+        result_dir = self.result_store.root / batch["batch_id"] / "results" / result["result_id"]
+
+        status, deleted = self.request("DELETE", f"/api/results/{batch['batch_id']}/sim-delete")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertFalse(result_dir.exists())
+        self.assertEqual(self.scheduler_service.get_batch(batch["batch_id"])["items"][0]["item_id"], item_id)
+
+    def test_delete_legacy_result_removes_its_record_and_run_video(self):
+        from pathlib import Path
+        from result_store.history import HistoryCatalog
+
+        root = Path(self.temp.name) / "legacy-history"
+        videos = Path(self.temp.name) / "legacy-videos"
+        batch_id = "batch-legacy"
+        result_id = "stack_blocks_l0_s8-1795433605"
+        result_dir = root / batch_id / "results" / result_id
+        result_dir.mkdir(parents=True)
+        (result_dir / "result.json").write_text(json.dumps({"task": "stack_blocks", "success": True}))
+        (result_dir / "batch_runtime.json").write_text(json.dumps({"simulation_run_id": "sim-legacy"}))
+        video_dir = videos / "generalization" / "stack_blocks" / "sim-legacy"
+        video_dir.mkdir(parents=True)
+        (video_dir / "head.mp4").write_bytes(b"video")
+        (video_dir / "manifest.json").write_text(json.dumps({
+            "simulation_run_id": "sim-legacy", "batch_id": batch_id,
+            "videos": [{"filename": "head.mp4"}],
+        }))
+        self.result_store.history = HistoryCatalog(root, videos)
+
+        status, deleted = self.request("DELETE", f"/api/results/{batch_id}/{result_id}")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertFalse(result_dir.exists())
+        self.assertFalse(video_dir.exists())
+        self.assertEqual(self.result_store.list_all()["count"], 0)
+
+    def test_delete_batch_removes_files_and_rejects_active_batch_without_deleting(self):
+        self.scheduler_service.register_policy("delete-policy")
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "delete-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 2}],
+        })
+        result_dir = self.result_store.root / batch["batch_id"] / "results" / "sim-delete-batch"
+        result_dir.mkdir(parents=True)
+        (result_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+        status, deleted = self.request("DELETE", f"/api/batches/{batch['batch_id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertFalse(result_dir.exists())
+        self.assertNotIn(batch["batch_id"], {row["batch_id"] for row in self.scheduler_service.list_batches()})
+
+        active = self.scheduler_service.create_batch({
+            "policy_id": "delete-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 2}],
+        })
+        active_dir = self.result_store.root / active["batch_id"] / "results" / "sim-keep"
+        active_dir.mkdir(parents=True)
+        (active_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        self.scheduler_service.start_batch(active["batch_id"])
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("DELETE", f"/api/batches/{active['batch_id']}")
+        self.assertEqual(error.exception.code, 409)
+        self.assertTrue(active_dir.exists())
+
+    def test_policy_listing_recovers_access_registration_lost_after_restart(self):
+        self.scheduler_service.register_policy("roboskylar", ready=True)
+        package = {
+            "policy_id": "roboskylar",
+            "policy_name": "roboskylar",
+            "entrypoint": "model:Model",
+            "interface_name": "xpolicylab.robodojo",
+            "interface_version": "v1",
+            "available": True,
+        }
+        with patch("web.server.discover_packages", return_value=[package]):
+            status, policies = self.request("GET", "/api/policies")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(len(policies["policies"]), 1)
+        self.assertEqual(policies["policies"][0]["scheduler_state"], "ready")
+        self.assertTrue(policies["policies"][0]["access_registered"])
+
+        status, batch = self.request("POST", "/api/batches", {
+            "name": "recovered-policy",
+            "policy_id": "roboskylar",
+            "allocation_mode": "auto",
+            "min_concurrency": 1,
+            "max_concurrency": 1,
+            "gpu_safety_reserve_mib": 8192,
+            "task_plan": [{"task_name": "stack_blocks", "seed": 1, "repeat_count": 1}],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(batch["policy_id"], "roboskylar")
+
+    def test_batch_does_not_store_legacy_concurrency_fields(self):
+        self.scheduler_service.register_policy("roboskylar", ready=True)
+        with patch("web.server._Handler._recover_policy_access", return_value=(True, None)), patch(
+            "web.server._Handler._sync_policy_capacity", return_value=(True, None),
+        ), patch(
+            "web.server.discover_packages", return_value=[],
+        ):
+            status, batch = self.request("POST", "/api/batches", {
+                "policy_id": "roboskylar", "min_concurrency": 1, "max_concurrency": 8,
+                "task_plan": [{"task_name": "stack_blocks", "seed": 1, "repeat_count": 8}],
+            })
+        self.assertEqual(status, 201)
+        self.assertNotIn("max_concurrency", batch)
+        self.assertNotIn("min_concurrency", batch)
+        self.assertEqual(len(batch["items"]), 8)
+        stored = self.scheduler_service._db.execute(
+            "SELECT config_json FROM batches WHERE batch_id=?", (batch["batch_id"],),
+        ).fetchone()
+        self.assertNotIn("max_concurrency", json.loads(stored[0]))
+        self.assertNotIn("min_concurrency", json.loads(stored[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

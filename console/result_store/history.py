@@ -1,0 +1,450 @@
+"""Catalog for demo_web_batch results and separately stored videos.
+
+Reads preserve the archive layout. Explicit record and batch deletion removes
+the selected result tree and video directories matched by native run IDs.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import mimetypes
+from pathlib import Path
+import re
+import shutil
+import threading
+import time
+
+_RECORD = re.compile(r"(.+)_l(\d+)_s(-?\d+)-(\d+)(?:-([A-Za-z0-9_.-]+))?$")
+_SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_RUN_FIELDS = ("simulation_run_id", "evaluation_id", "robodojo_run_id", "run_id")
+_FILES = {
+    "result.json", "_result.json", "robodojo.json", "batch_runtime.json",
+    "messages.json", "tool_turns.json", "calls.jsonl", "openai_events.jsonl",
+    "prompt.txt", "openai_stderr.txt", "last_message.md",
+}
+_VIDEO_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv"}
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def timestamp(value) -> str | None:
+    if value in (None, ""):
+        return None
+    try:
+        dt = datetime.fromtimestamp(float(value), timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return None
+        except (TypeError, ValueError):
+            return None
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def contained(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+class HistoryCatalog:
+    def __init__(self, root: str | Path, video_root: str | Path | None = None, *,
+                 agent_results_root: str | Path | None = None, cache_seconds=10):
+        self.root = Path(root).expanduser().resolve()
+        self.video_root = Path(video_root).expanduser().resolve() if video_root else None
+        self.agent_results_root = Path(agent_results_root).expanduser().resolve() if agent_results_root else None
+        self.cache_seconds = cache_seconds
+        self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
+        self._generation = 0
+        self._loaded = False
+        self._expires = 0.0
+        self._records: dict[tuple[str, str], dict] = {}
+        self._files: dict[tuple[str, str], dict[str, Path]] = {}
+        self._agent_runs: dict[tuple[str, str], tuple[dict[str, dict], dict[str, Path]]] = {}
+        self._agent_result_dirs: dict[tuple[str, str], str] = {}
+
+    def _video_index(self):
+        index = {}
+        if not self.video_root or not self.video_root.is_dir():
+            return index
+        for manifest in self.video_root.glob("*/*/*/manifest.json"):
+            if not contained(manifest, self.video_root):
+                continue
+            value = read_json(manifest)
+            for run in {str(value.get(key)) for key in _RUN_FIELDS if value.get(key)}:
+                index.setdefault(run, []).append((manifest.parent, value))
+        return index
+
+    def invalidate(self):
+        with self._lock:
+            self._generation += 1
+            self._expires = 0
+
+    @staticmethod
+    def _artifact(path, name, kind, camera=None):
+        return {
+            "artifact_id": "history_" + hashlib.sha256(str(path).encode()).hexdigest()[:20],
+            "filename": name, "source_filename": path.name, "kind": kind,
+            "storage_path": str(path.resolve()),
+            "content_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            "size_bytes": path.stat().st_size, **({"camera": camera} if camera else {}),
+        }
+
+    def _refresh(self):
+        with self._lock:
+            if time.monotonic() < self._expires:
+                return
+            stale_available = self._loaded
+        if stale_available:
+            # Keep history reads off the slow directory scan after the first snapshot.
+            if self._refresh_lock.acquire(blocking=False):
+                thread = threading.Thread(target=self._refresh_background, daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    self._refresh_lock.release()
+            return
+        with self._refresh_lock:
+            with self._lock:
+                if time.monotonic() < self._expires:
+                    return
+            self._rebuild()
+
+    def _refresh_background(self):
+        try:
+            self._rebuild()
+        except Exception:
+            with self._lock:
+                self._expires = time.monotonic() + min(self.cache_seconds, 1)
+        finally:
+            self._refresh_lock.release()
+
+    def _rebuild(self):
+        with self._lock:
+            generation = self._generation
+        records, filemaps, agent_runs, agent_result_dirs = {}, {}, {}, {}
+        videos = self._video_index()
+        agent_index = self._agent_run_index()
+        for key, directory in agent_index.items():
+            row, files = {"artifacts": []}, {}
+            self._attach_agent_run(row, files, directory)
+            agent_runs[key] = ({artifact["filename"]: artifact for artifact in row["artifacts"]}, files)
+            agent_result_dirs[key] = directory.name
+        if self.root.is_dir():
+            for directory in self.root.glob("*/results/*"):
+                batch = directory.parent.parent.name
+                if (not directory.is_dir() or directory.is_symlink() or
+                        not contained(directory, self.root) or
+                        not _SAFE.fullmatch(batch) or not _SAFE.fullmatch(directory.name)):
+                    continue
+                if not any((directory / name).is_file() for name in
+                           ("result.json", "messages.json", "openai_events.jsonl", "batch_runtime.json")):
+                    continue
+                try:
+                    row, files = self._record(directory, batch, videos)
+                except OSError:
+                    continue
+                run = row.get("identity", {}).get("simulation_run_id")
+                agent_directory = agent_index.get((batch, str(run))) if run else None
+                if agent_directory is not None:
+                    self._attach_agent_run(row, files, agent_directory)
+                key = (batch, directory.name)
+                records[key], filemaps[key] = row, files
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._records, self._files = records, filemaps
+            self._agent_runs = agent_runs
+            self._agent_result_dirs = agent_result_dirs
+            self._loaded = True
+            self._expires = time.monotonic() + self.cache_seconds
+
+    def _agent_run_index(self):
+        index = {}
+        root = self.agent_results_root
+        if not root or not root.is_dir():
+            return index
+        for metadata_path in root.glob("*/batch_runtime.json"):
+            directory = metadata_path.parent
+            if directory.is_symlink() or not contained(metadata_path, root):
+                continue
+            metadata = read_json(metadata_path)
+            batch = metadata.get("batch_id")
+            run = metadata.get("simulation_run_id")
+            if batch and run and _SAFE.fullmatch(str(batch)) and _SAFE.fullmatch(str(run)):
+                index[(str(batch), str(run))] = directory
+        return index
+
+    def _attach_agent_run(self, row, files, directory):
+        root = self.agent_results_root
+        if not root or directory.is_symlink() or not contained(directory, root):
+            return
+        row["agent_result_dir"] = directory.name
+        artifacts = row["artifacts"]
+
+        def add(path, name, kind, relative):
+            if name in files or not path.is_file() or not contained(path, root):
+                return
+            files[name] = path
+            artifact = self._artifact(path, name, kind)
+            artifact["source_relative_path"] = relative
+            artifacts.append(artifact)
+
+        for name in sorted(_FILES | {"result.json", "batch_runtime.json"}):
+            path = directory / name
+            if path.is_file():
+                kind = "result" if name == "result.json" else "other"
+                add(path, name, kind, name)
+        for path in sorted((directory / "workspace").glob("cell_*.py")):
+            add(path, path.name, "other", path.relative_to(directory).as_posix())
+        for folder in ("images", "card", "steps"):
+            image_root = directory / folder
+            if not image_root.is_dir() or image_root.is_symlink():
+                continue
+            for path in sorted(image_root.rglob("*")):
+                if path.suffix.lower() not in _IMAGE_SUFFIXES or path.is_symlink():
+                    continue
+                relative = path.relative_to(directory).as_posix()
+                token = "agent_image_" + hashlib.sha256(relative.encode()).hexdigest()[:20] + path.suffix.lower()
+                add(path, token, "image", relative)
+
+    def _record(self, directory, batch, video_index):
+        raw = read_json(directory / "result.json")
+        runtime = read_json(directory / "batch_runtime.json")
+        native = read_json(directory / "robodojo.json")
+        embedded = raw.get("robodojo") if isinstance(raw.get("robodojo"), dict) else {}
+        identity = {}
+        for source in (runtime, native, embedded):
+            for key, value in source.items():
+                if value is not None and value != "" and key not in identity:
+                    identity[key] = value
+        identity = {k: identity[k] for k in ("item_id", "execution_id", "node_id",
+                    "resource_pool_id", "workstation_id", "gpu_id", *_RUN_FIELDS) if k in identity}
+        identity["batch_id"] = batch
+        run = next((identity[k] for k in _RUN_FIELDS if identity.get(k)), None)
+        if run:
+            identity["simulation_run_id"] = run
+        match = _RECORD.fullmatch(directory.name)
+        task = raw.get("task") or runtime.get("task") or (match[1] if match else directory.name)
+        # Policy seed is often the layout; the directory encodes the eval seed.
+        seed = runtime.get("eval_seed", int(match[3]) if match else raw.get("seed"))
+        verdict = raw.get("environment_success", raw.get("success"))
+        result = {k: raw[k] for k in ("status", "reason", "error", "total_wall_s", "env_steps", "tool_turns") if k in raw}
+        if isinstance(verdict, bool):
+            result.update(success=verdict, environment_success=verdict)
+        start = timestamp(runtime.get("episode_started_at"))
+        finish = timestamp(runtime.get("episode_finished_at"))
+        created = timestamp(match[4] if match else raw.get("created_at"))
+        duration = runtime.get("episode_duration_seconds", runtime.get("duration_seconds"))
+        if duration is None:
+            duration = raw.get("total_wall_s")
+        files, artifacts = {}, []
+
+        def add(path, name, kind, root, camera=None):
+            if name in files or not path.is_file() or not contained(path, root):
+                return
+            files[name] = path
+            artifacts.append(self._artifact(path, name, kind, camera))
+
+        for path in sorted(directory.iterdir()):
+            if path.name in _FILES or path.suffix in {".log", *_VIDEO_SUFFIXES}:
+                kind = ("video" if path.suffix in _VIDEO_SUFFIXES else
+                        "result" if path.name in {"result.json", "_result.json"} else
+                        "log" if path.suffix in {".log", ".txt"} else "other")
+                add(path, path.name, kind, directory)
+        # Cell code is a documented replay source when messages omit arguments.
+        for path in sorted((directory / "workspace").glob("cell_*.py")):
+            add(path, path.name, "other", directory)
+        for folder in ("images", "card", "steps"):
+            image_root = directory / folder
+            if not image_root.is_dir() or image_root.is_symlink():
+                continue
+            for path in sorted(image_root.rglob("*")):
+                if path.suffix.lower() not in _IMAGE_SUFFIXES or path.is_symlink():
+                    continue
+                if not contained(path, directory):
+                    continue
+                relative = path.relative_to(directory).as_posix()
+                token = "image_" + hashlib.sha256(relative.encode()).hexdigest()[:20] + path.suffix.lower()
+                add(path, token, "image", directory)
+        seen = set()
+        for vdir, metadata in video_index.get(str(run), []) if run else []:
+            if vdir in seen or (metadata.get("batch_id") and metadata["batch_id"] != batch):
+                continue
+            if metadata.get("task") and metadata["task"] != task:
+                continue
+            seen.add(vdir)
+            for video in metadata.get("videos", []):
+                if not isinstance(video, dict):
+                    continue
+                filename = video.get("filename")
+                if not isinstance(filename, str) or Path(filename).name != filename:
+                    continue
+                path = vdir / filename
+                if path.suffix.lower() not in _VIDEO_SUFFIXES:
+                    continue
+                token = "video_" + hashlib.sha256(str(path).encode()).hexdigest()[:20] + path.suffix.lower()
+                add(path, token, "video", self.video_root, video.get("camera"))
+        return {
+            "schema_version": "v1", "source": "legacy_batch", "read_only": True,
+            "result_id": directory.name, "identity": identity, "task_name": task,
+            "policy_id": runtime.get("policy_id") or raw.get("system") or "unknown",
+            "seed": seed, "created_at": created, "updated_at": finish or created,
+            "started_at": start, "finished_at": finish, "duration_seconds": duration,
+            "simulation_status": "finished" if raw else "unknown", "result": result or None,
+            "artifact_status": "complete" if raw else "partial",
+            "video_status": "complete" if any(a["kind"] == "video" for a in artifacts) else "none",
+            "record_path": str(directory), "artifacts": artifacts,
+        }, files
+
+    def list(self):
+        self._refresh()
+        with self._lock:
+            # Polling the catalog must not transfer every cell source entry.
+            # Full artifacts are loaded only when opening an Episode.
+            return [{**row, 'artifacts': [a for a in row['artifacts']
+                                         if a['kind'] in {'video', 'result', 'log'}]}
+                    for row in self._records.values()]
+
+    def get(self, batch_id, result_id):
+        row = self.get_all(batch_id, result_id)
+        if not row:
+            return None
+        return {**row, 'artifacts': [artifact for artifact in row['artifacts']
+                                    if artifact['kind'] in {'video', 'result', 'log'}]}
+
+    def get_all(self, batch_id, result_id):
+        self._refresh()
+        with self._lock:
+            row = self._records.get((batch_id, result_id))
+            return dict(row) if row else None
+
+    def agent_artifacts(self, batch_id, simulation_run_id):
+        self._refresh()
+        with self._lock:
+            found = self._agent_runs.get((batch_id, str(simulation_run_id)))
+            if found is None:
+                return {}, {}
+            artifacts, files = found
+            return dict(artifacts), dict(files)
+
+    def agent_result_directory(self, batch_id, simulation_run_id):
+        self._refresh()
+        with self._lock:
+            return self._agent_result_dirs.get((batch_id, str(simulation_run_id)))
+
+    def agent_result_directories(self):
+        self._refresh()
+        with self._lock:
+            return [
+                {"batch_id": batch_id, "simulation_run_id": run_id, "result_dir": directory,
+                 "updated_at": timestamp((self.agent_results_root / directory).stat().st_mtime)
+                 if self.agent_results_root and (self.agent_results_root / directory).is_dir() else None}
+                for (batch_id, run_id), directory in self._agent_result_dirs.items()
+            ]
+
+    def artifact_path(self, batch_id, result_id, filename):
+        self._refresh()
+        with self._lock:
+            path = self._files.get((batch_id, result_id), {}).get(filename)
+            if path is None:
+                return None
+            valid_root = (contained(path, self.root) or
+                          (self.video_root and contained(path, self.video_root)) or
+                          (self.agent_results_root and contained(path, self.agent_results_root)))
+            if not valid_root or not path.is_file():
+                return None
+            record = self._records.get((batch_id, result_id))
+            artifact = next((a for a in (record or {}).get("artifacts", []) if a["filename"] == filename), None)
+            if artifact is None:
+                run = (record or {}).get("identity", {}).get("simulation_run_id")
+                artifact = self._agent_runs.get((batch_id, str(run)), ({}, {}))[0].get(filename)
+            if artifact is None:
+                return None
+            return path, dict(artifact)
+
+    def delete_record(self, batch_id, result_id, *, simulation_run_ids=()):
+        """Permanently remove one legacy record and only its run-matched videos."""
+        if not _SAFE.fullmatch(str(batch_id)) or not _SAFE.fullmatch(str(result_id)):
+            raise ValueError("invalid result identity")
+        with self._lock:
+            self._refresh()
+            row = self._records.get((batch_id, result_id))
+            runs = {str(value) for value in simulation_run_ids if value}
+            if row:
+                run = row.get("identity", {}).get("simulation_run_id")
+                if run:
+                    runs.add(str(run))
+            directory = self.root / batch_id / "results" / result_id
+            removed_results = 0
+            if directory.is_dir() and not directory.is_symlink() and contained(directory, self.root):
+                shutil.rmtree(directory)
+                removed_results = 1
+            for parent in (directory.parent, directory.parent.parent):
+                if parent.is_dir() and not parent.is_symlink() and contained(parent, self.root):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+            videos = self._matching_video_dirs(runs, batch_id=batch_id)
+            for directory in videos:
+                shutil.rmtree(directory)
+            self._expires = 0
+            self._generation += 1
+            self._records.pop((batch_id, result_id), None)
+            self._files.pop((batch_id, result_id), None)
+            return {"result_directories": removed_results, "video_directories": len(videos)}
+
+    def delete_batch(self, batch_id, *, simulation_run_ids=()):
+        """Permanently remove one batch tree and videos tied to its run IDs."""
+        if not _SAFE.fullmatch(str(batch_id)):
+            raise ValueError("invalid batch identity")
+        with self._lock:
+            self._refresh()
+            rows = [row for (batch, _), row in self._records.items() if batch == batch_id]
+            runs = {str(value) for value in simulation_run_ids if value}
+            runs.update(str(row.get("identity", {}).get("simulation_run_id"))
+                        for row in rows if row.get("identity", {}).get("simulation_run_id"))
+            batch_dir = self.root / batch_id
+            removed_results = 0
+            if batch_dir.is_dir() and not batch_dir.is_symlink() and contained(batch_dir, self.root):
+                shutil.rmtree(batch_dir)
+                removed_results = 1
+            videos = self._matching_video_dirs(runs, batch_id=batch_id, all_batch=True)
+            for directory in videos:
+                shutil.rmtree(directory)
+            for key in [key for key in self._records if key[0] == batch_id]:
+                self._records.pop(key, None)
+                self._files.pop(key, None)
+            self._expires = 0
+            self._generation += 1
+            return {"result_directories": removed_results, "video_directories": len(videos),
+                    "records": len(rows)}
+
+    def _matching_video_dirs(self, runs, *, batch_id, all_batch=False):
+        if not self.video_root or not self.video_root.is_dir():
+            return []
+        matches = []
+        for manifest in self.video_root.glob("*/*/*/manifest.json"):
+            directory = manifest.parent
+            if directory.is_symlink() or not contained(manifest, self.video_root):
+                continue
+            metadata = read_json(manifest)
+            observed = {str(metadata.get(key)) for key in _RUN_FIELDS if metadata.get(key)}
+            if metadata.get("batch_id") and metadata["batch_id"] != batch_id:
+                continue
+            if observed.intersection(runs) or (all_batch and metadata.get("batch_id") == batch_id):
+                matches.append(directory)
+        return list(dict.fromkeys(matches))

@@ -1,0 +1,135 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from result_store import ResultStore
+from result_store import analytics
+
+
+def _write(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+class BatchMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.result_root = root / "records"
+        self.agent_root = root / "agent"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_uses_latest_item_events_and_model_pricing(self):
+        batch_id, item_id = "batch_1", "item_1"
+        run_dir = self.agent_root / "run_1"
+        _write(run_dir / "batch_runtime.json", {
+            "batch_id": batch_id, "item_id": item_id, "execution_id": "exec_1",
+            "simulation_run_id": "sim_1", "model": "gpt-test",
+        })
+        (run_dir / "openai_events.jsonl").write_text("\n".join([
+            json.dumps({"type": "request", "latency_s": 1.25}),
+            json.dumps({"type": "assistant", "usage": {"prompt": 100, "completion": 20, "cached": 40}}),
+        ]), encoding="utf-8")
+        batch = {"items": [{
+            "item_id": item_id, "state": "succeeded", "duration_seconds": 40,
+            "attempts": [{"execution_id": "exec_1"}],
+        }]}
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        with patch.object(analytics, "_pricing", return_value={
+            "input": 2.0, "output": 10.0, "cached": 0.5,
+        }):
+            result = store.batch_metrics(batch_id, batch)
+
+        self.assertEqual(result["average_simulation_seconds"], 40)
+        self.assertEqual(result["average_inference_seconds"], 1.25)
+        self.assertEqual(result["input_tokens"], 100)
+        self.assertEqual(result["estimated_cost_usd"], 0.00034)
+        self.assertEqual(result["total_estimated_cost_usd"], 0.00034)
+        self.assertTrue(result["cost_available"])
+        self.assertEqual(result["items"][item_id]["output_tokens"], 20)
+
+    def test_unknown_model_price_remains_unavailable(self):
+        batch_id, item_id = "batch_2", "item_2"
+        run_dir = self.agent_root / "run_2"
+        _write(run_dir / "batch_runtime.json", {
+            "batch_id": batch_id, "item_id": item_id, "execution_id": "exec_2",
+            "simulation_run_id": "sim_2", "model": "unknown-model",
+        })
+        (run_dir / "openai_events.jsonl").write_text(json.dumps({
+            "type": "assistant", "usage": {"prompt": 100, "completion": 20},
+        }), encoding="utf-8")
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        with patch.object(analytics, "_pricing", return_value={}):
+            result = store.batch_metrics(batch_id, {"items": [{
+                "item_id": item_id, "state": "running", "attempts": [{"execution_id": "exec_2"}],
+            }]})
+
+        self.assertIsNone(result["estimated_cost_usd"])
+        self.assertFalse(result["cost_available"])
+        self.assertIsNone(result["items"][item_id]["cost_usd"])
+        self.assertIsNone(result["items"][item_id]["inference_seconds"])
+
+    def test_batch_token_usage_and_cost_are_averaged_per_episode(self):
+        batch_id = "batch_average"
+        item_ids = ["item_a", "item_b"]
+        for index, item_id in enumerate(item_ids, start=1):
+            run_dir = self.agent_root / f"run_{index}"
+            _write(run_dir / "batch_runtime.json", {
+                "batch_id": batch_id, "item_id": item_id, "execution_id": f"exec_{index}",
+                "model": "gpt-test",
+            })
+            (run_dir / "openai_events.jsonl").write_text(json.dumps({
+                "type": "assistant", "usage": {"prompt": 100 * index, "completion": 20},
+            }), encoding="utf-8")
+        batch = {"items": [{
+            "item_id": item_id, "state": "succeeded", "attempts": [{"execution_id": f"exec_{index}"}],
+        } for index, item_id in enumerate(item_ids, start=1)]}
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        with patch.object(analytics, "_pricing", return_value={"input": 2.0, "output": 10.0}):
+            result = store.batch_metrics(batch_id, batch)
+
+        self.assertEqual(result["input_tokens"], 150)
+        self.assertAlmostEqual(result["estimated_cost_usd"], 0.0005)
+        self.assertAlmostEqual(result["total_estimated_cost_usd"], 0.001)
+        self.assertEqual(result["cost_basis"], "OpenAI official API prices; cached input uses the official cached-input rate")
+
+    def test_uses_published_openai_rates_for_gpt_6_2_sol(self):
+        self.assertEqual(analytics._pricing("gpt-6.2-sol"), {
+            "input": 2.0, "cached": 0.10, "output": 10.0,
+        })
+
+    def test_prefers_latest_attempt_directory_with_model_events(self):
+        batch_id, item_id = "batch_3", "item_3"
+        attempt = self.agent_root / "run_with_events"
+        _write(attempt / "batch_runtime.json", {
+            "batch_id": batch_id, "item_id": item_id, "execution_id": "exec_3",
+            "simulation_run_id": "sim_3", "model": "gpt-test",
+        })
+        (attempt / "openai_events.jsonl").write_text("\n".join([
+            json.dumps({"type": "request", "latency_s": 2.5}),
+            json.dumps({"type": "assistant", "usage": {"prompt": 200, "completion": 30}}),
+        ]), encoding="utf-8")
+        newer_copy = self.result_root / batch_id / "results" / "sim_3"
+        _write(newer_copy / "batch_runtime.json", {
+            "batch_id": batch_id, "item_id": item_id, "execution_id": "exec_3",
+            "simulation_run_id": "sim_3",
+        })
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        with patch.object(analytics, "_pricing", return_value={"input": 2.0, "output": 10.0}):
+            result = store.batch_metrics(batch_id, {"items": [{
+                "item_id": item_id, "state": "succeeded", "duration_seconds": 30,
+                "attempts": [{"execution_id": "exec_3"}],
+            }]})
+
+        self.assertEqual(result["average_inference_seconds"], 2.5)
+        self.assertEqual(result["input_tokens"], 200)
+        self.assertAlmostEqual(result["estimated_cost_usd"], 0.0007)
+
+
+if __name__ == "__main__":
+    unittest.main()

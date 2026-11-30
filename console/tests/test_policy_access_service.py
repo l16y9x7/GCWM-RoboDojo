@@ -1,0 +1,528 @@
+import socket
+import sys
+import json
+import os
+import threading
+import urllib.request
+import urllib.error
+from unittest.mock import patch
+import time
+import unittest
+
+from core.models import (
+    ExecutionIdentity,
+    ObservationMessage,
+    PolicySessionState,
+    PolicyDefinition,
+    PolicyInstanceState,
+    utc_now,
+)
+from policy_xpolicylab.src.access_service import (
+    PolicyAccessError, PolicyAccessService, PolicySessionConflict,
+)
+from policy_xpolicylab.src.instance_manager import PolicyInstanceManager, PolicyLaunchSpec
+from policy_xpolicylab.src.http_api import create_http_server
+from policy_xpolicylab.src.xpolicylab_client import XPolicyLabClient, XPolicyLabClientConfig
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class FakeClient:
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+        self.action_responses = [[{"arm_joint_state": [1.0]}]]
+
+    def call(self, name, payload=None):
+        self.calls.append((name, payload))
+        if name == "get_action":
+            return self.action_responses.pop(0)
+        return {"status": name}
+
+    def reset(self):
+        return self.call("reset")
+
+    def update_obs(self, payload):
+        return self.call("update_obs", payload)
+
+    def get_action(self):
+        return self.call("get_action")
+
+    def on_trial_end(self, payload=None):
+        return self.call("trial_end", payload)
+
+    def close(self):
+        self.closed = True
+
+
+class PolicyAccessServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = PolicyInstanceManager(ready_probe=lambda instance: True)
+        self.service = PolicyAccessService(
+            instance_manager=self.manager,
+            client_builder=lambda identity, instance: FakeClient(),
+        )
+        self.policy = PolicyDefinition(
+            policy_id="policy_thin",
+            policy_name="thin_smoke",
+            entrypoint="model:Model",
+            config_ref="thin_smoke/deploy.yml",
+        )
+        self.service.register_policy(self.policy)
+
+    def tearDown(self):
+        self.service.close()
+
+    def _start_instance(self):
+        return self.service.start_instance(
+            self.policy.policy_id,
+            PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30) {policy_port}"),
+                host="127.0.0.1",
+                port=_free_port(),
+                ready_timeout_s=1,
+            ),
+        )
+
+    def test_instance_limit_uses_lower_of_environment_and_package_capacity(self):
+        manager = PolicyInstanceManager(ready_probe=lambda instance: True)
+        with patch.dict(os.environ, {"POLICY_INSTANCES_PER_GPU": "2"}):
+            service = PolicyAccessService(instance_manager=manager)
+        policy = PolicyDefinition(
+            policy_id="policy_capacity", policy_name="capacity", entrypoint="model:Model",
+        )
+        service.register_policy(
+            policy,
+            launch_spec=PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(), ready_timeout_s=1, max_instances=4,
+            ),
+        )
+        self.assertEqual(service.max_instances_per_gpu(policy.policy_id), 2)
+        service.close()
+
+    def test_policy_access_accepts_thirty_instances_when_package_allows_thirty(self):
+        manager = PolicyInstanceManager(ready_probe=lambda instance: True)
+        with patch.dict(os.environ, {"POLICY_INSTANCES_PER_GPU": "30"}):
+            service = PolicyAccessService(instance_manager=manager)
+        policy = PolicyDefinition(
+            policy_id="policy_capacity_30", policy_name="capacity", entrypoint="model:Model",
+        )
+        service.register_policy(
+            policy,
+            launch_spec=PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)", "{policy_port}"),
+                port=50100, port_count=30, ready_timeout_s=1, max_instances=30,
+            ),
+        )
+        self.assertEqual(service.max_instances_per_gpu(policy.policy_id), 30)
+        service.close()
+
+    def test_instance_lifecycle_stops_process(self):
+        instance = self._start_instance()
+        self.assertEqual(instance.state, PolicyInstanceState.READY)
+        running = self.manager.mark_running(instance.policy_instance_id)
+        self.assertEqual(running.state, PolicyInstanceState.RUNNING)
+        stopped = self.manager.stop(instance.policy_instance_id)
+        self.assertEqual(stopped.state, PolicyInstanceState.STOPPED)
+
+    def test_instance_chooses_next_free_port_from_profile_range(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            first_port = occupied.getsockname()[1]
+            instance = self.service.start_instance(
+                self.policy.policy_id,
+                PolicyLaunchSpec(
+                    command=(sys.executable, "-c", "import sys,time; time.sleep(30)", "{policy_port}"),
+                    host="127.0.0.1",
+                    port=first_port,
+                    port_count=2,
+                    ready_timeout_s=1,
+                ),
+            )
+            self.assertEqual(instance.port, first_port + 1)
+
+    def test_registered_max_instances_prevents_duplicate_policy_server(self):
+        limited = PolicyDefinition(
+            policy_id="policy_limited",
+            policy_name="thin_smoke",
+            entrypoint="model:Model",
+        )
+        self.service.register_policy(
+            limited,
+            launch_spec=PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(),
+                ready_timeout_s=1,
+                max_instances=1,
+            ),
+        )
+        first = self.service.start_instance(
+            limited.policy_id,
+            PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(),
+                ready_timeout_s=1,
+            ),
+        )
+        self.assertEqual(first.state, PolicyInstanceState.READY)
+        with self.assertRaisesRegex(PolicyAccessError, "instance limit reached"):
+            self.service.start_instance(
+                limited.policy_id,
+                PolicyLaunchSpec(
+                    command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                    port=_free_port(),
+                    ready_timeout_s=1,
+                ),
+            )
+
+    def test_session_routes_observation_and_closes_client(self):
+        self._start_instance()
+        client = FakeClient()
+        session = self.service.create_session(
+            self.policy.policy_id,
+            ExecutionIdentity(simulation_run_id="sim_1", workstation_id="ws_1"),
+            client=client,
+        )
+        self.assertEqual(session.state, PolicySessionState.READY)
+        observation = ObservationMessage(
+            session.identity,
+            1,
+            utc_now(),
+            {"state": {"arm_joint_state": [0.0]}},
+        )
+        self.service.handle_observation(observation)
+        self.assertNotIn(("get_action", None), client.calls)
+        poll_result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
+        self.assertEqual(poll_result.kind, "action")
+        delivered = poll_result.action
+        self.assertEqual(delivered.identity, session.identity)
+        self.assertEqual(self.service.get_session(session.policy_session_id).state, PolicySessionState.RUNNING)
+        ended = self.service.end_session(session.policy_session_id, {"success": True})
+        self.assertEqual(ended.state, PolicySessionState.FINISHED)
+        self.assertTrue(client.closed)
+        self.assertIn(("reset", None), client.calls)
+        self.assertIn(("trial_end", {"success": True}), client.calls)
+        self.assertEqual(
+            self.manager.list(policy_id=self.policy.policy_id)[0].state,
+            PolicyInstanceState.READY,
+        )
+
+    def test_wait_reply_is_consumed_until_real_action_is_available(self):
+        self._start_instance()
+        client = FakeClient()
+        client.action_responses = [
+            [{"roboskylar": "wait"}],
+            [{"arm_joint_state": [0.25]}],
+        ]
+        session = self.service.create_session(
+            self.policy.policy_id,
+            ExecutionIdentity(simulation_run_id="sim_wait", workstation_id="ws_wait"),
+            client=client,
+        )
+        observation = ObservationMessage(
+            session.identity, 1, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+        )
+
+        self.assertEqual(
+            self.service.handle_observation(observation),
+            {"status": "observation_accepted", "sequence": 1},
+        )
+        self.assertNotIn(("get_action", None), client.calls)
+        result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
+        self.assertEqual(result.kind, "action")
+        self.assertEqual(result.action.action, {"arm_joint_state": [0.25]})
+        self.assertEqual(
+            [name for name, _ in client.calls].count("get_action"),
+            2,
+        )
+
+    def test_robodojo_wait_marker_is_consumed_instead_of_queued_as_action(self):
+        self._start_instance()
+        client = FakeClient()
+        client.action_responses = [
+            [{"robodojo": "wait"}],
+            [{"arm_joint_state": [0.25]}],
+        ]
+        session = self.service.create_session(
+            self.policy.policy_id,
+            ExecutionIdentity(simulation_run_id="sim_robodojo_wait", workstation_id="ws_robodojo_wait"),
+            client=client,
+        )
+        observation = ObservationMessage(
+            session.identity, 1, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+        )
+
+        self.service.handle_observation(observation)
+        result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
+
+        self.assertEqual(result.kind, "action")
+        self.assertEqual(result.action.action, {"arm_joint_state": [0.25]})
+        self.assertEqual([name for name, _ in client.calls].count("get_action"), 2)
+
+    def test_empty_policy_result_marks_policy_done_until_simulation_ends_session(self):
+        self._start_instance()
+        client = FakeClient()
+        client.action_responses = [[]]
+        session = self.service.create_session(
+            self.policy.policy_id,
+            ExecutionIdentity(simulation_run_id="sim_done", workstation_id="ws_done"),
+            client=client,
+        )
+        self.service.handle_observation(ObservationMessage(
+            session.identity, 1, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+        ))
+
+        result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
+        self.assertEqual(result.kind, "policy_done")
+        self.assertEqual(self.service.get_session(session.policy_session_id).state, PolicySessionState.WAITING)
+        with self.assertRaises(PolicySessionConflict):
+            self.service.handle_observation(ObservationMessage(
+                session.identity, 2, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+            ))
+        ended = self.service.end_session(session.policy_session_id, {"success": True})
+        self.assertEqual(ended.state, PolicySessionState.FINISHED)
+        with self.assertRaises(PolicySessionConflict):
+            self.service.handle_observation(ObservationMessage(
+                session.identity, 3, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+            ))
+        self.assertEqual(self.service.get_session(session.policy_session_id).state, PolicySessionState.FINISHED)
+
+
+class XPolicyLabClientTests(unittest.TestCase):
+    def test_websocket_request_timeout_allows_slow_policy_turns(self):
+        self.assertEqual(
+            XPolicyLabClientConfig("ws://127.0.0.1:25051").request_timeout_s,
+            300.0,
+        )
+
+    def test_adapter_binds_platform_identity_to_official_client(self):
+        fake = FakeClient()
+        identity = ExecutionIdentity(simulation_run_id="sim_2", policy_session_id="session_2")
+        adapter = XPolicyLabClient(identity, XPolicyLabClientConfig("ws://127.0.0.1:25051"), client=fake)
+        adapter.reset()
+        adapter.update_obs({"state": {}})
+        adapter.get_action()
+        adapter.on_trial_end({"status": "finished"})
+        adapter.close()
+        self.assertEqual([name for name, _ in fake.calls], ["reset", "update_obs", "get_action", "trial_end"])
+        self.assertTrue(fake.closed)
+
+    def test_adapter_restores_json_rgb_lists_to_uint8_arrays(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is unavailable")
+        fake = FakeClient()
+        identity = ExecutionIdentity(simulation_run_id="sim_images", policy_session_id="session_images")
+        adapter = XPolicyLabClient(identity, XPolicyLabClientConfig("ws://127.0.0.1:25051"), client=fake)
+        observation = {"vision": {
+            "cam_head": {"color": [[[1, 2, 3], [4, 5, 6]]]},
+            "cam_wrist": {"color": [255, 216, 255]},
+        }}
+        adapter.update_obs(observation)
+        sent = fake.calls[-1][1]
+        image = sent["vision"]["cam_head"]["color"]
+        self.assertIsInstance(image, np.ndarray)
+        self.assertEqual(image.dtype, np.uint8)
+        self.assertEqual(image.shape, (1, 2, 3))
+        self.assertEqual(sent["vision"]["cam_wrist"]["color"], bytes([255, 216, 255]))
+
+    def test_adapter_restores_json_encoded_frame_sequence(self):
+        fake = FakeClient()
+        identity = ExecutionIdentity(simulation_run_id="sim_image_frames", policy_session_id="session_image_frames")
+        adapter = XPolicyLabClient(identity, XPolicyLabClientConfig("ws://127.0.0.1:25051"), client=fake)
+        adapter.update_obs({"vision": {"cam_head": {"color": [list(b"frame-1"), list(b"frame-2")]}}})
+        sent = fake.calls[-1][1]
+        self.assertEqual(sent["vision"]["cam_head"]["color"], [b"frame-1", b"frame-2"])
+
+    def test_adapter_restores_compressed_image_bytes(self):
+        import cv2
+        import numpy as np
+
+        image = np.full((24, 32, 3), 127, dtype=np.uint8)
+        encoded, buffer = cv2.imencode(".jpg", image)
+        self.assertTrue(encoded)
+        fake = FakeClient()
+        identity = ExecutionIdentity(simulation_run_id="sim_jpeg", policy_session_id="session_jpeg")
+        adapter = XPolicyLabClient(identity, XPolicyLabClientConfig("ws://127.0.0.1:25051"), client=fake)
+
+        adapter.update_obs({"vision": {"cam_head": {"color": buffer.reshape(-1).tolist()}}})
+
+        self.assertEqual(fake.calls[-1][1]["vision"]["cam_head"]["color"], bytes(buffer))
+
+
+class PolicyAccessHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = PolicyInstanceManager(ready_probe=lambda instance: True)
+        self.service = PolicyAccessService(
+            instance_manager=self.manager,
+            client_builder=lambda identity, instance: FakeClient(),
+        )
+        policy = PolicyDefinition("policy_http", "thin_smoke", entrypoint="model:Model")
+        self.service.register_policy(policy)
+        self.service.start_instance(
+            policy.policy_id,
+            PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(),
+                ready_timeout_s=1,
+            ),
+        )
+        self.fake = FakeClient()
+        self.session = self.service.create_session(
+            policy.policy_id,
+            ExecutionIdentity(simulation_run_id="sim_http", workstation_id="ws_http"),
+            client=self.fake,
+        )
+        self.server = create_http_server("127.0.0.1", 0, self.service, token="node-secret")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.service.close()
+
+    def _request(self, method, path, payload=None):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            method=method,
+            headers={"Authorization": "Bearer node-secret", "Content-Type": "application/json"},
+        )
+        return urllib.request.urlopen(request, timeout=2)
+
+    def test_policy_instance_management_http_api(self):
+        registered = self._request("POST", "/v1/policies", {
+            "policy_id": "policy_api", "policy_name": "thin_smoke", "entrypoint": "model:Model",
+        })
+        self.assertEqual(registered.status, 201)
+        registered.read()
+        port = _free_port()
+        started = self._request("POST", "/v1/policies/policy_api/instances", {
+            "command": [sys.executable, "-c", "import time; time.sleep(30)"],
+            "port": port, "ready_timeout_s": 1,
+        })
+        instance = json.loads(started.read())
+        self.assertEqual(started.status, 201)
+        self.assertEqual(instance["policy_id"], "policy_api")
+        stopped = self._request(
+            "POST", f"/v1/policies/policy_api/instances/{instance['policy_instance_id']}/stop", {},
+        )
+        self.assertEqual(json.loads(stopped.read())["state"], "stopped")
+
+    def test_policy_resource_api_keeps_gpu_when_some_metrics_are_unavailable(self):
+        with patch(
+            "policy_xpolicylab.src.http_api.subprocess.check_output",
+            return_value="0, 24576, 8192, 16384, N/A\n1, 24576, N/A, N/A, 42\n",
+        ):
+            with self._request("GET", "/v1/resources") as response:
+                payload = json.loads(response.read())
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["gpus"][0]["memory_total_mib"], 24576)
+        self.assertIsNone(payload["gpus"][0]["utilization_percent"])
+        self.assertIsNone(payload["gpus"][1]["memory_used_mib"])
+        self.assertEqual(payload["gpus"][1]["utilization_percent"], 42)
+
+    def test_observation_action_poll_and_end(self):
+        self.fake.action_responses = [
+            [{"roboskylar": "wait"}],
+            [{"arm_joint_state": [0.5]}],
+        ]
+        observation = ObservationMessage(
+            self.session.identity,
+            1,
+            utc_now(),
+            {"state": {"arm_joint_state": [0.0]}},
+        ).to_dict()
+        response = self._request(
+            "POST",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/observations",
+            observation,
+        )
+        self.assertEqual(response.status, 202)
+        self.assertTrue(json.loads(response.read())["accepted"])
+        wait_response = self._request(
+            "GET",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/actions?timeout_s=0",
+        )
+        self.assertEqual(wait_response.status, 204)
+        action_response = self._request(
+            "GET",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/actions?timeout_s=0.1",
+        )
+        action = json.loads(action_response.read())
+        self.assertEqual(action["identity"]["policy_session_id"], self.session.policy_session_id)
+        self.assertEqual(action["action"], {"arm_joint_state": [0.5]})
+        self.fake.action_responses = [[]]
+        finished_response = self._request(
+            "GET",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/actions?timeout_s=0.1",
+        )
+        finished = json.loads(finished_response.read())
+        self.assertEqual(finished["kind"], "policy_done")
+        ended = self._request(
+            "POST",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/end",
+            {"result": {"success": True}},
+        )
+        self.assertEqual(json.loads(ended.read())["state"], "finished")
+        repeated_end = self._request(
+            "POST",
+            f"/v1/policy-sessions/{self.session.policy_session_id}/end",
+            {"result": {"success": True}},
+        )
+        self.assertEqual(json.loads(repeated_end.read())["state"], "finished")
+        late_observation = ObservationMessage(
+            self.session.identity, 2, utc_now(), {"state": {"arm_joint_state": [0.0]}},
+        ).to_dict()
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self._request(
+                "POST",
+                f"/v1/policy-sessions/{self.session.policy_session_id}/observations",
+                late_observation,
+            )
+        self.assertEqual(conflict.exception.code, 409)
+        self.assertEqual(
+            self.service.get_session(self.session.policy_session_id).state,
+            PolicySessionState.FINISHED,
+        )
+
+        identity = ExecutionIdentity(
+            batch_id="batch_http", item_id="item_http_0001",
+            execution_id="exec_http", simulation_run_id="sim_http_2",
+            node_id="node_http", resource_pool_id="node_http-gpu-2",
+            workstation_id="ws_http", policy_id="policy_http",
+        )
+        created = self._request("POST", "/v1/policy-sessions", {"identity": identity.to_dict()})
+        session = json.loads(created.read())
+        self.assertEqual(created.status, 201)
+        self.assertEqual(session["identity"]["policy_id"], "policy_http")
+        self.assertEqual(session["identity"]["policy_instance_id"], session["policy_instance_id"])
+        self.assertEqual(session["identity"]["policy_session_id"], session["policy_session_id"])
+        instances = self._request("GET", "/v1/policies/policy_http/instances")
+        listed = json.loads(instances.read())
+        self.assertEqual(listed["instances"][0]["policy_instance_id"], session["policy_instance_id"])
+        self._request(
+            "POST",
+            f"/v1/policy-sessions/{session['policy_session_id']}/end",
+            {"result": {"status": "done"}},
+        ).close()
+        stopped = self._request(
+            "POST",
+            f"/v1/policies/policy_http/instances/{session['policy_instance_id']}/stop",
+            {},
+        )
+        self.assertEqual(json.loads(stopped.read())["state"], "stopped")
+
+
+if __name__ == "__main__":
+    unittest.main()

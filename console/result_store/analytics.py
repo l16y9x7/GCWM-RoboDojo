@@ -1,0 +1,178 @@
+"""Small batch usage summaries derived from recorded OpenAI-compatible events."""
+from __future__ import annotations
+
+import json
+from threading import RLock
+
+
+_OFFICIAL_OPENAI_PRICES = {
+    # USD per million tokens, from https://openai.com/api/pricing/.
+    "gpt-6.2-sol": {"input": 2.0, "cached": 0.10, "output": 10.0},
+}
+_PRICE_LOCK = RLock()
+
+
+def _read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _usage(event):
+    if not isinstance(event, dict):
+        return None
+    value = event.get("usage")
+    if isinstance(value, dict):
+        return value
+    for key in ("response", "result", "data", "generation"):
+        nested = event.get(key)
+        if isinstance(nested, dict) and isinstance(nested.get("usage"), dict):
+            return nested["usage"]
+    return None
+
+
+def _count(value, *keys):
+    for key in keys:
+        try:
+            if value.get(key) not in (None, ""):
+                return max(0, int(value[key]))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return 0
+
+
+def _usage_fields(value):
+    details = value.get("prompt_tokens_details")
+    return (
+        _count(value, "prompt", "prompt_tokens", "input_tokens"),
+        _count(value, "completion", "completion_tokens", "output_tokens"),
+        _count(value, "cached", "cached_tokens", "cached_input_tokens") or
+        _count(details if isinstance(details, dict) else {}, "cached_tokens"),
+    )
+
+
+def _pricing(model):
+    with _PRICE_LOCK:
+        return dict(_OFFICIAL_OPENAI_PRICES.get(model, {}))
+
+
+def batch_metrics(result_store, batch_id, batch):
+    """Summarize usage by scheduler item, using only that item's latest attempt."""
+    items = batch.get("items") or []
+    by_id = {str(item.get("item_id")): item for item in items if item.get("item_id")}
+    latest_execution = {}
+    for item_id, item in by_id.items():
+        attempts = item.get("attempts") or []
+        if attempts:
+            latest_execution[item_id] = str(attempts[-1].get("execution_id") or "")
+
+    directories = {}
+    roots = []
+    history = result_store.history
+    if history:
+        roots.extend((history.root, history.agent_results_root))
+    for root in (result_store.root, *[root for root in roots if root]):
+        if not root or not root.is_dir():
+            continue
+        if root == result_store.root:
+            candidates = root.glob(f"{batch_id}/results/*")
+        elif root == history.root:
+            candidates = root.glob(f"{batch_id}/results/*")
+        else:
+            candidates = root.glob("*/")
+        for directory in candidates:
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            runtime = _read_json(directory / "batch_runtime.json")
+            item_id = str(runtime.get("item_id") or "")
+            if runtime.get("batch_id") != batch_id or item_id not in by_id:
+                continue
+            expected_execution = latest_execution.get(item_id)
+            actual_execution = str(runtime.get("execution_id") or "")
+            if expected_execution and actual_execution and expected_execution != actual_execution:
+                continue
+            previous = directories.get(item_id)
+            event_path = directory / "openai_events.jsonl"
+            previous_event_path = previous / "openai_events.jsonl" if previous else None
+            has_events = event_path.is_file() and event_path.stat().st_size > 0
+            previous_has_events = bool(
+                previous_event_path and previous_event_path.is_file() and previous_event_path.stat().st_size > 0
+            )
+            if (previous is None or has_events > previous_has_events or
+                    (has_events == previous_has_events and directory.stat().st_mtime > previous.stat().st_mtime)):
+                directories[item_id] = directory
+
+    metrics = {}
+    models = set()
+    for item_id, directory in directories.items():
+        event_path = directory / "openai_events.jsonl"
+        input_tokens = output_tokens = cached_tokens = 0
+        inference_seconds = 0.0
+        request_count = 0
+        has_usage = False
+        try:
+            for line in event_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "request":
+                    try:
+                        inference_seconds += max(0.0, float(event.get("latency_s") or 0))
+                        request_count += 1
+                    except (TypeError, ValueError):
+                        pass
+                usage = _usage(event)
+                if usage is None:
+                    continue
+                prompt, completion, cached = _usage_fields(usage)
+                input_tokens += prompt
+                output_tokens += completion
+                cached_tokens += cached
+                has_usage = has_usage or bool(prompt or completion)
+        except OSError:
+            pass
+        result = _read_json(directory / "result.json")
+        generation = result.get("generation") if isinstance(result.get("generation"), dict) else {}
+        runtime = _read_json(directory / "robodojo.json")
+        runtime.update(_read_json(directory / "batch_runtime.json"))
+        model = str(runtime.get("model") or result.get("model") or generation.get("model") or "")
+        cost = None
+        if has_usage and model:
+            models.add(model)
+            rates = _pricing(model)
+            if rates:
+                cached_tokens = min(cached_tokens, input_tokens)
+                cost = (max(0, input_tokens - cached_tokens) * rates["input"] +
+                        cached_tokens * rates.get("cached", rates["input"]) +
+                        output_tokens * rates["output"]) / 1_000_000
+        metrics[item_id] = {
+            "input_tokens": input_tokens if has_usage else None,
+            "output_tokens": output_tokens if has_usage else None,
+            "inference_seconds": inference_seconds if request_count else None,
+            "request_count": request_count,
+            "cost_usd": cost,
+        }
+
+    terminal = [item for item in items if item.get("state") in {"succeeded", "failed"}
+                and item.get("duration_seconds") is not None]
+    durations = [float(item["duration_seconds"]) for item in terminal]
+    inference = [row["inference_seconds"] for row in metrics.values() if row["inference_seconds"] is not None]
+    usage_items = [row for row in metrics.values() if row["input_tokens"] is not None]
+    costs = [row["cost_usd"] for row in usage_items if row["cost_usd"] is not None]
+    all_costs_known = bool(usage_items) and len(costs) == len(usage_items)
+    return {
+        "batch_id": batch_id,
+        "average_simulation_seconds": sum(durations) / len(durations) if durations else None,
+        "average_inference_seconds": sum(inference) / len(inference) if inference else None,
+        "input_tokens": sum(row["input_tokens"] for row in usage_items) / len(usage_items) if usage_items else None,
+        "estimated_cost_usd": sum(costs) / len(costs) if all_costs_known else None,
+        "total_estimated_cost_usd": sum(costs) if all_costs_known else None,
+        "cost_available": all_costs_known,
+        "cost_basis": "OpenAI official API prices; cached input uses the official cached-input rate",
+        "items": metrics,
+    }

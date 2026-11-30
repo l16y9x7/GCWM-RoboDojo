@@ -1,0 +1,1 @@
+"""RoboDojoGo web application package."""
