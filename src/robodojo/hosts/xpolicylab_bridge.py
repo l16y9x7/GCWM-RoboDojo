@@ -78,16 +78,12 @@ class Bridge:
             callbacks = tuple(self._frame_subscribers)
             if callbacks:
                 vision = obs.get("vision") or {}
-                images = {
-                    name: copy.deepcopy(cam["color"])
-                    for name, cam in vision.items()
-                    if isinstance(cam, dict) and cam.get("color") is not None
-                }
-                if images:
+                head_camera = vision.get("cam_head")
+                if isinstance(head_camera, dict) and head_camera.get("color") is not None:
                     frame_event = {
                         "seq": self._serial,
                         "step": self._status.get("step"),
-                        "images": images,
+                        "images": {"cam_head": copy.deepcopy(head_camera["color"])},
                     }
             if frame_event is not None:
                 for callback in callbacks:

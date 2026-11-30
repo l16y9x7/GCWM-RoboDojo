@@ -182,7 +182,7 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(catalog["packages"], packages)
         discover.assert_called_once_with(force=True)
 
-    def test_workstation_pool_config_is_scheduler_backed_and_refuses_active_batch_changes(self):
+    def test_workstation_pool_config_is_scheduler_backed_and_allows_live_resize(self):
         status, initial = self.request("GET", "/api/workstation-pool")
         self.assertEqual(status, 200)
         self.assertEqual(initial["configured"], 1)
@@ -228,9 +228,10 @@ class WebAPITests(unittest.TestCase):
             "policy_id": "pool-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 1}],
         })
         self.scheduler_service.start_batch(batch["batch_id"])
-        with self.assertRaises(urllib.error.HTTPError) as error:
-            self.request("POST", "/api/workstation-pool", {"size": 2})
-        self.assertEqual(error.exception.code, 409)
+        status, resized = self.request("POST", "/api/workstation-pool", {"size": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(resized["configured"], 2)
+        self.assertEqual(self.scheduler_service.get_batch(batch["batch_id"])["batch_id"], batch["batch_id"])
 
     def test_workstation_pool_slots_include_their_scheduler_assignment_identity(self):
         self.scheduler_service.register_node({

@@ -120,6 +120,11 @@ setup_base_deps() {
 }
 setup_submodules() {
   cd "$CURRENT_DIR" || exit 1
+  if [[ -f "$CURRENT_DIR/../tools/prepare_workspace.py" ]]; then
+    info "[3/7] Preparing pinned workspace dependencies..."
+    python "$CURRENT_DIR/../tools/prepare_workspace.py"
+    return
+  fi
   local subs=(third_party/IsaacLab third_party/curobo XPolicyLab)
   info "[3/7] Syncing and updating submodules from remote..."
   git submodule sync "${subs[@]}"

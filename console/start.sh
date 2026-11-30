@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+export PYTHONPATH="$ROOT:$REPO_ROOT/src:$REPO_ROOT/robodojo_env:$REPO_ROOT/robodojo_env/XPolicyLab${PYTHONPATH:+:$PYTHONPATH}"
 OPS="$ROOT/var/ops"
 mkdir -p "$OPS"
 
@@ -109,6 +111,7 @@ stop_one() {
 
 start_all() {
   load_config
+  python3 "$REPO_ROOT/tools/prepare_workspace.py" --policy-only
   [[ -f "$ROOT/web/index.html" ]] || { echo "Missing $ROOT/web/index.html" >&2; return 1; }
   (cd "$ROOT" && python3 -c 'import task_scheduler.server; import policy_xpolicylab.src.server; import web.server')
   "$ROOT/policy_xpolicylab/model_api/start.sh" start
@@ -151,7 +154,7 @@ case "${1:-}" in
     [[ -f "$ROOT/web/index.html" ]]
     (cd "$ROOT" && python3 -c 'import task_scheduler.server; import policy_xpolicylab.src.server; import web.server')
     python3 -m py_compile "$ROOT/policy_xpolicylab/model_api/server.py"
-    echo "211 config/import check passed"
+    echo "Console config/import check passed"
     ;;
   logs) tail -n 100 -f "$OPS/sam3.log" "$OPS/policy.log" "$OPS/scheduler.log" "$OPS/web.log" ;;
   -h|--help|help) echo "Usage: ./start.sh {start|stop|restart|status|logs|check}" ;;

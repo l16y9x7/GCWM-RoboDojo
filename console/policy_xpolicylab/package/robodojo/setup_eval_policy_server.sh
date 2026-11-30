@@ -13,7 +13,11 @@ policy_server_port=${9}
 policy_server_host=${10:-"localhost"}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+XPL_ROOT="${ROBODOJO_XPL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
+    XPL_ROOT="$(cd "${SCRIPT_DIR}/../../../../robodojo_env/XPolicyLab" && pwd)"
+fi
+REPO_ROOT="$(cd "${XPL_ROOT}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 UTILS_DIR="${XPL_ROOT}/utils"
 
@@ -27,10 +31,12 @@ if [[ -f "${ROBODOJO_ENV_FILE}" ]]; then
 fi
 unset HIGHWAY_TOKEN
 
-export ROBODOJO_MODEL="${ROBODOJO_MODEL:-${DMXAPI_MODEL:-${PYRUALEAN_MODEL:-}}}"
-export ROBODOJO_BASE_URL="${ROBODOJO_BASE_URL:-${DMXAPI_BASE_URL:-${OPENAI_BASE_URL:-}}}"
+export ROBODOJO_MODEL="${ROBODOJO_MODEL:-${ROBODOJOGO_MODEL_API_MODEL:-${DMXAPI_MODEL:-${PYRUALEAN_MODEL:-}}}}"
+export ROBODOJO_BASE_URL="${ROBODOJO_BASE_URL:-${ROBODOJOGO_MODEL_API_BASE_URL:-${DMXAPI_BASE_URL:-${OPENAI_BASE_URL:-}}}}"
 if [[ -z "${ROBODOJO_API_KEY_ENV:-}" ]]; then
-    if [[ -n "${DMXAPI_TOKEN:-}" ]]; then
+    if [[ -n "${ROBODOJOGO_MODEL_API_KEY:-}" ]]; then
+        export ROBODOJO_API_KEY_ENV=ROBODOJOGO_MODEL_API_KEY
+    elif [[ -n "${DMXAPI_TOKEN:-}" ]]; then
         export ROBODOJO_API_KEY_ENV=DMXAPI_TOKEN
     elif [[ -n "${OPENAI_API_KEY:-}" ]]; then
         export ROBODOJO_API_KEY_ENV=OPENAI_API_KEY
@@ -43,15 +49,22 @@ if [[ -z "${ROBODOJO_MODEL}" || -z "${ROBODOJO_BASE_URL}" ]]; then
 fi
 
 policy_name="$(basename "${SCRIPT_DIR}")"
-yaml_file="${XPL_ROOT}/policy/${policy_name}/deploy.yml"
+yaml_file="${SCRIPT_DIR}/deploy.yml"
 
 echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}"
 
-source "$(conda info --base)/etc/profile.d/conda.sh"
-conda activate "${policy_conda_env}"
+if [[ -f "${policy_conda_env}" && -x "${policy_conda_env}" ]]; then
+    POLICY_PYTHON="${policy_conda_env}"
+elif [[ -x "${policy_conda_env}/bin/python" ]]; then
+    POLICY_PYTHON="${policy_conda_env}/bin/python"
+else
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+    conda activate "${policy_conda_env}"
+    POLICY_PYTHON="$(command -v python)"
+fi
 
 if [[ -z "${ROBODOJO_SAM3_API_URL:-}" ]]; then
-    echo "[SERVER] shared SAM3 service is required; start RoboDojoGo model_api first" >&2
+    echo "[SERVER] shared SAM3 service is required; start console/policy_xpolicylab/model_api first" >&2
     exit 1
 fi
 unset SAM3_CHECKPOINT_PATH
@@ -61,9 +74,9 @@ unset SAM3_CHECKPOINT_PATH
 exec env \
     PYTHONUNBUFFERED=1 \
     PYTHONWARNINGS=ignore::UserWarning \
-    PYTHONPATH="${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    PYTHONPATH="${REPO_ROOT}/src:${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
-    python "${XPL_ROOT}/setup_policy_server.py" \
+    "${POLICY_PYTHON}" "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \
         --overrides \
             port="${policy_server_port}" \

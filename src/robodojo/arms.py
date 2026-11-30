@@ -340,7 +340,8 @@ class ArmToolkit:
                     frames = self.robo.sim_frames(step=int(record.summary["step"]))
                 except (IndexError, RuntimeError, OSError, ValueError):
                     continue
-                for frame in frames:
+                selected_frames = frames if image_return == "all" else frames[-1:]
+                for frame in selected_frames:
                     for camera, data in frame["images"].items():
                         images.append(_to_png(data))
                         attached.append(
@@ -700,12 +701,12 @@ IMAGE_NOTES = {
         "This can produce several image sets for one script."
     ),
     "on-sim-step": (
-        "At the end of each tool call, every Bridge image frame captured while "
-        "each state-changing primitive ran is attached in receive order, including "
-        "the last frame. Read frames in code with `robo.sim_frames(step)`; use "
-        "the tool argument `image_return='final'` to return only the final "
-        "observation. Each frame has an `images` mapping of RGB numpy arrays; "
-        "pass a processed image to `display(image)` to attach it to the result."
+        "At the end of each tool call, the last Bridge image frame captured for "
+        "each state-changing primitive is attached. All received frames remain "
+        "available in code with `robo.sim_frames(step)`. Use the tool argument "
+        "`image_return='all'` to attach every archived frame. Each frame has an "
+        "`images` mapping of RGB numpy arrays; pass a processed image to "
+        "`display(image)` to attach it to the result."
     ),
     "on-demand": (
         "Images are NOT attached automatically: call {show_examples} "

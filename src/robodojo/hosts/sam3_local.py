@@ -16,11 +16,19 @@ text prompt and a ``[row, col]`` pixel and answers with a :class:`Segmented`.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
+import json
 import os
 import threading
+import time
+import uuid
+import urllib.error
+import urllib.request
 import warnings
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +44,14 @@ class Segmented:
     box: list[float] | None = None
     mask: np.ndarray | None = None
     reason: str | None = None
+
+
+def _timing_event(event: str, **fields: Any) -> None:
+    print(json.dumps({
+        "event": event,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        **fields,
+    }, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
 def _array(value: Any) -> np.ndarray:
@@ -124,12 +140,12 @@ class LocalSam3:
     def _autocast(self) -> Any:
         return self._torch.autocast("cuda", dtype=self._torch.bfloat16)
 
-    def _state_for(self, pixels: np.ndarray) -> dict[str, Any]:
+    def _state_for(self, pixels: np.ndarray, digest: str | None = None) -> dict[str, Any]:
         """The image features, computed once for as many prompts as are put to one picture."""
 
         from PIL import Image
 
-        digest = hashlib.sha256(repr(pixels.shape).encode() + pixels.tobytes()).hexdigest()
+        digest = digest or hashlib.sha256(repr(pixels.shape).encode() + pixels.tobytes()).hexdigest()
         if digest != self._digest or self._state is None:
             with self._autocast():
                 self._state = self._processor.set_image(Image.fromarray(pixels, mode="RGB"))
@@ -143,7 +159,10 @@ class LocalSam3:
         text_prompt: str | None = None,
         point: list[int] | None = None,
         min_score: float = 0.2,
+        request_id: str | None = None,
     ) -> Segmented:
+        request_id = request_id or uuid.uuid4().hex
+        total_started = time.perf_counter()
         has_text = isinstance(text_prompt, str) and bool(text_prompt.strip())
         if has_text == (point is not None):
             raise ValueError("provide exactly one of text_prompt or point")
@@ -156,46 +175,167 @@ class LocalSam3:
         if not 0.0 <= min_score <= 1.0:
             raise ValueError("min_score must be between 0 and 1")
         pixels = np.ascontiguousarray(np.asarray(image)[..., :3].astype(np.uint8))
-        with self._lock, warnings.catch_warnings():
-            # the model runs inside the program's own process here: what it warns about (a
-            # skipped post-processing kernel on a new GPU) is not the program's to read
-            warnings.simplefilter("ignore")
-            state = self._state_for(pixels)
-            if has_text:
-                assert text_prompt is not None
-                with self._autocast():
-                    out = self._processor.set_text_prompt(prompt=text_prompt.strip(), state=state)
-                return select_top(out.get("masks"), out.get("scores"), out.get("boxes"), min_score)
-            assert point is not None
-            row, col = int(point[0]), int(point[1])
-            height, width = int(state["original_height"]), int(state["original_width"])
-            if row < 0 or col < 0 or row >= height or col >= width:
-                raise ValueError(
-                    f"point [row, col] {list(point)} is outside image shape [{height}, {width}]"
-                )
-            if getattr(self._model, "inst_interactive_predictor", None) is None:
-                raise RuntimeError("SAM3 instance interactivity is not enabled")
-            with self._autocast():
-                masks, scores, _ = self._model.predict_inst(
-                    state,
-                    point_coords=np.asarray([[col, row]], dtype=np.float32),
-                    point_labels=np.asarray([1], dtype=np.int64),
-                    multimask_output=True,
-                )
-            return select_top(masks, scores, None, min_score)
+        lock_started = time.perf_counter()
+        self._lock.acquire()
+        lock_wait_ms = round((time.perf_counter() - lock_started) * 1000, 3)
+        cache_hit = False
+        image_hash_ms = 0.0
+        feature_ms = 0.0
+        inference_ms = 0.0
+        outcome = "ok"
+        try:
+            with warnings.catch_warnings():
+                # the model runs inside the program's own process here: what it warns about (a
+                # skipped post-processing kernel on a new GPU) is not the program's to read
+                warnings.simplefilter("ignore")
+                hash_started = time.perf_counter()
+                digest = hashlib.sha256(repr(pixels.shape).encode() + pixels.tobytes()).hexdigest()
+                image_hash_ms = round((time.perf_counter() - hash_started) * 1000, 3)
+                cache_hit = digest == self._digest and self._state is not None
+                feature_started = time.perf_counter()
+                state = self._state_for(pixels, digest)
+                feature_ms = round((time.perf_counter() - feature_started) * 1000, 3)
+                inference_started = time.perf_counter()
+                if has_text:
+                    assert text_prompt is not None
+                    with self._autocast():
+                        out = self._processor.set_text_prompt(prompt=text_prompt.strip(), state=state)
+                    result = select_top(out.get("masks"), out.get("scores"), out.get("boxes"), min_score)
+                else:
+                    assert point is not None
+                    row, col = int(point[0]), int(point[1])
+                    height, width = int(state["original_height"]), int(state["original_width"])
+                    if row < 0 or col < 0 or row >= height or col >= width:
+                        raise ValueError(
+                            f"point [row, col] {list(point)} is outside image shape [{height}, {width}]"
+                        )
+                    if getattr(self._model, "inst_interactive_predictor", None) is None:
+                        raise RuntimeError("SAM3 instance interactivity is not enabled")
+                    with self._autocast():
+                        masks, scores, _ = self._model.predict_inst(
+                            state,
+                            point_coords=np.asarray([[col, row]], dtype=np.float32),
+                            point_labels=np.asarray([1], dtype=np.int64),
+                            multimask_output=True,
+                        )
+                    result = select_top(masks, scores, None, min_score)
+                inference_ms = round((time.perf_counter() - inference_started) * 1000, 3)
+                return result
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            self._lock.release()
+            _timing_event(
+                "sam3_backend_timing", request_id=request_id,
+                prompt_kind="text" if has_text else "point",
+                image_width=int(pixels.shape[1]), image_height=int(pixels.shape[0]),
+                lock_wait_ms=lock_wait_ms, image_hash_ms=image_hash_ms,
+                image_features_ms=feature_ms,
+                image_features_cache_hit=cache_hit, prompt_inference_ms=inference_ms,
+                backend_total_ms=round((time.perf_counter() - total_started) * 1000, 3),
+                outcome=outcome,
+            )
 
 
-_SHARED: dict[tuple[str, str], LocalSam3] = {}
+class RemoteSam3:
+    """Client for the policy host's shared SAM3 model process."""
+
+    def __init__(self, api_url: str, timeout_s: float = 180.0) -> None:
+        self.api_url = api_url.rstrip("/")
+        self.timeout_s = timeout_s
+
+    def segment(
+        self,
+        image: Any,
+        *,
+        text_prompt: str | None = None,
+        point: list[int] | None = None,
+        min_score: float = 0.2,
+    ) -> Segmented:
+        from PIL import Image
+
+        request_id = uuid.uuid4().hex
+        pixels = np.ascontiguousarray(np.asarray(image)[..., :3].astype(np.uint8))
+        encode_started = time.perf_counter()
+        image_buffer = io.BytesIO()
+        Image.fromarray(pixels, mode="RGB").save(image_buffer, format="PNG")
+        payload = {
+            "image_png": base64.b64encode(image_buffer.getvalue()).decode("ascii"),
+            "text_prompt": text_prompt,
+            "point": point,
+            "min_score": min_score,
+        }
+        encoded_payload = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        encode_ms = round((time.perf_counter() - encode_started) * 1000, 3)
+        request = urllib.request.Request(
+            f"{self.api_url}/v1/sam3/segment",
+            data=encoded_payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Request-ID": request_id,
+                **{
+                    f"X-RoboDojo-{key.replace('_', '-').title()}": os.environ.get(f"ROBODOJO_TRACE_{key.upper()}", "")
+                    for key in ("simulation_run_id", "execution_id", "policy_session_id", "workstation_id")
+                    if os.environ.get(f"ROBODOJO_TRACE_{key.upper()}")
+                },
+            },
+            method="POST",
+        )
+        request_started = time.perf_counter()
+        status = 200
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                result = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"shared SAM3 inference failed ({exc.code}): {detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            status = 0
+            raise RuntimeError(f"shared SAM3 service is unavailable: {exc}") from exc
+        finally:
+            _timing_event(
+                "sam3_client_timing", request_id=request_id,
+                prompt_kind="text" if isinstance(text_prompt, str) and text_prompt.strip() else "point",
+                image_width=int(pixels.shape[1]), image_height=int(pixels.shape[0]),
+                encode_ms=encode_ms, request_bytes=len(encoded_payload),
+                http_roundtrip_ms=round((time.perf_counter() - request_started) * 1000, 3),
+                http_status=status,
+            )
+        mask_data = result.get("mask_png")
+        mask = None
+        if mask_data:
+            with Image.open(io.BytesIO(base64.b64decode(mask_data))) as decoded:
+                mask = np.asarray(decoded.convert("L")) > 0
+        return Segmented(
+            found=bool(result.get("found")),
+            score=result.get("score"),
+            box=result.get("box"),
+            mask=mask,
+            reason=result.get("reason"),
+        )
+
+
+_SHARED: dict[tuple[str, str], Any] = {}
 _SHARED_LOCK = threading.Lock()
 
 
-def shared(checkpoint: str | None = None, cuda_device: int | None = None) -> LocalSam3:
+def shared(checkpoint: str | None = None, cuda_device: int | None = None) -> LocalSam3 | RemoteSam3:
     """The process's one :class:`LocalSam3` for a checkpoint and the cards it may see.
 
-    A policy server plays one episode after another: the model is loaded for the first and
-    serves the rest (a second copy would cost its load time and the card its memory).
+    When configured, all policy processes delegate to one host-level SAM3 service. Standalone
+    RoboDojo use retains the process-local model.
     """
 
+    api_url = os.environ.get("ROBODOJO_SAM3_API_URL", "").strip()
+    if api_url:
+        key = ("remote", api_url.rstrip("/"))
+        with _SHARED_LOCK:
+            if key not in _SHARED:
+                timeout_s = float(os.environ.get("ROBODOJO_SAM3_API_TIMEOUT_S", "180"))
+                _SHARED[key] = RemoteSam3(api_url, timeout_s)
+            return _SHARED[key]
     path = checkpoint or os.environ.get("SAM3_CHECKPOINT_PATH") or ""
     key = (path, os.environ.get("CUDA_VISIBLE_DEVICES") or str(cuda_device))
     with _SHARED_LOCK:
@@ -204,4 +344,4 @@ def shared(checkpoint: str | None = None, cuda_device: int | None = None) -> Loc
         return _SHARED[key]
 
 
-__all__ = ["LocalSam3", "Segmented", "select_top", "shared"]
+__all__ = ["LocalSam3", "RemoteSam3", "Segmented", "select_top", "shared"]

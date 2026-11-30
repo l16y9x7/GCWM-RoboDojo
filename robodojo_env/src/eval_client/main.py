@@ -256,13 +256,14 @@ def main():
     PhysX crash/resume recovery until the requested episode count is reached.
     """
     task_name = args_cli.task_name
-    num_envs = args_cli.num_envs
+    num_envs = int(os.environ.get("ROBODOJO_NUM_ENVS", args_cli.num_envs))
     eval_cfg_name = args_cli.env_cfg_type
     eval_cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, eval_cfg_name + ".yml"))
     eval_cfg["task_name"] = task_name
     eval_cfg["num_envs"] = num_envs
     eval_cfg["device_id"] = args_cli.device_id
-    eval_batch = _eval_batch_from_deploy(args_cli.policy_name)
+    wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
+    eval_batch = _eval_batch_from_deploy(args_cli.policy_name) or bool(wave_manifest)
     eval_cfg["eval_batch"] = eval_batch
     eval_cfg["policy_name"] = args_cli.policy_name
     eval_cfg["additional_info"] = args_cli.additional_info
@@ -276,7 +277,11 @@ def main():
     deploy_cfg["protocol"] = args_cli.protocol
     deploy_cfg["policy_server_url"] = args_cli.policy_server_url or f"ws://{args_cli.host}:{args_cli.port}"
     deploy_cfg["evaluation_id"] = os.environ["ROBODOJO_RUN_ID"]
-    deploy_cfg["trial_id"] = f"{task_name}-{os.environ['ROBODOJO_RUN_ID']}"
+    deploy_cfg["trial_id"] = (
+        f"{task_name}-{os.environ['ROBODOJO_RUN_ID']}"
+        if wave_manifest
+        else os.environ.get("ROBODOJO_POLICY_SESSION_ID") or f"{task_name}-{os.environ['ROBODOJO_RUN_ID']}"
+    )
     deploy_cfg["action_case_id"] = f"{task_name}_case"
     deploy_cfg["repeat_index"] = None
     env_cfg = OmegaConf.create(
@@ -350,6 +355,13 @@ def main():
         env.env_seeds = None
     else:
         env.env_seeds = env.seed_manager.get_seeds(max_count=eval_num - eval_time)
+    if wave_manifest:
+        with open(wave_manifest, encoding="utf-8") as stream:
+            wave_items = json.load(stream).get("items", [])
+        if len(wave_items) != num_envs:
+            raise RuntimeError("wave manifest item count does not match num_envs")
+        env.env_seeds = [int(item["seed"]) for item in wave_items]
+    fatal_error = None
     while env.env_seeds is not None:
         retry_round = False
         if enable_monitor:
@@ -358,6 +370,7 @@ def main():
         try:
             env.reset(seed=env.env_seeds)
             env.run_eval()
+            env.notify_runtime_episode_finished()
             env.seed_manager.eval_step()
 
         except PhysXFatalError as e:
@@ -395,6 +408,12 @@ def main():
                     f"monitor broken_envs={sorted(bad)}; treating as PhysX break."
                 )
                 bad_envs = sorted(bad)
+            elif wave_manifest:
+                # A failed wave must fail as one simulator process. Advancing
+                # seeds here would keep a broken shared EvalEnv alive and leave
+                # its executions looking active to the runtime.
+                fatal_error = e
+                break
             else:
                 env.seed_manager.eval_step()
 
@@ -443,10 +462,21 @@ def main():
 
         env.close()
 
-    _delete_resume_manifest(env)
-    _close_model_client(env)
-    env.close()
-    simulation_app.close()
+    cleanup_error = None
+    try:
+        _delete_resume_manifest(env)
+        _close_model_client(env)
+        env.close()
+    except Exception as e:
+        cleanup_error = e
+    finally:
+        simulation_app.close()
+    if fatal_error is not None:
+        if cleanup_error is not None:
+            raise fatal_error from cleanup_error
+        raise fatal_error
+    if cleanup_error is not None:
+        raise cleanup_error
 
 
 if __name__ == "__main__":

@@ -339,6 +339,7 @@ run_client() {
   local env_gpu_ids=""
   local ckpt="external"
   local action_type="ee"
+  local additional_info_override=""
   local eval_num="${EVAL_NUM:-}"
   local connect_timeout="5"
   local only_tasks=""
@@ -362,6 +363,7 @@ run_client() {
       --env-gpu-ids) need_value "$@"; env_gpu_ids="$2"; shift 2 ;;
       --ckpt) need_value "$@"; ckpt="$2"; shift 2 ;;
       --action-type) need_value "$@"; action_type="$2"; shift 2 ;;
+      --additional-info) need_value "$@"; additional_info_override="$2"; shift 2 ;;
       --eval-num) need_value "$@"; eval_num="$2"; shift 2 ;;
       --connect-timeout) need_value "$@"; connect_timeout="$2"; shift 2 ;;
       --only) need_value "$@"; only_tasks="$2"; shift 2 ;;
@@ -406,6 +408,7 @@ Common options:
   --env-gpu-ids IDS      Batch mode only: comma-separated client GPU ids
   --ckpt NAME            Checkpoint label recorded in result paths (default: external)
   --action-type NAME     Action type label recorded in result paths (default: ee)
+  --additional-info TEXT Override evaluation record metadata/path suffix
   --connect-timeout SEC  Pre-flight policy-server reachability probe timeout (default: 5)
   --only a,b,c           Batch mode task subset
   --tasks-file PATH      Batch mode task subset file
@@ -505,6 +508,9 @@ EOF
   fi
 
   local additional_info="ckpt_name=${ckpt},action_type=${action_type}"
+  if [[ -n "${additional_info_override}" ]]; then
+    additional_info="${additional_info_override}"
+  fi
 
   if [[ -n "${eval_num}" && "${eval_num}" != "native" ]]; then
     export EVAL_NUM="${eval_num}"

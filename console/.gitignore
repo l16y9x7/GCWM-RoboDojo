@@ -1,0 +1,10 @@
+**/__pycache__/
+**/*.py[cod]
+**/.env
+**/sam3.env
+policy_xpolicylab/model_api/checkpoints/
+**/var/
+/results/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal

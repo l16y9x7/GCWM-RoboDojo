@@ -156,21 +156,18 @@ class Steps:
         frame_index = len(frames) + 1
         frame_name = f"sim_{frame_index:03d}"
         frame_folder = folder / frame_name
-        frame_folder.mkdir(parents=True, exist_ok=True)
-        cameras = []
-        for name, image in sorted(event["images"].items()):
-            (frame_folder / f"{name}.png").write_bytes(_png(image))
-            cameras.append(name)
-        if not cameras:
-            frame_folder.rmdir()
+        image = (event.get("images") or {}).get("cam_head")
+        if image is None:
             return
+        frame_folder.mkdir(parents=True, exist_ok=True)
+        (frame_folder / "cam_head.png").write_bytes(_png(image))
         frames.append(
             {
                 "name": frame_name,
                 "seq": int(event["seq"]),
                 "sim_step": event.get("step"),
                 "tool": tool,
-                "cameras": cameras,
+                "cameras": ["cam_head"],
             }
         )
         temporary = frames_path.with_suffix(".json.tmp")

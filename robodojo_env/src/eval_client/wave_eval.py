@@ -1,0 +1,272 @@
+"""Drive same-task vector environments as independent policy episodes."""
+
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+
+def _timing_event(event: str, **fields: Any) -> None:
+    payload = {"event": event, "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"), **fields}
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
+def _waiting(actions: Any) -> bool:
+    return (
+        isinstance(actions, (list, tuple))
+        and len(actions) == 1
+        and isinstance(actions[0], dict)
+        and any(actions[0].get(key) == "wait" for key in ("roboskylar", "robodojo"))
+    )
+
+
+def _policy_done(actions: Any) -> bool:
+    return (
+        isinstance(actions, (list, tuple))
+        and len(actions) == 1
+        and isinstance(actions[0], dict)
+        and actions[0].get("robodojo") == "policy_done"
+    )
+
+
+def _status(task_env: Any, env_idx: int) -> dict[str, Any]:
+    info = {"step": int(task_env.take_action_cnt[env_idx]),
+            "step_limit": int(task_env.step_lim), "task_name": task_env.task_name}
+    seeds = getattr(task_env, "env_seeds", None)
+    if seeds is not None and seeds[env_idx] is not None:
+        info["layout"] = int(seeds[env_idx])
+    try:
+        from env.camera_manager.capture import render_sync  # noqa: F401
+        info["pictures_behind"] = 0
+    except Exception:
+        info["pictures_behind"] = 1
+    return info
+
+
+def eval_wave(task_env: Any, model_client: Any) -> None:
+    """Run independent conversations while stepping ready env slots together.
+
+    Isaac owns all environment and robot access on this thread. Network action
+    polls run concurrently so a thinking policy in one slot does not delay the
+    other slots in the same wave.
+    """
+    queues = [deque() for _ in range(task_env.num_envs)]
+    awaiting = [False] * task_env.num_envs
+    submitting: set[int] = set()
+    ended = set(i for i in range(task_env.num_envs) if task_env.end_flag[i])
+    manifest_path = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
+    trace_identities = [{} for _ in range(task_env.num_envs)]
+    cancel_paths: list[str | None] = [None] * task_env.num_envs
+    if manifest_path:
+        with open(manifest_path, encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        cancel_paths = [item.get("cancel_path") for item in manifest.get("items", [])]
+        if len(cancel_paths) != task_env.num_envs:
+            raise RuntimeError("wave manifest items must match configured num_envs")
+        trace_identities = [
+            {key: item.get(key) for key in (
+                "execution_id", "simulation_run_id", "policy_session_id", "workstation_id",
+            )}
+            for item in manifest.get("items", [])
+        ]
+    trial_ended: set[int] = set()
+
+    def fail_env(env_idx: int, error: Exception) -> None:
+        print(f"[wave_eval] env{env_idx} policy exchange failed: {type(error).__name__}: {error}", flush=True)
+        task_env.success[env_idx] = False
+        task_env.end_flag[env_idx] = True
+        try:
+            task_env.get_obs_batch(env_idx_list=[env_idx], last_frame=True)
+        except Exception as frame_error:
+            print(
+                f"[wave_eval] env{env_idx} final frame capture failed: "
+                f"{type(frame_error).__name__}: {frame_error}", flush=True,
+            )
+        ended.add(env_idx)
+
+    def finish_policy_session(env_idx: int) -> None:
+        if env_idx in trial_ended:
+            return
+        verdict = _status(task_env, env_idx)
+        verdict["success"] = bool(task_env.success[env_idx])
+        try:
+            model_client.call("trial_end", obs=verdict, env_idx=env_idx)
+        except Exception as error:
+            print(
+                f"[wave_eval] env{env_idx} policy session end failed: "
+                f"{type(error).__name__}: {error}", flush=True,
+            )
+        trial_ended.add(env_idx)
+
+    def cancel_env(env_idx: int) -> None:
+        task_env.success[env_idx] = False
+        task_env.end_flag[env_idx] = True
+        try:
+            task_env.get_obs_batch(env_idx_list=[env_idx], last_frame=True)
+        except Exception as error:
+            print(
+                f"[wave_eval] env{env_idx} final frame capture failed: "
+                f"{type(error).__name__}: {error}", flush=True,
+            )
+        ended.add(env_idx)
+
+    try:
+        model_client.call("reset")
+        with ThreadPoolExecutor(max_workers=max(2, task_env.num_envs * 2)) as pool:
+            in_flight = {}
+            submit_in_flight = {}
+            poll_started = {}
+            while len(ended) < task_env.num_envs or in_flight or submit_in_flight:
+                for env_idx in range(task_env.num_envs):
+                    cancel_path = cancel_paths[env_idx]
+                    if env_idx in ended or not cancel_path or not Path(cancel_path).exists():
+                        continue
+                    cancel_env(env_idx)
+                active = [i for i in range(task_env.num_envs) if i not in ended]
+                if not active and not in_flight and len(ended) == task_env.num_envs:
+                    break
+                observation_slots = [i for i in active if not queues[i] and not awaiting[i] and i not in submitting]
+                if observation_slots:
+                    capture_started = time.perf_counter()
+                    observations = task_env.get_obs_batch(env_idx_list=observation_slots)
+                    _timing_event(
+                        "sim_observation_capture_timing",
+                        slots=[trace_identities[i] for i in observation_slots],
+                        env_indices=observation_slots,
+                        duration_ms=round((time.perf_counter() - capture_started) * 1000, 3),
+                        observation_count=len(observations),
+                    )
+                else:
+                    observations = []
+                for obs in observations:
+                    env_idx = obs["env_idx"]
+                    additional = dict(obs.get("additional_info") or {})
+                    additional["robodojo"] = _status(task_env, env_idx)
+                    obs["additional_info"] = additional
+                    submitting.add(env_idx)
+                    submit_in_flight[pool.submit(model_client.call, "update_obs", obs=obs, env_idx=env_idx)] = (
+                        env_idx, time.perf_counter(),
+                    )
+
+                polling = [i for i in active if awaiting[i] and not queues[i]
+                           and i not in in_flight.values()]
+                for env_idx in polling:
+                    future = pool.submit(model_client.call, "get_action", env_idx=env_idx)
+                    in_flight[future] = env_idx
+                    poll_started[future] = time.perf_counter()
+                waiting = set(in_flight) | set(submit_in_flight)
+                if waiting:
+                    completed, _ = wait(waiting, timeout=0.2, return_when=FIRST_COMPLETED)
+                else:
+                    completed = set()
+                for future in completed:
+                    if future in submit_in_flight:
+                        env_idx, request_started = submit_in_flight.pop(future)
+                        submitting.discard(env_idx)
+                        try:
+                            future.result()
+                        except Exception as error:
+                            _timing_event(
+                                "sim_observation_submit_timing", **trace_identities[env_idx],
+                                env_idx=env_idx,
+                                duration_ms=round((time.perf_counter() - request_started) * 1000, 3),
+                                outcome=type(error).__name__,
+                            )
+                            if env_idx not in ended:
+                                fail_env(env_idx, error)
+                        else:
+                            _timing_event(
+                                "sim_observation_submit_timing", **trace_identities[env_idx],
+                                env_idx=env_idx,
+                                duration_ms=round((time.perf_counter() - request_started) * 1000, 3),
+                                outcome="accepted",
+                            )
+                            if env_idx not in ended:
+                                awaiting[env_idx] = True
+                        continue
+                    env_idx = in_flight.pop(future)
+                    try:
+                        actions = future.result()
+                    except Exception as error:
+                        _timing_event(
+                            "sim_policy_poll_timing", **trace_identities[env_idx],
+                            env_idx=env_idx,
+                            duration_ms=round((time.perf_counter() - poll_started.pop(future)) * 1000, 3),
+                            outcome=type(error).__name__,
+                        )
+                        awaiting[env_idx] = False
+                        fail_env(env_idx, error)
+                        continue
+                    _timing_event(
+                        "sim_policy_poll_timing", **trace_identities[env_idx],
+                        env_idx=env_idx,
+                        duration_ms=round((time.perf_counter() - poll_started.pop(future)) * 1000, 3),
+                        outcome=("wait" if _waiting(actions) else "policy_done" if _policy_done(actions) else "action"),
+                    )
+                    cancel_path = cancel_paths[env_idx]
+                    if cancel_path and Path(cancel_path).exists():
+                        awaiting[env_idx] = False
+                        cancel_env(env_idx)
+                        continue
+                    if env_idx in ended:
+                        awaiting[env_idx] = False
+                        continue
+                    if _waiting(actions):
+                        continue
+                    awaiting[env_idx] = False
+                    if _policy_done(actions):
+                        # Only the simulator can decide whether the current
+                        # physical state satisfies the task's final checks.
+                        try:
+                            task_env.finish_env_from_policy(env_idx)
+                        except Exception as error:
+                            fail_env(env_idx, error)
+                            continue
+                        if not task_env.success[env_idx]:
+                            mark_incomplete = getattr(task_env, "mark_runtime_episode_incomplete", None)
+                            if callable(mark_incomplete):
+                                mark_incomplete(env_idx, "policy_ended_before_task_success")
+                            print(
+                                f"[wave_eval] env{env_idx} policy ended before task success "
+                                f"at step {task_env.take_action_cnt[env_idx]}/{task_env.step_lim}",
+                                flush=True,
+                            )
+                        ended.add(env_idx)
+                        continue
+                    if not actions:
+                        fail_env(env_idx, RuntimeError("policy returned an invalid empty action response"))
+                        continue
+                    queues[env_idx].extend(actions)
+
+                ready = [i for i in active if i not in ended and queues[i]]
+                if ready:
+                    actions = [queues[env_idx].popleft() for env_idx in ready]
+                    step_started = time.perf_counter()
+                    step_before = {i: int(task_env.take_action_cnt[i]) for i in ready}
+                    task_env.take_action_batch(actions, env_idx_list=ready)
+                    _timing_event(
+                        "sim_action_batch_timing",
+                        slots=[trace_identities[i] for i in ready], env_indices=ready,
+                        step_before=step_before,
+                        step_after={i: int(task_env.take_action_cnt[i]) for i in ready},
+                        duration_ms=round((time.perf_counter() - step_started) * 1000, 3),
+                    )
+
+                for env_idx in list(active):
+                    if env_idx not in ended and task_env.end_flag[env_idx]:
+                        ended.add(env_idx)
+
+                pending = set(in_flight.values()) | {
+                    env_idx for env_idx, _started in submit_in_flight.values()
+                }
+                for env_idx in ended - pending:
+                    finish_policy_session(env_idx)
+    finally:
+        model_client.close()

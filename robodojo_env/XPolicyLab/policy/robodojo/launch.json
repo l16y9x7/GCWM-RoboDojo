@@ -1,0 +1,23 @@
+{
+  "python": "{policy_python}",
+  "command": [
+    "bash",
+    "{package_dir}/setup_eval_policy_server.sh",
+    "RoboDojo",
+    "stack_blocks",
+    "no-checkpoint",
+    "arx_x5",
+    "joint",
+    "0",
+    "0",
+    "{policy_python}",
+    "{policy_port}",
+    "127.0.0.1"
+  ],
+  "host": "127.0.0.1",
+  "port": 50100,
+  "port_count": 30,
+  "max_instances": 30,
+  "ready_timeout_s": 1200,
+  "log_path": "var/policy_instances/robodojo.log"
+}

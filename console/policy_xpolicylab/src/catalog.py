@@ -13,7 +13,7 @@ from typing import Any
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_POLICY_ROOT = Path("/data4/skylar/RoboDojo/XPolicyLab/policy")
+DEFAULT_POLICY_ROOT = REPOSITORY_ROOT.parent / "robodojo_env" / "XPolicyLab" / "policy"
 _DISCOVERY_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
@@ -64,7 +64,12 @@ def load_launch_profile(package_dir: str | Path) -> dict[str, Any]:
         raise ValueError("launch.json port_count must describe a valid port range")
     if port_count > 1 and not any("{policy_port}" in part for part in command):
         raise ValueError("launch.json command must use {policy_port} for a port range")
-    value["command"] = [part.replace("{package_dir}", str(Path(package_dir))) for part in command]
+    policy_python = os.getenv("ROBODOJO_POLICY_PYTHON", sys.executable)
+    value["python"] = str(value.get("python", policy_python)).replace("{policy_python}", policy_python)
+    value["command"] = [
+        part.replace("{package_dir}", str(Path(package_dir))).replace("{policy_python}", policy_python)
+        for part in command
+    ]
     if value.get("cwd") is not None:
         value["cwd"] = str(Path(str(value["cwd"]).replace("{package_dir}", str(Path(package_dir)))))
     if value.get("log_path"):
@@ -124,7 +129,9 @@ def validate_package_in_runtime(
         )
     env = os.environ.copy()
     current_path = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(REPOSITORY_ROOT) + (os.pathsep + current_path if current_path else "")
+    workspace = REPOSITORY_ROOT.parent
+    import_paths = [REPOSITORY_ROOT, workspace / "src", workspace / "robodojo_env", workspace / "robodojo_env/XPolicyLab"]
+    env["PYTHONPATH"] = os.pathsep.join(map(str, import_paths)) + (os.pathsep + current_path if current_path else "")
     checked = subprocess.run(
         [str(python), "-c", validator, str(package_dir)],
         cwd=REPOSITORY_ROOT,

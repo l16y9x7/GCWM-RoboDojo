@@ -1,11 +1,13 @@
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 import importlib
 import inspect
 import json
 import os
 
 from client_server.ws.model_client import WsModelClient
+from src.eval_client.policy_access_client import PolicyAccessModelClient
+from src.eval_client.wave_model_client import WaveModelClient
 import numpy as np
 import transforms3d as t3d
 import websockets
@@ -114,6 +116,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.success = [True] * self.num_envs
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
+            self.runtime_incomplete_episodes: dict[int, str] = {}
             # Per-env streaming video writers: {env_idx: {camera_key: writer}}.
             # Replaces the old full-episode frame cache; only vision frames are
             # streamed to disk as they arrive instead of buffered in RAM.
@@ -185,21 +188,50 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             evaluation_id = self.deploy_cfg.get("evaluation_id", self.run_id)
             trial_id = self.deploy_cfg.get("trial_id", f"{self.task_name}-{self.run_id}")
             action_case_id = self.deploy_cfg.get("action_case_id", f"{self.task_name}_case")
-            self.model_client = WsModelClient(
-                url=policy_server_url,
-                evaluation_id=evaluation_id,
-                trial_id=trial_id,
-                action_case_id=action_case_id,
-                repeat_index=self.deploy_cfg.get("repeat_index"),
-                ws_ping_interval_s=self.deploy_cfg.get("ws_ping_interval_s", 20.0),
-                ws_ping_timeout_s=self.deploy_cfg.get("ws_ping_timeout_s", 20.0),
-            )
+            access_url = os.environ.get("ROBODOJO_POLICY_ACCESS_URL", "")
+            wave_manifest_path = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
+            if wave_manifest_path:
+                if not access_url:
+                    raise RuntimeError("policy access URL is required when using a wave manifest")
+                with open(wave_manifest_path, encoding="utf-8") as stream:
+                    manifest = json.load(stream)
+                items = manifest.get("items")
+                if not isinstance(items, list) or len(items) != self.num_envs:
+                    raise RuntimeError("wave manifest items must match configured num_envs")
+                self.model_client = WaveModelClient(
+                    access_url,
+                    items,
+                    os.environ.get("ROBODOJO_POLICY_ACCESS_TOKEN", ""),
+                )
+            elif access_url:
+                access_session_id = os.environ.get("ROBODOJO_POLICY_SESSION_ID", "")
+                if not access_session_id:
+                    raise RuntimeError("policy session ID is required without a wave manifest")
+                self.model_client = PolicyAccessModelClient(
+                    access_url,
+                    access_session_id,
+                    os.environ.get("ROBODOJO_POLICY_ACCESS_TOKEN", ""),
+                )
+            else:
+                access_session_id = os.environ.get("ROBODOJO_POLICY_SESSION_ID", "")
+                if access_session_id:
+                    raise RuntimeError("policy access URL is required when a session ID is configured")
+                self.model_client = WsModelClient(
+                    url=policy_server_url,
+                    evaluation_id=evaluation_id,
+                    trial_id=trial_id,
+                    action_case_id=action_case_id,
+                    repeat_index=self.deploy_cfg.get("repeat_index"),
+                    ws_ping_interval_s=self.deploy_cfg.get("ws_ping_interval_s", 20.0),
+                    ws_ping_timeout_s=self.deploy_cfg.get("ws_ping_timeout_s", 20.0),
+                )
             self.robot_action_dim_info = get_robot_action_dim_info(env_cfg=self.eval_cfg)
 
         def close(self):
-            self._abort_video_writers()
-            self.obs_manager.reset()
-            super().close()
+            try:
+                self._abort_video_writers()
+            finally:
+                super().close()
 
         def _post_setup_scene(self, sim):
             super()._post_setup_scene(sim)
@@ -218,6 +250,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.success = [True] * self.num_envs
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
+            self.runtime_incomplete_episodes.clear()
             # Discard any writers left open by a previous (e.g. crashed or
             # unstable) batch before starting a fresh one.
             self._abort_video_writers()
@@ -307,6 +340,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 )
                 raise AttributeError("Missing eval_one_episode in policy module")
 
+            self._notify_runtime_episode_started()
             eval_module.eval_one_episode(TASK_ENV=self, model_client=self.model_client)
 
         def eval_one_episode_batch(self):
@@ -332,7 +366,56 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 )
                 raise AttributeError("Missing eval_one_episode_batch in policy module")
 
-            eval_module.eval_one_episode_batch(TASK_ENV=self, model_client=self.model_client)
+            self._notify_runtime_episode_started()
+            if isinstance(self.model_client, WaveModelClient):
+                from src.eval_client.wave_eval import eval_wave
+
+                eval_wave(self, self.model_client)
+            else:
+                eval_module.eval_one_episode_batch(TASK_ENV=self, model_client=self.model_client)
+
+        def _write_runtime_lifecycle(self, event_type):
+            marker_path = os.environ.get("ROBODOJO_LIFECYCLE_PATH")
+            payload = {
+                "event_type": event_type,
+                "occurred_at": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            }
+            paths = [(marker_path, payload)] if marker_path else []
+            wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
+            if wave_manifest:
+                try:
+                    with open(wave_manifest, encoding="utf-8") as stream:
+                        manifest = json.load(stream)
+                    paths = []
+                    for env_idx, item in enumerate(manifest.get("items", [])):
+                        item_payload = dict(payload)
+                        reason = self.runtime_incomplete_episodes.get(env_idx)
+                        if event_type == "episode_finished" and reason:
+                            item_payload["event_type"] = "episode_incomplete"
+                            item_payload["reason"] = reason
+                        paths.append((item["marker_path"], item_payload))
+                except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+                    print(f"[EvalEnv] wave lifecycle manifest could not be read: {exc}", flush=True)
+            for path, event_payload in paths:
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    temporary_path = path + ".tmp"
+                    with open(temporary_path, "w", encoding="utf-8") as stream:
+                        json.dump(event_payload, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary_path, path)
+                except OSError as exc:
+                    print(f"[EvalEnv] runtime {event_type} marker could not be written: {exc}", flush=True)
+
+        def mark_runtime_episode_incomplete(self, env_idx, reason):
+            self.runtime_incomplete_episodes[int(env_idx)] = str(reason)
+
+        def _notify_runtime_episode_started(self):
+            self._write_runtime_lifecycle("episode_started")
+
+        def notify_runtime_episode_finished(self):
+            self._write_runtime_lifecycle("episode_finished")
 
         def get_action_type(self, action):
             action_type = []
@@ -840,6 +923,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
         def is_episode_end(self):
             pre_end_flag = deepcopy(self.end_flag)
+            pre_success = deepcopy(self.success)
             final_check = False
             for env_idx in range(self.num_envs):
                 if self.take_action_cnt[env_idx] >= self.step_lim or (
@@ -863,8 +947,28 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 env_idx for env_idx in range(self.num_envs) if self.end_flag[env_idx] != pre_end_flag[env_idx]
             ]
             if len(end_flag_changed_list) > 0:
+                for env_idx in end_flag_changed_list:
+                    if self.take_action_cnt[env_idx] < self.step_lim:
+                        reason = "task_success" if self.success[env_idx] else "task_failure"
+                        print(
+                            "[EvalEnv] episode_ended_before_step_limit "
+                            f"env_idx={env_idx} task={self.task_name} "
+                            f"steps={self.take_action_cnt[env_idx]}/{self.step_lim} "
+                            f"reason={reason} success_before={bool(pre_success[env_idx])} "
+                            f"success={bool(self.success[env_idx])} reward={reward_list[env_idx]}",
+                            flush=True,
+                        )
                 self.get_obs_batch(env_idx_list=end_flag_changed_list, last_frame=True)
             return all(self.end_flag)
+
+        def finish_env_from_policy(self, env_idx):
+            """Finalize a policy-stopped slot from the simulator's task checks."""
+            if self.end_flag[env_idx]:
+                return
+            rewards = self.reward_manager.get_reward(final_check=True, env_idx_list=[env_idx])
+            self.success[env_idx] = rewards[env_idx] > 1 - 1e-3
+            self.end_flag[env_idx] = True
+            self.get_obs_batch(env_idx_list=[env_idx], last_frame=True)
 
         def get_running_env_idx_list(self):
             return [idx for idx in range(self.num_envs) if not self.end_flag[idx]]

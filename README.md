@@ -7,7 +7,20 @@ RoboDojo Agent Track 的打榜 agent。包名、命令和 XPolicyLab 适配器�
 ## 布局
 
 - `src/robodojo/`：agent 循环（OpenAI 兼容接口）、`robo` API、IK、SAM3 测距、评测 host。
-- `integrations/xpolicylab/robodojo/`：交给 XPolicyLab 的适配器。`deploy.yml` 的 `policy_name` 与目录名一致。
+- `integrations/xpolicylab/robodojo/`：原有独立评测适配器，适用于下面的单局安装流程。
+- `console/`：控制台、任务调度、策略接入、共享 SAM3、仿真节点代理与结果管理。
+- `robodojo_env/`：RoboDojo 仿真环境、任务、评测客户端、仿真执行服务和 Docker 构建。
+- `robodojo_env/XPolicyLab/`：仿真和策略通讯需要的 XPolicyLab 核心代码及平台适配器。
+
+完整平台的目录关系、配置、来源与验证记录见 [归并说明](doc/workspace-consolidation.md)。平台使用 `console/policy_xpolicylab/package/robodojo/` 作为适配器源码；修改后运行 `python tools/prepare_workspace.py --policy-only` 同步到 XPolicyLab。
+
+准备仿真构建依赖：
+
+```bash
+python tools/prepare_workspace.py
+```
+
+IsaacLab、CuRobo 按 `robodojo_env/dependencies.lock.json` 固定版本，下载到被 Git 忽略的 `robodojo_env/third_party/`。控制台机器只需加 `--policy-only`。模型权重、仿真资产、实际 `.env`、结果和运行数据需要在部署机器配置。
 
 ## 安装
 

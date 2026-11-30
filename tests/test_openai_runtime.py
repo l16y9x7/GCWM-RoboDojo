@@ -106,7 +106,7 @@ def test_code_tools_expose_per_call_image_return_modes():
     ]
 
 
-def test_on_sim_step_attaches_bridge_frames_in_receive_order():
+def test_on_sim_step_attaches_only_last_bridge_frame_and_keeps_archive_access():
     class Robot:
         def _take_show_requests(self):
             return []
@@ -131,10 +131,35 @@ def test_on_sim_step_attaches_bridge_frames_in_receive_order():
 
     result = toolkit._attach_images({}, True, {}, records)
 
+    assert result.images == [bytes([2])]
+    assert result.result["images"] == ["step_0004_sim_002_cam_head"]
+
+
+def test_image_return_all_attaches_every_archived_bridge_frame():
+    class Robot:
+        def _take_show_requests(self):
+            return []
+
+        def sim_frames(self, *, step):
+            assert step == 4
+            return [
+                {"step": step, "sim_step": index, "images": {"cam_head": bytes([index])}}
+                for index in (1, 2)
+            ]
+
+    toolkit = object.__new__(ArmToolkit)
+    toolkit.images = "on-sim-step"
+    toolkit._image_return_override = "all"
+    toolkit.robo = Robot()
+    toolkit._displayed = []
+
+    result = toolkit._attach_images(
+        {}, True, {}, [SimpleNamespace(stateful=True, summary={"step": 4})]
+    )
+
     assert result.images == [bytes([1]), bytes([2])]
     assert result.result["images"] == [
-        "step_0004_sim_001_cam_head",
-        "step_0004_sim_002_cam_head",
+        "step_0004_sim_001_cam_head", "step_0004_sim_002_cam_head"
     ]
 
 

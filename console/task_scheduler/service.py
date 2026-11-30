@@ -1474,7 +1474,11 @@ class SchedulerService:
                 raise SchedulerError("identity_mismatch", f"event {field} does not match execution", 409)
         late_terminal_event = (
             item.get("execution_id") == execution_id
-            and event_type in {"execution_finished", "execution_stopped", "execution_released"}
+            and event_type in {
+                "execution_finished", "execution_stopped", "execution_released",
+                "result_registered", "result_artifact_retry", "artifacts_published",
+                "videos_published", "result_artifact_publish_exhausted",
+            }
         )
         if assignment["state"] in {"expired", "released"} and not late_terminal_event:
             # An interrupted/released attempt can still have lifecycle events in

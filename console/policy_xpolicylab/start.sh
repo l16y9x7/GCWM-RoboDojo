@@ -33,5 +33,7 @@ curl -fsS --max-time 3 "$ROBODOJO_SAM3_API_URL/health" >/dev/null || {
   exit 1
 }
 unset HIGHWAY_TOKEN OPENAI_API_KEY DMXAPI_BASE_URL DMXAPI_TOKEN DMXAPI_MODEL PYRUALEAN_MODEL
+REPO_ROOT="$(cd -- "$PROJECT_DIR/.." && pwd)"
+export PYTHONPATH="$PROJECT_DIR:$REPO_ROOT/src:$REPO_ROOT/robodojo_env:$REPO_ROOT/robodojo_env/XPolicyLab${PYTHONPATH:+:$PYTHONPATH}"
 cd "$PROJECT_DIR"
-exec python3 -m policy_xpolicylab.src.server "$@"
+exec "${ROBODOJO_POLICY_PYTHON:-python3}" -m policy_xpolicylab.src.server "$@"

@@ -1,0 +1,932 @@
+from __future__ import annotations
+
+from http.server import ThreadingHTTPServer
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.error
+from unittest.mock import MagicMock, patch
+from urllib.request import urlopen
+
+from sim_execution.runtime import (
+    DockerRuntime, Journal, RuntimeService, Settings, _additional_info,
+    _simulator_failure, make_handler,
+)
+
+
+class FakeDocker:
+    def __init__(self):
+        self.started = []
+        self.signals = []
+        self.terminated = []
+        self.terminated_waves = []
+        self.termination_confirmed = True
+
+    def ensure_containers(self):
+        pass
+
+    def container_status(self, gpu):
+        return {"container_id": f"container-{gpu}", "state": "running", "running": True}
+
+    def signal_execution(self, gpu, simulation_run_id, sig="TERM"):
+        self.signals.append((gpu, simulation_run_id, sig))
+
+    def clear_execution_marker(self, gpu, simulation_run_id):
+        pass
+
+    def terminate_execution(self, gpu, simulation_run_id, grace_s=3.0):
+        self.terminated.append((gpu, simulation_run_id))
+        self.signals.append((gpu, simulation_run_id, "TERM"))
+        return self.termination_confirmed
+
+    def terminate_wave(self, gpu, wave_id, grace_s=3.0):
+        self.terminated_waves.append((gpu, wave_id))
+        return True
+
+
+class SimExecutionRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.settings = Settings.__new__(Settings)
+        self.settings.node_id = "test-node"
+        self.settings.host = "127.0.0.1"
+        self.settings.port = 25600
+        self.settings.token = ""
+        self.settings.gpus = ("2", "3")
+        self.settings.workstations_per_gpu = 1
+        self.settings.image = "robodojo:test"
+        self.settings.asset_path = root / "Assets"
+        self.settings.asset_mount_path = self.settings.asset_path.resolve()
+        self.settings.asset_compat_path = None
+        self.settings.results_path = root / "results"
+        self.settings.cache_path = root / "cache"
+        self.settings.state_path = root / "runtime.sqlite3"
+        self.settings.log_path = root / "runtime.log"
+        self.settings.policy_ws_url = "ws://127.0.0.1:25053"
+        self.settings.policy_access_url = ""
+        self.settings.policy_access_token = ""
+        self.settings.policy_start_timeout_s = 1250
+        self.settings.result_api_url = "http://127.0.0.1:25542"
+        self.settings.result_api_token = ""
+        self.settings.result_api_timeout_s = 1
+        self.settings.policy_name = ""
+        self.settings.env_cfg = "arx_x5"
+        self.settings.action_type = "ee"
+        self.settings.container_prefix = "test-sim"
+        self.settings.startup_wait_s = 0
+        self.settings.wave_collect_timeout_s = 5
+        self.docker = FakeDocker()
+        self.journal = Journal(self.settings.state_path)
+        self.service = RuntimeService(self.settings, docker=self.docker, journal=self.journal)
+
+    def tearDown(self):
+        self.service.close()
+        self.temp.cleanup()
+
+    def test_default_runtime_gpu_configuration_uses_gpu_3_only(self):
+        with patch.dict("os.environ", {}, clear=True):
+            settings = Settings()
+
+        self.assertEqual(settings.gpus, ("3",))
+
+    def test_runtime_accepts_multiple_workstations_per_gpu(self):
+        with patch.dict("os.environ", {
+            "SIM_NODE_ID": "test-node",
+        }, clear=True):
+            settings = Settings()
+
+        self.assertEqual(settings.workstations_per_gpu, 1)
+        settings.workstations_per_gpu = 2
+        self.assertEqual(settings.workstation_ids("3"), (
+            "test-node-gpu-3-ws-01", "test-node-gpu-3-ws-02",
+        ))
+
+    def test_runtime_capacity_command_resizes_and_drains_busy_station(self):
+        command = {
+            "command_id": "cmd-capacity-4", "command_type": "configure_workstations",
+            "node_id": self.settings.node_id,
+            "payload": {"workstations_per_gpu": 4, "revision": "rev-4"},
+        }
+        response, status = self.service.command(command)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["accepted"], True)
+        self.assertEqual(len(self.service.status()["workstations"]), 8)
+
+        busy_station = self.settings.workstation_id("3", 4)
+        self.service.active["3"] = {
+            "state": "running", "members": [{
+                "identity": {"workstation_id": busy_station, "execution_id": "exec-busy"},
+                "workstation_state": "running",
+            }],
+        }
+        command = {
+            "command_id": "cmd-capacity-2", "command_type": "configure_workstations",
+            "node_id": self.settings.node_id,
+            "payload": {"workstations_per_gpu": 2, "revision": "rev-2"},
+        }
+        response, status = self.service.command(command)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["draining_workstations"], [busy_station])
+        self.assertIn(busy_station, {item["workstation_id"] for item in self.service.status()["workstations"]})
+        self.service.active.clear()
+        self.assertEqual(len(self.service.status()["workstations"]), 4)
+
+    def command(self):
+        return {
+            "command_id": "cmd-1", "command_type": "start_execution", "node_id": "test-node",
+            "payload": {
+                "batch_id": "batch-1", "item_id": "item-1", "task_name": "stack_blocks",
+                "seed": 1, "execution_id": "exec-1", "simulation_run_id": "sim-1",
+                "workstation_id": "test-node-gpu-2-ws-01", "resource_pool_id": "test-node-gpu-2",
+                "policy_id": "thin-agent", "policy_session_id": "session-1",
+            },
+        }
+
+    def test_container_start_reuses_existing_managed_container(self):
+        self.settings.asset_path.mkdir()
+        docker = DockerRuntime(self.settings)
+        calls = []
+
+        def run(args, *, check=True, timeout=30):
+            calls.append(args)
+            if args[:2] == ["docker", "ps"]:
+                return "container-id"
+            if args[:2] == ["docker", "inspect"]:
+                return "true|2"
+            return ""
+
+        docker._run = run
+        docker.ensure_container("2")
+
+        self.assertTrue(any(args[:3] == ["docker", "start", "test-sim-gpu-2"] for args in calls))
+        self.assertFalse(any(args[:2] == ["docker", "run"] for args in calls))
+
+    def test_relative_configured_paths_are_anchored_to_robodojo_root(self):
+        with patch.dict("os.environ", {
+            "SIM_EXEC_ASSETS_PATH": "relative-assets",
+            "SIM_EXEC_RESULTS_PATH": "relative-results",
+            "SIM_EXEC_CACHE_PATH": "relative-cache",
+        }):
+            settings = Settings()
+
+        self.assertEqual(settings.asset_path, Path(__file__).resolve().parents[1] / "relative-assets")
+        self.assertEqual(settings.results_path, Path(__file__).resolve().parents[1] / "relative-results")
+        self.assertEqual(settings.cache_path, Path(__file__).resolve().parents[1] / "relative-cache")
+
+    def test_container_mount_preserves_asset_symlink_path_for_runtime_config(self):
+        root = Path(self.temp.name)
+        real_assets = root / "asset-cache" / "Assets"
+        real_assets.mkdir(parents=True)
+        logical_assets = root / "RoboDojo" / "Assets"
+        logical_assets.parent.mkdir()
+        logical_assets.symlink_to(real_assets, target_is_directory=True)
+        self.settings.asset_path = logical_assets
+        self.settings.asset_mount_path = logical_assets.resolve()
+        docker = DockerRuntime(self.settings)
+        calls = []
+
+        def run(args, *, check=True, timeout=30):
+            calls.append(args)
+            if args[:2] == ["docker", "ps"]:
+                return ""
+            return ""
+
+        docker._run = run
+        docker.ensure_container("2")
+
+        run_args = next(args for args in calls if args[:2] == ["docker", "run"])
+        mounts = [run_args[index + 1] for index, arg in enumerate(run_args[:-1]) if arg == "-v"]
+        self.assertIn(f"{real_assets}:/workspace/RoboDojo/Assets:ro", mounts)
+        self.assertIn(f"{real_assets}:{logical_assets}:ro", mounts)
+
+    def test_container_mounts_assets_at_legacy_curobo_config_path(self):
+        self.settings.asset_path.mkdir()
+        self.settings.asset_compat_path = Path("/legacy/RoboDojo/Assets")
+        docker = DockerRuntime(self.settings)
+        calls = []
+
+        def run(args, *, check=True, timeout=30):
+            calls.append(args)
+            if args[:2] == ["docker", "ps"]:
+                return ""
+            return ""
+
+        docker._run = run
+        docker.ensure_container("2")
+
+        run_args = next(args for args in calls if args[:2] == ["docker", "run"])
+        mounts = [run_args[index + 1] for index, arg in enumerate(run_args[:-1]) if arg == "-v"]
+        self.assertIn(f"{self.settings.asset_mount_path}:/legacy/RoboDojo/Assets:ro", mounts)
+
+    def test_existing_container_must_have_legacy_asset_mount(self):
+        self.settings.asset_path.mkdir()
+        self.settings.asset_compat_path = Path("/legacy/RoboDojo/Assets")
+        docker = DockerRuntime(self.settings)
+
+        def run(args, *, check=True, timeout=30):
+            if args[:2] == ["docker", "ps"]:
+                return "container-id"
+            if args[:2] == ["docker", "inspect"] and "{{range .Mounts}}" not in args:
+                return "true|2"
+            if args[:2] == ["docker", "inspect"]:
+                return "/workspace/RoboDojo/Assets\n"
+            return ""
+
+        docker._run = run
+        with self.assertRaisesRegex(RuntimeError, "missing asset compatibility mount"):
+            docker.ensure_container("2")
+
+    def test_container_management_rejects_unconfigured_gpu(self):
+        docker = DockerRuntime(self.settings)
+        with self.assertRaisesRegex(ValueError, "not configured"):
+            docker.ensure_container("9")
+
+    def test_eval_activates_robodojo_conda_environment_before_running_client(self):
+        docker = DockerRuntime(self.settings)
+        log_path = Path(self.temp.name) / "logs" / "sim.log"
+        payload = {
+            "task_name": "stack_blocks",
+            "policy_id": "roboskylar",
+            "simulation_run_id": "sim-1",
+            "policy_ws_url": "ws://127.0.0.1:25053",
+        }
+
+        with patch("sim_execution.runtime.subprocess.Popen", return_value=object()) as popen:
+            docker.start_eval("2", payload, log_path)
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[:4], ["docker", "exec", "-i", "test-sim-gpu-2"])
+        shell_command = command[-1]
+        self.assertIn("source /root/miniconda3/etc/profile.d/conda.sh", shell_command)
+        self.assertIn("conda activate RoboDojo", shell_command)
+        self.assertLess(shell_command.index("conda activate RoboDojo"), shell_command.index("exec env"))
+        self.assertIn("bash scripts/robodojo.sh client", shell_command)
+
+    def test_eval_uses_configured_local_tunnel_for_policy_session(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        docker = DockerRuntime(self.settings)
+        payload = {
+            "task_name": "stack_blocks",
+            "policy_id": "roboskylar",
+            "simulation_run_id": "sim-1",
+            "policy_session_id": "session-1",
+            "policy_instance": {"host": "127.0.0.1", "port": 25056},
+        }
+
+        with patch("sim_execution.runtime.subprocess.Popen", return_value=object()) as popen:
+            docker.start_eval("2", payload, Path(self.temp.name) / "sim.log")
+
+        shell_command = popen.call_args.args[0][-1]
+        self.assertIn("--policy-host 127.0.0.1 --policy-port 25053", shell_command)
+
+    def test_eval_wave_limits_eval_count_to_wave_size_and_preserves_cancel_marker(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        docker = DockerRuntime(self.settings)
+        members = []
+        for index in range(2):
+            payload = {
+                "task_name": "stack_blocks", "policy_id": "robodojo",
+                "policy_name": "robodojo", "policy_ws_url": "ws://127.0.0.1:25053",
+                "policy_session_id": f"session-{index}", "simulation_run_id": f"sim-{index}",
+                "execution_id": f"exec-{index}", "workstation_id": f"test-node-gpu-2-ws-0{index + 1}",
+                "seed": index,
+            }
+            members.append({"payload": payload, "identity": payload})
+        cancel_dir = self.settings.results_path / "_runtime" / "cancel"
+        cancel_dir.mkdir(parents=True)
+        cancel_marker = cancel_dir / "sim-1.json"
+        cancel_marker.write_text("{}", encoding="utf-8")
+
+        with patch("sim_execution.runtime.subprocess.Popen", return_value=object()) as popen:
+            docker.start_eval_wave("2", "wave-test", members, Path(self.temp.name) / "wave.log")
+
+        shell_command = popen.call_args.args[0][-1]
+        self.assertIn("EVAL_NUM=2", shell_command)
+        self.assertIn("-u ROBODOJO_POLICY_SESSION_ID", shell_command)
+        self.assertTrue(cancel_marker.exists())
+        manifest = json.loads(
+            (self.settings.results_path / "_runtime" / "waves" / "wave-test.json").read_text()
+        )
+        self.assertNotIn("sessions", manifest)
+        self.assertEqual(
+            [item["policy_session_id"] for item in manifest["items"]],
+            ["session-0", "session-1"],
+        )
+
+    def test_eval_wave_rejects_duplicate_policy_sessions(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        docker = DockerRuntime(self.settings)
+        members = []
+        for index in range(2):
+            payload = {
+                "task_name": "stack_blocks", "policy_id": "robodojo",
+                "policy_name": "robodojo", "policy_ws_url": "ws://127.0.0.1:25053",
+                "policy_session_id": "same-session", "simulation_run_id": f"sim-{index}",
+                "execution_id": f"exec-{index}", "workstation_id": f"ws-{index}",
+            }
+            members.append({"payload": payload, "identity": payload})
+
+        with patch("sim_execution.runtime.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "must be unique"):
+                docker.start_eval_wave("2", "wave-duplicate", members, Path(self.temp.name) / "wave.log")
+
+        popen.assert_not_called()
+
+    def test_wave_without_episode_finished_marker_cannot_report_success(self):
+        payload = {
+            "task_name": "stack_blocks", "policy_id": "robodojo", "policy_name": "robodojo",
+            "simulation_run_id": "sim-1", "execution_id": "exec-1", "workstation_id": "ws-1",
+        }
+        member = {
+            "payload": payload, "identity": payload, "command_id": "cmd-1",
+            "log_path": self.settings.results_path / "sim-1.log", "cancel": threading.Event(),
+        }
+        wave = {"wave_id": "wave-1", "members": [member], "cancel": threading.Event()}
+        process = MagicMock()
+        process.pid = 123
+        process.wait.return_value = 0
+        self.service.active["2"] = wave
+        published = []
+
+        with (
+            patch.object(self.service, "_create_policy_session"),
+            patch.object(self.service, "_wait_episode_started", return_value="2026-11-26T00:00:00Z"),
+            patch.object(self.service, "_emit_wave_resource_stable"),
+            patch.object(self.service, "_episode_finished_at", return_value=None),
+            patch.object(self.service, "_read_wave_report", return_value={"details": {"0": {"success": True}}}),
+            patch.object(self.service, "_split_wave_report", return_value=None),
+            patch.object(self.service, "_publish_result", side_effect=lambda _p, result, _log: published.append(result)),
+            patch.object(self.service, "_wait_for_stable_gpu_free", return_value=4096),
+            patch.object(self.service, "_end_policy_session"),
+            patch.object(self.service, "_complete_release"),
+            patch.object(self.service.docker, "start_eval_wave", return_value=process, create=True),
+        ):
+            self.service._run_wave("2", wave)
+
+        self.assertEqual(len(published), 1)
+        self.assertFalse(published[0]["success"])
+        self.assertEqual(published[0]["error"]["code"], "simulation_lifecycle_incomplete")
+
+    def test_episode_incomplete_marker_is_a_failed_terminal_with_reason(self):
+        marker = self.settings.results_path / "_runtime" / "sim-1.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({
+            "event_type": "episode_incomplete",
+            "occurred_at": "2026-11-26T00:00:01Z",
+            "reason": "policy_ended_before_task_success",
+        }), encoding="utf-8")
+
+        event = self.service._episode_terminal_event("sim-1")
+
+        self.assertEqual(event["event_type"], "episode_incomplete")
+        self.assertEqual(event["reason"], "policy_ended_before_task_success")
+        self.assertIsNone(self.service._episode_finished_at("sim-1"))
+
+    def test_split_wave_report_copies_all_camera_videos_for_episode(self):
+        source_dir = self.settings.results_path / "native-wave"
+        source_dir.mkdir(parents=True)
+        report_path = source_dir / "_result.json"
+        report_path.write_text("{}", encoding="utf-8")
+        video_names = (
+            "episode_0000001_cam_head_success.mp4",
+            "episode_0000001_cam_left_wrist_success.mp4",
+            "episode_0000001_cam_right_wrist_success.mp4",
+        )
+        for name in video_names:
+            (source_dir / name).write_bytes(name.encode("ascii"))
+        (source_dir / "episode_0000000_cam_head_success.mp4").write_bytes(b"other episode")
+
+        split_report = self.service._split_wave_report(
+            {"simulation_run_id": "sim-1"},
+            "wave-1",
+            {"_report_path": str(report_path), "details": {"1": {"success": True}}},
+            1,
+        )
+
+        self.assertIsNotNone(split_report)
+        split_dir = split_report.parent
+        self.assertEqual(
+            sorted(path.name for path in split_dir.glob("*.mp4")),
+            sorted(video_names),
+        )
+
+    def test_result_directory_suffix_matches_eval_metadata(self):
+        docker = DockerRuntime(self.settings)
+        payload = {
+            "batch_id": "batch-1",
+            "item_id": "item-1",
+            "execution_id": "exec-1",
+            "simulation_run_id": "sim-1",
+            "policy_id": "roboskylar",
+            "policy_instance_id": "instance-1",
+            "policy_session_id": "session-1",
+        }
+
+        self.assertEqual(
+            _additional_info(payload),
+            "run_id=sim-1",
+        )
+
+    def test_result_directory_suffix_stays_within_component_limit(self):
+        payload = {
+            "simulation_run_id": "sim_7ef8af9d94974fb2",
+            "batch_id": "batch_" + "x" * 80,
+            "item_id": "item_" + "x" * 80,
+            "execution_id": "exec_" + "x" * 80,
+            "policy_instance_id": "policy_instance_" + "x" * 80,
+            "policy_session_id": "policy_session_" + "x" * 80,
+        }
+
+        suffix = _additional_info(payload)
+        self.assertEqual(suffix, "run_id=sim_7ef8af9d94974fb2")
+        self.assertLess(len(suffix), 255)
+
+    def test_stop_container_ignores_unmanaged_name_conflict(self):
+        docker = DockerRuntime(self.settings)
+        calls = []
+
+        def run(args, *, check=True, timeout=30):
+            calls.append(args)
+            return "false|2"
+
+        docker._run = run
+        docker.stop_container("2")
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["docker", "inspect"])
+
+    def test_remove_container_refuses_unmanaged_name_conflict(self):
+        docker = DockerRuntime(self.settings)
+        calls = []
+        docker._run = lambda args, *, check=True, timeout=30: calls.append(args) or "false|2"
+
+        with self.assertRaisesRegex(RuntimeError, "refusing to remove unmanaged"):
+            docker.remove_container("2")
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["docker", "inspect"])
+
+    def test_signal_execution_keeps_marker_for_kill_escalation(self):
+        docker = DockerRuntime(self.settings)
+        calls = []
+        docker._run = lambda args, *, check=True, timeout=30: calls.append(args) or ""
+
+        docker.signal_execution("2", "sim-1", "TERM")
+        docker.signal_execution("2", "sim-1", "KILL")
+
+        self.assertIn('if [ "$signal_name" = "KILL" ]; then', calls[0][5])
+        self.assertIn('rm -f "$pid_file"', calls[0][5])
+        self.assertEqual([call[-1] for call in calls], ["TERM", "KILL"])
+
+    def test_stop_escalates_to_kill_and_waits_for_execution_exit(self):
+        class Process:
+            returncode = None
+            waits = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired("docker exec", timeout)
+                self.returncode = -9
+                return self.returncode
+
+        process = Process()
+        active = {
+            "identity": {"execution_id": "exec-1", "simulation_run_id": "sim-1",
+                         "workstation_id": "test-node-gpu-2-ws-01"},
+            "process": process, "cancel": threading.Event(),
+        }
+        self.service.active["2"] = active
+
+        self.service._stop({"command_id": "cmd-stop"}, {
+            "execution_id": "exec-1", "workstation_id": "test-node-gpu-2-ws-01",
+        })
+
+        self.assertTrue(active["cancel"].is_set())
+        self.assertEqual(self.docker.signals, [
+            ("2", "sim-1", "TERM"), ("2", "sim-1", "KILL"),
+        ])
+        self.assertEqual(process.returncode, -9)
+
+    def test_stopped_execution_release_does_not_wait_for_gpu_stability_window(self):
+        self.service._gpu_free_memory = lambda gpu: 18000.0
+        self.service._wait_for_stable_gpu_free = MagicMock(
+            side_effect=AssertionError("stop release must not wait for the stability window"),
+        )
+        self.service._complete_release = MagicMock(return_value=True)
+
+        payload = {
+            "execution_id": "exec-stop",
+            "workstation_id": "test-node-gpu-2-ws-01",
+            "resource_pool_id": "test-node-gpu-2",
+        }
+        self.assertTrue(self.service._emit_release(payload, "stopped"))
+        self.service._complete_release.assert_called_once_with(
+            payload, "stopped", 18000.0, allow_active=True,
+        )
+
+    def test_stopped_policy_session_end_has_short_single_attempt_timeout(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        request = MagicMock(side_effect=TimeoutError("policy service unavailable"))
+        self.service._policy_request = request
+
+        self.service._end_policy_session(
+            {"execution_id": "exec-stop", "policy_session_id": "session-stop"},
+            status="execution_stopped",
+        )
+
+        request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["timeout_s"], 3)
+
+    def test_stop_releases_execution_recovered_after_runtime_restart(self):
+        identity = {
+            "batch_id": "batch-orphan", "item_id": "item-orphan", "execution_id": "exec-orphan",
+            "simulation_run_id": "sim-orphan", "node_id": "test-node",
+            "workstation_id": "test-node-gpu-2-ws-01", "resource_pool_id": "test-node-gpu-2",
+            "policy_id": "thin-agent", "policy_session_id": "session-orphan",
+        }
+        with self.journal.lock, self.journal.db:
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state,started_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (identity["execution_id"], "cmd-orphan", "2", identity["workstation_id"],
+                 json.dumps(identity), "running", "2026-11-20T01:00:00Z"),
+            )
+        self.service.unresolved[identity["execution_id"]] = {
+            "execution_id": identity["execution_id"], "gpu_index": "2",
+            "identity_json": json.dumps(identity), "workstation_id": identity["workstation_id"],
+        }
+        self.service._gpu_free_memory = lambda gpu: 18000.0
+        self.service._stop(
+            {"command_id": "cmd-stop-orphan"},
+            {"execution_id": identity["execution_id"], "workstation_id": identity["workstation_id"]},
+        )
+        self.service._retry_unreleased_executions()
+        row = self.journal.executions()[0]
+        self.assertEqual(row["state"], "stopped")
+        self.assertIsNotNone(row["finished_at"])
+        self.assertNotIn(identity["execution_id"], self.service.unresolved)
+        self.assertEqual(self.docker.signals, [("2", "sim-orphan", "TERM")])
+        event_types = [event["event_type"] for event in self.journal.pending_events()]
+        self.assertIn("execution_stopped", event_types)
+        self.assertIn("execution_released", event_types)
+
+    def test_runtime_start_recovers_and_stops_a_durable_orphan_before_release(self):
+        identity = {
+            "batch_id": "batch-orphan", "item_id": "item-orphan", "execution_id": "exec-orphan",
+            "simulation_run_id": "sim-orphan", "node_id": "test-node",
+            "workstation_id": "test-node-gpu-2-ws-01", "resource_pool_id": "test-node-gpu-2",
+            "policy_id": "thin-agent", "policy_session_id": "session-orphan",
+        }
+        with self.journal.lock, self.journal.db:
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state,started_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("exec-orphan", "cmd-orphan", "2", identity["workstation_id"],
+                 json.dumps(identity), "running", "2026-11-20T01:00:00Z"),
+            )
+
+        self.service._recover_interrupted_executions()
+
+        row = next(item for item in self.journal.executions() if item["execution_id"] == "exec-orphan")
+        self.assertEqual(row["state"], "stopped_unreleased")
+        self.assertEqual(self.docker.terminated, [("2", "sim-orphan")])
+        self.assertIn("execution_stopped", [event["event_type"] for event in self.journal.pending_events()])
+
+        self.service._gpu_free_memory = lambda gpu: 18000.0
+        self.service._retry_unreleased_executions()
+        row = next(item for item in self.journal.executions() if item["execution_id"] == "exec-orphan")
+        self.assertEqual(row["state"], "stopped")
+
+    def test_runtime_does_not_report_or_release_unconfirmed_orphan(self):
+        payload = self.command()["payload"]
+        with self.journal.lock, self.journal.db:
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state) "
+                "VALUES(?,?,?,?,?,?)",
+                (payload["execution_id"], "cmd-orphan", "2", payload["workstation_id"],
+                 json.dumps(payload), "running"),
+            )
+        self.docker.termination_confirmed = False
+
+        self.service._recover_interrupted_executions()
+
+        row = next(item for item in self.journal.executions() if item["execution_id"] == payload["execution_id"])
+        self.assertEqual(row["state"], "running")
+        self.assertFalse(any(event["event_type"] == "execution_stopped"
+                             for event in self.journal.pending_events()))
+
+    def test_stop_for_missing_runtime_execution_persists_and_releases_assignment(self):
+        payload = self.command()["payload"]
+        payload.update({
+            "node_id": "test-node", "process_id": "container-2", "gpu_id": "GPU-test",
+            "config_version": "config-1",
+        })
+        stop = {
+            "command_id": "cmd-stop-unstarted", "command_type": "stop_execution",
+            "node_id": "test-node", "payload": payload,
+        }
+        self.service._gpu_free_memory = lambda gpu: 18000.0
+
+        response, status = self.service.command(stop)
+        self.assertEqual(status, 202)
+        self.assertTrue(response["accepted"])
+        row = self.journal.executions()[0]
+        self.assertEqual(row["state"], "stopped_unreleased")
+        self.assertIn("exec-1", self.service.unresolved)
+        stop_events = [event for event in self.journal.pending_events()
+                       if event["event_type"] == "execution_stopped"]
+        self.assertEqual(len(stop_events), 1)
+        self.assertEqual(stop_events[0]["resource_pool_id"], "test-node-gpu-2")
+
+        # Retrying the same command repairs a crash between journal acceptance
+        # and stop handling without duplicating its lifecycle event.
+        self.service.command(stop)
+        self.service._retry_unreleased_executions()
+        released = [event for event in self.journal.pending_events()
+                    if event["event_type"] == "execution_released"]
+        self.assertEqual(len(released), 1)
+        self.assertEqual(self.journal.executions()[0]["state"], "stopped")
+        report = self.service.reconcile("reconcile-unstarted", {
+            "executions": [{"execution_id": "exec-1"}],
+        })
+        self.assertEqual(report["executions"][0], {
+            "execution_id": "exec-1", "state": "absent", "cleaned": True,
+            "started_at": None, "finished_at": self.journal.executions()[0]["finished_at"],
+        })
+
+    def test_status_reports_configured_workstations_per_gpu(self):
+        status = self.service.status()
+        self.assertTrue(status["ready"])
+        self.assertEqual([station["workstation_id"] for station in status["workstations"]], [
+            "test-node-gpu-2-ws-01", "test-node-gpu-3-ws-01",
+        ])
+        self.assertEqual([process["gpu_index"] for process in status["processes"]], ["2", "3"])
+
+        self.settings.workstations_per_gpu = 2
+        status = self.service.status()
+        self.assertEqual([station["workstation_id"] for station in status["workstations"]], [
+            "test-node-gpu-2-ws-01", "test-node-gpu-2-ws-02",
+            "test-node-gpu-3-ws-01", "test-node-gpu-3-ws-02",
+        ])
+
+    def test_status_keeps_unassigned_stations_idle_while_wave_prepares(self):
+        self.settings.workstations_per_gpu = 2
+        self.service.active["2"] = {
+            "state": "starting",
+            "members": [{
+                "identity": {"workstation_id": "test-node-gpu-2-ws-01"},
+                "workstation_state": "preparing",
+            }],
+        }
+
+        status = self.service.status()
+        states = {station["workstation_id"]: station["state"] for station in status["workstations"]}
+        self.assertEqual(states["test-node-gpu-2-ws-01"], "preparing")
+        self.assertEqual(states["test-node-gpu-2-ws-02"], "idle")
+
+    def test_status_is_not_ready_when_container_nvml_probe_fails(self):
+        self.docker.gpu_access_status = lambda gpu: (False, "NVML_ERROR_UNKNOWN")
+        status = self.service.status()
+        self.assertFalse(status["ready"])
+        self.assertTrue(all(process["state"] == "error" for process in status["processes"]))
+        self.assertTrue(all(pool["gpu_available"] is False for pool in status["resource_pools"]))
+        self.assertTrue(all(station["state"] == "error" for station in status["workstations"]))
+
+    def test_simulator_log_failure_classification_distinguishes_memory_from_nvml(self):
+        log_path = Path(self.temp.name) / "gpu-failure.log"
+        log_path.write_text("VkResult: ERROR_OUT_OF_DEVICE_MEMORY\n", encoding="utf-8")
+        self.assertEqual(_simulator_failure(log_path, "generic", "failed")["code"], "gpu_memory_exhausted")
+        log_path.write_text("Could not initialize NVML: NVML_ERROR_UNKNOWN\n", encoding="utf-8")
+        self.assertEqual(_simulator_failure(log_path, "generic", "failed")["code"], "gpu_unavailable")
+
+    def test_full_wave_starts_once_all_configured_workstations_are_assigned(self):
+        self.settings.workstations_per_gpu = 2
+        launched = threading.Event()
+        self.service._run_wave = lambda gpu, wave: launched.set()
+        first = self.command()
+        first["payload"].update({
+            "policy_name": "robodojo", "task_name": "stack_blocks", "target_wave_size": 2,
+        })
+        second = json.loads(json.dumps(first))
+        second.update({"command_id": "cmd-2"})
+        second["payload"].update({
+            "item_id": "item-2", "execution_id": "exec-2", "simulation_run_id": "sim-2",
+            "workstation_id": "test-node-gpu-2-ws-02", "policy_session_id": "session-2",
+        })
+
+        first_response, first_status = self.service.command(first)
+        second_response, second_status = self.service.command(second)
+
+        self.assertEqual((first_status, second_status), (202, 202))
+        self.assertTrue(first_response["accepted"])
+        self.assertTrue(second_response["accepted"])
+        self.assertTrue(launched.wait(timeout=1))
+        self.assertEqual(len(self.service.active["2"]["members"]), 2)
+        self.assertEqual(self.service.active["2"]["state"], "launching")
+
+    def test_command_requires_identity_and_routes_only_configured_station(self):
+        command = self.command()
+        command["payload"]["workstation_id"] = "other-node-gpu-2-ws-01"
+        response, status = self.service.command(command)
+        self.assertEqual(status, 400)
+        self.assertIn("workstation_id does not belong", response["error"]["message"])
+
+    def test_batch_execution_binds_and_ends_policy_session(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_token = "node-token"
+        calls = []
+
+        def policy_request(method, path, body=None, **kwargs):
+            calls.append((method, path, body))
+            if path == "/v1/policy-sessions":
+                identity = dict(body["identity"])
+                identity.update({
+                    "policy_instance_id": "policy_instance_1",
+                    "policy_session_id": "policy_session_1",
+                })
+                return {
+                    "identity": identity,
+                    "policy_instance": {"policy_instance_id": "policy_instance_1", "host": "127.0.0.1", "port": 25053},
+                }
+            return {"state": "finished"}
+
+        self.service._policy_request = policy_request
+        payload = self.command()["payload"]
+        payload["gpu_id"] = "2"
+        payload.pop("policy_session_id")
+        execution = {"identity": dict(payload), "command_id": "cmd-1"}
+
+        self.service._create_policy_session("2", execution, payload)
+        self.assertEqual(payload["policy_session_id"], "policy_session_1")
+        self.assertEqual(execution["identity"]["policy_instance_id"], "policy_instance_1")
+        event = self.journal.pending_events()[0]
+        self.assertEqual(event["event_type"], "policy_session_bound")
+        self.assertEqual(event["gpu_id"], "2")
+        self.assertEqual(event["policy_session_id"], "policy_session_1")
+
+        self.service._end_policy_session(payload)
+        self.assertEqual(calls[-1][0:2], ("POST", "/v1/policy-sessions/policy_session_1/end"))
+
+    def test_policy_request_includes_http_error_body(self):
+        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        body = b'{"error":{"code":"session_create_failed","message":"no ready policy instance"}}'
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:25551/v1/policy-sessions", 409, "Conflict", {}, io.BytesIO(body),
+        )
+
+        with patch("sim_execution.runtime.urllib.request.urlopen", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "no ready policy instance"):
+                self.service._policy_request("POST", "/v1/policy-sessions", {"identity": {}})
+
+    def test_command_identity_must_include_policy_and_simulation_ids(self):
+        command = self.command()
+        del command["payload"]["simulation_run_id"]
+        response, status = self.service.command(command)
+        self.assertEqual(status, 400)
+        self.assertEqual(response["error"]["code"], "invalid_command")
+
+    def test_journal_is_idempotent_and_rejects_command_id_collision(self):
+        command = self.command()
+        response, fresh = self.journal.accept(command)
+        duplicate, duplicate_fresh = self.journal.accept(command)
+        self.assertTrue(fresh)
+        self.assertFalse(duplicate_fresh)
+        self.assertEqual(response, duplicate)
+        command["payload"]["seed"] = 2
+        with self.assertRaisesRegex(ValueError, "different payload"):
+            self.journal.accept(command)
+
+    def test_events_remain_until_acknowledged(self):
+        event = {"event_id": "evt-1", "event_type": "execution_started"}
+        self.journal.add_event(event)
+        self.assertEqual(self.journal.pending_events(), [event])
+        self.journal.ack_events(["evt-1"])
+        self.assertEqual(self.journal.pending_events(), [])
+
+    def test_reconciliation_reports_only_requested_execution_ids(self):
+        with self.journal.lock, self.journal.db:
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state) "
+                "VALUES(?,?,?,?,?,?)",
+                ("exec-1", "cmd-1", "2", "test-node-gpu-2-ws-01", json.dumps({}), "running"),
+            )
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state) "
+                "VALUES(?,?,?,?,?,?)",
+                ("exec-2", "cmd-2", "3", "test-node-gpu-3-ws-01", json.dumps({}), "running"),
+            )
+        self.service.unresolved["exec-1"] = {"execution_id": "exec-1", "gpu_index": "2"}
+        self.service.unresolved["exec-2"] = {"execution_id": "exec-2", "gpu_index": "3"}
+        response = self.service.reconcile("reconcile-1", {"executions": [{"execution_id": "exec-1"}]})
+        self.assertEqual([item["execution_id"] for item in response["executions"]], ["exec-1"])
+        self.assertEqual(response["executions"][0]["state"], "unknown")
+
+    def test_reconciliation_confirms_execution_missing_from_journal_was_never_started(self):
+        response = self.service.reconcile("reconcile-missing", {
+            "executions": [{"execution_id": "exec-never-started"}],
+        })
+
+        self.assertEqual(response["executions"], [{
+            "execution_id": "exec-never-started", "state": "absent", "cleaned": True,
+        }])
+
+    def test_unreleased_terminal_execution_is_preserved_until_gpu_sample_recovers(self):
+        identity = {
+            "batch_id": "batch-1", "item_id": "item-1", "execution_id": "exec-terminal",
+            "simulation_run_id": "sim-terminal", "node_id": "test-node",
+            "workstation_id": "test-node-gpu-2-ws-01", "resource_pool_id": "test-node-gpu-2",
+        }
+        result = {"success": True, "source": "robodojo_result"}
+        with self.journal.lock, self.journal.db:
+            self.journal.db.execute(
+                "INSERT INTO executions(execution_id,command_id,gpu_index,workstation_id,identity_json,state,"
+                "started_at,finished_at,result_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                ("exec-terminal", "cmd-terminal", "2", identity["workstation_id"], json.dumps(identity),
+                 "succeeded_unreleased", "2026-11-20T01:00:00Z", "2026-11-20T01:00:10Z", json.dumps(result)),
+            )
+
+        # Recreate the service to exercise startup recovery from the durable journal.
+        self.service.close()
+        self.journal = Journal(self.settings.state_path)
+        self.service = RuntimeService(self.settings, docker=self.docker, journal=self.journal)
+        self.service._wait_for_stable_gpu_free = lambda gpu, process=None, cancel=None: None
+        report = self.service.reconcile("reconcile-pending", {"executions": [{"execution_id": "exec-terminal"}]})
+        self.assertEqual(report["executions"][0]["state"], "succeeded")
+        self.assertFalse(report["executions"][0]["cleaned"])
+        self.assertEqual(self.journal.executions()[0]["state"], "succeeded_unreleased")
+
+        self.service.unresolved["exec-terminal"] = {"execution_id": "exec-terminal", "gpu_index": "2"}
+        self.service._wait_for_stable_gpu_free = lambda gpu, process=None, cancel=None: 18000.0
+        self.service._retry_unreleased_executions()
+        self.service._retry_unreleased_executions()
+        released = [event for event in self.journal.pending_events() if event["event_type"] == "execution_released"]
+        self.assertEqual(len(released), 1)
+        self.assertEqual(released[0]["execution_id"], "exec-terminal")
+        self.assertEqual(released[0]["memory_free_mib"], 18000.0)
+        self.assertEqual(self.journal.executions()[0]["state"], "succeeded")
+        self.assertNotIn("exec-terminal", self.service.unresolved)
+        self.assertNotIn("2", self.service.active)
+
+        self.service._run_execution = lambda *args: None
+        command = self.command()
+        command["command_id"] = "cmd-after-release"
+        command["payload"].update({
+            "item_id": "item-after-release", "execution_id": "exec-after-release",
+            "simulation_run_id": "sim-after-release",
+        })
+        with patch("sim_execution.runtime.threading.Thread") as thread:
+            response, status = self.service.command(command)
+        self.assertEqual(status, 202)
+        self.assertTrue(response["accepted"])
+        thread.return_value.start.assert_called_once()
+
+        report = self.service.reconcile("reconcile-released", {"executions": [{"execution_id": "exec-terminal"}]})
+        self.assertEqual(report["executions"][0]["state"], "succeeded")
+        self.assertTrue(report["executions"][0]["cleaned"])
+
+    def test_result_reader_uses_robo_dojo_report_as_success_source(self):
+        payload = self.command()["payload"]
+        payload.update({"policy_name": "thin-agent", "seed": 1})
+        report = (
+            self.settings.results_path / "RoboDojo" / "stack_blocks" / "thin-agent" / "arx_x5"
+            / "1_run_id=sim-1"
+            / "sim-1" / "_result.json"
+        )
+        report.parent.mkdir(parents=True)
+        report.write_text(json.dumps({"eval_time": 1, "success_rate": 1.0,
+                                      "details": {"0": {"success": True, "score": 1.0}}}))
+        result = self.service._read_result(payload)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["report_path"], str(report))
+
+    def test_local_http_status_and_event_ack_contract(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.service, ""))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            with urlopen(base + "/v1/runtime/status", timeout=2) as response:
+                status = json.loads(response.read())
+            self.assertTrue(status["ready"])
+            event = {"event_id": "http-event", "event_type": "execution_started"}
+            self.journal.add_event(event)
+            with urlopen(base + "/v1/runtime/events?timeout_s=0", timeout=2) as response:
+                self.assertEqual(json.loads(response.read())["events"], [event])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

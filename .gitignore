@@ -15,3 +15,19 @@ dist/
 runs/
 results/
 logs/
+
+# Local services, simulation outputs and fetched build dependencies.
+/var/
+/console/var/
+/robodojo_env/var/
+/robodojo_env/eval_result/
+/robodojo_env/third_party/
+**/checkpoints/
+*.pth
+*.safetensors
+*.ckpt
+*.sqlite3
+*.sqlite3-*
+# Keep credential-free templates, including sam3.env.example.
+*.env
+!*.env.example

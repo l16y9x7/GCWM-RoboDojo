@@ -29,7 +29,7 @@ from robodojo.hosts import robodojo_native as native
 from robodojo.hosts import robodojo_sight as sight
 from robodojo.hosts import robodojo_tools as tools
 from robodojo.hosts import xpolicylab_bridge as xb
-from robodojo.hosts.sam3_local import Segmented
+from robodojo.hosts.sam3_local import RemoteSam3, Segmented
 from robodojo.prompt import api_reference, knowledge_text
 from robodojo.robodojo_xpl_rgb import ObjectSight, RobodojoOfficialColourRobot, SeenPoint
 from robodojo.robots import get_adapter
@@ -368,8 +368,13 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     ]
     assert [frame["seq"] for frame in frames] == sorted(frame["seq"] for frame in frames)
     assert len(frames) == moved["log"]["result"]["steps_used"]
+    assert all(frame["cameras"] == ["cam_head"] for frame in frames)
     assert (frame_root / "sim_001" / "cam_head.png").is_file()
+    assert not (frame_root / "sim_001" / "cam_left_wrist.png").exists()
+    assert not (frame_root / "sim_001" / "cam_right_wrist.png").exists()
     assert (frame_root / "final" / "cam_head.png").is_file()
+    assert (frame_root / "final" / "cam_left_wrist.png").is_file()
+    assert (frame_root / "final" / "cam_right_wrist.png").is_file()
     robot = get_adapter("robodojo_xpl_rgb").robot_cls(backend)
     sim_frames = robot.sim_frames(step=1)
     assert [frame["sim_step"] for frame in sim_frames] == list(range(1, len(frames) + 1))
@@ -618,6 +623,67 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path):
     model._episode.join(30.0)
     assert len(model.results) == 2 and len(loaded) == 1
     assert len(list((tmp_path / "results").iterdir())) == 2
+
+
+def test_remote_sam3_client_preserves_segmentation_result(monkeypatch):
+    import base64
+    import io
+    import urllib.request
+
+    from PIL import Image
+
+    mask = io.BytesIO()
+    Image.fromarray(np.array([[255, 0], [0, 255]], dtype=np.uint8)).save(mask, format="PNG")
+    reply = json.dumps(
+        {
+            "found": True,
+            "score": 0.8,
+            "box": [1.0, 2.0, 3.0, 4.0],
+            "mask_png": base64.b64encode(mask.getvalue()).decode("ascii"),
+            "reason": None,
+        }
+    ).encode()
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return reply
+
+    def urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        captured["body"] = json.loads(request.data)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    image = np.zeros((2, 3, 3), dtype=np.uint8)
+    result = RemoteSam3("http://127.0.0.1:25552", timeout_s=12).segment(
+        image, text_prompt="the cube", min_score=0.3
+    )
+
+    assert captured["url"] == "http://127.0.0.1:25552/v1/sam3/segment"
+    assert captured["timeout"] == 12
+    assert captured["body"]["text_prompt"] == "the cube"
+    assert np.array_equal(result.mask, [[True, False], [False, True]])
+    assert result.found and result.score == 0.8 and result.box == [1.0, 2.0, 3.0, 4.0]
+
+    from robodojo.hosts import sam3_local
+
+    monkeypatch.setenv("ROBODOJO_SAM3_API_URL", "http://127.0.0.1:25552")
+    monkeypatch.setattr(sam3_local, "_SHARED", {})
+    monkeypatch.setattr(
+        sam3_local,
+        "LocalSam3",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("local model loaded")),
+    )
+    shared = sam3_local.shared()
+    assert isinstance(shared, RemoteSam3) and shared is sam3_local.shared()
 
 
 def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypatch, tmp_path):
