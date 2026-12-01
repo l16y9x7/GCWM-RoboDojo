@@ -24,6 +24,7 @@ class FakeDocker:
         self.signals = []
         self.terminated = []
         self.terminated_waves = []
+        self.signaled_waves = []
         self.termination_confirmed = True
 
     def ensure_containers(self):
@@ -46,6 +47,9 @@ class FakeDocker:
     def terminate_wave(self, gpu, wave_id, grace_s=3.0):
         self.terminated_waves.append((gpu, wave_id))
         return True
+
+    def signal_wave(self, gpu, wave_id, sig="TERM"):
+        self.signaled_waves.append((gpu, wave_id, sig))
 
 
 class SimExecutionRuntimeTests(unittest.TestCase):
@@ -337,6 +341,77 @@ class SimExecutionRuntimeTests(unittest.TestCase):
 
         popen.assert_not_called()
 
+    def test_mixed_wave_starts_task_workers_and_keeps_layouts_per_member(self):
+        members = []
+        for index, (task, seed, layout_id) in enumerate((
+            ("stack_blocks", 1, 3),
+            ("hang_mugs", 1, 7),
+            ("stack_blocks", 1, 8),
+        )):
+            payload = {
+                "batch_id": "batch-mixed", "item_id": f"item-{index}",
+                "task_name": task, "seed": seed, "layout_id": layout_id,
+                "execution_id": f"exec-{index}", "simulation_run_id": f"sim-{index}",
+                "workstation_id": f"test-node-gpu-2-ws-0{index + 1}",
+                "resource_pool_id": "test-node-gpu-2", "policy_id": "thin-agent",
+                "policy_session_id": f"session-{index}",
+            }
+            members.append({
+                "payload": payload, "identity": payload, "command_id": f"cmd-{index}",
+                "log_path": self.settings.results_path / f"sim-{index}.log",
+                "cancel": threading.Event(),
+            })
+        wave = {
+            "wave_id": "wave-mixed", "members": members, "cancel": threading.Event(),
+            "target_wave_size": len(members),
+        }
+        process_by_task = {}
+        started_groups = []
+
+        def start_eval_wave(_gpu, group_wave_id, group_members, _log_path):
+            task = group_members[0]["payload"]["task_name"]
+            started_groups.append((task, group_wave_id, group_members))
+            process = MagicMock()
+            process.pid = 100 + len(started_groups)
+            process.wait.return_value = 0
+            process_by_task[task] = process
+            return process
+
+        def read_report(payload, _wave_id):
+            count = 2 if payload["task_name"] == "stack_blocks" else 1
+            return {"details": {str(index): {"success": True, "score": 1.0}
+                                for index in range(count)}}
+
+        published = []
+        self.service.active["2"] = wave
+        with (
+            patch.object(self.service, "_create_policy_session"),
+            patch.object(self.service, "_wait_episode_started", return_value="2026-12-01T00:00:00Z"),
+            patch.object(self.service, "_emit_wave_resource_stable"),
+            patch.object(self.service, "_episode_terminal_event", side_effect=lambda run_id: {
+                "event_type": "episode_finished", "occurred_at": "2026-12-01T00:01:00Z",
+            }),
+            patch.object(self.service, "_read_wave_report", side_effect=read_report),
+            patch.object(self.service, "_split_wave_report", return_value=None),
+            patch.object(self.service, "_publish_result",
+                         side_effect=lambda _payload, result, _log: published.append(result)),
+            patch.object(self.service, "_wait_for_stable_gpu_free", return_value=8192),
+            patch.object(self.service, "_end_policy_session"),
+            patch.object(self.service, "_complete_release"),
+            patch.object(self.docker, "start_eval_wave", side_effect=start_eval_wave, create=True),
+        ):
+            self.service._run_wave("2", wave)
+
+        self.assertEqual({task for task, _wave_id, _members in started_groups}, {
+            "stack_blocks", "hang_mugs",
+        })
+        stack_group = next(group for task, _wave_id, group in started_groups if task == "stack_blocks")
+        self.assertEqual([member["payload"]["layout_id"] for member in stack_group], [3, 8])
+        self.assertEqual([member["payload"]["seed"] for member in stack_group], [1, 1])
+        self.assertEqual(len(published), 3)
+        self.assertTrue(all(result["success"] for result in published))
+        self.assertNotIn("2", self.service.active)
+
     def test_wave_without_episode_finished_marker_cannot_report_success(self):
         payload = {
             "task_name": "stack_blocks", "policy_id": "robodojo", "policy_name": "robodojo",
@@ -370,6 +445,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
 
         self.assertEqual(len(published), 1)
         self.assertFalse(published[0]["success"])
+        self.assertEqual(published[0]["source"], "robodojo_runtime")
         self.assertEqual(published[0]["error"]["code"], "simulation_lifecycle_incomplete")
 
     def test_episode_incomplete_marker_is_a_failed_terminal_with_reason(self):
@@ -732,6 +808,40 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertTrue(launched.wait(timeout=1))
         self.assertEqual(len(self.service.active["2"]["members"]), 2)
         self.assertEqual(self.service.active["2"]["state"], "launching")
+
+    def test_stopping_all_mixed_wave_members_signals_each_task_worker(self):
+        members = []
+        for index, task in enumerate(("stack_blocks", "fold_clothes"), start=1):
+            payload = self.command()["payload"]
+            payload.update({
+                "execution_id": f"exec-{index}", "simulation_run_id": f"sim-{index}",
+                "workstation_id": f"test-node-gpu-2-ws-0{index}", "task_name": task,
+            })
+            members.append({
+                "identity": {"execution_id": f"exec-{index}",
+                             "simulation_run_id": f"sim-{index}",
+                             "workstation_id": payload["workstation_id"]},
+                "payload": payload, "command_id": f"cmd-{index}",
+                "cancel": threading.Event(), "workstation_state": "running",
+            })
+        process = MagicMock()
+        process.poll.return_value = None
+        self.service.active["2"] = {
+            "wave_id": "wave-parent", "state": "running", "members": members,
+            "group_runs": [{"wave_id": "wave-parent_g00"}, {"wave_id": "wave-parent_g01"}],
+            "process": process,
+        }
+
+        self.service._stop({"command_id": "cmd-stop"}, {
+            "execution_id": "exec-1", "workstation_id": members[0]["payload"]["workstation_id"],
+        })
+        self.service._stop({"command_id": "cmd-stop-2"}, {
+            "execution_id": "exec-2", "workstation_id": members[1]["payload"]["workstation_id"],
+        })
+
+        self.assertEqual(self.docker.signaled_waves, [
+            ("2", "wave-parent_g00", "TERM"), ("2", "wave-parent_g01", "TERM"),
+        ])
 
     def test_command_requires_identity_and_routes_only_configured_station(self):
         command = self.command()

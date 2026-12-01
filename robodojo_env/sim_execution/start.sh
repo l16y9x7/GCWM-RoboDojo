@@ -30,13 +30,19 @@ runtime_request() {
     "http://${SIM_EXEC_HOST:-127.0.0.1}:${SIM_EXEC_PORT:-25600}${path}"
 }
 
+process_matches() {
+  local pid="$1" expected="$2" cmdline
+  [[ -r "/proc/${pid}/cmdline" ]] || return 1
+  cmdline="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null)" || return 1
+  [[ "${cmdline}" == *"${expected}"* ]]
+}
+
 is_running() {
   [[ -s "${PID_FILE}" ]] || return 1
   local pid
   pid="$(<"${PID_FILE}")"
   kill -0 "${pid}" 2>/dev/null || return 1
-  [[ -r "/proc/${pid}/cmdline" ]] || return 1
-  tr '\0' ' ' <"/proc/${pid}/cmdline" | grep -Fq -- "-m sim_execution.runtime serve" || return 1
+  process_matches "${pid}" "-m sim_execution.runtime serve" || return 1
   runtime_request "/healthz" >/dev/null 2>&1
 }
 
@@ -44,8 +50,7 @@ stop_service() {
   if [[ -s "${PID_FILE}" ]]; then
     local pid
     pid="$(<"${PID_FILE}")"
-    if kill -0 "${pid}" 2>/dev/null && [[ -r "/proc/${pid}/cmdline" ]] && \
-      tr '\0' ' ' <"/proc/${pid}/cmdline" | grep -Fq -- "-m sim_execution.runtime serve"; then
+    if kill -0 "${pid}" 2>/dev/null && process_matches "${pid}" "-m sim_execution.runtime serve"; then
       kill -TERM "${pid}" 2>/dev/null || true
       for _ in {1..30}; do
         kill -0 "${pid}" 2>/dev/null || break

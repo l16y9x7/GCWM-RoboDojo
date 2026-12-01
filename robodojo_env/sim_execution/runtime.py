@@ -17,6 +17,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from threading import Thread
 
 from .result_publisher import ResultPublisher, result_files
@@ -34,6 +35,42 @@ def _safe(value: str, name: str) -> str:
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
         raise ValueError(f"{name} must contain only letters, digits, dot, underscore, or hyphen")
     return value
+
+
+class _CompositeProcess:
+    """Present task-specific Eval workers as one scheduler wave process."""
+
+    def __init__(self) -> None:
+        self.processes: list[subprocess.Popen] = []
+        self.sealed = False
+
+    @property
+    def pid(self) -> int:
+        return self.processes[0].pid if self.processes else 0
+
+    def add(self, process: subprocess.Popen) -> None:
+        self.processes.append(process)
+
+    def seal(self) -> None:
+        self.sealed = True
+
+    def poll(self) -> int | None:
+        if not self.processes and not self.sealed:
+            return None
+        codes = [process.poll() for process in self.processes]
+        if any(code is None for code in codes):
+            return None
+        return next((code for code in codes if code), 0)
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for process in self.processes:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                raise subprocess.TimeoutExpired("task-group wave", timeout) from None
+        return self.poll() or 0
 
 
 def _additional_info(payload: dict[str, Any]) -> str:
@@ -466,7 +503,7 @@ class DockerRuntime:
         policy_ids = {member["payload"].get("policy_id") for member in members}
         session_ids = [member["payload"].get("policy_session_id") for member in members]
         if len(task_names) != 1 or len(policy_ids) != 1 or None in policy_ids:
-            raise ValueError("all executions in a wave must use the same task and policy")
+            raise ValueError("each task-group worker must use one task and policy")
         if any(not isinstance(session_id, str) or not session_id for session_id in session_ids):
             raise ValueError("every execution in a wave must have a policy session")
         if len(set(session_ids)) != len(session_ids):
@@ -490,6 +527,7 @@ class DockerRuntime:
                     "workstation_id": member["payload"]["workstation_id"],
                     "policy_session_id": member["payload"]["policy_session_id"],
                     "seed": int(member["payload"].get("seed", 0)),
+                    "layout_id": member["payload"].get("layout_id"),
                     "cancel_path": (
                         f"/workspace/RoboDojo/eval_result/_runtime/cancel/"
                         f"{member['payload']['simulation_run_id']}.json"
@@ -1006,8 +1044,7 @@ class RuntimeService:
                     can_join_wave = bool(active and self.settings.workstations_per_gpu > 1
                                          and active.get("state") == "collecting"
                                          and len(active.get("members", [])) < self.settings.workstations_per_gpu
-                                         and all(member["payload"].get("task_name") == payload.get("task_name")
-                                                 and member["payload"].get("policy_id") == payload.get("policy_id")
+                                         and all(member["payload"].get("policy_id") == payload.get("policy_id")
                                                  for member in active.get("members", [])))
                     unresolved_gpu = any(item.get("gpu_index") == gpu for item in self.unresolved.values())
                     busy = (payload["workstation_id"] in member_ids or unresolved_gpu
@@ -1184,6 +1221,9 @@ class RuntimeService:
                 )
             task_names = {member["payload"]["task_name"] for member in members}
             policy_ids = {member["payload"]["policy_id"] for member in members}
+            if len(task_names) > 1:
+                process = self._run_mixed_wave(gpu, wave, members)
+                return
             if len(task_names) != 1 or len(policy_ids) != 1:
                 raise RuntimeError("a wave may contain only one task type and policy")
             wave["state"] = "preparing"
@@ -1250,7 +1290,8 @@ class RuntimeService:
                 result = {
                     "success": success and not cancelled,
                     "score": detail.get("score") if isinstance(detail, dict) else None,
-                    "source": "robodojo_result", "return_code": return_code,
+                    "source": "robodojo_result" if wave_completed else "robodojo_runtime",
+                    "return_code": return_code,
                     "simulation_run_id": payload["simulation_run_id"],
                     "started_at": member.get("started_at"), "finished_at": finished_at,
                     "duration_seconds": self._duration(member.get("started_at"), finished_at),
@@ -1326,15 +1367,23 @@ class RuntimeService:
                           "error": _simulator_failure(
                               member["log_path"], "execution_wave_error", str(exc),
                           )}
-                self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
-                          finished_at=finished_at, wave_id=wave_id)
-                self.journal.command_state(member["command_id"], "failed",
-                                           {"accepted": True, "error": str(exc)})
-                final_states[execution_id] = "failed"
+                if member["cancel"].is_set():
+                    result["error"] = {"code": "execution_stopped", "message": "execution stopped by request"}
+                    self.emit("execution_stopped", payload, command_id=member["command_id"],
+                              finished_at=finished_at, wave_id=wave_id)
+                    self.journal.command_state(member["command_id"], "completed")
+                    final_states[execution_id] = "stopped"
+                else:
+                    self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
+                              finished_at=finished_at, wave_id=wave_id)
+                    self.journal.command_state(member["command_id"], "failed",
+                                               {"accepted": True, "error": str(exc)})
+                    final_states[execution_id] = "failed"
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
-                        "UPDATE executions SET state='failed_unreleased',finished_at=?,result_json=? WHERE execution_id=?",
-                        (finished_at, json.dumps(result), execution_id),
+                        "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
+                        (f"{final_states[execution_id]}_unreleased", finished_at,
+                         json.dumps(result), execution_id),
                     )
             try:
                 memory_free = self._wait_for_stable_gpu_free(gpu)
@@ -1374,6 +1423,236 @@ class RuntimeService:
                         }
                 if self.active.get(gpu) is wave:
                     self.active.pop(gpu, None)
+
+    def _run_mixed_wave(
+        self, gpu: str, wave: dict[str, Any], members: list[dict[str, Any]],
+    ) -> _CompositeProcess:
+        wave_id = wave["wave_id"]
+        processes = _CompositeProcess()
+        final_states: dict[str, str] = {}
+        groups: dict[tuple[str, int], dict[str, Any]] = {}
+        try:
+            policy_ids = {member["payload"]["policy_id"] for member in members}
+            if len(policy_ids) != 1:
+                raise RuntimeError("a mixed-task wave must use one policy")
+            gpu_probe = getattr(self.docker, "gpu_access_status", None)
+            if gpu_probe:
+                gpu_available, gpu_error = gpu_probe(gpu)
+                if not gpu_available:
+                    raise RuntimeError(f"GPU/NVML unavailable inside simulator container: {gpu_error}")
+            for member in members:
+                self._create_policy_session(gpu, member, member["payload"])
+            container = self.docker.container_status(gpu)
+            if not container["running"]:
+                raise RuntimeError(f"managed simulator container is not running on GPU {gpu}")
+
+            for member in members:
+                payload = member["payload"]
+                key = (payload["task_name"], int(payload.get("seed", 0)))
+                group = groups.setdefault(key, {
+                    "wave_id": f"{wave_id}_g{len(groups):02d}", "members": [],
+                    "process": None, "log_path": Path(member["log_path"]).parent /
+                    f"{wave_id}_g{len(groups):02d}.log",
+                })
+                member["worker_wave_id"] = group["wave_id"]
+                group["members"].append(member)
+            wave["group_runs"] = list(groups.values())
+            wave["process"] = processes
+            wave["state"] = "launching"
+            start_wave = getattr(self.docker, "start_eval_wave", None)
+            if start_wave is None:
+                raise RuntimeError("Docker runtime does not support multi-environment waves")
+
+            for group in groups.values():
+                group_members = group["members"]
+                if all(member["cancel"].is_set() for member in group_members):
+                    continue
+                process = start_wave(gpu, group["wave_id"], group_members, group["log_path"])
+                group["process"] = process
+                processes.add(process)
+                with self.journal.lock, self.journal.db:
+                    for member in group_members:
+                        member["process"] = process
+                        self.journal.db.execute(
+                            "UPDATE executions SET state='preparing',pid=? WHERE execution_id=?",
+                            (process.pid, member["identity"]["execution_id"]),
+                        )
+            processes.seal()
+
+            started_groups = [group for group in groups.values() if group["process"] is not None]
+            with ThreadPoolExecutor(max_workers=max(1, len(started_groups))) as pool:
+                started_at_values = list(pool.map(
+                    lambda group: self._wait_episode_started(
+                        group["process"], group["members"][0]["identity"]["simulation_run_id"], wave["cancel"],
+                    ),
+                    started_groups,
+                ))
+            for group, started_at in zip(started_groups, started_at_values):
+                if not started_at:
+                    continue
+                for member in group["members"]:
+                    if member["cancel"].is_set():
+                        continue
+                    member["started_at"] = started_at
+                    member["workstation_state"] = "running"
+                    self.emit("execution_started", member["payload"], command_id=member["command_id"],
+                              started_at=started_at, wave_id=wave_id)
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute(
+                            "UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
+                            (started_at, member["identity"]["execution_id"]),
+                        )
+            wave["workstation_state"] = "running"
+            self._emit_wave_resource_stable(gpu, members, processes, wave["cancel"])
+            with ThreadPoolExecutor(max_workers=max(1, len(started_groups))) as pool:
+                return_codes = list(pool.map(lambda group: group["process"].wait(), started_groups))
+
+            for group, return_code in zip(started_groups, return_codes):
+                group_members = group["members"]
+                lifecycle = [
+                    self._episode_terminal_event(member["identity"]["simulation_run_id"])
+                    for member in group_members
+                ]
+                finished_at = next((event["occurred_at"] for event in lifecycle if event), None) or utc_now()
+                group_completed = return_code == 0 and all(lifecycle)
+                native = self._read_wave_report(group_members[0]["payload"], group["wave_id"])
+                details = (native or {}).get("details") or {}
+                if group["log_path"].is_file():
+                    import shutil
+                    for member in group_members:
+                        destination = Path(member["log_path"])
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(group["log_path"], destination)
+                for index, member in enumerate(group_members):
+                    payload = member["payload"]
+                    execution_id = member["identity"]["execution_id"]
+                    cancelled = member["cancel"].is_set()
+                    detail = details.get(str(index), {})
+                    reported_success = bool(detail.get("success")) if isinstance(detail, dict) else False
+                    success = group_completed and reported_success
+                    report_path = self._split_wave_report(payload, group["wave_id"], native, index)
+                    split_native = json.loads(report_path.read_text(encoding="utf-8")) if report_path else None
+                    result = {
+                        "success": success and not cancelled,
+                        "score": detail.get("score") if isinstance(detail, dict) else None,
+                        "source": "robodojo_result" if group_completed else "robodojo_runtime",
+                        "return_code": return_code,
+                        "simulation_run_id": payload["simulation_run_id"],
+                        "started_at": member.get("started_at"), "finished_at": finished_at,
+                        "duration_seconds": self._duration(member.get("started_at"), finished_at),
+                        "report_path": str(report_path) if report_path else None,
+                        "result_dir": str(report_path.parent) if report_path else None,
+                        "native_result": split_native,
+                    }
+                    if not cancelled and not group_completed:
+                        reason = ("task-group process exited unsuccessfully" if return_code != 0
+                                  else "episode_finished marker missing for one or more task-group members")
+                        result["error"] = _simulator_failure(
+                            member["log_path"], "simulation_lifecycle_incomplete", reason,
+                        )
+                    elif not cancelled and lifecycle[index]["event_type"] == "episode_incomplete":
+                        result["error"] = {
+                            "code": "policy_ended_before_task_success",
+                            "message": lifecycle[index].get("reason")
+                            or "policy ended before the simulator confirmed task success",
+                        }
+                    if cancelled:
+                        self.emit("execution_stopped", payload, command_id=member["command_id"],
+                                  finished_at=finished_at, duration_seconds=result["duration_seconds"],
+                                  wave_id=wave_id)
+                        self.journal.command_state(member["command_id"], "completed")
+                        final_state = "stopped"
+                    else:
+                        self._publish_result(payload, result, member["log_path"])
+                        result.pop("native_result", None)
+                        result.pop("result_dir", None)
+                        result.pop("report_path", None)
+                        self.emit("execution_finished", payload, command_id=member["command_id"],
+                                  result=result, finished_at=finished_at,
+                                  duration_seconds=result["duration_seconds"], wave_id=wave_id)
+                        self.journal.command_state(member["command_id"], "completed")
+                        final_state = "succeeded" if success else "failed"
+                    final_states[execution_id] = final_state
+                    member["workstation_state"] = "cleaning"
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute(
+                            "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
+                            (f"{final_state}_unreleased", finished_at, json.dumps(result), execution_id),
+                        )
+
+            memory_free = (
+                self._gpu_free_memory(gpu)
+                if all(state == "stopped" for state in final_states.values())
+                else self._wait_for_stable_gpu_free(gpu)
+            )
+            if memory_free is None:
+                raise RuntimeError("GPU memory did not stabilize after mixed-task wave processes exited")
+            for member in members:
+                payload = member["payload"]
+                final_state = final_states.get(payload["execution_id"], "stopped")
+                self._end_policy_session(
+                    payload, status="execution_stopped" if final_state == "stopped" else "execution_finished",
+                )
+                self._complete_release(payload, final_state, memory_free, allow_active=True)
+        except Exception as exc:
+            LOG.exception("mixed_execution_wave_failed wave_id=%s gpu_index=%s", wave_id, gpu)
+            for group in groups.values():
+                if group["process"] is not None:
+                    try:
+                        self.docker.signal_wave(gpu, group["wave_id"], "TERM")
+                    except Exception:
+                        LOG.warning("mixed_wave_termination_failed wave_id=%s", group["wave_id"], exc_info=True)
+            try:
+                processes.seal()
+                processes.wait(timeout=10)
+            except Exception:
+                pass
+            finished_at = utc_now()
+            for member in members:
+                payload = member["payload"]
+                execution_id = member["identity"]["execution_id"]
+                self._end_policy_session(payload, status="execution_stopped" if member["cancel"].is_set()
+                                         else "execution_finished")
+                if execution_id in final_states:
+                    continue
+                result = {"success": False, "source": "robodojo_runtime",
+                          "error": _simulator_failure(member["log_path"], "execution_wave_error", str(exc))}
+                if member["cancel"].is_set():
+                    result["error"] = {"code": "execution_stopped", "message": "execution stopped by request"}
+                    self.emit("execution_stopped", payload, command_id=member["command_id"],
+                              finished_at=finished_at, wave_id=wave_id)
+                    self.journal.command_state(member["command_id"], "completed")
+                    final_states[execution_id] = "stopped"
+                else:
+                    self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
+                              finished_at=finished_at, wave_id=wave_id)
+                    self.journal.command_state(member["command_id"], "failed",
+                                               {"accepted": True, "error": str(exc)})
+                    final_states[execution_id] = "failed"
+                with self.journal.lock, self.journal.db:
+                    self.journal.db.execute(
+                        "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
+                        (f"{final_states[execution_id]}_unreleased", finished_at,
+                         json.dumps(result), execution_id),
+                    )
+            try:
+                memory_free = self._wait_for_stable_gpu_free(gpu)
+            except Exception:
+                memory_free = None
+            if memory_free is not None:
+                for member in members:
+                    state = final_states.get(member["identity"]["execution_id"])
+                    if state:
+                        self._complete_release(member["payload"], state, memory_free, allow_active=True)
+        finally:
+            clear_wave_marker = getattr(self.docker, "clear_wave_marker", None)
+            if clear_wave_marker:
+                for group in groups.values():
+                    try:
+                        clear_wave_marker(gpu, group["wave_id"])
+                    except Exception:
+                        LOG.warning("mixed_wave_marker_cleanup_failed wave_id=%s", group["wave_id"], exc_info=True)
+        return processes
 
     @staticmethod
     def _duration(started_at: str | None, finished_at: str) -> float | None:
@@ -1964,15 +2243,20 @@ class RuntimeService:
                     cancel_path.write_text(json.dumps({"cancelled_at": utc_now()}), encoding="utf-8")
                     if all(item["cancel"].is_set() for item in active.get("members", [])):
                         signal_wave = getattr(self.docker, "signal_wave", None)
+                        wave_ids = [group["wave_id"] for group in active.get("group_runs", [])]
+                        if not wave_ids:
+                            wave_ids = [active["wave_id"]]
                         if signal_wave:
-                            signal_wave(gpu, active["wave_id"], "TERM")
+                            for wave_id in wave_ids:
+                                signal_wave(gpu, wave_id, "TERM")
                         process = active.get("process")
                         if process and process.poll() is None:
                             try:
                                 process.wait(timeout=3)
                             except subprocess.TimeoutExpired:
                                 if signal_wave:
-                                    signal_wave(gpu, active["wave_id"], "KILL")
+                                    for wave_id in wave_ids:
+                                        signal_wave(gpu, wave_id, "KILL")
                                 try:
                                     process.wait(timeout=3)
                                 except subprocess.TimeoutExpired:

@@ -28,17 +28,22 @@ runtime; the runtime environment does not set a fixed workstation capacity.
 During shrink, active stations drain and remain visible until their executions
 are released.
 At `1`, each execution follows the existing single-env path.
-Above `1`, the scheduler gives each start command the expected wave size. The
-runtime starts one RoboDojo eval process only after it has collected that many
-same-task, same-policy assignments, with one vector environment and one policy
-session per workstation. `SIM_EXEC_WAVE_COLLECT_TIMEOUT_S` defaults to 120
-seconds and bounds collection of the wave's explicitly scheduled members.
-Environments step independently inside
-that process. A canceled slot is stopped on its own;
-the remaining slots continue. Every slot is released only after the whole eval
-process exits and GPU memory is stable, so the next wave starts after full-wave
-cleanup. Isaac Sim is therefore launched once per wave, not kept resident across
-waves.
+Above `1`, the scheduler gives each start command the expected wave size. A wave
+may contain multiple tasks when it uses one policy and one GPU resource pool. The
+runtime groups members by task and seed, then starts one vectorized RoboDojo eval
+worker per group. Same-task members share one Isaac process; different task groups
+run as separate processes concurrently on that GPU. `SIM_EXEC_WAVE_COLLECT_TIMEOUT_S`
+defaults to 120 seconds and bounds collection of the wave's explicitly scheduled
+members. Each workstation keeps its own policy session and layout identity.
+A canceled slot is stopped on its own; stopping every slot terminates every worker
+in the mixed wave. Workstations are released only after all group workers exit and
+GPU memory is stable, so the next wave waits for complete cleanup. Isaac Sim is
+therefore launched per task group for each wave, not kept resident across waves.
+
+Different-task waves use more than one Isaac process on the same GPU, so their
+combined memory use can exceed a same-task vector wave. Start validation at low
+concurrency and increase the workstation pool only after observing GPU memory and
+successful release of all task groups.
 
 The wave path uses `EvalEnv`'s vectorized task setup but routes observations and
 actions through separate policy sessions. It forces `EVAL_NUM` to the wave size
@@ -47,12 +52,12 @@ batch. RoboDojo writes a native batch report; the runtime splits its per-env
 verdicts and videos into one result record per scheduler execution. The policy
 access service must allow one session per occupied workstation.
 
-For a first deployment test, leave both workstation settings at `1` and run a
-single task to confirm the unchanged path. Then set both settings to `2`, restart
-the simulation runtime and `sim_node`, and submit a same-task batch with at least
-two pending items. The first item launches alone after the collection timeout
-when no second assignment arrives; with two assignments, both run in one Isaac
-process. The full wave must finish and release before the next wave is accepted.
+For a first deployment test, leave the workstation setting at `1` and run a
+single task to confirm the unchanged path. Then set it to `2`, restart the
+simulation runtime and `sim_node`, and submit both a same-task batch and a batch
+with two different tasks. The same-task wave should use one Isaac process; the
+mixed-task wave should start one process per task/seed group. Verify both
+workstations return to idle before increasing concurrency.
 
 `execution_started` comes from an optional marker written by `EvalEnv`
 immediately before the policy episode call, after scene setup and reset. This
@@ -100,7 +105,7 @@ rejected. After a manager restart, an execution whose outcome cannot be proven
 is held unhealthy and reported as `unknown`; it is never automatically rerun.
 
 For each batch execution, the runtime creates a policy session through
-`SIM_EXEC_POLICY_ACCESS_URL`, binds it to the execution identity, and passes
+`SIM_EXEC_POLICY_ACCESS_URL` (the 211 public Policy Access endpoint), binds it to the execution identity, and passes
 the session ID and access URL to RoboDojo. RoboDojo's existing eval loop keeps
 its observation/action behavior; its model-client adapter sends observations
 to the session API and polls that session for actions. A `wait` response keeps
@@ -117,8 +122,7 @@ corresponding `XPolicyLab/policy/<name>` directory when the IDs differ.
 
 ## Capacity Boundary
 
-The runtime reserves one task at a time per GPU. It does not create extra
-workstations, reset a live `TaskEnv` for another task, or report unsupported
-in-process concurrency as available. A later milestone can add a resident
-Isaac worker after task environment construction, close/reset behavior, and
-cross-task isolation are verified against RoboDojo itself.
+The runtime does not reset a live `TaskEnv` to switch task classes. It creates
+separate task-group workers for a mixed wave, while preserving vectorization
+within each group. It does not create extra workstations or report capacity
+beyond the scheduler's configured pool.

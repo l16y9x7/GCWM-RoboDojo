@@ -1,0 +1,1157 @@
+# Copyright 2026 PyRUA-Lean Contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+"""RoboDojo as its own evaluation shows it: the colour-only tools, the toolkit over a bare
+environment, and the bridge to XPolicyLab's evaluation client."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from GCWM._backend import EpisodeFinished
+from GCWM.arms import ArmToolkit
+from GCWM.hosts import robodojo_kinematics as kin
+from GCWM.hosts import robodojo_native as native
+from GCWM.hosts import robodojo_sight as sight
+from GCWM.hosts import robodojo_tools as tools
+from GCWM.hosts import xpolicylab_bridge as xb
+from GCWM.hosts.sam3_local import RemoteSam3, Segmented
+from GCWM.prompt import api_reference, knowledge_text
+from GCWM.robodojo_xpl_rgb import ObjectSight, RobodojoOfficialColourRobot, SeenPoint
+from GCWM.robots import get_adapter
+
+
+def _sibling(name: str):
+    """Another test module of this directory (the tests are imported one by one)."""
+
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_scenes = _sibling("test_robodojo_sight")
+HOME, render = _scenes.HOME, _scenes.render
+
+CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
+CUBE = {"center": (0.25, 0.05), "size": (0.035, 0.035, 0.035), "yaw": 30}
+BOWL = {"center": (-0.20, 0.02), "radius": 0.03, "top_radius": 0.058, "height": 0.05}
+NAMES = {"the cube": 0, "the bowl": 1}
+
+
+def _ee_pose(arm: str, q: list[float]) -> list[float]:
+    pose = kin.fk(arm, q)
+    return [*(float(v) for v in pose[:3, 3]), *(float(v) for v in kin.quat_wxyz(pose[:3, :3]))]
+
+
+class Scene:
+    """Two arms and some shapes on the table, as RoboDojo's evaluation client shows them: three
+    colour images and the state.  The images carry no picture, only which camera they are (the
+    segmenter below is given the shapes instead)."""
+
+    def __init__(self, shapes: list[dict[str, Any]], step_limit: int = 500) -> None:
+        self.shapes = shapes
+        self.joints = {arm: [0.0] * 6 for arm in kin.ARMS}
+        self.grip = {arm: 1.0 for arm in kin.ARMS}
+        self.step_count, self.step_limit = 0, step_limit
+        self.blind: set[str] = set()
+
+    def state(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for arm in kin.ARMS:
+            out[f"{arm}_arm_joint_state"] = list(self.joints[arm])
+            out[f"{arm}_ee_joint_state"] = [self.grip[arm]]
+            out[f"{arm}_ee_pose"] = _ee_pose(arm, self.joints[arm])
+        return out
+
+    def view(self, camera: str) -> sight.View:
+        state = self.state()
+        if camera == "cam_head":
+            return sight.head_view()
+        return sight.wrist_view(state["left_ee_pose" if "left" in camera else "right_ee_pose"])
+
+    def get_obs(self) -> dict[str, Any]:
+        vision = {}
+        for index, camera in enumerate(CAMERAS):
+            color = np.zeros((480, 640, 3), dtype=np.uint8)
+            color[..., 0] = index  # which camera this is, for the segmenter
+            color[..., 1] = self.step_count % 251
+            vision[camera] = {"color": color, "shape": [480, 640, 3]}
+        return {"state": self.state(), "vision": vision, "instruction": "put the cube in the bowl"}
+
+    def get_status(self) -> dict[str, Any]:
+        return {"step": self.step_count, "step_limit": self.step_limit}
+
+    def step(self, action: dict[str, list[float]]):
+        self.step_count += 1
+        for arm in kin.ARMS:
+            goal = action[f"{arm}_arm_joint_state"]
+            self.joints[arm] = [
+                now + max(-0.2, min(0.2, g - now))
+                for now, g in zip(self.joints[arm], goal, strict=True)
+            ]
+            want = action[f"{arm}_ee_joint_state"][0]
+            self.grip[arm] += max(-0.3, min(0.3, want - self.grip[arm]))
+        return self.get_obs(), 0.0, False, {"status": self.get_status()}
+
+
+class Segmenter:
+    """SAM3's interface over a ray-cast scene: an object by its name, or by a pixel on it."""
+
+    def __init__(self, scene: Scene) -> None:
+        self.scene = scene
+        self.calls: list[tuple[str, Any]] = []
+
+    def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
+        camera = CAMERAS[int(np.asarray(image)[0, 0, 0])]
+        self.calls.append((camera, text_prompt if point is None else tuple(point)))
+        if camera in self.scene.blind:
+            return Segmented(False)
+        owner = render(self.scene.view(camera), self.scene.shapes)
+        if point is not None:
+            index = int(owner[int(point[0]), int(point[1])])
+        else:
+            index = NAMES.get(" ".join(str(text_prompt).lower().split()), -2)
+        mask = owner == index
+        if index == -2 or mask.sum() < 20:
+            return Segmented(False)
+        return Segmented(True, score=0.9, box=None, mask=mask)
+
+
+@pytest.fixture
+def world():
+    scene = Scene([CUBE, BOWL])
+    sam3 = Segmenter(scene)
+    prim = native._Primitives(scene, sam3)
+    return scene, sam3, prim
+
+
+def _off(xyz, shape) -> float:
+    return math.hypot(xyz[0] - shape["center"][0], xyz[1] - shape["center"][1])
+
+
+def test_locate_measures_from_colour_images_when_there_is_no_depth(world):
+    scene, sam3, prim = world
+    out = tools.locate(prim, "the cube")
+    assert out["found"] and out["views"] == 2 and "geometry_error" not in out
+    assert _off(out["center_xyz"], CUBE) < 0.003
+    assert out["height_m"] == pytest.approx(0.035, abs=0.004)
+    assert "height_guess" not in out
+    # the other cameras were asked for it by name and by where it should appear
+    asked = {camera for camera, _ in sam3.calls}
+    assert asked == set(CAMERAS)
+    bowl = tools.locate(prim, "the bowl")
+    assert bowl["views"] == 2
+    assert _off(bowl["center_xyz"], BOWL) < 0.003
+    assert bowl["length_m"] == pytest.approx(0.116, abs=0.008)
+
+
+def test_a_height_two_cameras_agreed_on_is_kept_for_when_one_sees_the_object(world):
+    scene, _sam3, prim = world
+    first = tools.locate(prim, "the bowl")
+    assert first["views"] == 2
+    scene.blind = {"cam_left_wrist", "cam_right_wrist"}
+    scene.step_count += 1  # a new observation
+    again = tools.locate(prim, "The  bowl")
+    assert again["views"] == 1 and again["height_guess"] == "its height as measured before"
+    assert _off(again["center_xyz"], BOWL) < 0.004
+    # something never measured with two cameras is a guess, and says so
+    scene.step_count += 1
+    cube = tools.locate(prim, "the cube")
+    assert cube["views"] == 1 and "guess" in cube["height_guess"]
+    assert _off(cube["center_xyz"], CUBE) < 0.006
+
+
+def test_a_pixel_is_answered_by_the_object_under_it_or_by_the_table(world):
+    scene, _sam3, prim = world
+    head = sight.head_view()
+    owner = render(head, scene.shapes)
+    rows, cols = np.nonzero(owner == 0)
+    row, col = int(np.median(rows)), int(np.median(cols))
+    on = tools.probe(prim, row, col)
+    assert on["surface"] == "object" and on["pixel"] == [row, col]
+    assert on["world_xyz"][2] > kin.TABLE_Z + 0.01
+    assert _off(on["world_xyz"], CUBE) < 0.03
+    # a second pixel of the same object needs no second measurement
+    before = len(_sam3.calls)
+    again = tools.probe(prim, row + 1, col + 1)
+    assert again["surface"] == "object" and len(_sam3.calls) == before
+    # the table answers with the point of its top the pixel shows
+    table = tools.probe(prim, 300, 320)
+    xy, _ok = head.on_plane(np.array([300]), np.array([320]), kin.TABLE_Z)
+    assert table["surface"] == "table"
+    assert table["world_xyz"] == pytest.approx([xy[0, 0], xy[0, 1], kin.TABLE_Z], abs=1e-4)
+    assert "error" in tools.probe(prim, 5, 320)  # past the table's far edge: the sky
+    assert "error" in tools.probe(prim, 900, 0)
+
+
+def test_the_toolkit_records_steps_and_wraps_what_changes_the_scene(world, tmp_path):
+    scene, sam3, _prim = world
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path, verdict=lambda: False)
+    first = toolkit.execute_tool("view_env_state", {"step": 0})
+    assert first["step"] == 0 and first["task_language"] == "put the cube in the bowl"
+    assert first["state"]["state"]["left_ee_pose"] == pytest.approx(_ee_pose("left", [0.0] * 6))
+    assert toolkit.state.load_bytes("cam_head.png", step=0)[:4] == b"\x89PNG"
+    moved = toolkit.execute_tool(
+        "move_pose", {"xyz": [0.25, 0.0, 0.95], "arm": "right", "pitch": 45}
+    )
+    assert moved["step"] == 1 and moved["log"]["result"]["reached"] is True
+    assert moved["truncated"] is False and len(toolkit.state.records) == 2
+    found = toolkit.execute_tool("segment", {"text_prompt": "the cube"})
+    assert found["found"] and found["mask_moments"][0] > 100 and "log" not in found
+    assert "error" in toolkit.execute_tool("pi0_pick", {})
+    assert "error" in toolkit.execute_tool("view_env_state", {"step": 7})
+    backend = native.NativeBackend(toolkit)
+    assert backend.env_steps() == scene.step_count > 0
+    backend.cancel()
+    stopped = toolkit.execute_tool("home", {"arm": "both"})
+    assert stopped["log"]["result"]["interrupted"] is True
+
+
+def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
+    scene, sam3, _prim = world
+    backend = native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path))
+    robo = RobodojoOfficialColourRobot(backend)
+    assert robo.task == "put the cube in the bowl"
+    seen = robo.locate("the cube")
+    assert isinstance(seen, ObjectSight) and seen.views == 2 and seen.note is None
+    assert _off(seen.center_xyz, CUBE) < 0.003
+    point = robo.back_project(300, 320)
+    assert isinstance(point, SeenPoint) and point.surface == "table"
+    meta = robo.camera_meta("cam_left_wrist")
+    assert sorted(meta) == ["extrinsic_matrix", "intrinsic_matrix", "shape"]
+    assert np.allclose(
+        np.array(meta["extrinsic_matrix"])[:3, 3], sight.wrist_view(HOME["left"]).pos, atol=2e-3
+    )
+    move = robo.move_to([0.25, 0.0, 0.95], arm="right", pitch=45)
+    assert move.reached and robo.state().step == 1
+    assert robo.image("cam_head").shape == (480, 640, 3)
+    scene.step_limit = scene.step_count  # the budget is spent
+    robo.set_gripper("right", robo.CLOSE)
+    with pytest.raises(EpisodeFinished):
+        robo.move_to([0.25, 0.0, 0.95], arm="right")
+
+
+def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
+    adapter = get_adapter("robodojo_xpl_rgb")
+    reference = api_reference(adapter.robot_cls)
+    assert "there is no depth image" in reference and "views" in reference
+    assert "sim_frames(step: int = -1, *, sim_step: int | None = None)" in reference
+    assert "through the depth image" not in reference
+    knowledge = knowledge_text(adapter.knowledge)
+    assert "no depth image" in knowledge and "pi0_pick" not in knowledge
+    assert "`views >= 2`" in knowledge
+    assert adapter.host == "GCWM.hosts.xpolicylab_robodojo"
+
+
+# -- the bridge to XPolicyLab's evaluation client ---------------------------------------------
+
+
+def _deploy():
+    path = Path(__file__).resolve().parents[2] / "deploy.py"
+    spec = importlib.util.spec_from_file_location("robodojo_adapter_deploy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TaskEnv:
+    """What deploy.py uses of RoboDojo's evaluation environment."""
+
+    def __init__(self, scene: Scene, step_lim: int, solved_at: int | None = None) -> None:
+        self.scene, self.step_lim, self.solved_at = scene, step_lim, solved_at
+        self.take_action_cnt, self.success, self.end_flag = [0], [True], [False]
+        self.task_name, self.eval_seed, self.env_seeds = "stack_blocks", 0, [3]
+        self.final_checks = 0
+
+    def get_obs(self):
+        return self.scene.get_obs()
+
+    def take_action(self, action):
+        self.take_action_cnt[0] += 1
+        self.scene.step(action)
+        self.is_episode_end()
+
+    def get_running_env_idx_list(self):
+        return [] if self.end_flag[0] else [0]
+
+    def is_episode_end(self):
+        if self.end_flag[0]:
+            return True
+        final = self.take_action_cnt[0] >= self.step_lim or not self.success[0]
+        self.final_checks += final
+        if self.solved_at is not None and self.take_action_cnt[0] >= self.solved_at:
+            self.end_flag[0], self.success[0] = True, True
+        elif final:
+            self.end_flag[0], self.success[0] = True, False
+        return self.end_flag[0]
+
+
+class PolicyModel:
+    """XPolicyLab's ``Model`` at its thinnest: every call goes to a :class:`xb.Bridge`."""
+
+    def __init__(self, bridge: xb.Bridge) -> None:
+        self.bridge = bridge
+
+    def reset(self) -> None:
+        self.bridge.reset()
+
+    def update_obs(self, obs: dict[str, Any]) -> None:
+        self.bridge.update_obs(obs)
+
+    def get_action(self) -> list[dict[str, Any]]:
+        return self.bridge.get_action()
+
+    def on_trial_end(self, result: dict[str, Any] | None = None) -> bool:
+        self.bridge.episode_end(result)
+        return True
+
+
+class Client:
+    """XPolicyLab's model client, calling the policy model in the same process."""
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.calls: list[str] = []
+
+    def call(self, func_name=None, obs=None):
+        self.calls.append(func_name)
+        # the protocol's own messages; any other name is a method of the model
+        method = getattr(self.model, {"trial_end": "on_trial_end"}.get(func_name, func_name))
+        return method() if obs is None else method(obs)
+
+
+def _episode(task_env: TaskEnv, poll_s: float = 0.05):
+    bridge = xb.Bridge(poll_s=poll_s)
+    client = Client(PolicyModel(bridge))
+    thread = threading.Thread(
+        target=_deploy().eval_one_episode, args=(task_env, client), daemon=True
+    )
+    thread.start()
+    bridge.first_obs(5.0, alive=thread.is_alive)
+    return bridge, client, thread
+
+
+def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
+    scene = Scene([CUBE, BOWL])
+    task_env = TaskEnv(scene, step_lim=200)
+    bridge, client, thread = _episode(task_env)
+    env = xb.BridgeEnv(bridge)
+    assert env.get_status() == {"step": 0, "step_limit": 200}
+    toolkit = native.NativeToolkit(
+        env, Segmenter(scene), tmp_path, verdict=lambda: bool((bridge.over or {}).get("success"))
+    )
+    backend = native.NativeBackend(toolkit)
+    moved = backend.execute_tool(
+        "move_pose", {"xyz": [0.25, 0.0, 0.95], "arm": "right", "pitch": 45}
+    )
+    assert moved["log"]["result"]["reached"] is True
+    frame_root = tmp_path / "steps" / "0001"
+    frames = json.loads((frame_root / "frames.json").read_text(encoding="utf-8"))
+    assert frames
+    assert [frame["name"] for frame in frames] == [
+        f"sim_{index:03d}" for index in range(1, len(frames) + 1)
+    ]
+    assert [frame["seq"] for frame in frames] == sorted(frame["seq"] for frame in frames)
+    assert len(frames) == moved["log"]["result"]["steps_used"]
+    assert all(frame["cameras"] == ["cam_head"] for frame in frames)
+    assert (frame_root / "sim_001" / "cam_head.png").is_file()
+    assert not (frame_root / "sim_001" / "cam_left_wrist.png").exists()
+    assert not (frame_root / "sim_001" / "cam_right_wrist.png").exists()
+    assert (frame_root / "final" / "cam_head.png").is_file()
+    assert (frame_root / "final" / "cam_left_wrist.png").is_file()
+    assert (frame_root / "final" / "cam_right_wrist.png").is_file()
+    robot = get_adapter("robodojo_xpl_rgb").robot_cls(backend)
+    sim_frames = robot.sim_frames(step=1)
+    assert [frame["sim_step"] for frame in sim_frames] == list(range(1, len(frames) + 1))
+    assert [frame["seq"] for frame in sim_frames] == [frame["seq"] for frame in frames]
+    assert sim_frames[0]["images"]["cam_head"].shape[-1] == 3
+    assert robot.sim_frames(step=1, sim_step=1)[0]["sim_step"] == 1
+    assert (
+        task_env.take_action_cnt[0] == backend.env_steps() == moved["log"]["result"]["steps_used"]
+    )
+    robot.move_to([0.24, 0.0, 0.94], arm="right", pitch=45)
+    record = robot._ledger.records[-1]
+    assert record.summary["step"] == 2
+    agent_tools = ArmToolkit(robot, workspace=tmp_path / "policy", images="on-sim-step")
+    result = agent_tools._attach_images({}, True, {}, [record])
+    assert result.images and result.result["images"][0].startswith("step_0002_sim_001_")
+    assert backend.solved() is False and thread.is_alive()
+    backend.conclude()  # the program has finished: RoboDojo judges the scene as it stands
+    thread.join(5.0)
+    assert not thread.is_alive() and task_env.final_checks == 1
+    assert bridge.over["success"] is False and backend.solved() is False
+    assert client.calls[0] == "reset" and client.calls[-1] == "trial_end"
+    assert "wait" not in client.calls
+    # nothing more can be done once it is over
+    late = backend.execute_tool("grip", {"arm": "right", "gripper": 1})
+    assert late["truncated"] is True and late["log"]["result"]["steps_used"] <= 1
+
+
+def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
+    scene = Scene([CUBE])
+    task_env = TaskEnv(scene, step_lim=200, solved_at=3)
+    bridge, _client, thread = _episode(task_env)
+    env = xb.BridgeEnv(bridge)
+    for expected_done in (False, False, True):
+        _obs, _reward, done, info = env.step(
+            {
+                f"{arm}_{part}": ([0.0] * 6 if part == "arm_joint_state" else [1.0])
+                for arm in kin.ARMS
+                for part in ("arm_joint_state", "ee_joint_state")
+            }
+        )
+        assert done is expected_done
+    thread.join(5.0)
+    assert bridge.over["success"] is True and bridge.over["step"] == 3
+    assert info["status"]["over"] is True and info["status"]["step_limit"] == info["status"]["step"]
+    with pytest.raises(xb.EpisodeOver):
+        bridge.step({})
+
+
+def test_get_action_does_not_keep_the_client_waiting_while_the_program_thinks():
+    bridge = xb.Bridge(poll_s=0.02)
+    model = PolicyModel(bridge)
+    model.update_obs({"state": {}, "vision": {}})
+    assert model.get_action() == xb.WAIT
+    bridge.finish()
+    assert model.get_action() == []
+    deploy = _deploy()
+    assert deploy._waiting(xb.WAIT) and not deploy._waiting([]) and not deploy._waiting([{"a": 1}])
+
+
+# -- the adapter's model.py: XPolicyLab starts the policy server, the episode runs inside it --
+
+
+def _adapter_model(monkeypatch):
+    """integrations/xpolicylab/GCWM/model.py, over XPolicyLab's template as it is."""
+
+    import sys
+    import types
+
+    package = types.ModuleType("XPolicyLab")
+    template = types.ModuleType("XPolicyLab.model_template")
+
+    class ModelTemplate:
+        def __init__(self) -> None:
+            self.model = None
+
+        def update_obs(self, obs):
+            raise NotImplementedError
+
+        def get_action(self):
+            raise NotImplementedError
+
+        def reset(self):
+            pass
+
+    template.ModelTemplate = ModelTemplate
+    package.model_template = template
+    utils = types.ModuleType("XPolicyLab.utils")
+    process_data = types.ModuleType("XPolicyLab.utils.process_data")
+    robots = {
+        "arx_x5": {"arm_dim": [6, 6], "ee_dim": [1, 1]},
+        "franka": {"arm_dim": [7], "ee_dim": [1]},
+    }
+    process_data.get_robot_action_dim_info = robots.__getitem__
+    utils.process_data = process_data
+    package.utils = utils
+    monkeypatch.setitem(sys.modules, "XPolicyLab", package)
+    monkeypatch.setitem(sys.modules, "XPolicyLab.model_template", template)
+    monkeypatch.setitem(sys.modules, "XPolicyLab.utils", utils)
+    monkeypatch.setitem(sys.modules, "XPolicyLab.utils.process_data", process_data)
+    path = Path(__file__).resolve().parents[2] / "model.py"
+    spec = importlib.util.spec_from_file_location("robodojo_adapter_model", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_adapters_model_runs_an_episode_for_each_reset(monkeypatch, tmp_path):
+    from GCWM import play
+
+    played: list[dict[str, Any]] = []
+
+    def play_episode(cell, out_dir, **kwargs):
+        # what GCWM.play does with the host, without a model: boot, move, conclude
+        host = get_adapter(kwargs["robot"]).host_module()
+        toolkit, daemons = host.boot(cell, out_dir, env_only=True, **kwargs["boot_options"])
+        backend = host.make_backend(toolkit)
+        moved = backend.execute_tool(
+            "move_pose", {"xyz": [0.25, 0.0, 0.95], "arm": "right", "pitch": 45}
+        )
+        backend.conclude()
+        played.append(
+            {
+                "cell": cell,
+                "robot": kwargs["robot"],
+                "primitives": kwargs.get("primitives"),
+                "steps": moved["log"]["result"]["steps_used"],
+                "daemons": daemons,
+                "success": backend.solved(),
+            }
+        )
+        return {"status": "completed", "environment_success": backend.solved(), "task": cell.task}
+
+    monkeypatch.setattr(play, "play_episode", play_episode)
+    module = _adapter_model(monkeypatch)
+    model = module.Model(
+        {
+            "poll_s": 0.05,
+            "model": "some-model",
+            "env_cfg_type": "arx_x5",
+            "result_dir": tmp_path,
+            "robot": "robodojo_xpl_rgb",  # the scene below sends no depth
+            "task_name": "stack_blocks",  # what XPolicyLab starts the policy server with
+            "seed": 0,
+        }
+    )
+    client = Client(model)
+    deploy = _deploy()
+    for solved_at in (None, 3):  # two episodes in a row, as RoboDojo's client runs them
+        task_env = TaskEnv(Scene([CUBE]), step_lim=200, solved_at=solved_at)
+        task_env.task_name = "the evaluator's task"  # never read by the policy side
+        deploy.eval_one_episode(task_env, client)  # returns: nothing is left waiting
+        model._episode.join(5.0)
+        assert not model._episode.is_alive()
+        last = played[-1]
+        # the task's name is the server's own; the layout is the evaluator's and stays there
+        assert last["cell"].task == "stack_blocks" and last["cell"].seed == -1
+        assert last["robot"] == "robodojo_xpl_rgb" and last["primitives"] is None
+        assert last["daemons"] == []  # XPolicyLab started the pair, the host started nothing
+        assert last["success"] is (solved_at is not None)
+        assert task_env.take_action_cnt[0] == (last["steps"] if solved_at is None else solved_at)
+    assert len(played) == 2 and [r["environment_success"] for r in model.results] == [False, True]
+
+
+def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path):
+    """model.py with GCWM.play as it is: only the provider and SAM3 are stood in for."""
+
+    from GCWM import openai_runtime as orun
+    from GCWM.hosts import sam3_local
+
+    scene = DepthScene([CUBE])
+
+    def reply(name: str, arguments: dict[str, Any], call_id: str) -> dict[str, Any]:
+        call = {"name": name, "arguments": json.dumps(arguments)}
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": call_id, "type": "function", "function": call}],
+        }
+        return {
+            "choices": [{"message": message, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+
+    cell = (
+        "seen = robo.locate('the cube')\n"
+        "moved = robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)\n"
+        "print(seen.found, moved.reached)\n"
+    )
+    replies = [
+        reply("python", {"code": cell}, "c1"),
+        reply("finish", {"status": "success", "summary": "moved"}, "c2"),
+    ]
+    sent: list[dict[str, Any]] = []
+
+    def transport(api_key):
+        def post(url, body, timeout_s):
+            sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
+            return 200, replies.pop(0)
+
+        return post
+
+    monkeypatch.setattr(orun, "httpx_transport", transport)
+    loaded: list[Any] = []
+
+    def load(checkpoint=None, cuda_device=None):
+        loaded.append(Segmenter(scene))
+        return loaded[-1]
+
+    monkeypatch.setattr(sam3_local, "LocalSam3", load)
+    monkeypatch.setattr(sam3_local, "_SHARED", {})
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://provider.test/v1")
+    monkeypatch.chdir(tmp_path)  # an episode moves into its workspace; pytest moves back
+    module = _adapter_model(monkeypatch)
+    cfg = {
+        "poll_s": 0.05,
+        "model": "some-model",
+        "env_cfg_type": "arx_x5",
+        "result_dir": "results",
+        "max_turns": 5,
+        "openai_options": {"max_tokens": 64, "nudges": 2},
+    }
+    model = module.Model(cfg)
+    task_env = TaskEnv(scene, step_lim=200)
+    _deploy().eval_one_episode(task_env, Client(model))
+    # the client is answered when the episode's record is written: nothing left to wait for
+    assert not model._episode.is_alive() and replies == []
+    assert [r["status"] for r in model.results] == ["completed"]
+    assert sent[0] == {
+        "url": "http://provider.test/v1/chat/completions",
+        "model": "some-model",
+        "max_tokens": 64,
+    }
+    (out,) = (tmp_path / "results").iterdir()  # under the directory the server started in
+    result = json.loads((out / "result.json").read_text())
+    assert result["robot"] == "robodojo_xpl_rgb" and result["finish"]["status"] == "success"
+    assert result["host"]["boot_options"] == {"bridge": "<Bridge>"}
+    assert result["environment_success"] is False and result["status"] == "completed"
+    assert result["env_steps"] == task_env.take_action_cnt[0] > 0
+    (turn,) = [
+        t for t in json.loads((out / "tool_turns.json").read_text()) if t["tool"] == "python"
+    ]
+    assert turn["ok"] is True and turn["moved"] is True
+    # the next episode of the same server: SAM3 is the one already loaded
+    replies.append(reply("finish", {"status": "stuck", "summary": "nothing to do"}, "c3"))
+    _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model))
+    model._episode.join(30.0)
+    assert len(model.results) == 2 and len(loaded) == 1
+    assert len(list((tmp_path / "results").iterdir())) == 2
+
+
+def test_remote_sam3_client_preserves_segmentation_result(monkeypatch):
+    import base64
+    import io
+    import urllib.request
+
+    from PIL import Image
+
+    mask = io.BytesIO()
+    Image.fromarray(np.array([[255, 0], [0, 255]], dtype=np.uint8)).save(mask, format="PNG")
+    reply = json.dumps(
+        {
+            "found": True,
+            "score": 0.8,
+            "box": [1.0, 2.0, 3.0, 4.0],
+            "mask_png": base64.b64encode(mask.getvalue()).decode("ascii"),
+            "reason": None,
+        }
+    ).encode()
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return reply
+
+    def urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        captured["body"] = json.loads(request.data)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    image = np.zeros((2, 3, 3), dtype=np.uint8)
+    result = RemoteSam3("http://127.0.0.1:25552", timeout_s=12).segment(
+        image, text_prompt="the cube", min_score=0.3
+    )
+
+    assert captured["url"] == "http://127.0.0.1:25552/v1/sam3/segment"
+    assert captured["timeout"] == 12
+    assert captured["body"]["text_prompt"] == "the cube"
+    assert np.array_equal(result.mask, [[True, False], [False, True]])
+    assert result.found and result.score == 0.8 and result.box == [1.0, 2.0, 3.0, 4.0]
+
+    from GCWM.hosts import sam3_local
+
+    monkeypatch.setenv("GCWM_SAM3_API_URL", "http://127.0.0.1:25552")
+    monkeypatch.setattr(sam3_local, "_SHARED", {})
+    monkeypatch.setattr(
+        sam3_local,
+        "LocalSam3",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("local model loaded")),
+    )
+    shared = sam3_local.shared()
+    assert isinstance(shared, RemoteSam3) and shared is sam3_local.shared()
+
+
+def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypatch, tmp_path):
+    """RoboDojo ends an episode the moment its check passes, mid-program.  The verdict's
+    acknowledgement then waits for the episode's record: a request to the model at that
+    point (and a rate limit on it) once held it past the client's timeout, and the trial
+    the client had just judged solved was not recorded."""
+
+    from GCWM import openai_runtime as orun
+    from GCWM.hosts import sam3_local
+
+    scene = DepthScene([CUBE])
+    cell = "moved = robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)\nprint(moved.reached)\n"
+    call = {"name": "python", "arguments": json.dumps({"code": cell})}
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "c1", "type": "function", "function": call}],
+    }
+    replies = [{"choices": [{"message": message, "finish_reason": "tool_calls"}], "usage": {}}]
+    asked: list[int] = []
+
+    def transport(api_key):
+        def post(url, body, timeout_s):
+            asked.append(len(body["messages"]))
+            return (200, replies.pop(0)) if replies else (429, "")  # a second request would stall
+
+        return post
+
+    monkeypatch.setattr(orun, "httpx_transport", transport)
+    monkeypatch.setattr(sam3_local, "LocalSam3", lambda checkpoint=None, cuda_device=None: None)
+    monkeypatch.setattr(sam3_local, "_SHARED", {})
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://provider.test/v1")
+    monkeypatch.chdir(tmp_path)
+    module = _adapter_model(monkeypatch)
+    cfg = {"poll_s": 0.05, "model": "some-model", "result_dir": "results", "wrap_up_s": 20.0}
+    model = module.Model({**cfg, "env_cfg_type": "arx_x5", "max_turns": 5})
+    task_env = TaskEnv(scene, step_lim=200, solved_at=3)  # solved three actions into the move
+    began = time.perf_counter()
+    _deploy().eval_one_episode(task_env, Client(model))
+    assert time.perf_counter() - began < 15.0  # the acknowledgement did not wait for a model
+    assert not model._episode.is_alive() and asked == [1]
+    assert task_env.success == [True] and task_env.take_action_cnt[0] == 3
+    (out,) = (tmp_path / "results").iterdir()
+    result = json.loads((out / "result.json").read_text())
+    assert result["environment_success"] is True and result["status"] == "completed"
+    assert result["generation"]["requests"] == 1 and result["finish"] is None
+
+
+def test_the_clients_trial_stands_when_the_verdict_cannot_be_delivered():
+    class Deaf(Client):
+        def call(self, func_name=None, obs=None):
+            if func_name == "trial_end":
+                raise TimeoutError("timeout waiting for MessageType.TRIAL_END_ACK")
+            return super().call(func_name, obs)
+
+    bridge = xb.Bridge(poll_s=0.05)
+    task_env = TaskEnv(Scene([CUBE]), step_lim=200)
+    thread = threading.Thread(
+        target=_deploy().eval_one_episode,
+        args=(task_env, Deaf(PolicyModel(bridge))),
+        daemon=True,
+    )
+    thread.start()
+    bridge.first_obs(5.0, alive=thread.is_alive)
+    bridge.finish()  # the program has nothing to do
+    thread.join(5.0)
+    assert not thread.is_alive() and task_env.end_flag == [True]  # judged, and no exception
+
+
+def test_the_adapter_runs_the_colour_robot_whatever_the_client_sends(monkeypatch, tmp_path):
+    from GCWM import play
+
+    robots: list[str] = []
+
+    def play_episode(cell, out_dir, **kwargs):
+        robots.append(kwargs["robot"])
+        kwargs["boot_options"]["bridge"].finish()
+        return {"status": "completed", "environment_success": False, "task": cell.task}
+
+    monkeypatch.setattr(play, "play_episode", play_episode)
+    module = _adapter_model(monkeypatch)
+    cfg = {"poll_s": 0.05, "model": "some-model", "result_dir": tmp_path, "action_type": "joint"}
+    # a depth image in the observation changes nothing: the adapter's robot does not read it
+    for scene in (DepthScene([CUBE]), Scene([CUBE])):
+        model = module.Model({**cfg, "env_cfg_type": "arx_x5"})
+        model.reset()
+        model.update_obs(scene.get_obs())
+        model._episode.join(5.0)
+        assert robots[-1] == "robodojo_xpl_rgb"
+    # the robot deploy.yml names is the robot that runs
+    import yaml
+
+    deploy = Path(module.__file__).with_name("deploy.yml")
+    assert yaml.safe_load(deploy.read_text())["robot"] == "robodojo_xpl_rgb"
+    model = module.Model({**cfg, "robot": "some_other_robot"})
+    model.reset()
+    model.update_obs(Scene([CUBE]).get_obs())
+    model._episode.join(5.0)
+    assert robots[-1] == "some_other_robot"
+    # what the kinematics do not drive is refused when the server starts, not mid-episode
+    with pytest.raises(ValueError, match="six-joint"):
+        module.Model({**cfg, "env_cfg_type": "franka"})
+    with pytest.raises(ValueError, match="joint"):
+        module.Model({**cfg, "action_type": "ee"})
+
+
+def test_a_reset_does_not_rewrite_a_verdict_the_client_gave():
+    bridge = xb.Bridge()
+    bridge.episode_end({"success": True, "step": 7})
+    bridge.abandon()
+    assert bridge.over == {"success": True, "step": 7}
+    left = xb.Bridge()
+    left.abandon()  # an episode the client left without a verdict
+    assert left.over["abandoned"] is True and left.get_action() == []
+    with pytest.raises(xb.EpisodeOver):
+        left.step({})
+
+
+# -- what a deployed arm does to the pictures -------------------------------------------------
+
+
+class Told(Segmenter):
+    """A segmenter that answers one prompt with a given mask and score."""
+
+    def __init__(self, scene, mask, score) -> None:
+        super().__init__(scene)
+        self.mask, self.score = mask, score
+
+    def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
+        if (
+            text_prompt == "the white block"
+            and CAMERAS[int(np.asarray(image)[0, 0, 0])] == "cam_head"
+        ):
+            return Segmented(True, score=self.score, box=None, mask=self.mask)
+        return super().segment(image, text_prompt=text_prompt, point=point, min_score=min_score)
+
+
+def test_a_mask_on_the_robots_own_gripper_is_not_measured_as_an_object():
+    scene = Scene([CUBE])
+    head = sight.head_view()
+    body = kin.fk("right", scene.joints["right"])
+    at = body[:3, 3] + body[:3, 2] * sight.BODY_Z_M + body[:3, 0] * 0.05  # the camera housing
+    r, c, _ = head.project(at[None])
+    rows, cols = np.mgrid[0:480, 0:640]
+    on_gripper = (rows - r[0]) ** 2 + (cols - c[0]) ** 2 <= 8**2
+    unsure = tools.locate(
+        native._Primitives(scene, Told(scene, on_gripper, 0.26)), "the white block"
+    )
+    assert unsure["found"] and "center_xyz" not in unsure
+    assert unsure["geometry_error"] == "the mask lies on the robot's own arm or gripper"
+    assert unsure["robot_px_fraction"] > 0.9
+    # a block seen under the open gripper lies on that outline too, and is found for certain
+    sure = tools.locate(native._Primitives(scene, Told(scene, on_gripper, 0.85)), "the white block")
+    assert "center_xyz" in sure and sure["robot_px_fraction"] > 0.9
+
+
+def test_what_is_not_on_the_table_is_not_located():
+    scene = Scene([CUBE])
+    far = np.zeros((480, 640), dtype=bool)
+    far[24:36, 483:540] = True  # something white on the wall behind the table
+    out = tools.locate(native._Primitives(scene, Told(scene, far, 0.32)), "the white block")
+    assert out["found"] and "center_xyz" not in out
+    assert out["geometry_error"] == "what the mask shows is not on the table"
+
+
+def test_a_height_the_cameras_agreed_on_better_stands_against_a_poorer_look():
+    cams = _scenes.views()
+    head_owner = render(cams["cam_head"], [CUBE])
+    head = sight.Sight(cams["cam_head"], head_owner == 0)
+    wrist = render(cams["cam_right_wrist"], [CUBE]) == 0
+    full = sight.measure(head, [sight.Sight(cams["cam_right_wrist"], wrist)])
+    assert full["views"] == 2 and not full["remembered"] and full["match"] > 0.95
+    # the same camera now shows the lower half of the cube only (the picture's edge, a finger)
+    rows = np.nonzero(wrist.any(axis=1))[0]
+    half = wrist.copy()
+    half[: (rows[0] + rows[-1]) // 2] = False
+    poor = sight.measure(head, [sight.Sight(cams["cam_right_wrist"], half)])
+    kept = sight.measure(
+        head,
+        [sight.Sight(cams["cam_right_wrist"], half)],
+        known=(full["height_m"], full["kind"], full["match"]),
+    )
+    assert kept["remembered"] and kept["views"] == 1
+    assert kept["height_m"] == pytest.approx(full["height_m"], abs=0.0021)
+    assert poor["views"] == 1 or poor["match"] < full["match"] - sight.KNOWN_BETTER
+    # ... but not once a prism that tall no longer fits what the head camera shows
+    low = dict(CUBE, size=(0.035, 0.035, 0.012))
+    flat = sight.Sight(cams["cam_head"], render(cams["cam_head"], [low]) == 0)
+    fresh = sight.measure(flat, [], known=(0.12, "prism", 0.99))
+    assert not fresh["remembered"] and fresh["height_m"] < 0.03
+
+
+class HalfSeen(Segmenter):
+    """A segmenter that gives the wrist cameras one side of an object only."""
+
+    def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
+        res = super().segment(image, text_prompt=text_prompt, point=point, min_score=min_score)
+        if res.found and CAMERAS[int(np.asarray(image)[0, 0, 0])] != "cam_head":
+            cols = np.nonzero(res.mask.any(axis=0))[0]
+            side = res.mask.copy()
+            side[:, (cols[0] + cols[-1]) // 2 :] = False
+            return Segmented(True, score=res.score, box=None, mask=side)
+        return res
+
+
+def test_cameras_that_agree_only_roughly_say_so():
+    scene = Scene([CUBE])
+    whole = tools.locate(native._Primitives(scene, Segmenter(scene)), "the cube")
+    assert whole["views"] == 2 and "height_guess" not in whole
+    out = tools.locate(native._Primitives(scene, HalfSeen(scene)), "the cube")
+    # half a mask fits no solid well: the height is not to be relied on, and the result says so
+    assert out["views"] == 1 or "roughly" in out["height_guess"]
+    assert _off(out["center_xyz"], CUBE) < 0.02
+
+
+def test_an_object_the_arm_now_hides_part_of_gives_no_wrong_place():
+    scene = Scene([dict(CUBE, size=(0.05, 0.05, 0.19))])  # a tall box, both cameras on it
+    prim = native._Primitives(scene, Segmenter(scene))
+    whole = tools.locate(prim, "the cube")
+    assert whole["views"] == 2 and whole["height_m"] == pytest.approx(0.19, abs=0.02)
+    # later the arm is over it: the head camera shows its lower part, no other camera any
+    head = sight.head_view()
+    low = render(head, scene.shapes) == 0
+    rows = np.nonzero(low.any(axis=1))[0]
+    low[: (rows[0] + rows[-1]) // 2] = False
+    cut = int(np.nonzero(low.any(axis=1))[0][0])
+    cols = np.nonzero(low[cut])[0]
+    arm = np.zeros_like(low)
+    arm[max(0, cut - 30) : cut, cols[0] - 5 : cols[-1] + 6] = True  # the robot, right above the cut
+
+    class Hidden(Segmenter):
+        def segment(self, image, *, text_prompt=None, point=None, min_score=0.2):
+            if CAMERAS[int(np.asarray(image)[0, 0, 0])] == "cam_head" and point is None:
+                return Segmented(True, score=0.9, box=None, mask=low)
+            return Segmented(False)
+
+    assert tools._behind_robot(low, arm) and not tools._behind_robot(low, np.zeros_like(low))
+    prim.sam3_client = Hidden(scene)
+    scene.step_count += 1
+    real = sight.robot_pixels
+    try:
+        sight.robot_pixels = lambda *a, **k: arm  # the outline of an arm that is over the box
+        hidden = tools.locate(prim, "the cube")
+    finally:
+        sight.robot_pixels = real
+    assert "center_xyz" not in hidden and "hides part of it" in hidden["geometry_error"]
+    # the same half mask with no arm near it: the object is lower now, and is measured afresh
+    scene.step_count += 1
+    fresh = tools.locate(prim, "the cube")
+    assert "center_xyz" in fresh and fresh["views"] == 1
+
+
+def test_a_height_is_not_kept_from_a_rough_reading_nor_used_where_a_taller_thing_fits():
+    cams = _scenes.views()
+    cube = sight.Sight(cams["cam_head"], render(cams["cam_head"], [CUBE]) == 0)
+    # the cube's own height is the tallest that fits its mask: it is taken back
+    same = sight.measure(cube, [], known=(0.035, "prism", 0.97))
+    assert same["remembered"] and not same["outgrown"]
+    # a mask that allows something far taller (the cube with the arm above it, as one mask) is
+    # not the cube at rest: its remembered height is left alone
+    tall = dict(CUBE, size=(0.035, 0.035, 0.19))
+    merged = sight.Sight(cams["cam_head"], render(cams["cam_head"], [tall]) == 0)
+    other = sight.measure(merged, [], known=(0.035, "prism", 0.97))
+    assert not other["remembered"] and other["outgrown"]
+
+    # and the tools keep a height only when the cameras agreed on it well
+    scene = Scene([CUBE])
+    prim = native._Primitives(scene, HalfSeen(scene))
+    rough = tools.locate(prim, "the cube")
+    if rough["views"] >= 2:
+        assert "roughly" in rough["height_guess"] and not tools._heights(prim)
+    prim.sam3_client = Segmenter(scene)
+    scene.step_count += 1
+    clean = tools.locate(prim, "the cube")
+    assert clean["views"] == 2 and "the cube" in tools._heights(prim)
+
+
+# -- a client configured to send a depth image: the robot still reads only the colour images --
+
+
+def _depth(view: sight.View, shapes: list[dict[str, Any]]) -> np.ndarray:
+    """What a depth camera at ``view`` reads of boxes on the table: distance along its axis."""
+
+    rows, cols = np.mgrid[0 : view.shape[0], 0 : view.shape[1]]
+    d = view.rays(rows, cols)
+    pos = view.pos
+    with np.errstate(divide="ignore", invalid="ignore"):
+        hit = (kin.TABLE_Z - pos[2]) / d[..., 2]
+        hit = np.where(hit > 0, hit, np.inf)
+        for shape in shapes:
+            lx, ly, h = shape["size"]
+            a = math.radians(shape.get("yaw", 0.0))
+            to_box = np.array(
+                [[math.cos(a), math.sin(a), 0], [-math.sin(a), math.cos(a), 0], [0, 0, 1]]
+            )
+            centre = np.array([*shape["center"], kin.TABLE_Z + h / 2])
+            o, db = to_box @ (pos - centre), d @ to_box.T
+            half = np.array([lx / 2, ly / 2, h / 2])
+            t1, t2 = (-half - o) / db, (half - o) / db
+            near, far = np.minimum(t1, t2).max(axis=-1), np.maximum(t1, t2).min(axis=-1)
+            hit = np.minimum(hit, np.where((near <= far) & (near > 0), near, np.inf))
+    points = pos + d * np.where(np.isfinite(hit), hit, 0.0)[..., None]
+    axial = -((points - pos) @ view.rot)[..., 2]
+    return np.where(np.isfinite(hit), axial, 0.0).astype(np.float32)
+
+
+class DepthScene(Scene):
+    """RoboDojo's client with depth and the camera matrices switched on in its env_cfg."""
+
+    def __init__(self, shapes, key: str = "depth") -> None:
+        super().__init__(shapes)
+        self.key = key
+
+    def get_obs(self):
+        obs = super().get_obs()
+        for camera, cam in obs["vision"].items():
+            view = self.view(camera)
+            depth = _depth(view, self.shapes)
+            if self.key == "approximate_depth":  # whole millimetres, as in RoboDojo's data
+                cam[self.key] = np.clip(depth * 1000, 0, 65535).astype(np.uint16)
+            else:
+                cam[self.key] = depth
+            cam["intrinsic_matrix"] = [[view.fx, 0, view.cx], [0, view.fy, view.cy], [0, 0, 1]]
+            cam["extrinsic_matrix"] = view.pose.tolist()
+        return obs
+
+
+@pytest.mark.parametrize("key", ["depth", "approximate_depth"])
+def test_a_depth_image_in_the_observation_is_not_read(key, tmp_path):
+    scene = DepthScene([CUBE], key)
+    toolkit = native.NativeToolkit(scene, Segmenter(scene), tmp_path)
+    out = toolkit.execute_tool("locate", {"text_prompt": "the cube"})
+    assert out["found"] and out["views"] == 2  # measured from the colour images
+    assert _off(out["center_xyz"], CUBE) < 0.003
+
+
+def test_the_host_boots_on_the_bridge_xpolicylab_serves(tmp_path):
+    from GCWM.hosts import xpolicylab_robodojo as xhost
+    from GCWM.hosts.robodojo_cell import Cell
+
+    assert get_adapter("robodojo_xpl_rgb").host_module() is xhost
+    cell = Cell(suite="arx_x5", task="stack_blocks", seed=-1)
+    bridge = xb.Bridge()
+    bridge.update_obs(Scene([CUBE]).get_obs())
+    toolkit, daemons = xhost.boot(cell, tmp_path, env_only=True, bridge=bridge)
+    assert daemons == []  # XPolicyLab started the client and the server; the host starts nothing
+    card = xhost.dump_card(toolkit, cell, tmp_path)
+    assert card.robot == "robodojo_xpl_rgb" and (tmp_path / "card.json").is_file()
+
+
+def test_the_adapter_starts_the_client_as_robodojo_configures_it():
+    """The submitted directory holds nothing that changes what the client sends."""
+
+    adapter = Path(__file__).resolve().parents[2]
+    client = (adapter / "setup_eval_env_client.sh").read_text()
+    assert "env_cfg" not in client.replace("env_cfg_type", "")
+    import yaml
+
+    assert "observation" not in yaml.safe_load((adapter / "deploy.yml").read_text())
+
+
+def test_the_adapter_holds_still_in_xpolicylabs_debug_loop(monkeypatch):
+    """EVAL_ENV_TYPE=debug: no simulator, no model; the wiring is all that runs."""
+
+    monkeypatch.setenv("EVAL_ENV_TYPE", "debug")
+    module = _adapter_model(monkeypatch)
+    model = module.Model({"poll_s": 0.05})
+    deploy = _deploy()
+
+    class DebugEnv:  # XPolicyLab's TestEnv: its own counter names, nothing to judge
+        episode_step, episode_step_limit = 0, 4
+        seen: list[dict[str, Any]] = []
+
+        def get_obs(self):
+            state = {f"{arm}_arm_joint_state": np.full(6, 0.1, np.float32) for arm in kin.ARMS}
+            state.update({f"{arm}_ee_joint_state": np.ones(1, np.float32) for arm in kin.ARMS})
+            state["left_ee_pose"] = np.ones(7, np.float32)
+            return {"state": state, "vision": {}, "additional_info": {"frequency": 30}}
+
+        def take_action(self, action):
+            self.seen.append(action)
+            self.episode_step += 1
+
+        def is_episode_end(self):
+            return self.episode_step >= self.episode_step_limit
+
+    env = DebugEnv()
+    deploy.eval_one_episode(env, Client(model))
+    assert len(env.seen) == 4 and model._episode is None  # no episode was started
+    assert sorted(env.seen[0]) == sorted(
+        f"{arm}_{part}" for arm in kin.ARMS for part in ("arm_joint_state", "ee_joint_state")
+    )
+    assert env.seen[0]["left_arm_joint_state"] == pytest.approx([0.1] * 6)
+    assert deploy._status(env)["step"] == 4 and deploy._status(env)["step_limit"] == 4
+
+
+# -- RoboDojo Agent Track rule: no task identity or seed reaches the policy ------------------
+
+
+def test_the_task_card_names_neither_the_task_nor_the_seed():
+    from GCWM.prompt import TaskCard
+
+    card = TaskCard(
+        suite="arx_x5",
+        task="secret_task_name",
+        seed=7319,
+        task_language="put the cube in the bowl",
+        object_names=[],
+        images={"cam_head": "/runs/x/card/cam_head.png"},
+        max_env_steps=700,
+        robot="robodojo_xpl_rgb",
+        facts={"native action budget": "700"},
+    )
+    text = card.render()
+    assert "secret_task_name" not in text and "7319" not in text
+    assert "- task:" not in text and "- seed:" not in text and "seed " not in text
+    assert "put the cube in the bowl" in text  # the instruction itself stays
+
+
+def test_deploy_sends_the_policy_no_task_name_seed_or_layout():
+    task_env = TaskEnv(Scene([CUBE]), step_lim=10)
+    assert set(_deploy()._status(task_env)) == {"step", "step_limit"}
+
+
+# -- RoboDojo Agent Track rule: the instruction is the official Detail Description -----------
+
+DETAIL = (
+    "Put the red cube into the blue bowl.\n"
+    "Success: the cube rests inside the bowl and both arms are back at their start pose."
+)
+
+
+def test_the_instruction_is_the_official_detail_description_verbatim():
+    obs = {
+        "instruction": "put the cube in the bowl",
+        "extra_info": {"detailed_instruction": DETAIL},
+    }
+    assert native.instruction_of(obs) == DETAIL
+    # a description sent as lines is joined, not reworded
+    lines = {"extra_info": {"detailed_instruction": DETAIL.split("\n")}}
+    assert native.instruction_of(lines) == DETAIL
+
+
+@pytest.mark.parametrize(
+    "obs",
+    [
+        {"instruction": "put the cube in the bowl"},
+        {"instruction": "put the cube in the bowl", "extra_info": {"detailed_instruction": "  "}},
+        {"instruction": "put the cube in the bowl", "extra_info": None},
+        {"instructions": "put the cube in the bowl", "extra_info": {"other": 1}},
+    ],
+)
+def test_without_a_detail_description_the_instruction_falls_back(obs):
+    assert native.instruction_of(obs) == "put the cube in the bowl"
+
+
+def test_the_card_carries_the_detail_description_unchanged():
+    from GCWM.prompt import TaskCard
+
+    card = TaskCard(
+        suite="arx_x5",
+        task="t",
+        seed=0,
+        task_language=DETAIL,
+        object_names=[],
+        robot="robodojo_xpl_rgb",
+    )
+    text = card.render()
+    assert f"<<<\n{DETAIL}\n>>>" in text  # line breaks kept, nothing escaped or quoted
+    assert "\\n" not in text  # no repr-escaped line breaks

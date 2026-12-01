@@ -360,7 +360,10 @@ def main():
             wave_items = json.load(stream).get("items", [])
         if len(wave_items) != num_envs:
             raise RuntimeError("wave manifest item count does not match num_envs")
-        env.env_seeds = [int(item["seed"]) for item in wave_items]
+        env.env_seeds = [
+            int(item["layout_id"] if item.get("layout_id") is not None else item["seed"])
+            for item in wave_items
+        ]
     fatal_error = None
     while env.env_seeds is not None:
         retry_round = False

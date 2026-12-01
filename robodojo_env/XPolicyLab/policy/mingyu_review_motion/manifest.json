@@ -1,0 +1,9 @@
+{
+  "policy_name": "mingyu_review_motion",
+  "interface_name": "xpolicylab.robodojo",
+  "interface_version": "v1",
+  "entrypoint": "model:Model",
+  "protocol": "ws",
+  "eval_batch": false,
+  "agent_source_type": "external_package"
+}
