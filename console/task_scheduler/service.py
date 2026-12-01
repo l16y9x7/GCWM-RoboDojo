@@ -1998,6 +1998,8 @@ class SchedulerService:
             config = json.loads(row["config_json"])
             config.pop("min_concurrency", None)
             config.pop("max_concurrency", None)
+            if row["state"] != BatchState.PAUSED.value:
+                config.pop("pause_reason", None)
             counts: dict[str, int] = {}
             for item in items:
                 counts[item["state"]] = counts.get(item["state"], 0) + 1
@@ -2071,6 +2073,13 @@ class SchedulerService:
                          (item["state"], json.dumps(item), item_id))
 
     def _set_batch_state(self, batch_id: str, state: str) -> None:
+        if state != BatchState.PAUSED.value:
+            row = self._db.execute("SELECT config_json FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
+            if row:
+                config = json.loads(row["config_json"])
+                if config.pop("pause_reason", None) is not None:
+                    self._db.execute("UPDATE batches SET config_json=? WHERE batch_id=?",
+                                     (json.dumps(config), batch_id))
         self._db.execute("UPDATE batches SET state=?,updated_at=? WHERE batch_id=?", (state, utc_now(), batch_id))
 
     def _batch_row(self, batch_id: str):

@@ -78,46 +78,6 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                         "utilization_percent": number(utilization),
                         "observed_at": observed_at,
                     })
-                owned_pids = self.server.service.instance_manager.owned_process_ids()
-                if owned_pids:
-                    try:
-                        process_output = subprocess.check_output(
-                            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
-                             "--format=csv,noheader,nounits"],
-                            text=True, timeout=3,
-                        )
-                        uuid_output = subprocess.check_output(
-                            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-                            text=True, timeout=3,
-                        )
-                        uuid_by_index = {}
-                        for line in uuid_output.splitlines():
-                            fields = [part.strip() for part in line.split(",", 1)]
-                            if len(fields) == 2:
-                                uuid_by_index[fields[1]] = fields[0]
-                        owned_memory = {}
-                        for line in process_output.splitlines():
-                            fields = [part.strip() for part in line.split(",")]
-                            if len(fields) != 3:
-                                continue
-                            gpu_uuid, pid_text, memory_text = fields
-                            try:
-                                if int(pid_text) not in owned_pids:
-                                    continue
-                                index = uuid_by_index.get(gpu_uuid)
-                                if index is None or memory_text.upper() == "N/A":
-                                    continue
-                                owned_memory[index] = owned_memory.get(index, 0.0) + max(0.0, float(memory_text))
-                            except ValueError:
-                                continue
-                        for gpu in gpus:
-                            gpu["policy_memory_used_mib"] = owned_memory.get(str(gpu["gpu_index"]), 0.0)
-                    except (OSError, subprocess.SubprocessError, ValueError):
-                        for gpu in gpus:
-                            gpu["policy_memory_used_mib"] = None
-                else:
-                    for gpu in gpus:
-                        gpu["policy_memory_used_mib"] = 0.0
                 self._json_response(HTTPStatus.OK, {"available": True, "gpus": gpus, "observed_at": observed_at})
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 self._json_response(HTTPStatus.OK, {

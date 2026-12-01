@@ -327,8 +327,16 @@ function renderMetrics() {
   const busyStations = slots.length ? slots.filter(slot => slot.status === 'busy').length : stations.filter(station => station.current_execution_id || ACTIVE_WORKSTATION_STATES.has(station.state)).length;
   const errorStations = slots.length ? slots.filter(slot => slot.status === 'error').length : stations.filter(station => station.state === 'error').length;
   const idleStations = slots.length ? slots.filter(slot => slot.status === 'idle').length : Math.max(0, stations.length - busyStations - errorStations);
+  const activeItems = Object.entries(itemCounts).reduce((count, [status, value]) =>
+    count + (['assigned', 'preparing', 'scene_ready', 'running', 'stopping'].includes(status) ? Number(value || 0) : 0), 0);
+  const averageSimulation = summary.average_simulation_seconds != null
+    ? fmtDuration(summary.average_simulation_seconds)
+    : current && activeItems > 0 ? '运行中' : '暂无数据';
+  const simulationFoot = current && activeItems > 0
+    ? `已结束 ${finishedItems} 个 · 运行完成后统计`
+    : current ? `已结束 ${finishedItems} 个 · 成功率 ${successRate}` : '选择批次后显示';
   const metrics = [
-    ['平均仿真耗时', fmtDuration(summary.average_simulation_seconds), current ? `已结束 ${finishedItems} 个 · 成功率 ${successRate}` : '选择批次后显示'],
+    ['平均仿真耗时', averageSimulation, simulationFoot],
     ['平均推理耗时', fmtDuration(summary.average_inference_seconds), '每 episode 模型请求耗时总和的平均值'],
     ['平均 Token 输入量', fmtTokens(summary.input_tokens), '当前批次已有用量 episode 的平均输入量'],
     ['平均推理成本', fmtCost(summary.estimated_cost_usd), summary.cost_available ? '当前批次已有用量 episode 的平均推理成本 · OpenAI 官方定价' : '缺少用量或官方模型价格时不估算'],
@@ -336,9 +344,11 @@ function renderMetrics() {
   ];
   document.querySelector('[data-slot="metrics"]').innerHTML = metrics.map(([label, value, foot]) => `<div class="metric"><div class="metric-label">${label}</div><div class="metric-value">${value}</div><div class="metric-foot">${escapeHtml(foot)}</div></div>`).join('');
   const stationCounts = {idle: idleStations, busy: busyStations, error: errorStations};
-  const policyGpu = state.policyGpuResources.find(gpu => String(gpu.gpu_index) === '0');
-  const policyUsed = policyGpu?.policy_memory_used_mib ?? policyGpu?.memory_used_mib;
-  const policyTotal = policyGpu?.memory_total_mib;
+  const policyGpuSamples = state.policyGpuResources.filter(gpu => gpu.memory_total_mib != null);
+  const policyUsed = policyGpuSamples.length
+    ? policyGpuSamples.reduce((sum, gpu) => sum + Number(gpu.memory_used_mib || 0), 0) : null;
+  const policyTotal = policyGpuSamples.length
+    ? policyGpuSamples.reduce((sum, gpu) => sum + Number(gpu.memory_total_mib || 0), 0) : null;
   const poolSize = document.querySelector('[data-slot="pool-size"]');
   if (poolSize) { poolSize.value = String(state.workstationPool.configured); poolSize.textContent = String(state.workstationPool.configured); }
   const runningBatches = state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state));
@@ -418,7 +428,7 @@ function renderProcesses() {
       const simPercent = pool.memory_total_mib ? Math.min(100, used * 100 / pool.memory_total_mib) : 0;
       const title = isConfiguredPool ? `仿真工位池 · Isaac Sim ${processState}` : `${gpuLabel} · ${escapeHtml(pool.gpu_id || '资源池')} ${processState}`;
       return `<article class="process"><div class="process-head"><div class="process-title"><span class="dot" style="background:${failed ? 'var(--red)' : occupied ? 'var(--amber)' : 'var(--green)'}"></span><div class="process-identity"><strong>${escapeHtml(title)}</strong></div></div><span class="state ${status}">${statusText}</span></div>
-        <div class="process-meta resource-meta"><div class="meta"><label>211 GPU 显存</label><strong>${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
+        <div class="process-meta resource-meta"><div class="meta"><label>211 GPU 显存合计</label><strong title="${policyGpuSamples.length} 张 GPU 的整卡物理显存用量">${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
         <div class="meta"><label>63 GPU 显存</label><strong>${escapeHtml(simMemory)}</strong><div class="memory"><i style="width:${simPercent.toFixed(1)}%"></i></div></div>
         <div class="meta station-state-meta"><label>工位状态</label><strong><span class="station-count idle">${resourceSummary.stationCounts.idle} 空闲</span> · <span class="station-count busy">${resourceSummary.stationCounts.busy} 忙碌</span> · <span class="station-count error">${resourceSummary.stationCounts.error} 异常</span></strong></div>
         <div class="meta"><label>最高并发</label><strong>${stationCapacity} 个工位</strong></div></div><div class="stations" data-pool-id="${escapeHtml(pool.resource_pool_id)}">${stationHtml}</div></article>`;
@@ -642,6 +652,9 @@ function renderBatches() {
     const allSucceeded = items.length > 0 && items.every(item => item.state === 'succeeded');
     const status = active ? 'running' : failed ? 'failed' : allSucceeded ? 'completed' : completedItems.length ? 'partial' : 'queued';
     const durations = terminalItems.map(item => item.duration_seconds).filter(value => value != null).map(Number);
+    const durationText = durations.length
+      ? fmtDuration(durations.reduce((sum, value) => sum + value, 0) / durations.length)
+      : active ? '运行中' : '暂无数据';
     const taskSuccessRate = terminalItems.length
       ? `${Math.round(completedItems.length * 100 / terminalItems.length)}%` : '暂无数据';
     const inference = items.map(item => taskMetrics[item.item_id]?.inference_seconds).filter(value => value != null).map(Number);
@@ -652,7 +665,7 @@ function renderBatches() {
     const cost = tokenRows.length && costs.length === tokenRows.length
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
     const hasRecords = state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
-    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已完成 ${completedItems.length}/${items.length}<span class="sub">${completedItems.length} 成功 · ${items.filter(item => item.state === 'failed').length} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durations.length ? fmtDuration(durations.reduce((sum, value) => sum + value, 0) / durations.length) : '暂无数据'}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
+    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已完成 ${completedItems.length}/${items.length}<span class="sub">${completedItems.length} 成功 · ${items.filter(item => item.state === 'failed').length} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
   });
   const itemPageSize = 10;
   const itemPageCount = Math.max(1, Math.ceil(groups.size / itemPageSize));
