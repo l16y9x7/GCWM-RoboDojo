@@ -558,7 +558,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 if hasattr(self, "check_support_arm_stable"):
                     for env_idx in env_idx_list:
                         self.check_support_arm_stable(env_idx=env_idx)
-            self.is_episode_end()
+            if hasattr(self, "_initialize_station_world"):
+                # Each scene reaches its final reward check on its own action clock.
+                for env_idx in env_idx_list:
+                    self.is_episode_end([env_idx])
+            else:
+                self.is_episode_end()
 
         def mark_env_unstable(self, env_idx):
             """Flag an env as unstable so run_eval drops it from the eval set.
@@ -934,18 +939,19 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             except Exception as e:
                 print(f"[EvalEnv] persist_resume_manifest after run_eval failed: {e}")
 
-        def is_episode_end(self):
+        def is_episode_end(self, env_idx_list=None):
+            indices = range(self.num_envs) if env_idx_list is None else env_idx_list
             pre_end_flag = deepcopy(self.end_flag)
             pre_success = deepcopy(self.success)
             final_check = False
-            for env_idx in range(self.num_envs):
+            for env_idx in indices:
                 if self.take_action_cnt[env_idx] >= self.step_lim or (
                     not self.success[env_idx] and not self.end_flag[env_idx]
                 ):
                     final_check = True
                     break
-            reward_list = self.reward_manager.get_reward(final_check=final_check)
-            for env_idx in range(self.num_envs):
+            reward_list = self.reward_manager.get_reward(final_check=final_check, env_idx_list=env_idx_list)
+            for env_idx in indices:
                 if self.end_flag[env_idx]:
                     continue
                 if reward_list[env_idx] > 1 - 1e-3:
@@ -957,7 +963,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self.success[env_idx] = False
 
             end_flag_changed_list = [
-                env_idx for env_idx in range(self.num_envs) if self.end_flag[env_idx] != pre_end_flag[env_idx]
+                env_idx for env_idx in indices if self.end_flag[env_idx] != pre_end_flag[env_idx]
             ]
             if len(end_flag_changed_list) > 0:
                 for env_idx in end_flag_changed_list:

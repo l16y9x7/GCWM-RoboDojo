@@ -31,6 +31,10 @@ replaced by references to PNG files under ``images/``), every request to
 ``openai_events.jsonl``, and the ``generation`` record (``input_tokens`` includes cached
 tokens) goes into
 ``result.json`` by :mod:`robodojo.play`.
+
+Each provider attempt is also archived immediately under
+``model_io/request_NNNN/attempt_NN/``: the full request body, unmodified response
+payload, raw HTTP response body (with the default transport), and timing/status metadata.
 """
 
 from __future__ import annotations
@@ -125,25 +129,75 @@ def openai_tools(spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # -- transport ------------------------------------------------------------------
 
 
-def httpx_transport(api_key: str | None) -> Transport:
-    """The default transport: one ``httpx`` client, bearer auth, JSON in and out."""
+class _HTTPTransport:
+    """Keep the response bytes alongside the existing (status, payload) interface."""
 
-    import httpx
+    def __init__(self, api_key: str | None) -> None:
+        import httpx
 
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    client = httpx.Client(headers=headers, timeout=None, trust_env=True)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self.client = httpx.Client(headers=headers, timeout=None, trust_env=True)
+        self.response_body: bytes | None = None
 
-    def post(url: str, body: dict[str, Any], timeout_s: float) -> tuple[int, Any]:
-        response = client.post(url, json=body, timeout=timeout_s)
+    def __call__(self, url: str, body: dict[str, Any], timeout_s: float) -> tuple[int, Any]:
+        self.response_body = None
+        response = self.client.post(url, json=body, timeout=timeout_s)
+        self.response_body = response.content
         try:
             payload: Any = response.json()
         except ValueError:
             payload = response.text
         return response.status_code, payload
 
-    return post
+
+def httpx_transport(api_key: str | None) -> Transport:
+    """The default transport: one ``httpx`` client, bearer auth, JSON in and out."""
+
+    return _HTTPTransport(api_key)
+
+
+class _ModelExchange:
+    """Persist one request/response pair before the transcript can be changed."""
+
+    def __init__(
+        self, out_dir: Path, request: int, attempt: int, body: dict[str, Any]
+    ) -> None:
+        self.path = out_dir / "model_io" / f"request_{request:04d}" / f"attempt_{attempt:02d}"
+        self.path.mkdir(parents=True)
+        self.metadata: dict[str, Any] = {
+            "request": request,
+            "attempt": attempt,
+            "started_at": time.time(),
+            "state": "pending",
+        }
+        self._write_json("request.json", body)
+        self._write_json("metadata.json", self.metadata)
+
+    def _write_json(self, filename: str, value: Any) -> None:
+        (self.path / filename).write_text(
+            json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def complete(
+        self, status_code: int, payload: Any, latency_s: float, *,
+        raw_body: bytes | None, error: dict[str, str] | None,
+    ) -> None:
+        if raw_body is not None:
+            (self.path / "response.raw.txt").write_bytes(raw_body)
+        if error is None:
+            self._write_json("response.json", payload)
+        else:
+            self._write_json("error.json", error)
+        self.metadata.update(
+            state="transport_error" if error else "received",
+            completed_at=time.time(),
+            status_code=status_code,
+            latency_s=round(latency_s, 3),
+            raw_response_available=raw_body is not None,
+        )
+        self._write_json("metadata.json", self.metadata)
 
 
 # -- the loop -------------------------------------------------------------------
@@ -473,27 +527,40 @@ def run_openai_agent(
             if left <= 0 or over():
                 return None
             transport_attempt += 1
+            exchange = _ModelExchange(out_dir, request_rounds, transport_attempt, body)
+            exchange_path = exchange.path.relative_to(out_dir).as_posix()
             with request_log_path.open("a", encoding="utf-8") as handle:
                 handle.write(
                     json.dumps(
-                        transcript.request_manifest(request_rounds, transport_attempt),
+                        {
+                            **transcript.request_manifest(request_rounds, transport_attempt),
+                            "model_io": exchange_path,
+                        },
                         ensure_ascii=False,
                     )
                     + "\n"
                 )
                 handle.flush()
             t0 = time.perf_counter()
+            transport_error = None
             try:
                 code, payload = post(url, body, min(request_timeout_s, left))
             except Exception as exc:  # noqa: BLE001 - transport errors are retried
                 code, payload = 0, f"{type(exc).__name__}: {exc}"
+                transport_error = {"type": type(exc).__name__, "message": str(exc)}
             latency = time.perf_counter() - t0
+            exchange.complete(
+                code, payload, latency,
+                raw_body=post.response_body if isinstance(post, _HTTPTransport) else None,
+                error=transport_error,
+            )
             requests += 1
             ok = code == 200 and isinstance(payload, dict) and payload.get("choices")
             event(
                 "request",
                 request_round=request_rounds,
                 transport_attempt=transport_attempt,
+                model_io=exchange_path,
                 attempt=attempt,
                 status_code=code,
                 latency_s=round(latency, 3),

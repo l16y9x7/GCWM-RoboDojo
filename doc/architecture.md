@@ -221,12 +221,36 @@ host 层把评测客户端包装成 `_backend.Backend` 协议（`execute_tool`�
 | `card.json`、`card/` | 任务卡和第 0 步三路图像 |
 | `openai_events.jsonl` | agent 循环的事件流 |
 | `request_log/requests.jsonl` | 每次模型请求的清单 |
+| `model_io/request_NNNN/attempt_NN/` | 每次模型请求的完整输入、原始响应和状态；每次重试独立保存 |
 | `images/` | 发给模型的所有图片 |
 | `calls.jsonl`、`calls.live.jsonl` | 原语调用账本 |
 | `tool_turns.json` | 每次工具调用的记录 |
 | `steps/NNNN/` | 每个状态变更步的观察图像，`sim_NNN/` 是执行过程中的逐帧图像 |
 | `workspace/` | 模型代码的工作目录 |
 | `robodojo.json`、`batch_runtime.json` | 评测 ID 等对账信息 |
+
+### 逐轮对照模型输入与输出
+
+每局新增 `model_io/` 目录。`request_0001` 表示第一轮模型请求，`attempt_01` 表示该轮第一次发送；429、服务端错误或连接异常触发的重试使用同一轮下的 `attempt_02` 等目录。一次模型回复可以包含多个工具调用，请求编号不等于 Python cell 或动作原语步号。
+
+```text
+model_io/
+  request_0001/
+    attempt_01/
+      request.json       # 实际发送的完整 JSON body
+      response.json      # 服务端完整响应，未经 agent 提取或改写
+      response.raw.txt   # 默认 HTTP transport 收到的正文，JSON 解析前的原始字节
+      metadata.json      # 请求/重试编号、时间、HTTP 状态、耗时
+  request_0002/
+    attempt_01/
+      ...
+```
+
+`request.json` 在发送前写入，包含当时完整的 `messages`、图片 data URI、工具定义、模型名及合并 `extra_body` 后的全部参数。历史图片之后被上下文上限淘汰，不会改变此前保存的请求。打开同一目录的 `request.json` 和 `response.json`，即可对照中间轮次的 prompt 与回答；响应中的工具调用、reasoning、usage 和提供方扩展字段均保留。
+
+响应在工具执行前立即写入，不必等整局退出。非 JSON 的错误正文在 `response.json` 中保存为完整字符串，同时保留 `response.raw.txt`。连接异常没有服务端响应，保存 `error.json`；`metadata.json` 的 `state` 为 `transport_error`。请求尚未返回时为 `pending`，收到 HTTP 响应后为 `received`，具体成功与否查看 `status_code` 和响应正文。自定义 transport 只返回解析后数据时，仅保存 `response.json`，`raw_response_available` 为 `false`。归档不记录 HTTP 鉴权请求头。
+
+`request_log/requests.jsonl` 及 `openai_events.jsonl` 的请求事件增加 `model_io` 相对路径，可直接定位对应的请求/响应目录。此目录由后续运行生成，既有运行记录不会自动补齐。
 
 ## 6. 配置
 
