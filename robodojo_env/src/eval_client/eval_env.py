@@ -238,6 +238,19 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.obs_manager.initialize(self)
 
         def reset(self, seed=None, options=None):
+            if self.num_envs > 1 and os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH"):
+                if not hasattr(self, "_initialize_station_world"):
+                    from src.eval_client.batch_physics import install
+
+                    def emit(event, **fields):
+                        print(json.dumps({"event": event, **fields}), flush=True)
+
+                    self._initialize_station_world = install(self, emit)
+                with self._initialize_station_world():
+                    return self._reset_episode(seed, options)
+            return self._reset_episode(seed, options)
+
+        def _reset_episode(self, seed=None, options=None):
             seed = list(seed)
             if len(seed) < self.num_envs:
                 seed = seed + [None] * (self.num_envs - len(seed))
