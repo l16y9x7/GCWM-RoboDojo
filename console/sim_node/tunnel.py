@@ -6,6 +6,8 @@ import os
 import socket
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from .config import SimNodeConfig
 from .logging import log_event
 
@@ -17,6 +19,10 @@ class TunnelSupervisor:
         self.process: subprocess.Popen | None = None
         self._backoff_s = 1.0
         self._retry_at = 0.0
+        self._last_probe_at = 0.0
+        self._probe_failures = 0
+        self._probe_interval_s = 5.0
+        self._probe_failure_threshold = 3
 
     @property
     def enabled(self) -> bool:
@@ -27,11 +33,32 @@ class TunnelSupervisor:
             return True
         if self.process is not None and self.process.poll() is None:
             missing = self._missing_forward_ports()
-            if not missing:
-                return True
-            self._stop_process()
-            self._schedule_retry(f"ssh is alive but local forward listeners are missing: {missing}")
-            return False
+            if missing:
+                self._stop_process()
+                self._schedule_retry(f"ssh is alive but local forward listeners are missing: {missing}")
+                return False
+            now = time.monotonic()
+            if now - self._last_probe_at >= self._probe_interval_s:
+                self._last_probe_at = now
+                if self._scheduler_reachable():
+                    self._probe_failures = 0
+                else:
+                    self._probe_failures += 1
+                    if self._probe_failures >= self._probe_failure_threshold:
+                        failures = self._probe_failures
+                        self._stop_process()
+                        self._schedule_retry(
+                            f"scheduler forward failed {failures} consecutive health probes"
+                        )
+                        self._probe_failures = 0
+                        return False
+                    log_event(
+                        self.logger, logging.WARNING, "tunnel_forward_probe_failed",
+                        failures=self._probe_failures,
+                        threshold=self._probe_failure_threshold,
+                        scheduler_url=self.config.scheduler_url,
+                    )
+            return True
         if self.process is not None:
             return_code = self.process.returncode
             self.process = None
@@ -71,6 +98,8 @@ class TunnelSupervisor:
             self._schedule_retry("ssh started but not all local forward listeners became ready")
             return False
         self._backoff_s = 1.0
+        self._probe_failures = 0
+        self._last_probe_at = time.monotonic()
         log_event(self.logger, logging.INFO, "tunnel_started", pid=self.process.pid,
                   target=self.config.tunnel_target, forward_count=len(self.config.tunnel_forwards))
         return True
@@ -109,6 +138,21 @@ class TunnelSupervisor:
             except OSError:
                 missing.append(local_port)
         return missing
+
+    def _scheduler_reachable(self) -> bool:
+        url = f"{self.config.scheduler_url.rstrip('/')}/health"
+        headers = {}
+        if self.config.scheduler_token:
+            headers["Authorization"] = f"Bearer {self.config.scheduler_token}"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=2.0):
+                return True
+        except urllib.error.HTTPError:
+            # An HTTP response proves that the SSH forward reached the service.
+            return True
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
 
     def _schedule_retry(self, reason: str) -> None:
         delay = self._backoff_s

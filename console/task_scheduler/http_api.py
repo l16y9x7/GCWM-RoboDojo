@@ -129,7 +129,17 @@ class _Handler(BaseHTTPRequestHandler):
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "resume":
                 self._json(200, self.server.service.resume_batch(parts[2]))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "restart":
-                self._json(200, self.server.service.restart_batch(parts[2]))
+                overwrite_existing = body.get("overwrite_existing", False)
+                if not isinstance(overwrite_existing, bool):
+                    raise SchedulerError("invalid_request", "overwrite_existing must be a boolean", 400)
+                store = self._result_store() if overwrite_existing else None
+                delete_artifacts = (
+                    (lambda: store.delete_batch(parts[2])) if store is not None else None
+                )
+                self._json(200, self.server.service.restart_batch(
+                    parts[2], overwrite_existing=overwrite_existing,
+                    delete_artifacts=delete_artifacts,
+                ))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "cancel":
                 self._json(200, self.server.service.cancel_batch(parts[2]))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "assignments":

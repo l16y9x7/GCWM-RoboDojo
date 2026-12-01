@@ -8,6 +8,7 @@ import urllib.request
 from io import BytesIO
 from unittest.mock import patch
 
+from core.models import PolicyDefinition
 from policy_xpolicylab.src.access_service import PolicyAccessService
 from policy_xpolicylab.src.http_api import create_http_server as create_policy_server
 from policy_xpolicylab.src.instance_manager import PolicyInstanceManager
@@ -179,7 +180,7 @@ class WebAPITests(unittest.TestCase):
         with patch("web.server.discover_packages", return_value=packages) as discover:
             status, catalog = self.request("GET", "/api/policy-catalog?refresh=1")
         self.assertEqual(status, 200)
-        self.assertEqual(catalog["packages"], packages)
+        self.assertEqual(catalog["packages"], [{"policy_id": "candidate", "available": True}])
         discover.assert_called_once_with(force=True)
 
     def test_workstation_pool_config_is_scheduler_backed_and_allows_live_resize(self):
@@ -448,6 +449,78 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(error.exception.code, 409)
         self.assertTrue(active_dir.exists())
 
+    def test_restart_batch_can_overwrite_or_preserve_existing_results(self):
+        self.scheduler_service.register_policy("restart-policy", ready=True)
+
+        def create_finished_batch(batch_name, result_id):
+            batch = self.scheduler_service.create_batch({
+                "name": batch_name,
+                "policy_id": "restart-policy",
+                "task_plan": [{"task_name": "stack_blocks", "seed": 1}],
+            })
+            with self.scheduler_service._db:
+                self.scheduler_service._db.execute(
+                    "UPDATE batches SET state='completed' WHERE batch_id=?", (batch["batch_id"],),
+                )
+            self.result_store.create({
+                "identity": {"batch_id": batch["batch_id"], "item_id": batch["items"][0]["item_id"],
+                             "execution_id": f"exec-{result_id}", "simulation_run_id": result_id},
+                "result_id": result_id,
+                "task_name": "stack_blocks",
+                "policy_id": "restart-policy",
+                "seed": 1,
+                "result": {"success": True},
+            })
+            return batch, self.result_store.root / batch["batch_id"] / "results" / result_id
+
+        overwritten, overwritten_dir = create_finished_batch("overwrite", "sim-overwrite")
+        with patch("web.server._Handler._prepare_batch_policy", return_value=True):
+            status, restarted = self.request(
+                "POST", f"/api/batches/{overwritten['batch_id']}/restart", {"overwrite_existing": True},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(restarted["state"], "queued")
+        self.assertFalse(overwritten_dir.exists())
+        self.assertEqual(self.result_store.list_batch(overwritten["batch_id"])["count"], 0)
+
+        preserved, preserved_dir = create_finished_batch("preserve", "sim-preserve")
+        with patch("web.server._Handler._prepare_batch_policy", return_value=True):
+            status, restarted = self.request(
+                "POST", f"/api/batches/{preserved['batch_id']}/restart", {"overwrite_existing": False},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(restarted["state"], "queued")
+        self.assertTrue(preserved_dir.exists())
+        self.assertEqual(self.result_store.list_batch(preserved["batch_id"])["count"], 1)
+
+    def test_restart_batch_overwrite_rejects_active_batch_without_deleting_results(self):
+        self.scheduler_service.register_policy("restart-policy", ready=True)
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "restart-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 0}],
+        })
+        self.scheduler_service.start_batch(batch["batch_id"])
+        result_dir = self.result_store.root / batch["batch_id"] / "results" / "sim-active"
+        result_dir.mkdir(parents=True)
+        (result_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+        with patch("web.server._Handler._prepare_batch_policy", return_value=True):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("POST", f"/api/batches/{batch['batch_id']}/restart", {"overwrite_existing": True})
+
+        self.assertEqual(error.exception.code, 409)
+        self.assertTrue(result_dir.exists())
+
+    def test_restart_batch_rejects_non_boolean_overwrite_option(self):
+        self.scheduler_service.register_policy("restart-policy", ready=True)
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "restart-policy", "task_plan": [{"task_name": "stack_blocks", "seed": 0}],
+        })
+        with patch("web.server._Handler._prepare_batch_policy", return_value=True):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request("POST", f"/api/batches/{batch['batch_id']}/restart", {"overwrite_existing": "yes"})
+
+        self.assertEqual(error.exception.code, 400)
+
     def test_policy_listing_recovers_access_registration_lost_after_restart(self):
         self.scheduler_service.register_policy("roboskylar", ready=True)
         package = {
@@ -478,10 +551,23 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(batch["policy_id"], "roboskylar")
 
+    def test_policy_listing_ignores_reported_instance_capacity(self):
+        self.policy_service.register_policy(PolicyDefinition(
+            policy_id="thin-smoke", policy_name="Thin Smoke", entrypoint="model:Model",
+        ))
+        with patch.object(self.policy_service, "max_instances_per_gpu", return_value=1):
+            status, _ = self.request("GET", "/api/policies")
+
+        self.assertEqual(status, 200)
+        row = self.scheduler_service._db.execute(
+            "SELECT max_instances_per_gpu FROM policies WHERE policy_id='thin-smoke'",
+        ).fetchone()
+        self.assertEqual(row[0], 30)
+
     def test_batch_does_not_store_legacy_concurrency_fields(self):
         self.scheduler_service.register_policy("roboskylar", ready=True)
         with patch("web.server._Handler._recover_policy_access", return_value=(True, None)), patch(
-            "web.server._Handler._sync_policy_capacity", return_value=(True, None),
+            "web.server._Handler._sync_policy_ready", return_value=(True, None),
         ), patch(
             "web.server.discover_packages", return_value=[],
         ):

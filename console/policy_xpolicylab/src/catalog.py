@@ -57,19 +57,12 @@ def load_launch_profile(package_dir: str | Path) -> dict[str, Any]:
         raise ValueError("launch.json port must be between 1 and 65535")
     if not isinstance(value.get("host", "127.0.0.1"), str):
         raise ValueError("launch.json host must be a string")
-    if isinstance(value.get("max_instances", 1), bool) or not isinstance(value.get("max_instances", 1), int) or value.get("max_instances", 1) < 1:
-        raise ValueError("launch.json max_instances must be a positive integer")
     port_count = value.get("port_count", 1)
     if isinstance(port_count, bool) or not isinstance(port_count, int) or port_count < 1 or port + port_count > 65536:
         raise ValueError("launch.json port_count must describe a valid port range")
     if port_count > 1 and not any("{policy_port}" in part for part in command):
         raise ValueError("launch.json command must use {policy_port} for a port range")
-    policy_python = os.getenv("ROBODOJO_POLICY_PYTHON", sys.executable)
-    value["python"] = str(value.get("python", policy_python)).replace("{policy_python}", policy_python)
-    value["command"] = [
-        part.replace("{package_dir}", str(Path(package_dir))).replace("{policy_python}", policy_python)
-        for part in command
-    ]
+    value["command"] = [part.replace("{package_dir}", str(Path(package_dir))) for part in command]
     if value.get("cwd") is not None:
         value["cwd"] = str(Path(str(value["cwd"]).replace("{package_dir}", str(Path(package_dir)))))
     if value.get("log_path"):
@@ -109,7 +102,6 @@ def _inspect_package(package_dir: Path, *, timeout_s: float) -> dict[str, Any] |
         base.update({
             "available": True,
             "checks": list(report["checks"]),
-            "max_instances": profile.get("max_instances", 1),
             "launch_port": profile["port"],
             "launch_host": profile.get("host", "127.0.0.1"),
         })
@@ -130,8 +122,15 @@ def validate_package_in_runtime(
     env = os.environ.copy()
     current_path = env.get("PYTHONPATH", "")
     workspace = REPOSITORY_ROOT.parent
-    import_paths = [REPOSITORY_ROOT, workspace / "src", workspace / "robodojo_env", workspace / "robodojo_env/XPolicyLab"]
-    env["PYTHONPATH"] = os.pathsep.join(map(str, import_paths)) + (os.pathsep + current_path if current_path else "")
+    import_paths = [
+        REPOSITORY_ROOT,
+        workspace / "src",
+        workspace / "robodojo_env",
+        workspace / "robodojo_env" / "XPolicyLab",
+    ]
+    env["PYTHONPATH"] = os.pathsep.join(map(str, import_paths)) + (
+        os.pathsep + current_path if current_path else ""
+    )
     checked = subprocess.run(
         [str(python), "-c", validator, str(package_dir)],
         cwd=REPOSITORY_ROOT,

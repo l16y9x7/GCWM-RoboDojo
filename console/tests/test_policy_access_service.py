@@ -88,7 +88,7 @@ class PolicyAccessServiceTests(unittest.TestCase):
             ),
         )
 
-    def test_instance_limit_uses_lower_of_environment_and_package_capacity(self):
+    def test_instance_limit_uses_platform_capacity_and_ignores_package_capacity(self):
         manager = PolicyInstanceManager(ready_probe=lambda instance: True)
         with patch.dict(os.environ, {"POLICY_INSTANCES_PER_GPU": "2"}):
             service = PolicyAccessService(instance_manager=manager)
@@ -99,10 +99,23 @@ class PolicyAccessServiceTests(unittest.TestCase):
             policy,
             launch_spec=PolicyLaunchSpec(
                 command=(sys.executable, "-c", "import time; time.sleep(30)"),
-                port=_free_port(), ready_timeout_s=1, max_instances=4,
+                port=_free_port(), ready_timeout_s=1, max_instances=1,
             ),
         )
         self.assertEqual(service.max_instances_per_gpu(policy.policy_id), 2)
+        instances = [
+            service.start_instance(policy.policy_id, PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(), ready_timeout_s=1, max_instances=1,
+            ))
+            for _ in range(2)
+        ]
+        self.assertEqual(len(instances), 2)
+        with self.assertRaisesRegex(PolicyAccessError, "instance limit reached"):
+            service.start_instance(policy.policy_id, PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(), ready_timeout_s=1, max_instances=1,
+            ))
         service.close()
 
     def test_policy_access_accepts_thirty_instances_when_package_allows_thirty(self):
@@ -146,7 +159,7 @@ class PolicyAccessServiceTests(unittest.TestCase):
             )
             self.assertEqual(instance.port, first_port + 1)
 
-    def test_registered_max_instances_prevents_duplicate_policy_server(self):
+    def test_registered_package_max_instances_does_not_limit_duplicate_policy_server(self):
         limited = PolicyDefinition(
             policy_id="policy_limited",
             policy_name="thin_smoke",
@@ -170,15 +183,15 @@ class PolicyAccessServiceTests(unittest.TestCase):
             ),
         )
         self.assertEqual(first.state, PolicyInstanceState.READY)
-        with self.assertRaisesRegex(PolicyAccessError, "instance limit reached"):
-            self.service.start_instance(
-                limited.policy_id,
-                PolicyLaunchSpec(
-                    command=(sys.executable, "-c", "import time; time.sleep(30)"),
-                    port=_free_port(),
-                    ready_timeout_s=1,
-                ),
-            )
+        second = self.service.start_instance(
+            limited.policy_id,
+            PolicyLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(30)"),
+                port=_free_port(),
+                ready_timeout_s=1,
+            ),
+        )
+        self.assertEqual(second.state, PolicyInstanceState.READY)
 
     def test_session_routes_observation_and_closes_client(self):
         self._start_instance()

@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from core.task_catalog import TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
 from policy_xpolicylab.src.catalog import discover_packages
 from result_store import ResultStore, ResultStoreError
+from result_store.command_history import result_commands
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +51,29 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path)
+        if path.path == "/api/command-snapshots/history":
+            self._proxy("replay", "GET", "/history")
+            return
+        if path.path == "/api/command-snapshots/inventory":
+            self._proxy("replay", "GET", "/inventory")
+            return
+        if path.path == "/api/command-snapshots/source":
+            self._proxy("replay", "GET", "/source?" + path.query)
+            return
+        if path.path == "/api/command-snapshots/catalog":
+            self._proxy("replay", "GET", "/catalog?" + path.query)
+            return
+        match = re.fullmatch(r"/api/command-snapshots/jobs/([a-f0-9]{32})(/state)?", path.path)
+        if match:
+            self._proxy("replay", "GET", "/jobs/" + match[1] + (match[2] or ""))
+            return
+        match = re.fullmatch(r"/api/command-snapshots/results/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", path.path)
+        if match:
+            try:
+                self._json(200, result_commands(self.server.result_store, *match.groups()))
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self._json(200, {"commands": [], "reason": str(exc)})
+            return
         if path.path == "/api/health":
             scheduler = self._upstream("scheduler", "GET", "/health")
             policy = self._upstream("policy", "GET", "/v1/policies")
@@ -73,7 +97,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("policy", "GET", "/v1/resources")
             return
         if path.path == "/api/policy-catalog":
-            self._json(200, {"packages": discover_packages(force="refresh=1" in path.query)})
+            packages = discover_packages(force="refresh=1" in path.query)
+            self._json(200, {
+                "packages": [
+                    {key: value for key, value in package.items() if key != "max_instances"}
+                    for package in packages
+                ],
+            })
             return
         if path.path == "/api/tasks":
             self._json(200, {
@@ -138,6 +168,19 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except ValueError as exc:
             self._json(400, {"error": {"code": "invalid_json", "message": str(exc)}})
+            return
+        if parts == ["api", "command-snapshots", "jobs"]:
+            if "result_id" in body:
+                try:
+                    if type(body.get("cell")) is not int:
+                        raise ValueError("命令编号无效")
+                    snapshot = result_commands(self.server.result_store, body["batch_id"], body["result_id"], body["cell"])
+                    body = {"mode": "replay", "snapshot": snapshot,
+                            "origin": {"batch": body["batch_id"], "run": body["result_id"]}}
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    self._json(400, {"error": {"message": str(exc)}})
+                    return
+            self._proxy("replay", "POST", "/jobs", body)
             return
         if parts == ["api", "records", "clear"]:
             self._proxy("scheduler", "POST", "/v1/records/clear", body)
@@ -220,12 +263,10 @@ class _Handler(BaseHTTPRequestHandler):
             item.get("policy", {}).get("policy_id"): item
             for item in (policy_payload or {}).get("policies", [])
         }
-        for policy_id, access_entry in access_entries.items():
-            capacity = access_entry.get("max_instances_per_gpu")
-            if isinstance(capacity, int) and not isinstance(capacity, bool):
-                self._upstream("scheduler", "POST", "/v1/policies", {
-                    "policy_id": policy_id, "ready": True, "max_instances_per_gpu": capacity,
-                })
+        for policy_id in access_entries:
+            self._upstream("scheduler", "POST", "/v1/policies", {
+                "policy_id": policy_id, "ready": True,
+            })
         rows = []
         for policy_id in sorted(set(scheduler_entries) | set(access_entries)):
             scheduler_entry = scheduler_entries.get(policy_id, {})
@@ -319,7 +360,7 @@ class _Handler(BaseHTTPRequestHandler):
             if status < 200 or status >= 300:
                 self._json(status, payload or {"error": {"code": "policy_registration_failed", "message": error}})
                 return
-        synced, sync_error = self._sync_policy_capacity(policy_id)
+        synced, sync_error = self._sync_policy_ready(policy_id)
         scheduler_status, scheduler_payload, scheduler_error = (
             (200, {"policy_id": policy_id, "state": "ready"}, None)
             if synced else (503, {}, sync_error)
@@ -344,17 +385,16 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(201, {"policy": payload, "scheduler": scheduler_payload})
 
-    def _sync_policy_capacity(self, policy_id: str) -> tuple[bool, str | None]:
+    def _sync_policy_ready(self, policy_id: str) -> tuple[bool, str | None]:
         status, payload, error = self._upstream("policy", "GET", "/v1/policies")
         if status != 200:
             return False, error or "策略接入层不可用"
         entry = next((item for item in (payload or {}).get("policies", [])
                       if item.get("policy", {}).get("policy_id") == policy_id), None)
-        capacity = entry.get("max_instances_per_gpu") if entry else None
-        if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 30:
-            return False, f"策略接入层未提供有效的每 GPU 实例上限: {policy_id}"
+        if entry is None:
+            return False, f"策略接入层尚未登记: {policy_id}"
         status, result, error = self._upstream("scheduler", "POST", "/v1/policies", {
-            "policy_id": policy_id, "ready": True, "max_instances_per_gpu": capacity,
+            "policy_id": policy_id, "ready": True,
         })
         if status < 200 or status >= 300:
             return False, error or str((result or {}).get("error", {}).get("message") or f"HTTP {status}")
@@ -370,12 +410,12 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             })
             return False
-        synced, capacity_error = self._sync_policy_capacity(policy_id)
+        synced, sync_error = self._sync_policy_ready(policy_id)
         if not synced:
             self._json(503, {
                 "error": {
-                    "code": "policy_capacity_unavailable",
-                    "message": capacity_error or "无法读取策略端并发上限",
+                    "code": "policy_sync_unavailable",
+                    "message": sync_error or "无法同步策略就绪状态",
                 },
             })
             return False
@@ -447,7 +487,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _upstream(self, service: str, method: str, path: str,
                   body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any] | None, str | None]:
-        if service == "scheduler":
+        if service == "replay":
+            base = os.getenv("COMMAND_REPLAY_URL", "").rstrip("/")
+            token = os.getenv("COMMAND_REPLAY_TOKEN")
+            if not base or not token:
+                return 0, None, "此控制台尚未连接独立仿真回放服务"
+        elif service == "scheduler":
             base, token = self.server.scheduler_url, self.server.scheduler_token
         else:
             base, token = self.server.policy_url, self.server.policy_token
@@ -458,7 +503,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/json"
         request = Request(base + path, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=8 if method == "GET" else 30) as response:
+            with urlopen(request, timeout=90 if service == "replay" else (8 if method == "GET" else 30)) as response:
                 raw = response.read()
                 payload = json.loads(raw) if raw else {}
                 return response.status, payload, None
@@ -482,8 +527,9 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise ValueError("invalid Content-Length") from exc
-        if length < 0 or length > 1024 * 1024:
-            raise ValueError("request body exceeds 1 MiB")
+        limit = 96 if urlsplit(self.path).path == "/api/command-snapshots/jobs" else 1
+        if not 0 <= length <= limit * 1024 * 1024:
+            raise ValueError(f"request body exceeds {limit} MiB")
         try:
             value = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

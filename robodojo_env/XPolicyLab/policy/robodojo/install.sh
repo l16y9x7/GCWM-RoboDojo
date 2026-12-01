@@ -13,15 +13,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-XPL_ROOT="${ROBODOJO_XPL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
-if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
-    XPL_ROOT="$(cd "${SCRIPT_DIR}/../../../../robodojo_env/XPolicyLab" && pwd)"
-fi
+XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CHECKOUT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../.." && pwd)"
 if [[ -f "${CHECKOUT}/src/robodojo/__init__.py" ]]; then
     DEFAULT_SOURCE="${CHECKOUT}"
-elif [[ -f "${XPL_ROOT}/../../src/robodojo/__init__.py" ]]; then
-    DEFAULT_SOURCE="$(cd "${XPL_ROOT}/../.." && pwd)"
 else
     DEFAULT_SOURCE=""
 fi

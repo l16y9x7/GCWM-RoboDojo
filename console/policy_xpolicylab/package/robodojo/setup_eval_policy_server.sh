@@ -17,7 +17,10 @@ XPL_ROOT="${ROBODOJO_XPL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
     XPL_ROOT="$(cd "${SCRIPT_DIR}/../../../../robodojo_env/XPolicyLab" && pwd)"
 fi
-REPO_ROOT="$(cd "${XPL_ROOT}/../.." && pwd)"
+if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
+    echo "[SERVER] cannot locate XPolicyLab runtime; set ROBODOJO_XPL_ROOT" >&2
+    exit 1
+fi
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 UTILS_DIR="${XPL_ROOT}/utils"
 
@@ -27,6 +30,16 @@ if [[ -f "${ROBODOJO_ENV_FILE}" ]]; then
     set -a
     # shellcheck disable=SC1090
     source "${ROBODOJO_ENV_FILE}"
+    set +a
+fi
+# The console owns the shared model credentials. Load that same config when
+# policy instances are started independently of the console launcher.
+REPOSITORY_ROOT="$(cd "${XPL_ROOT}/../.." && pwd)"
+MODEL_API_ENV_FILE="${ROBODOJOGO_MODEL_API_ENV_FILE:-${REPOSITORY_ROOT}/console/policy_xpolicylab/model_api/.env}"
+if [[ -f "${MODEL_API_ENV_FILE}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${MODEL_API_ENV_FILE}"
     set +a
 fi
 unset HIGHWAY_TOKEN
@@ -43,28 +56,21 @@ if [[ -z "${ROBODOJO_API_KEY_ENV:-}" ]]; then
     fi
 fi
 
-if [[ -z "${ROBODOJO_MODEL}" || -z "${ROBODOJO_BASE_URL}" ]]; then
-    echo "[SERVER] missing model settings; set ROBODOJO_MODEL/ROBODOJO_BASE_URL or provide ${ROBODOJO_ENV_FILE}" >&2
+if [[ -z "${ROBODOJO_MODEL}" || -z "${ROBODOJO_BASE_URL}" || -z "${ROBODOJO_API_KEY_ENV:-}" || -z "${!ROBODOJO_API_KEY_ENV:-}" ]]; then
+    echo "[SERVER] missing model settings; configure ${MODEL_API_ENV_FILE} or ${ROBODOJO_ENV_FILE}" >&2
     exit 1
 fi
 
 policy_name="$(basename "${SCRIPT_DIR}")"
-yaml_file="${SCRIPT_DIR}/deploy.yml"
+yaml_file="${XPL_ROOT}/policy/${policy_name}/deploy.yml"
 
 echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}"
 
-if [[ -f "${policy_conda_env}" && -x "${policy_conda_env}" ]]; then
-    POLICY_PYTHON="${policy_conda_env}"
-elif [[ -x "${policy_conda_env}/bin/python" ]]; then
-    POLICY_PYTHON="${policy_conda_env}/bin/python"
-else
-    source "$(conda info --base)/etc/profile.d/conda.sh"
-    conda activate "${policy_conda_env}"
-    POLICY_PYTHON="$(command -v python)"
-fi
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "${policy_conda_env}"
 
 if [[ -z "${ROBODOJO_SAM3_API_URL:-}" ]]; then
-    echo "[SERVER] shared SAM3 service is required; start console/policy_xpolicylab/model_api first" >&2
+    echo "[SERVER] shared SAM3 service is required; start RoboDojoGo model_api first" >&2
     exit 1
 fi
 unset SAM3_CHECKPOINT_PATH
@@ -74,9 +80,9 @@ unset SAM3_CHECKPOINT_PATH
 exec env \
     PYTHONUNBUFFERED=1 \
     PYTHONWARNINGS=ignore::UserWarning \
-    PYTHONPATH="${REPO_ROOT}/src:${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    PYTHONPATH="${REPOSITORY_ROOT}/src:${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
-    "${POLICY_PYTHON}" "${XPL_ROOT}/setup_policy_server.py" \
+    python "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \
         --overrides \
             port="${policy_server_port}" \

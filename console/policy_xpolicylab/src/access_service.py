@@ -129,10 +129,7 @@ class PolicyAccessService:
             return tuple(self._policies[key] for key in sorted(self._policies))
 
     def max_instances_per_gpu(self, policy_id: str) -> int:
-        with self._lock:
-            spec = self._launch_specs.get(policy_id)
-            package_limit = spec.max_instances if spec is not None else self.instances_per_gpu
-            return min(package_limit, self.instances_per_gpu)
+        return self.instances_per_gpu
 
     def register_environment(
         self,
@@ -167,7 +164,6 @@ class PolicyAccessService:
             if definition is None:
                 raise PolicyAccessError(f"unknown policy: {policy_id}")
             launch_lock = self._launch_locks.setdefault(policy_id, RLock())
-            registered_spec = self._launch_specs.get(policy_id)
         environment_id = definition.environment_ref or spec.environment_id
         if definition.environment_ref and spec.environment_id and definition.environment_ref != spec.environment_id:
             raise PolicyAccessError("launch environment does not match policy environment_ref")
@@ -182,9 +178,7 @@ class PolicyAccessService:
         # duplicate policy servers.
         with launch_lock:
             with self._lock:
-                package_limit = registered_spec.max_instances if registered_spec is not None else spec.max_instances
-                capacity = min(package_limit, self.instances_per_gpu)
-                self._ensure_capacity_locked(policy_id, capacity)
+                self._ensure_capacity_locked(policy_id, self.instances_per_gpu)
             return self.instance_manager.start(policy_id, spec)
 
     def _ensure_capacity_locked(self, policy_id: str, max_instances: int) -> None:

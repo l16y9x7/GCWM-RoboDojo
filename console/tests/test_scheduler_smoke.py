@@ -311,7 +311,7 @@ class SchedulerHTTPSmokeTests(unittest.TestCase):
         completed = self._wait_batch(created["batch_id"])
         self.assertEqual(completed["item_counts"], {"succeeded": 4})
 
-    def test_policy_instance_capacity_limits_workstation_wave(self):
+    def test_policy_reported_capacity_does_not_limit_workstation_wave(self):
         self.client.request("POST", "/v1/workstation-pool", {"size": 2})
         self.client.request("POST", "/v1/policies", {
             "policy_id": "thin-smoke", "ready": True, "max_instances_per_gpu": 1,
@@ -324,7 +324,10 @@ class SchedulerHTTPSmokeTests(unittest.TestCase):
         started = self.client.request("POST", f"/v1/batches/{created['batch_id']}/start", {})
 
         assigned = [item for item in started["items"] if item["state"] == "assigned"]
-        self.assertEqual(len(assigned), 1)
+        self.assertEqual(len(assigned), 2)
+        self.assertEqual({item["workstation_id"] for item in assigned}, {
+            "node-smoke-gpu-2-ws-01", "node-smoke-gpu-2-ws-02",
+        })
         completed = self._wait_batch(created["batch_id"])
         self.assertEqual(completed["item_counts"], {"succeeded": 3})
 

@@ -51,6 +51,7 @@ class TaskPlanItem(ModelMixin):
     task_name: str
     seed: int
     repeat_count: int = 1
+    layout_id: int | None = None
 
     def __post_init__(self) -> None:
         _require_text("task_name", self.task_name)
@@ -58,6 +59,8 @@ class TaskPlanItem(ModelMixin):
             raise ModelValidationError("seed must be an integer")
         if isinstance(self.repeat_count, bool) or not isinstance(self.repeat_count, int) or self.repeat_count < 1:
             raise ModelValidationError("repeat_count must be a positive integer")
+        if self.layout_id is not None and (type(self.layout_id) is not int or self.layout_id < 0):
+            raise ModelValidationError("layout_id must be a nonnegative integer")
 
 
 @dataclass(frozen=True)

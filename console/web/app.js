@@ -1,7 +1,10 @@
 const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', settings: '节点状态'};
-const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, officialTaskPlan: [], officialEpisodeCount: 0, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false};
+const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsAt: 0, resultsLoading: false, taskCatalogLoaded: false, resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false};
 const stationScrollPositions = new Map();
 let activeEpisodeFramePlayer = null;
+let scrollInteractionAt = 0;
+let refreshAfterCurrent = false;
+let episodeAssetsPromise = null;
 const MAX_ITEM_ATTEMPT_COUNT = 4;
 const ACTIVE_WORKSTATION_STATES = new Set(['reserved', 'preparing', 'scene_ready', 'running', 'cleaning']);
 
@@ -74,14 +77,43 @@ function showView(name, {pushHistory = true} = {}) {
   document.getElementById('crumb-current').textContent = labels[name] || name;
   if (name === 'results') renderResults();
   if (name === 'episodes') renderEpisodePage();
+  if (name === 'episodes' && new URLSearchParams(location.hash.slice(1)).get('source') !== 'archive') {
+    loadEpisodeAssets().then(() => {
+      if (document.getElementById('view-episodes').classList.contains('active') && state.selectedEpisodeReplay) updateEpisodeReplay();
+    }).catch(() => {});
+  }
   if (name === 'policies') refreshPolicyCatalog();
+  if (name === 'batches' && !state.taskCatalogLoaded) refreshTaskCatalog();
+  if ((name === 'results' || name === 'episodes') && Date.now() - state.resultsAt > 5000) {
+    if (state.busy) refreshAfterCurrent = true;
+    else refreshAll();
+  }
   window.scrollTo({top: 0, behavior: 'smooth'});
+}
+
+function loadEpisodeAssets() {
+  if (window.marked && window.hljs?.getLanguage('python')) return Promise.resolve();
+  if (episodeAssetsPromise) return episodeAssetsPromise;
+  const loadScript = src => new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = false;
+    script.onload = resolve;
+    script.onerror = () => { script.remove(); reject(new Error(`无法加载 ${src}`)); };
+    document.head.append(script);
+  });
+  episodeAssetsPromise = loadScript('/vendor/marked.min.js')
+    .then(() => loadScript('/vendor/highlight.min.js'))
+    .then(() => loadScript('/vendor/python.min.js'))
+    .catch(error => { episodeAssetsPromise = null; throw error; });
+  return episodeAssetsPromise;
 }
 
 function pauseEpisodeVideos() {
   document.querySelectorAll('video').forEach(video => video.pause());
   if (!activeEpisodeFramePlayer) return;
-  clearInterval(activeEpisodeFramePlayer.timer);
+  clearTimeout(activeEpisodeFramePlayer.timer);
+  cancelAnimationFrame(activeEpisodeFramePlayer.animationFrame);
   const button = activeEpisodeFramePlayer.element.querySelector('[data-frame-play]');
   if (button) button.textContent = '播放';
   activeEpisodeFramePlayer.element.dataset.playing = 'false';
@@ -105,13 +137,11 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务</option><option value="all">全量任务 · ${Object.values(state.taskGroups).flat().length || 54} 项</option><option value="official">标准任务 · 官方配置</option></select></div>
-      <div class="field"><label for="seed-mode">Seed 分配</label><select id="seed-mode"><option value="auto" selected>自动分配</option><option value="manual">手动分配</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>单任务联调</option><option value="non-open">34 个非 Open 任务</option></select></div>
+      <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div></div>
-      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint">逐项选择任务和重复次数</span></div>
-      <div class="task-plan-settings"><div class="field hidden" data-slot="scope-seed-option"><label for="scope-seed">Seed</label><input id="scope-seed" type="number" min="0" max="2" step="1" value="0" inputmode="numeric" required disabled></div>
-      <div class="field hidden" data-slot="scope-repeat-option"><label for="scope-repeat">每个任务重复次数</label><input id="scope-repeat" type="number" min="1" max="1000" value="1"></div></div>
-      <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">+ 添加任务</button></div>
+      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint"></span></div>
+      <div data-slot="task-rows"></div></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
     </div></section><div class="stack batch-control-stack"><section class="section batch-control"><div class="section-head"><div class="batch-control-title"><h2>批次详情与控制</h2><select class="batch-selector" data-slot="batch-selector" aria-label="选择已创建批次"></select></div></div><div class="section-body" data-slot="selected-batch"></div></section></div></div>`;
   document.getElementById('view-results').innerHTML = `
@@ -132,39 +162,95 @@ function syncTaskPlanMode() {
   if (!form) return;
   const scope = form.querySelector('[name="task-scope"]').value;
   const selected = scope === 'selected';
-  const allTasks = scope === 'all';
-  const official = scope === 'official';
   form.querySelector('[data-slot="task-rows"]').classList.toggle('hidden', !selected);
-  form.querySelector('[data-action="add-task"]').classList.toggle('hidden', !selected);
   form.querySelectorAll('[data-slot="task-rows"] input, [data-slot="task-rows"] select').forEach(input => {
     input.disabled = !selected;
   });
-  const scopeRepeat = form.querySelector('#scope-repeat');
-  form.querySelector('[data-slot="scope-repeat-option"]').classList.toggle('hidden', selected);
-  scopeRepeat.disabled = selected;
-  const seedMode = form.querySelector('#seed-mode');
-  const manualSeed = seedMode.value === 'manual';
-  form.querySelector('[data-slot="scope-seed-option"]').classList.toggle('hidden', selected);
-  const scopeSeed = form.querySelector('#scope-seed');
-  scopeSeed.disabled = !manualSeed || selected;
-  scopeSeed.required = manualSeed && !selected;
-  form.querySelectorAll('[data-slot="task-rows"] [name="seed"]').forEach(input => {
-    input.disabled = !selected || !manualSeed;
-    input.required = selected && manualSeed;
-  });
   form.querySelector('[data-slot="task-plan-hint"]').textContent = selected
-    ? '逐项选择任务和重复次数'
-    : allTasks ? '全量任务使用统一重复次数' : '标准任务使用统一重复次数';
+    ? '为所选 Seed 选择布局编号或取前 N 个布局'
+    : '34 个非 Open 任务，共 1700 个布局；Generalization 标准与 random 各取 25 个';
+  if (selected) form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
 }
 
 function taskRow(task = {}) {
   const taskOptions = Object.entries(state.taskGroups).map(([group, tasks]) => `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${tasks.map(name => `<option value="${escapeHtml(name)}" ${name === task.task_name ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')}</optgroup>`).join('');
-  const seedDisabled = document.querySelector('#seed-mode')?.value !== 'manual';
   return `<div class="task-item">
+    <div class="task-fields">
     <select name="task_name" required aria-label="任务组与任务">${taskOptions || '<option value="">加载任务目录…</option>'}</select>
-    <label class="task-seed-field"><span>Seed</span><input name="seed" type="number" min="0" max="2" step="1" value="${task.seed ?? 0}" inputmode="numeric" aria-label="Seed" ${seedDisabled ? 'disabled' : 'required'}></label>
-    <label class="task-repeat-field"><span>重复次数</span><input name="repeat_count" type="number" min="1" max="10000" value="${task.repeat_count || 1}" aria-label="重复次数"></label>
-    <button class="icon-btn" type="button" data-action="remove-task" title="移除任务" aria-label="移除任务">×</button></div>`;
+    <label class="task-layout-field"><span>布局（可选）</span><input name="layout_ids" placeholder="如 0–4 或 0,2,4" aria-label="布局编号" value="${escapeHtml(String(task.layout_id ?? ''))}"></label>
+    <label class="task-count-field"><span>布局数</span><input name="layout_count" type="number" min="1" max="10000" value="1" required aria-label="布局数"></label>
+    </div><div class="layout-summary" aria-live="polite"></div></div>`;
+}
+
+function taskLayoutSelection(row) {
+  const task = row.querySelector('[name="task_name"]').value;
+  const seeds = [Number(document.getElementById('evaluation-seed').value)];
+  return {task, seeds, catalog: state.layoutCatalog?.[task],
+    text: row.querySelector('[name="layout_ids"]').value.trim(),
+    count: row.querySelector('[name="layout_count"]').valueAsNumber};
+}
+
+function buildLayoutPlan({task, seeds, catalog, text, count}) {
+  if (!catalog) throw new Error('此任务的布局目录尚未加载');
+  const explicit = parseLayoutIds(text);
+  if (!explicit.length && (!Number.isSafeInteger(count) || count < 1)) throw new Error('每 Seed 布局数须为正整数');
+  const plans = [];
+  for (const seed of seeds) {
+    if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择 Seed 0、1 或 2');
+    const available = catalog[seed] || [];
+    if (!explicit.length && count > available.length) throw new Error(`Seed ${seed} 只有 ${available.length} 个布局，请调小数量`);
+    const ids = explicit.length ? explicit : [...available].sort((a, b) => a - b).slice(0, count);
+    const missing = explicit.filter(id => !available.includes(id));
+    if (missing.length) throw new Error(`Seed ${seed} 没有布局 ${missing.join(', ')}`);
+    for (const layout_id of ids) plans.push({task_name: task, seed, layout_id, repeat_count: 1});
+  }
+  return plans;
+}
+
+function buildNonOpenLayoutPlan(seed) {
+  if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择可用的评测 Seed');
+  const generalizationTasks = (state.taskGroups.generalization || []).filter(name => !name.endsWith('_random'));
+  const standaloneTasks = Object.entries(state.taskGroups)
+    .filter(([group]) => !['generalization', 'open'].includes(group))
+    .flatMap(([, tasks]) => tasks);
+  if (standaloneTasks.length !== 22 || generalizationTasks.length !== 12) {
+    throw new Error('任务目录与 34 个非 Open 评测集不匹配');
+  }
+  const plans = [];
+  for (const task of standaloneTasks) {
+    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: 50}));
+  }
+  for (const task of generalizationTasks) {
+    for (const pairedTask of [task, `${task}_random`]) {
+      if (!(state.taskGroups.generalization || []).includes(pairedTask)) {
+        throw new Error(`评测任务缺少 random 变体：${pairedTask}`);
+      }
+      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: 25}));
+    }
+  }
+  return plans;
+}
+
+function updateTaskLayouts(row) {
+  const input = row.querySelector('[name="layout_count"]');
+  const explicit = Boolean(row.querySelector('[name="layout_ids"]').value.trim());
+  if (explicit && !input.readOnly) input.dataset.firstCount = input.value;
+  if (!explicit && input.readOnly) input.value = input.dataset.firstCount ?? '1';
+  input.readOnly = explicit;
+  input.disabled = explicit;
+  if (explicit) input.value = '';
+  const selection = taskLayoutSelection(row);
+  const available = selection.seeds.filter(Number.isInteger).map(seed =>
+    `Seed ${seed} 可用 ${selection.catalog?.[seed]?.length || 0} 个`).join(' · ');
+  const summary = row.querySelector('.layout-summary');
+  let message;
+  try {
+    const plan = buildLayoutPlan(selection);
+    const perSeed = plan.length / selection.seeds.length;
+    if (explicit) input.value = perSeed;
+    message = `Seed ${selection.seeds[0]} ${explicit ? '已选' : '取前'} ${perSeed} 个布局，共 ${plan.length} 次`;
+  } catch (error) { message = error.message; }
+  summary.textContent = [selection.catalog && available, message].filter(Boolean).join(' ｜ ');
 }
 
 function batchesOfState(...states) { return state.batches.filter(batch => states.includes(batch.state)); }
@@ -387,7 +473,7 @@ function renderPolicyLists() {
   if (catalogSlot) {
     catalogSlot.innerHTML = state.policyCatalog.length ? state.policyCatalog.map(candidate => {
       const registered = list.some(item => item.policy_id === candidate.policy_id && item.access_registered);
-      return `<div class="policy-row"><div class="policy-name"><span class="policy-icon">${escapeHtml((candidate.policy_name || candidate.policy_id).slice(0, 2).toUpperCase())}</span><div><strong>${escapeHtml(candidate.policy_name || candidate.policy_id)}</strong><small>${candidate.available ? `校验通过 · ${escapeHtml((candidate.checks || []).join('、'))} · 并发 ${candidate.max_instances}` : `不可用 · ${escapeHtml(candidate.error || '校验失败')}`}</small></div></div><div class="form-actions"><button class="text-link" data-copy-policy-prompt="${escapeHtml(candidate.policy_id)}">复制接入说明</button><button class="button secondary" data-register-policy="${escapeHtml(candidate.policy_id)}" ${!candidate.available || registered ? 'disabled' : ''}>${registered ? '已登记' : '登记'}</button></div></div>`;
+      return `<div class="policy-row"><div class="policy-name"><span class="policy-icon">${escapeHtml((candidate.policy_name || candidate.policy_id).slice(0, 2).toUpperCase())}</span><div><strong>${escapeHtml(candidate.policy_name || candidate.policy_id)}</strong><small>${candidate.available ? `校验通过 · ${escapeHtml((candidate.checks || []).join('、'))}` : `不可用 · ${escapeHtml(candidate.error || '校验失败')}`}</small></div></div><div class="form-actions"><button class="text-link" data-copy-policy-prompt="${escapeHtml(candidate.policy_id)}">复制接入说明</button><button class="button secondary" data-register-policy="${escapeHtml(candidate.policy_id)}" ${!candidate.available || registered ? 'disabled' : ''}>${registered ? '已登记' : '登记'}</button></div></div>`;
     }).join('') : '<div class="empty">策略目录中没有通过检查的 XPolicyLab 包。</div>';
     const status = document.querySelector('[data-slot="catalog-status"]');
     if (status) status.textContent = `扫描到 ${state.policyCatalog.length} 个策略包，其中 ${state.policyCatalog.filter(item => item.available).length} 个通过检查`;
@@ -417,15 +503,10 @@ async function refreshPolicyCatalog(force = false) {
 }
 
 async function refreshTaskCatalog() {
+  if (state.taskCatalogLoaded) return;
   try {
     const result = await api('/tasks');
     state.taskGroups = result.groups || {};
-    state.officialTaskPlan = result.official_standard?.task_plan || [];
-    state.officialEpisodeCount = result.official_standard?.episode_count || 0;
-    const allTaskCount = Object.values(state.taskGroups).flat().length;
-    const allOption = document.querySelector('#task-scope option[value="all"]');
-    if (allOption) allOption.textContent = `全量任务 · ${allTaskCount} 项`;
-    syncTaskPlanMode();
     document.querySelectorAll('[data-slot="task-rows"] .task-item').forEach(row => {
       const select = row.querySelector('[name="task_name"]');
       const selected = select.value || 'stack_bowls';
@@ -433,6 +514,12 @@ async function refreshTaskCatalog() {
       select.innerHTML = options;
       select.value = state.taskGroups && Object.values(state.taskGroups).some(tasks => tasks.includes(selected)) ? selected : (state.taskGroups.generalization?.[0] || '');
     });
+    syncTaskPlanMode();
+    const response = await fetch('/layout_catalog.json', {cache: 'no-cache'});
+    if (!response.ok) throw new Error('无法读取布局目录');
+    state.layoutCatalog = await response.json();
+    state.taskCatalogLoaded = true;
+    syncTaskPlanMode();
   } catch (error) { toast(`任务目录加载失败：${error.message}`, true); }
 }
 
@@ -527,14 +614,14 @@ function renderBatches() {
     const successRate = done ? `${Math.round((counts.succeeded || 0) * 100 / done)}%` : '—';
     const itemRows = !state.batchDataFresh ? '' : items.map(item => {
       const status = itemStatus(item, selected);
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
+      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
     const taskRows = !state.batchDataFresh
-      ? '<tr><td colspan="4" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
-      : itemRows || '<tr><td colspan="4" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${counts.succeeded || 0}</strong></div><div><span>失败</span><strong>${counts.failed || 0}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>工位</th><th>状态</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+      ? '<tr><td colspan="5" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
+      : itemRows || '<tr><td colspan="5" class="empty">该批次暂无任务</td></tr>';
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${counts.succeeded || 0}</strong></div><div><span>失败</span><strong>${counts.failed || 0}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -630,6 +717,35 @@ function showBatchStartChoice(batchId) {
   dialog.showModal();
 }
 
+function showBatchRestartChoice(batchId) {
+  let dialog = document.getElementById('batch-restart-dialog');
+  if (!dialog) {
+    dialog = document.createElement('dialog');
+    dialog.id = 'batch-restart-dialog';
+    dialog.className = 'batch-dialog';
+    dialog.innerHTML = `<h2>重新运行批次</h2><p>如何处理这批任务已有的结果记录？覆盖会删除已有结果、过程文件和关联视频。</p><div class="form-actions"><button class="button danger" data-restart-choice="overwrite">覆盖已有记录</button><button class="button secondary" data-restart-choice="preserve">保留已有记录</button><button class="button quiet" data-restart-choice="cancel">取消</button></div>`;
+    document.body.append(dialog);
+  }
+  dialog.dataset.batchId = batchId;
+  dialog.showModal();
+}
+
+async function restartBatch(batchId, overwriteExisting) {
+  try {
+    await post(`/batches/${encodeURIComponent(batchId)}/restart`, {
+      overwrite_existing: overwriteExisting,
+    });
+    toast(overwriteExisting ? '已覆盖旧记录并重新排队' : '已保留旧记录并重新排队');
+    await syncBatchDetail(batchId).catch(() => null);
+    await refreshAll();
+  } catch (error) {
+    const current = await syncBatchDetail(batchId).catch(() => null);
+    if (current && batchActionConfirmed(current, 'restart')) toast('操作响应异常，但已核实批次状态并同步记录');
+    else toast(`批次操作未能确认：${error.message}；正在等待状态同步`, true);
+    await refreshAll();
+  }
+}
+
 function renderResults() {
   const batchFilter = document.querySelector('[data-filter="batch"]')?.value || '';
   const resultFilter = document.querySelector('[data-filter="result"]')?.value || '';
@@ -682,6 +798,24 @@ function episodeKey(result) {
 function isOptimisticallyDeleted(result) {
   const batchId = result.identity?.batch_id;
   return state.optimisticDeletedBatches.has(batchId) || state.optimisticDeletedRecords.has(episodeKey(result));
+}
+
+async function refreshResultIndex() {
+  if (state.resultsLoading) return;
+  state.resultsLoading = true;
+  try {
+    const response = await api('/results?limit=500');
+    state.results = (response.results || []).filter(result => !isOptimisticallyDeleted(result));
+    state.resultsAt = Date.now();
+    const view = document.querySelector('.view.active')?.id;
+    if (view === 'view-overview') renderBatches();
+    if (view === 'view-results') renderResults();
+    if (view === 'view-episodes') renderEpisodePage();
+  } catch {
+    // The next foreground refresh retries this index without blocking the shell.
+  } finally {
+    state.resultsLoading = false;
+  }
 }
 
 function showEpisodeDeleteDialog(kind, batchId, resultId = '') {
@@ -851,6 +985,7 @@ async function loadEpisodeFrames(player) {
     player.dataset.frameInitialized = 'true';
     if (placeholder) placeholder.hidden = true;
     updateEpisodeFrame(player, 0);
+    preloadEpisodeFrames(player, cameras[selected], 0);
   } catch {
     if (player.dataset.frameRequest === String(requestId)) player.remove();
   }
@@ -875,6 +1010,23 @@ function updateEpisodeFrame(player, index) {
   player.querySelector('[data-frame-position]').textContent = `${current + 1} / ${frames.length} · 仿真步 ${frame.sim_step}`;
 }
 
+function preloadEpisodeFrames(player, frames, start, count = 4) {
+  if (!player._frameDecodeCache) player._frameDecodeCache = new Map();
+  const cache = player._frameDecodeCache;
+  for (let offset = 0; offset < count; offset++) {
+    const frame = frames[start + offset];
+    if (!frame || cache.has(frame.src)) continue;
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = frame.src;
+    const decoded = image.decode ? image.decode().catch(() => image) : new Promise(resolve => {
+      image.onload = image.onerror = () => resolve(image);
+    });
+    cache.set(frame.src, decoded);
+  }
+  while (cache.size > 8) cache.delete(cache.keys().next().value);
+}
+
 function playEpisodeFrames(player) {
   pauseEpisodeVideos();
   const cameras = state.episodeFramePlayers.get(player.dataset.framePlayer);
@@ -886,14 +1038,28 @@ function playEpisodeFrames(player) {
   const button = player.querySelector('[data-frame-play]');
   button.textContent = '暂停';
   player.dataset.playing = 'true';
-  const active = {element: player, timer: null};
+  const active = {element: player, timer: null, animationFrame: null};
   activeEpisodeFramePlayer = active;
-  active.timer = setInterval(() => {
-    if (!player.isConnected || !player.closest('details')?.open) return pauseEpisodeVideos();
+  let previous = performance.now();
+  const advance = async now => {
+    if (!player.isConnected || !player.closest('details')?.open || activeEpisodeFramePlayer !== active) return pauseEpisodeVideos();
+    if (now - previous < 200) {
+      active.animationFrame = requestAnimationFrame(advance);
+      return;
+    }
     const current = Number(seek.value);
     if (current >= frames.length - 1) return pauseEpisodeVideos();
-    updateEpisodeFrame(player, current + 1);
-  }, 200);
+    const next = current + 1;
+    previous = now;
+    preloadEpisodeFrames(player, frames, next);
+    const decoded = player._frameDecodeCache?.get(frames[next].src);
+    if (decoded) await decoded;
+    if (activeEpisodeFramePlayer !== active || !player.isConnected) return;
+    updateEpisodeFrame(player, next);
+    if (next >= frames.length - 1) return pauseEpisodeVideos();
+    active.animationFrame = requestAnimationFrame(advance);
+  };
+  active.animationFrame = requestAnimationFrame(advance);
 }
 
 function replayCode(value) {
@@ -983,9 +1149,22 @@ async function refreshAll(showMessage = false) {
   state.busy = true;
   const scrollSnapshot = captureRefreshScroll();
   try {
-    const [nodesResult, policiesResult, policyResourcesResult, workstationPoolResult, batchesResult, resultsResult] = await Promise.allSettled([
-      api('/nodes'), api('/policies'), api('/policy-resources'), api('/workstation-pool'), api('/batches?limit=50'), api('/results?limit=500'),
+    const activeView = document.querySelector('.view.active')?.id?.replace('view-', '') || 'overview';
+    const needsResults = activeView === 'results' || activeView === 'episodes';
+    const [nodesResult, policiesResult, policyResourcesResult, workstationPoolResult, batchesResult, resultsResult, healthResult] = await Promise.allSettled([
+      api('/nodes'), api('/policies'), api('/policy-resources'), api('/workstation-pool'), api('/batches?limit=50'),
+      needsResults ? api('/results?limit=500') : Promise.resolve(null),
+      api('/health'),
     ]);
+    if (!state.selectedBatchId && batchesResult.status === 'fulfilled') {
+      const batches = (batchesResult.value.batches || []).filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id));
+      state.selectedBatchId = batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || batches[0]?.batch_id || null;
+    }
+    const [detailResult, statusResult, metricsResult] = state.selectedBatchId ? await Promise.allSettled([
+      api(`/batches/${encodeURIComponent(state.selectedBatchId)}`),
+      api(`/batches/${encodeURIComponent(state.selectedBatchId)}/status`),
+      api(`/batches/${encodeURIComponent(state.selectedBatchId)}/metrics`),
+    ]) : [];
     const errors = [];
     if (nodesResult.status === 'fulfilled') state.nodes = nodesResult.value.nodes || [];
     else errors.push(`节点: ${nodesResult.reason.message}`);
@@ -1011,20 +1190,23 @@ async function refreshAll(showMessage = false) {
       state.batchDataError = `批次列表暂不可用：${batchesResult.reason.message}`;
       errors.push(`批次: ${batchesResult.reason.message}`);
     }
-    if (resultsResult.status === 'fulfilled') state.results = (resultsResult.value.results || [])
-      .filter(result => !isOptimisticallyDeleted(result));
-    else errors.push(`结果: ${resultsResult.reason.message}`);
+    if (needsResults && resultsResult.status === 'fulfilled') {
+      state.results = (resultsResult.value.results || []).filter(result => !isOptimisticallyDeleted(result));
+      state.resultsAt = Date.now();
+    } else if (needsResults) errors.push(`结果: ${resultsResult.reason.message}`);
+    else if (Date.now() - state.resultsAt > 30000) refreshResultIndex();
     state.batches.sort(latestFirst);
     if (!state.batches.some(batch => batch.batch_id === state.selectedBatchId)) {
       state.selectedBatchId = state.batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || state.batches[0]?.batch_id || null;
     }
     state.batchStatuses = {};
     if (state.selectedBatchId) {
-      const detail = await api(`/batches/${encodeURIComponent(state.selectedBatchId)}`).catch(error => {
+      const detail = detailResult?.status === 'fulfilled' ? detailResult.value : null;
+      if (detailResult?.status === 'rejected') {
+        const error = detailResult.reason;
         if (state.batchDataFresh) errors.push(`批次详情: ${error.message}`);
         else state.batchDataError = `批次详情暂不可用：${error.message}`;
-        return null;
-      });
+      }
       if (detail) {
         const detailIndex = state.batches.findIndex(batch => batch.batch_id === detail.batch_id);
         if (detailIndex >= 0) state.batches[detailIndex] = detail;
@@ -1032,25 +1214,20 @@ async function refreshAll(showMessage = false) {
         state.batchDataFresh = true;
         state.batchDataError = '';
       }
-      const status = await api(`/batches/${encodeURIComponent(state.selectedBatchId)}/status`).catch(error => {
-        errors.push(`批次状态: ${error.message}`);
-        return null;
-      });
+      const status = statusResult?.status === 'fulfilled' ? statusResult.value : null;
+      if (statusResult?.status === 'rejected') errors.push(`批次状态: ${statusResult.reason.message}`);
       if (status && state.batchDataFresh) state.batchStatuses[state.selectedBatchId] = status;
-      const metrics = await api(`/batches/${encodeURIComponent(state.selectedBatchId)}/metrics`).catch(error => {
-        errors.push(`运行指标: ${error.message}`);
-        return null;
-      });
+      const metrics = metricsResult?.status === 'fulfilled' ? metricsResult.value : null;
+      if (metricsResult?.status === 'rejected') errors.push(`运行指标: ${metricsResult.reason.message}`);
       if (metrics) state.batchMetrics[state.selectedBatchId] = metrics;
     }
-    renderMetrics();
-    renderProcesses();
-    renderPolicyLists();
-    renderBatches();
-    renderNodes();
-    renderResults();
-    if (document.getElementById('view-episodes').classList.contains('active')) renderEpisodePage();
-    const health = await api('/health').catch(() => null);
+    if (activeView === 'overview') { renderMetrics(); renderProcesses(); renderBatches(); }
+    if (activeView === 'policies') renderPolicyLists();
+    if (activeView === 'batches') renderBatches();
+    if (activeView === 'settings') renderNodes();
+    if (activeView === 'results') renderResults();
+    if (activeView === 'episodes') renderEpisodePage();
+    const health = healthResult[0]?.status === 'fulfilled' ? healthResult[0].value : null;
     const footer = document.querySelector('.rail-footer');
     if (footer) footer.innerHTML = `<span class="dot" style="background:${health?.status === 'ok' ? 'var(--green)' : 'var(--red)'}"></span> ${health?.status === 'ok' ? 'API 服务正常' : 'API 服务异常'}`;
     if (errors.length) toast(errors.join('；'), true);
@@ -1062,6 +1239,11 @@ async function refreshAll(showMessage = false) {
   } finally {
     state.busy = false;
     restoreRefreshScroll(scrollSnapshot);
+    const shouldRefreshCurrentPage = refreshAfterCurrent && ['results', 'episodes'].includes(
+      document.querySelector('.view.active')?.id?.replace('view-', ''),
+    );
+    refreshAfterCurrent = false;
+    if (shouldRefreshCurrentPage) queueMicrotask(() => refreshAll());
   }
 }
 
@@ -1071,71 +1253,68 @@ function captureRefreshScroll() {
     '.episode-tool-result pre', '.episode-long-text pre', '.episode-result-data'];
   const containers = [];
   for (const selector of selectors) {
-    document.querySelectorAll(selector).forEach((element, index) => {
+    document.querySelectorAll(selector).forEach(element => {
       const style = getComputedStyle(element);
       const scrollable = /auto|scroll|overlay/.test(`${style.overflowX} ${style.overflowY}`);
       if (scrollable && (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth)) {
-        containers.push({selector, index, top: element.scrollTop, left: element.scrollLeft});
+        containers.push({element, top: element.scrollTop, left: element.scrollLeft});
       }
     });
   }
-  return {x: window.scrollX, y: window.scrollY, containers};
+  return {x: window.scrollX, y: window.scrollY, containers, interactionAt: scrollInteractionAt,
+    view: document.querySelector('.view.active')?.id};
 }
 
 function restoreRefreshScroll(snapshot) {
   if (!snapshot) return;
-  requestAnimationFrame(() => {
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (snapshot.interactionAt !== scrollInteractionAt || snapshot.view !== document.querySelector('.view.active')?.id) return;
     window.scrollTo(snapshot.x, snapshot.y);
     for (const position of snapshot.containers) {
-      const element = document.querySelectorAll(position.selector)[position.index];
-      if (!element) continue;
+      const element = position.element;
+      if (!element?.isConnected) continue;
       element.scrollTop = position.top;
       element.scrollLeft = position.left;
     }
-  });
+  }));
+}
+
+for (const eventName of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+  document.addEventListener(eventName, () => { scrollInteractionAt++; }, {capture: true, passive: true});
 }
 
 async function submitBatch(button) {
   const form = document.getElementById('batch-form');
   if (!form.reportValidity()) return;
   const scope = form.querySelector('[name="task-scope"]').value;
-  const seedMode = form.querySelector('#seed-mode').value;
-  const scopeSeed = Number(form.querySelector('#scope-seed').value);
+  const seed = Number(form.querySelector('#evaluation-seed').value);
   const rows = [...form.querySelectorAll('[data-slot="task-rows"] .task-item')];
   let taskPlan;
-  const planRepeatCount = Number(form.querySelector('#scope-repeat').value);
-  if (scope === 'official') {
-    if (!state.officialTaskPlan.length || !state.officialEpisodeCount) {
-      toast('官方任务计划尚未加载，请刷新后重试', true); return;
+  if (!Number.isInteger(seed) || seed < 0 || seed > 2) {
+    toast('请选择可用的评测 Seed', true); return;
+  }
+  if (scope === 'non-open') {
+    try {
+      taskPlan = buildNonOpenLayoutPlan(seed);
+    } catch (error) {
+      toast(error.message, true);
+      return;
     }
-    const taskNames = [...new Set(state.officialTaskPlan.map(item => item.task_name))];
-    if (!Number.isInteger(planRepeatCount) || planRepeatCount < 1 || taskNames.length * planRepeatCount > 10000) {
-      toast('请检查标准任务重复次数（总任务数上限 10000）', true); return;
-    }
-    taskPlan = taskNames.flatMap(task_name => expandSeedPlan(task_name, planRepeatCount, seedMode, scopeSeed));
-  } else if (scope === 'all') {
-    const taskNames = Object.values(state.taskGroups).flat();
-    if (!taskNames.length || !Number.isInteger(planRepeatCount) || planRepeatCount < 1 || taskNames.length * planRepeatCount > 10000) {
-      toast('请检查全量任务目录和重复次数（总任务数上限 10000）', true); return;
-    }
-    taskPlan = taskNames.flatMap(task_name => expandSeedPlan(task_name, planRepeatCount, seedMode, scopeSeed));
   } else {
-    if (!rows.length) { toast('至少添加一项任务', true); return; }
-    taskPlan = rows.flatMap(row => expandSeedPlan(
-      row.querySelector('[name="task_name"]').value.trim(),
-      Number(row.querySelector('[name="repeat_count"]').value),
-      seedMode,
-      Number(row.querySelector('[name="seed"]').value),
-    ));
+    if (rows.length !== 1) { toast('单任务联调只能选择一项任务', true); return; }
+    taskPlan = [];
+    try {
+      for (const row of rows) {
+        taskPlan.push(...buildLayoutPlan(taskLayoutSelection(row)));
+        if (taskPlan.length > 10000) throw new Error('任务总数上限为 10000');
+      }
+    } catch (error) {
+      toast(error.message, true);
+      return;
+    }
   }
-  const manualSeeds = scope === 'selected'
-    ? rows.map(row => Number(row.querySelector('[name="seed"]').value))
-    : [scopeSeed];
-  if (seedMode === 'manual' && manualSeeds.some(seed => !Number.isInteger(seed) || seed < 0 || seed > 2)) {
-    toast('手动 Seed 必须为 0、1 或 2', true); return;
-  }
-  if (taskPlan.some(plan => !plan.task_name || !Number.isInteger(plan.seed) || plan.seed < 0 || plan.seed > 2 || !Number.isInteger(plan.repeat_count) || plan.repeat_count < 1)) {
-    toast('请检查任务名称、Seed（0–2）和重复次数', true); return;
+  if (taskPlan.some(plan => !plan.task_name || plan.seed !== seed || !Number.isInteger(plan.repeat_count) || plan.repeat_count < 1)) {
+    toast('请检查任务名称、评测 Seed 和布局计划', true); return;
   }
   if (taskPlan.reduce((sum, plan) => sum + plan.repeat_count, 0) > 10000) {
     toast('任务总数上限为 10000', true); return;
@@ -1159,13 +1338,23 @@ async function submitBatch(button) {
   } finally { button.disabled = false; }
 }
 
-function expandSeedPlan(task_name, repeatCount, seedMode, seedValue) {
-  if (seedMode === 'manual') return [{task_name, seed: seedValue, repeat_count: repeatCount}];
-  return Array.from({length: repeatCount}, (_, index) => ({
-    task_name,
-    seed: index % 3,
-    repeat_count: 1,
-  }));
+function parseLayoutIds(value) {
+  if (!value.trim()) return [];
+  const ids = new Set();
+  for (const part of value.trim().split(/[,，]/)) {
+    const match = /^(\d+)(?:\s*[-–]\s*(\d+))?$/.exec(part.trim());
+    if (!match) throw new Error('布局请输入非负整数或范围，如 0–4 或 0,2,4');
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (!Number.isSafeInteger(end) || start > end || end - start + 1 + ids.size > 10000) {
+      throw new Error('布局范围无效或超过 10000 个');
+    }
+    for (let id = start; id <= end; id++) {
+      if (ids.has(id)) throw new Error('布局编号重复');
+      ids.add(id);
+    }
+  }
+  return [...ids];
 }
 
 document.addEventListener('click', async event => {
@@ -1305,16 +1494,6 @@ document.addEventListener('click', async event => {
   }
   if (action?.dataset.action === 'policy-onboarding') return showPolicyPrompt();
   if (action?.dataset.action === 'refresh-policy-catalog') return refreshPolicyCatalog(true);
-  if (action?.dataset.action === 'add-task') {
-    document.querySelector('[data-slot="task-rows"]').insertAdjacentHTML('beforeend', taskRow());
-    syncTaskPlanMode();
-    return;
-  }
-  if (action?.dataset.action === 'remove-task') {
-    if (document.querySelectorAll('[data-slot="task-rows"] .task-item').length > 1) action.closest('.task-item').remove();
-    else toast('批次至少需要一项任务', true);
-    return;
-  }
   const register = event.target.closest('[data-register-policy]');
   if (register) {
     register.disabled = true;
@@ -1347,6 +1526,10 @@ document.addEventListener('click', async event => {
     const batchId = dialog?.dataset.batchId;
     dialog?.close();
     if (choice === 'cancel' || !batchId) return;
+    if (choice === 'restart') {
+      showBatchRestartChoice(batchId);
+      return;
+    }
     try {
       await post(`/batches/${encodeURIComponent(batchId)}/${choice}`);
       toast(choice === 'resume' ? '已继续运行未完成任务' : '已重新排队全部任务');
@@ -1360,6 +1543,16 @@ document.addEventListener('click', async event => {
     }
     return;
   }
+  const restartChoice = event.target.closest('[data-restart-choice]');
+  if (restartChoice) {
+    const dialog = restartChoice.closest('dialog');
+    const choice = restartChoice.dataset.restartChoice;
+    const batchId = dialog?.dataset.batchId;
+    dialog?.close();
+    if (!batchId || choice === 'cancel') return;
+    await restartBatch(batchId, choice === 'overwrite');
+    return;
+  }
   const batchAction = event.target.closest('[data-batch-action]');
   if (batchAction) {
     const batch = state.batches.find(item => item.batch_id === batchAction.dataset.batchId);
@@ -1367,8 +1560,10 @@ document.addEventListener('click', async event => {
       showBatchStartChoice(batch.batch_id);
       return;
     }
-    if (batchAction.dataset.batchAction === 'restart' &&
-        !window.confirm('重新运行会保留旧执行记录，并重新执行该批次的全部任务。继续吗？')) return;
+    if (batchAction.dataset.batchAction === 'restart') {
+      showBatchRestartChoice(batchAction.dataset.batchId);
+      return;
+    }
     const actionName = batchAction.dataset.batchAction;
     const originalLabel = batchAction.textContent;
     batchAction.disabled = true;
@@ -1424,9 +1619,14 @@ document.addEventListener('toggle', event => {
 }, true);
 
 document.addEventListener('input', event => {
+  const row = event.target.closest('.task-item');
+  if (row) { updateTaskLayouts(row); return; }
   if (!event.target.matches('[data-frame-seek]')) return;
   const player = event.target.closest('[data-frame-player]');
   updateEpisodeFrame(player, event.target.value);
+  const camera = player?.querySelector('[data-frame-camera]')?.value;
+  const frames = state.episodeFramePlayers.get(player?.dataset.framePlayer)?.[camera];
+  if (frames) preloadEpisodeFrames(player, frames, Number(event.target.value));
 });
 
 document.addEventListener('submit', event => {
@@ -1436,14 +1636,18 @@ document.addEventListener('submit', event => {
   submitBatch(button);
 });
 document.addEventListener('change', event => {
+  if (event.target.matches('.task-item select')) updateTaskLayouts(event.target.closest('.task-item'));
   if (event.target.matches('[data-frame-camera]')) {
     const player = event.target.closest('[data-frame-player]');
     if (activeEpisodeFramePlayer?.element === player) pauseEpisodeVideos();
     const seek = player?.querySelector('[data-frame-seek]');
-    updateEpisodeFrame(player, Math.min(Number(seek?.value || 0), Number(seek?.max || 0)));
+    const index = Math.min(Number(seek?.value || 0), Number(seek?.max || 0));
+    updateEpisodeFrame(player, index);
+    const frames = state.episodeFramePlayers.get(player?.dataset.framePlayer)?.[event.target.value];
+    if (frames) preloadEpisodeFrames(player, frames, index);
     return;
   }
-  if (event.target.matches('[name="task-scope"], #seed-mode')) syncTaskPlanMode();
+  if (event.target.matches('[name="task-scope"], #evaluation-seed')) syncTaskPlanMode();
   if (event.target.matches('[data-filter]')) {
     state.resultsPage = 1;
     renderResults();
@@ -1499,8 +1703,11 @@ document.getElementById('sheet')?.addEventListener('click', event => {
     event.currentTarget.setAttribute('aria-hidden', 'true');
   }
 });
-refreshAll();
-refreshTaskCatalog();
-refreshPolicyCatalog(true);
 restoreViewFromLocation();
-setInterval(() => refreshAll(), 5000);
+refreshAll();
+setInterval(() => {
+  if (!document.hidden) refreshAll();
+}, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshAll();
+});

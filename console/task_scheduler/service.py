@@ -37,6 +37,10 @@ RECONCILIATION_RETRY_INTERVAL_S = 30
 MAX_COMMANDS_PER_POLL = 30
 
 
+def _wave_task(item: dict[str, Any]) -> tuple[str, bool]:
+    return item["task_name"], "layout_id" in item
+
+
 def _resource_failure(result: dict[str, Any]) -> tuple[str, str] | None:
     error = result.get("error")
     if not isinstance(error, dict):
@@ -717,7 +721,7 @@ class SchedulerService:
                 if task_name not in TASK_NAMES:
                     raise ValueError(f"unsupported RoboDojo task: {task_name!r}")
                 task_model = TaskPlanItem(
-                    task_name, plan.get("seed", 0), plan.get("repeat_count", 1),
+                    task_name, plan.get("seed", 0), plan.get("repeat_count", 1), plan.get("layout_id"),
                 )
                 if not 0 <= task_model.seed <= 2:
                     raise ValueError("seed must be between 0 and 2")
@@ -760,6 +764,8 @@ class SchedulerService:
                         "duration_seconds": None, "result": None, "blocked_reason": None,
                         "config_version": config_version,
                     }
+                    if plan_model.layout_id is not None:
+                        item["layout_id"] = plan_model.layout_id
                     items.append(item)
                     self._db.execute("INSERT INTO items VALUES(?,?,?,?,?)", (
                         item_id, batch_id, ordinal, ItemState.QUEUED.value, json.dumps(item),
@@ -941,8 +947,14 @@ class SchedulerService:
         self._notify_commands()
         return self.get_batch(batch_id)
 
-    def restart_batch(self, batch_id: str) -> dict[str, Any]:
-        """Queue every item again while retaining prior execution attempts."""
+    def restart_batch(
+        self,
+        batch_id: str,
+        *,
+        overwrite_existing: bool = False,
+        delete_artifacts=None,
+    ) -> dict[str, Any]:
+        """Queue every item again, optionally replacing its stored result records."""
         with self._lock, self._db:
             row = self._batch_row(batch_id)
             if row["state"] not in {
@@ -958,6 +970,14 @@ class SchedulerService:
             items = self._db.execute("SELECT item_id,item_json FROM items WHERE batch_id=?", (batch_id,)).fetchall()
             if not items:
                 raise SchedulerError("empty_batch", "batch contains no tasks", 409)
+            if overwrite_existing:
+                if not callable(delete_artifacts):
+                    raise SchedulerError(
+                        "result_store_unavailable",
+                        "result storage is required to overwrite existing records",
+                        503,
+                    )
+                delete_artifacts()
             for item_row in items:
                 item = json.loads(item_row["item_json"])
                 item.update({
@@ -1737,23 +1757,11 @@ class SchedulerService:
 
     def _dispatch_locked(self) -> None:
         batches = self._db.execute("SELECT * FROM batches WHERE state='queued' OR state='running' ORDER BY created_at").fetchall()
-        wave_commands: dict[tuple[str, str, str, str, str], list[str]] = {}
+        wave_commands: dict[tuple[str, str, str, str, str, bool], list[str]] = {}
         for batch in batches:
             config = json.loads(batch["config_json"])
             batch_id = batch["batch_id"]
-            policy_row = self._db.execute(
-                "SELECT max_instances_per_gpu FROM policies WHERE policy_id=?", (config["policy_id"],),
-            ).fetchone()
-            policy_capacity = int(policy_row[0]) if policy_row else 1
             while True:
-                active_policy = sum(
-                    json.loads(row["data_json"]).get("policy_id") == config["policy_id"]
-                    for row in self._db.execute(
-                        "SELECT data_json FROM assignments WHERE state!='released'",
-                    ).fetchall()
-                )
-                if active_policy >= policy_capacity:
-                    break
                 selection = self._next_candidate(batch_id, config["allocation_mode"])
                 if selection is None:
                     break
@@ -1804,6 +1812,8 @@ class SchedulerService:
                         "config_version": config["config_version"],
                     },
                 }
+                if "layout_id" in item:
+                    command_payload["payload"]["layout_id"] = item["layout_id"]
                 self._save_item(item_row["item_id"], item)
                 self._db.execute("UPDATE workstations SET state='reserved',current_execution_id=? WHERE workstation_id=? AND state='idle'",
                                  (execution_id, station["workstation_id"]))
@@ -1824,7 +1834,7 @@ class SchedulerService:
                 self._db.execute("INSERT INTO commands VALUES(?,?,?,'pending',?,NULL,?)", (
                     command_id, node_id, "start_execution", now, json.dumps(command_payload),
                 ))
-                wave_key = (batch_id, node_id, pool["resource_pool_id"], config["policy_id"], item["task_name"])
+                wave_key = (batch_id, node_id, pool["resource_pool_id"], config["policy_id"], *_wave_task(item))
                 wave_commands.setdefault(wave_key, []).append(command_id)
                 self._set_batch_state(batch_id, BatchState.RUNNING.value)
         for command_ids in wave_commands.values():
@@ -1913,7 +1923,8 @@ class SchedulerService:
             pending_wave = False
             if active_assignments:
                 active_items = [json.loads(assignment["item_json"]) for assignment in active_assignments]
-                wave_task_names = {active_item["task_name"] for active_item in active_items}
+                candidate = json.loads(item["item_json"])
+                task_key = _wave_task(candidate)
                 station_capacity = self._db.execute(
                     "SELECT COUNT(*) FROM workstations WHERE resource_pool_id=? AND availability_reason IS NULL",
                     (station["resource_pool_id"],),
@@ -1922,18 +1933,13 @@ class SchedulerService:
                     "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
                 ).fetchone()
                 configured_capacity = min(30, max(1, int(configured_row[0]) if configured_row else 1))
-                policy_row = self._db.execute(
-                    "SELECT max_instances_per_gpu FROM policies WHERE policy_id=?",
-                    (config["policy_id"],),
-                ).fetchone()
-                policy_capacity = int(policy_row[0]) if policy_row else 1
-                effective_capacity = min(configured_capacity, station_capacity, policy_capacity)
+                effective_capacity = min(configured_capacity, station_capacity)
                 pending_wave = (
                     all(assignment["state"] == "reserved"
                         and assignment["batch_id"] == batch_id
                         and json.loads(assignment["data_json"]).get("policy_id") == config["policy_id"]
                         for assignment in active_assignments)
-                    and wave_task_names == {json.loads(item["item_json"])["task_name"]}
+                    and all(_wave_task(row) == task_key for row in active_items)
                     and len(active_assignments) < effective_capacity
                 )
                 if not pending_wave:

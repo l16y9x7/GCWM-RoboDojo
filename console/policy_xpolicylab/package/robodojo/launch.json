@@ -1,18 +1,9 @@
 {
-  "python": "{policy_python}",
+  "python": "/home/skylar/miniconda3/envs/pyrualean/bin/python",
   "command": [
     "bash",
-    "{package_dir}/setup_eval_policy_server.sh",
-    "RoboDojo",
-    "stack_blocks",
-    "no-checkpoint",
-    "arx_x5",
-    "joint",
-    "0",
-    "0",
-    "{policy_python}",
-    "{policy_port}",
-    "127.0.0.1"
+    "-lc",
+    "source /home/skylar/miniconda3/etc/profile.d/conda.sh && exec bash {package_dir}/setup_eval_policy_server.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 /home/skylar/miniconda3/envs/pyrualean {policy_port} 127.0.0.1"
   ],
   "host": "127.0.0.1",
   "port": 50100,
