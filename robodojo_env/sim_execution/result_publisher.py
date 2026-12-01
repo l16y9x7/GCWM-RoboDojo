@@ -30,6 +30,19 @@ class ResultPublisher:
             raise RuntimeError("result API returned a non-object response")
         return value
 
+    def snapshot_request(self, job: str) -> dict:
+        return self._request("GET", f"/v1/snapshot-jobs/{job}/request")
+
+    def continuation_state(self, job: str) -> dict:
+        return self._request("GET", f"/v1/snapshot-inputs/{job}")
+
+    def save_snapshot(self, job: str, run: str, directory: Path):
+        self._request("POST", f"/v1/snapshot-jobs/{job}/output", {
+            "simulation_run_id": run,
+            "state": json.loads((directory / "state.json").read_bytes()),
+            "outcome": json.loads((directory / "outcome.json").read_bytes()),
+        })
+
     def register(self, payload: dict, result: dict, report_path: str) -> dict:
         identity = {
             key: payload[key]
@@ -40,12 +53,18 @@ class ResultPublisher:
             )
             if payload.get(key) is not None
         }
+        layout_id = payload.get("layout_id")
+        if layout_id is None:
+            directory = Path(report_path).parent
+            history = next((p for p in (directory/"actions.json", directory/"episode_0000000_actions.json") if p.is_file()), None)
+            if history:
+                layout_id = json.loads(history.read_bytes())["layout"]
         return self._request("POST", "/v1/results", {
             "result_id": payload["simulation_run_id"], "identity": identity,
             "task_name": payload["task_name"],
             "policy_id": payload.get("policy_id") or payload.get("policy_name"),
             "seed": int(payload.get("seed", 0)), "result": result,
-            **({"layout_id": payload["layout_id"]} if "layout_id" in payload else {}),
+            **({"layout_id": layout_id} if layout_id is not None else {}),
             "report_path": report_path,
         })
 
@@ -110,7 +129,8 @@ class ResultPublisher:
 
     def _upload(self, batch: str, result_id: str, source: Path, kind: str) -> dict:
         size = source.stat().st_size
-        archive_name = "actions.json" if source.name == "episode_0000000_actions.json" else source.name
+        archive_name = {"episode_0000000_actions.json": "actions.json",
+                        "episode_0000000_frames.zip": "command_frames.zip"}.get(source.name, source.name)
         filename = urllib.parse.quote(archive_name, safe="")
         headers = {
             "Content-Type": mimetypes.guess_type(source.name)[0] or "application/octet-stream",
@@ -199,7 +219,10 @@ def result_files(report_path: str, log_path: str) -> list[tuple[Path, str]]:
     if history.is_file() and not (report.parent / "actions.json").is_file():
         # The single-workstation evaluator already has its own report directory.
         files.append((history, "other"))
-    for name in ("robodojo.json", "batch_runtime.json", "actions.json"):
+    frames = report.parent / "episode_0000000_frames.zip"
+    if frames.is_file() and not (report.parent / "command_frames.zip").exists():
+        files.append((frames, "other"))
+    for name in ("robodojo.json", "batch_runtime.json", "actions.json", "command_frames.zip"):
         path = report.parent / name
         if path.is_file():
             files.append((path, "other"))

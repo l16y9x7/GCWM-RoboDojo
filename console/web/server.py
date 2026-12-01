@@ -7,6 +7,8 @@ import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
+from zipfile import BadZipFile
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -15,7 +17,9 @@ from urllib.request import Request, urlopen
 from core.task_catalog import TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
 from policy_xpolicylab.src.catalog import discover_packages
 from result_store import ResultStore, ResultStoreError
-from result_store.command_history import result_commands
+from result_store.command_archive import CommandArchive
+from result_store.store import archive_path
+from result_store.command_history import result_commands, simulation_run
 
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +34,7 @@ class WebHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, *, scheduler_url: str, scheduler_token: str,
                  policy_url: str, policy_token: str):
+        self.archive_stop = Event()
         super().__init__(address, _Handler)
         self.scheduler_url = scheduler_url.rstrip("/")
         self.scheduler_token = scheduler_token
@@ -43,6 +48,27 @@ class WebHTTPServer(ThreadingHTTPServer):
             video_root=os.getenv("VIDEO_STORAGE_DIR") or None,
             agent_results_root=os.getenv("AGENT_RESULTS_ROOT") or ROOT.parent / "results",
         )
+        archive_root = CommandArchive.configured_root(self.result_store)
+        self.command_archive = CommandArchive(archive_root, self.result_store)
+        Thread(target=self._collect_commands, name="command-archive", daemon=True).start()
+
+    def _collect_commands(self):
+        # Policy step counts and simulator uploads can arrive in either order.
+        while not self.archive_stop.is_set():
+            for path in archive_path(self.result_store.root).glob("*/results/*/command_frames-*.pending"):
+                if self.archive_stop.is_set():
+                    return
+                try:
+                    self.command_archive.import_frames(path)
+                    path.with_suffix(".done").touch()
+                    path.unlink(missing_ok=True)
+                except (ValueError, KeyError, TypeError, OSError, BadZipFile, RuntimeError, EOFError) as exc:
+                    print(f"[command-archive] {path.parent.name}: {exc}", flush=True)
+            self.archive_stop.wait(5)
+
+    def server_close(self):
+        self.archive_stop.set()
+        super().server_close()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -52,27 +78,39 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path)
         if path.path == "/api/command-snapshots/history":
-            self._proxy("replay", "GET", "/history")
+            self._json(200, {"jobs": self.server.command_archive.history()})
             return
-        if path.path == "/api/command-snapshots/inventory":
-            self._proxy("replay", "GET", "/inventory")
-            return
-        if path.path == "/api/command-snapshots/source":
-            self._proxy("replay", "GET", "/source?" + path.query)
-            return
-        if path.path == "/api/command-snapshots/catalog":
-            self._proxy("replay", "GET", "/catalog?" + path.query)
-            return
-        match = re.fullmatch(r"/api/command-snapshots/jobs/([a-f0-9]{32})(/state)?", path.path)
+        match = re.fullmatch(r"/api/command-snapshots/(jobs|archive)/([a-f0-9]{32})(/state)?", path.path)
         if match:
-            self._proxy("replay", "GET", "/jobs/" + match[1] + (match[2] or ""))
+            self._command_job(match[2], bool(match[3]), archive_only=match[1] == "archive")
             return
         match = re.fullmatch(r"/api/command-snapshots/results/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", path.path)
         if match:
+            batch, record_id = match.groups()
             try:
-                self._json(200, result_commands(self.server.result_store, *match.groups()))
+                run = simulation_run(self.server.result_store, batch, record_id)
+            except ResultStoreError as exc:
+                if exc.status != 404:
+                    self._json(exc.status, {"error": {"message": str(exc)}})
+                    return
+                run = record_id  # The archived command may outlive its task record.
+            try:
+                directory = self.server.result_store.record_dir(batch, run)
+            except ResultStoreError as exc:
+                self._json(400, {"error": {"message": str(exc)}})
+                return
+            try:
+                data = result_commands(self.server.result_store, batch, run)
             except (ValueError, KeyError, TypeError, OSError) as exc:
-                self._json(200, {"commands": [], "reason": str(exc)})
+                data = {"commands": [], "reason": str(exc)}
+            commands = {cmd["cell"]: cmd for cmd in data["commands"]}
+            for row in self.server.command_archive.history():
+                if (row["batch"], row["run"]) == (batch, run):
+                    commands.setdefault(row["cell"], {**row["command"], "archive_only": True})
+            data["commands"] = [commands[cell] for cell in sorted(commands)]
+            data["simulation_run_id"] = run
+            data["capture_pending"] = any(archive_path(directory).glob("command_frames-*.pending"))
+            self._json(200, data)
             return
         if path.path == "/api/health":
             scheduler = self._upstream("scheduler", "GET", "/health")
@@ -163,18 +201,41 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._json(400, {"error": {"code": "invalid_json", "message": str(exc)}})
             return
-        if parts == ["api", "command-snapshots", "jobs"]:
+        if parts == ["api", "command-snapshots", "batches"]:
+            self._proxy("scheduler", "POST", "/v1/snapshot-batches", body)
+            return
+        if parts[:2] == ["api", "command-snapshots"] and parts[2:] in (["jobs"], ["scheduled-jobs"]):
             if "result_id" in body:
                 try:
                     if type(body.get("cell")) is not int:
                         raise ValueError("命令编号无效")
-                    snapshot = result_commands(self.server.result_store, body["batch_id"], body["result_id"], body["cell"])
-                    body = {"mode": "replay", "snapshot": snapshot,
-                            "origin": {"batch": body["batch_id"], "run": body["result_id"]}}
+                    run = simulation_run(self.server.result_store, body["batch_id"], body["result_id"])
+                    snapshot = result_commands(self.server.result_store, body["batch_id"], run, body["cell"])
+                    body = {"mode": "replay", "snapshot": snapshot}
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     self._json(400, {"error": {"message": str(exc)}})
                     return
-            self._proxy("replay", "POST", "/jobs", body)
+            elif isinstance(body.get("saved_job"), str):
+                entry = self.server.command_archive.entry(body["saved_job"])
+                if entry:
+                    file, _ = entry
+                    try:
+                        state = json.loads(file.read_bytes())["state"]
+                    except (ValueError, OSError) as exc:
+                        self._json(500, {"error": {"message": str(exc)}})
+                        return
+                    body = {"snapshot": state, "mode": body.get("mode")}
+                else:
+                    job = body["saved_job"]
+                    if not re.fullmatch("[0-9a-f]{32}", job):
+                        self._json(400, {"error": {"message": "无效的恢复任务编号"}})
+                        return
+                    status, state, error = self._upstream("scheduler", "GET", f"/v1/snapshot-jobs/{job}/state")
+                    if status != 200:
+                        self._json(status or 503, state or {"error": {"message": error}})
+                        return
+                    body = {"snapshot": state, "mode": body.get("mode")}
+            self._proxy("scheduler", "POST", "/v1/snapshot-jobs", body)
             return
         if parts == ["api", "records", "clear"]:
             self._proxy("scheduler", "POST", "/v1/records/clear", body)
@@ -233,6 +294,24 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "DELETE", f"/v1/results/{parts[2]}/{parts[3]}")
             return
         self._json(404, {"error": {"code": "not_found", "message": "unknown endpoint"}})
+
+    def _command_job(self, job, state, *, archive_only):
+        archive = self.server.command_archive
+        try:
+            entry = archive.entry(job)
+            if entry:
+                data = json.loads(entry[0].read_bytes())["state" if state else "outcome"]
+                if not state:
+                    data["archived"] = True
+                    data["source"] = entry[1]["source"]
+                self._json(200, data)
+                return
+            if archive_only:
+                self._json(404, {"error": {"message": "未找到该指令的归档版本"}})
+                return
+            self._proxy("scheduler", "GET", "/v1/snapshot-jobs/" + job + ("/state" if state else ""))
+        except (ValueError, KeyError, OSError) as exc:
+            self._json(503, {"error": {"message": "读取或归档指令快照失败：" + str(exc)}})
 
     def _list_policies(self) -> None:
         scheduler_status, scheduler_payload, scheduler_error = self._upstream("scheduler", "GET", "/v1/policies")
@@ -484,12 +563,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _upstream(self, service: str, method: str, path: str,
                   body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any] | None, str | None]:
-        if service == "replay":
-            base = os.getenv("COMMAND_REPLAY_URL", "").rstrip("/")
-            token = os.getenv("COMMAND_REPLAY_TOKEN")
-            if not base or not token:
-                return 0, None, "此控制台尚未连接独立仿真回放服务"
-        elif service == "scheduler":
+        if service == "scheduler":
             base, token = self.server.scheduler_url, self.server.scheduler_token
         else:
             base, token = self.server.policy_url, self.server.policy_token
@@ -500,7 +574,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/json"
         request = Request(base + path, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=90 if service == "replay" else (8 if method == "GET" else 30)) as response:
+            with urlopen(request, timeout=8 if method == "GET" else 30) as response:
                 raw = response.read()
                 payload = json.loads(raw) if raw else {}
                 return response.status, payload, None
@@ -524,7 +598,9 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise ValueError("invalid Content-Length") from exc
-        limit = 96 if urlsplit(self.path).path == "/api/command-snapshots/jobs" else 1
+        limit = 96 if urlsplit(self.path).path in {
+            "/api/command-snapshots/jobs", "/api/command-snapshots/scheduled-jobs"
+        } else 1
         if not 0 <= length <= limit * 1024 * 1024:
             raise ValueError(f"request body exceeds {limit} MiB")
         try:

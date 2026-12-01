@@ -35,6 +35,14 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def archive_path(root):
+    path = Path(root).resolve()
+    absolute = path.as_posix()
+    if os.name == "nt" and not absolute.startswith("//?/"):
+        return Path("//?/" + ("UNC/" + absolute[2:] if absolute.startswith("//") else absolute))
+    return path
+
+
 class ResultStoreError(ValueError):
     def __init__(self, code: str, message: str, status: int = 400):
         super().__init__(message)
@@ -172,7 +180,8 @@ class ResultStore:
         source_name: str | None = None,
         camera: str | None = None,
     ) -> dict[str, Any]:
-        if not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json"}:
+        if (not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json"}
+                or re.fullmatch(r"command_frames-[a-f0-9]{64}\.(pending|done)", filename)):
             raise ResultStoreError("invalid_filename", "artifact filename is invalid")
         if kind not in {"result", "video", "log", "sample", "other"}:
             raise ResultStoreError("invalid_artifact", "unsupported artifact kind")
@@ -184,6 +193,8 @@ class ResultStore:
             manifest = self._read_json(manifest_path)
             if not manifest:
                 raise ResultStoreError("result_not_found", "result record must be registered before upload", 404)
+            if filename == "command_frames.zip":
+                directory = archive_path(directory)
             if kind == "video":
                 if camera not in {"head", "left_wrist", "right_wrist"}:
                     raise ResultStoreError(
@@ -225,6 +236,17 @@ class ResultStore:
                 temporary.unlink(missing_ok=True)
                 raise
             sha256 = digest.hexdigest()
+            if filename == "command_frames.zip" and kind == "other":
+                pending = directory / f"command_frames-{sha256}.pending"
+                if any(p.stem != pending.stem for p in directory.glob("command_frames-*")
+                       if p.suffix in {".pending", ".done"}):
+                    temporary.unlink()
+                    raise ResultStoreError("artifact_conflict", "run already has a different snapshot capture", 409)
+                if pending.with_suffix(".done").exists():
+                    temporary.unlink()
+                else:
+                    os.replace(temporary, pending)
+                return {"filename": filename, "sha256": sha256, "size_bytes": written}
             previous = next((item for item in manifest["artifacts"] if item.get("filename") == filename), None)
             if previous and previous.get("kind") != kind:
                 temporary.unlink(missing_ok=True)
@@ -476,6 +498,10 @@ class ResultStore:
                     path = agent_files.get(filename)
                     if artifact and path and path.is_file():
                         return path, artifact
+                    if filename == "tool_turns.json":
+                        path = self.history.batch_policy_turns(batch_id, run)
+                        if path:
+                            return path, self.history._artifact(path, filename, "other")
             raise ResultStoreError("artifact_not_found", "artifact is not registered", 404)
         root = self.history.video_root if artifact.get("kind") == "video" and self.history else directory
         path = (root / artifact.get("relative_path", filename)).resolve()

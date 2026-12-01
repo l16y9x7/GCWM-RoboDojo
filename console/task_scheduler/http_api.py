@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from result_store import ResultStore, ResultStoreError
 from .service import SchedulerError, SchedulerService
+from . import snapshot_jobs
 
 
 class SchedulerHTTPServer(ThreadingHTTPServer):
@@ -36,6 +37,12 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if parts == ["health"]:
                 self._json(200, {"status": "ok"})
+            elif (len(parts) in (3, 4) and parts[:2] == ["v1", "snapshot-jobs"]
+                  and snapshot_jobs.JOB_ID.fullmatch(parts[2]) and parts[3:] in ([], ["state"], ["request"])):
+                self._json(200, snapshot_jobs.access(self.server.service, self._result_store(), parts[2],
+                                                     parts[3] if len(parts) == 4 else ""))
+            elif len(parts) == 3 and parts[:2] == ["v1", "snapshot-inputs"] and snapshot_jobs.JOB_ID.fullmatch(parts[2]):
+                self._json(200, snapshot_jobs.continuation_state(self._result_store(), parts[2]))
             elif parts == ["v1", "nodes"]:
                 self._json(200, {"nodes": self.server.service.list_nodes()})
             elif parts == ["v1", "workstation-pool"]:
@@ -92,7 +99,14 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             parsed = urlsplit(self.path)
             parts = [part for part in parsed.path.split("/") if part]
-            if parts == ["v1", "results"]:
+            if parts == ["v1", "snapshot-batches"]:
+                self._json(201, snapshot_jobs.continuation_batch(self.server.service, self._result_store(), body))
+            elif parts == ["v1", "snapshot-jobs"]:
+                self._json(202, snapshot_jobs.submit(self.server.service, self._result_store(), body))
+            elif (len(parts) == 4 and parts[:2] == ["v1", "snapshot-jobs"]
+                  and snapshot_jobs.JOB_ID.fullmatch(parts[2]) and parts[3] == "output"):
+                self._json(200, snapshot_jobs.access(self.server.service, self._result_store(), parts[2], "output", body))
+            elif parts == ["v1", "results"]:
                 self._json(201, self._result_store().create(body))
             elif parts == ["v1", "workstation-pool"]:
                 self._json(200, self.server.service.workstation_pool(body.get("size")))
@@ -283,8 +297,12 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise SchedulerError("invalid_request", "invalid Content-Length") from exc
-        if length < 0 or length > 1024 * 1024:
-            raise SchedulerError("request_too_large", "request body exceeds 1 MiB", 413)
+        parts = urlsplit(self.path).path.strip("/").split("/")
+        limit = 128 if parts == ["v1","snapshot-jobs"] or (
+            len(parts) == 4 and parts[:2] == ["v1","snapshot-jobs"] and parts[3] == "output"
+        ) else 1
+        if length < 0 or length > limit * 1024 * 1024:
+            raise SchedulerError("request_too_large", f"request body exceeds {limit} MiB", 413)
         try:
             value = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

@@ -426,6 +426,8 @@ class DockerRuntime:
         layout_env = ""
         if "layout_id" in payload:
             layout_env = f"ROBODOJO_NUM_ENVS=1 ROBODOJO_LAYOUT_ID={int(payload['layout_id'])} "
+        if payload.get("continuation_path"):
+            layout_env += f"ROBODOJO_CONTINUATION_PATH={shlex.quote(payload['continuation_path'])} "
         session_env = ""
         if payload.get("policy_session_id"):
             session_id = _safe(payload["policy_session_id"], "policy_session_id")
@@ -453,6 +455,34 @@ class DockerRuntime:
             f"ROBODOJO_RUN_ID={shlex.quote(simulation_run_id)} "
             f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} {session_env}{layout_env}{command_line}",
         ]
+        return self._launch(command, log_path)
+
+    def start_snapshot(self, gpu, payload, request, directory, log_path):
+        from src.eval_client.command_snapshot import snapshot_modes
+        saved = request["snapshot"]
+        if request["mode"] not in snapshot_modes(saved) or (
+            saved["task"], saved["seed"], saved["layout"]
+        ) != (payload["task_name"], payload["seed"], payload["layout_id"]):
+            raise ValueError("快照与调度任务不匹配")
+        run = payload["simulation_run_id"]
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "request.json").write_text(json.dumps(request, allow_nan=False), encoding="utf8")
+        arguments = [
+            "env", "-u", "ROBODOJO_WAVE_MANIFEST_PATH", "-u", "ROBODOJO_POLICY_SESSION_ID",
+            "-u", "ROBODOJO_POLICY_ACCESS_URL", "ROBODOJO_NUM_ENVS=1", "EVAL_NUM=1",
+            f"ROBODOJO_RUN_ID={run}", f"ROBODOJO_LAYOUT_ID={saved['layout']}",
+            f"ROBODOJO_OFFLINE_COMMAND=/workspace/RoboDojo/eval_result/_runtime/{run}/request.json",
+            "python", "-m", "src.eval_client.main", "--task_name", saved["task"],
+            "--env_cfg_type", saved.get("config_name", self.settings.env_cfg),
+            "--device_id", "0", "--additional_info", "offline-command",
+            "--seed", str(saved["seed"]), "--headless", "--enable_cameras",
+        ]
+        shell = ("source /root/miniconda3/etc/profile.d/conda.sh && conda activate RoboDojo && "
+                 f"cd /workspace/RoboDojo && echo $$ > /tmp/robodojo-exec-{run}.pid && exec " + shlex.join(arguments))
+        return self._launch(["docker", "exec", "-i", self.settings.container_name(gpu), "bash", "-lc", shell], log_path)
+
+    @staticmethod
+    def _launch(command, log_path):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = log_path.open("ab", buffering=0)
         try:
@@ -495,6 +525,8 @@ class DockerRuntime:
                     "workstation_id": member["payload"]["workstation_id"],
                     "policy_session_id": member["payload"]["policy_session_id"],
                     "seed": int(member["payload"].get("seed", 0)),
+                    **({"continuation_path": member["payload"]["continuation_path"]}
+                       if "continuation_path" in member["payload"] else {}),
                     **({"layout_id": member["payload"]["layout_id"]} if "layout_id" in member["payload"] else {}),
                     "cancel_path": (
                         f"/workspace/RoboDojo/eval_result/_runtime/cancel/"
@@ -954,7 +986,8 @@ class RuntimeService:
                 stations.append(station)
         return {"ready": all_ready, "workstations_per_gpu": self.settings.workstations_per_gpu,
                 "processes": processes, "resource_pools": pools,
-                "workstations": stations, "runtime_version": "0.1.0"}
+                "workstations": stations, "runtime_version": "0.1.0", "snapshot_jobs": True,
+                "snapshot_continuation": True}
 
     def command(self, command: dict[str, Any]) -> tuple[dict[str, Any], int]:
         if not isinstance(command, dict):
@@ -1037,7 +1070,8 @@ class RuntimeService:
             raise ValueError("command node_id does not match this runtime")
         required = ("execution_id", "workstation_id")
         if command["command_type"] == "start_execution":
-            required += ("batch_id", "item_id", "simulation_run_id", "resource_pool_id", "task_name", "policy_id")
+            required += ("batch_id", "item_id", "simulation_run_id", "resource_pool_id", "task_name",
+                         "snapshot_job" if payload.get("snapshot_job") else "policy_id")
         for field in required:
             _safe(payload.get(field), field)
         gpu = self.settings.workstation_gpu(payload["workstation_id"])
@@ -1048,8 +1082,13 @@ class RuntimeService:
                 raise ValueError("workstation_id is outside the configured capacity")
             if payload["resource_pool_id"] != f"{self.settings.node_id}-gpu-{gpu}":
                 raise ValueError("resource_pool_id does not match workstation GPU")
-            policy = payload.get("policy_name") or self.settings.policy_name or payload["policy_id"]
-            _safe(policy, "policy_name")
+            if payload.get("snapshot_job"):
+                if (not re.fullmatch("[0-9a-f]{32}", payload["snapshot_job"])
+                        or payload["batch_id"] != "batch_" + payload["snapshot_job"]):
+                    raise ValueError("invalid snapshot job identity")
+            else:
+                policy = payload.get("policy_name") or self.settings.policy_name or payload["policy_id"]
+                _safe(policy, "policy_name")
             _safe(payload["task_name"], "task_name")
             if "layout_id" in payload and (type(payload["layout_id"]) is not int or payload["layout_id"] < 0):
                 raise ValueError("layout_id must be a nonnegative integer")
@@ -1062,7 +1101,7 @@ class RuntimeService:
         gpu = self.settings.workstation_gpu(payload["workstation_id"])
         if gpu is None:
             raise ValueError("workstation_id does not belong to this node")
-        if self.settings.workstations_per_gpu > 1:
+        if self.settings.workstations_per_gpu > 1 and not payload.get("snapshot_job"):
             self._queue_wave_member(gpu, command, payload)
             return
         with self.lock:
@@ -1201,6 +1240,7 @@ class RuntimeService:
                 if not gpu_available:
                     raise RuntimeError(f"GPU/NVML unavailable inside simulator container: {gpu_error}")
             for member in members:
+                self._stage_continuation(member["payload"])
                 self._create_policy_session(gpu, member, member["payload"])
             container = self.docker.container_status(gpu)
             if not container["running"]:
@@ -1433,6 +1473,9 @@ class RuntimeService:
         history = source_path.parent / f"episode_{index:07d}_actions.json"
         if history.is_file():
             shutil.copy2(history, split_dir / "actions.json")
+        frames = source_path.parent / f"episode_{index:07d}_frames.zip"
+        if frames.is_file():
+            shutil.copy2(frames, split_dir / "command_frames.zip")
         for source_video in sorted(source_path.parent.glob(f"episode_{index:07d}_cam_*.mp4")):
             if source_video.is_file():
                 shutil.copy2(source_video, split_dir / source_video.name)
@@ -1475,12 +1518,19 @@ class RuntimeService:
                 gpu_available, gpu_error = gpu_probe(gpu)
                 if not gpu_available:
                     raise RuntimeError(f"GPU/NVML unavailable inside simulator container: {gpu_error}")
-            if payload.get("batch_id"):
+            job = payload.get("snapshot_job")
+            if payload.get("batch_id") and not job:
+                self._stage_continuation(payload)
                 self._create_policy_session(gpu, execution, payload)
             container = self.docker.container_status(gpu)
             if not container["running"]:
                 raise RuntimeError(f"managed simulator container is not running on GPU {gpu}")
-            process = self.docker.start_eval(gpu, payload, Path(execution["log_path"]))
+            if job:
+                request = self.result_publisher.snapshot_request(job)
+                directory = self.settings.results_path / "_runtime" / identity["simulation_run_id"]
+                process = self.docker.start_snapshot(gpu, payload, request, directory, Path(execution["log_path"]))
+            else:
+                process = self.docker.start_eval(gpu, payload, Path(execution["log_path"]))
             execution["process"] = process
             if execution["cancel"].is_set():
                 self.docker.signal_execution(gpu, identity["simulation_run_id"])
@@ -1488,7 +1538,8 @@ class RuntimeService:
                 self.journal.db.execute("UPDATE executions SET state='preparing',pid=? WHERE execution_id=?",
                                         (process.pid, identity["execution_id"]))
             self.journal.command_state(execution["command_id"], "running")
-            episode_start = self._wait_episode_started(process, payload["simulation_run_id"], execution["cancel"])
+            episode_start = utc_now() if job else self._wait_episode_started(
+                process, payload["simulation_run_id"], execution["cancel"])
             if episode_start:
                 started_at = episode_start
                 execution["workstation_state"] = "running"
@@ -1518,7 +1569,13 @@ class RuntimeService:
                         (finished_at, identity["execution_id"]),
                     )
             else:
-                result = self._read_result(payload)
+                if job:
+                    if return_code:
+                        raise RuntimeError(f"快照仿真退出码 {return_code}")
+                    self.result_publisher.save_snapshot(job, identity["simulation_run_id"], directory)
+                    result = {"success": True}
+                else:
+                    result = self._read_result(payload)
                 if result is None:
                     result = {
                         "success": False,
@@ -1528,7 +1585,7 @@ class RuntimeService:
                             "message": f"eval exited with code {return_code} without _result.json",
                         },
                     }
-                result["source"] = "robodojo_result"
+                result["source"] = "command_snapshot" if job else "robodojo_result"
                 result["return_code"] = return_code
                 result["simulation_run_id"] = identity["simulation_run_id"]
                 if not result.get("success"):
@@ -1547,7 +1604,8 @@ class RuntimeService:
                 result["started_at"] = started_at if episode_start else None
                 result["finished_at"] = finished_at
                 result["duration_seconds"] = duration
-                self._publish_result(payload, result, execution["log_path"])
+                if not job:
+                    self._publish_result(payload, result, execution["log_path"])
                 result.pop("native_result", None)
                 result.pop("result_dir", None)
                 result.pop("report_path", None)
@@ -1608,6 +1666,27 @@ class RuntimeService:
                     }
                     LOG.warning("execution_release_deferred execution_id=%s terminal_state=%s",
                                 identity["execution_id"], final_state)
+
+    def _stage_continuation(self, payload):
+        source = payload.get("source_snapshot")
+        if source is None:
+            return
+        from src.eval_client.command_snapshot import snapshot_modes
+        job = source["job"]
+        if not re.fullmatch("[0-9a-f]{32}", job):
+            raise ValueError("invalid source snapshot identifier")
+        saved = self.result_publisher.continuation_state(job)
+        if (saved.get("schema") != "post-command-v2" or "replay" not in snapshot_modes(saved)
+                or (saved["task"], saved["seed"], saved["layout"], saved["command"], saved.get("simulation_run_id"))
+                != (payload["task_name"], payload["seed"], payload["layout_id"], source["command"], source["run"])):
+            raise ValueError("来源快照与续跑项的任务、布局或指令不匹配")
+        run = _safe(payload["simulation_run_id"], "simulation_run_id")
+        path = self.settings.results_path / "_runtime" / run / "continuation.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps({"source": source, "state": saved}, allow_nan=False), encoding="utf8")
+        temp.replace(path)
+        payload["continuation_path"] = f"/workspace/RoboDojo/eval_result/_runtime/{run}/continuation.json"
 
     def _create_policy_session(self, gpu: str, execution: dict[str, Any], payload: dict[str, Any]) -> None:
         if not self.settings.policy_access_url:

@@ -15,7 +15,10 @@ def boundaries(trace, turns, result):
     if not isinstance(turns, list) or not isinstance(actions, list):
         raise ValueError("命令或动作记录格式有误")
     commands = []
-    cell = step = 0
+    cell = 0
+    step = trace.get("source_snapshot", {}).get("command", {}).get("end_step", 0)
+    if type(step) is not int or not 0 <= step <= len(actions):
+        raise ValueError("续跑起点超出已保存的动作范围")
     for index, turn in enumerate(turns):
         if not isinstance(turn, dict) or turn.get("index") != index:
             raise ValueError("命令顺序不完整")
@@ -30,6 +33,14 @@ def boundaries(trace, turns, result):
     if step != len(actions):
         raise ValueError(f"策略共记录 {step} 步，仿真实际保存 {len(actions)} 步，无法对齐")
     return commands
+
+
+def simulation_run(store, batch, record_id):
+    record = store.get(batch, record_id)
+    identity = record["identity"]
+    if identity.get("batch_id") != batch:
+        raise ResultStoreError("identity_mismatch", "任务记录的批次不匹配", 409)
+    return identity.get("simulation_run_id") or record_id
 
 
 def result_commands(store, batch, run, cell=None):

@@ -18,7 +18,7 @@ def translated_instances(objects, saved):
     return {}
 
 
-def restore(env, slot, data):
+def restore(env, slot, data, *, after_replay=False):
     import numpy as np
     import torch
     from .command_state import capture
@@ -27,8 +27,8 @@ def restore(env, slot, data):
     paths = getattr(env, '_station_physics_paths', ())
     if len(paths) != env.num_envs or len(set(paths)) != len(paths):
         raise ValueError('Command restore requires independently stepped physics scenes')
-    if env.take_action_cnt[slot]:
-        raise ValueError('Restore must precede the first action of the new trial')
+    if env.take_action_cnt[slot] != (data["action_step"] if after_replay else 0):
+        raise ValueError('Restore did not start at the expected action boundary')
     lm = env.scene_manager.layout_manager
     saved = data['objects']
     objects = {}
@@ -157,7 +157,7 @@ def restore(env, slot, data):
     return dict(method='physical',objects=len(objects),robots=len(bodies),physics_step=actual['physics_step'],
                 action_step=data['action_step'],source_slot=data['slot'])
 
-def replay_command(env, slot, saved, layout_sha256):
+def replay_command(env, slot, saved, layout_sha256, *, restore_boundary=False):
     """Reconstruct task-local history through the simulator's native action path."""
     import numpy as np
     from .command_state import capture
@@ -176,6 +176,10 @@ def replay_command(env, slot, saved, layout_sha256):
         env.take_action_batch([action], env_idx_list=[slot])
     if env.take_action_cnt[slot] != saved["action_step"]:
         raise ValueError("Replay action count differs from the command boundary")
+    if restore_boundary:
+        # Task-local reward and controller history has now advanced. Commit the
+        # archived physical values and read them back before policy inference.
+        return restore(env, slot, saved, after_replay=True)
     if saved["schema"] == "action-prefix-v1":
         return dict(method="action_replay", action_step=saved["action_step"],
                     physics_step=env._batch_physics_steps[slot])

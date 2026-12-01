@@ -3,13 +3,46 @@ import base64
 import hashlib
 import json
 import os
+from .command_snapshot import snapshot_modes
 from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
 
 
 def layout_hash(env, slot, layout):
     seed = env.seed_manager.eval_seed_for_slot(slot)
-    path = env.seed_manager.explicit_files[seed, layout]
+    path = env.seed_manager.explicit_files.get((seed, layout))
+    if path is None:
+        path = Path(env.seed_manager.seed_info[layout]["scene_layout"])
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record_step_frames(env, slots):
+    from .command_state import capture
+    if not slots:
+        return
+    if not hasattr(env, "step_writers"):
+        env.step_writers = {}
+    env.obs_manager.render_for_capture()
+    observations = env.obs_manager.get_obs(env_idx_list=slots)
+    for slot in slots:
+        step = env.take_action_cnt[slot]
+        if slot not in env.step_writers:
+            Path(env.save_dir).mkdir(parents=True, exist_ok=True)
+            env.step_writers[slot] = ZipFile(Path(env.save_dir, f".slot_{slot}_frames.part"), "w",
+                                             compression=ZIP_DEFLATED, compresslevel=1)
+        frame = capture(env, slot, {})
+        frame.pop("command")
+        frame["action_step"] = step
+        frame["slot"] = slot
+        frame["images"] = camera_images(observations[slot])
+        env.step_writers[slot].writestr(f"{step}.json", json.dumps(frame, allow_nan=False))
+
+
+def discard_step_writers(env):
+    for writer in getattr(env, "step_writers", {}).values():
+        writer.close()
+        Path(writer.filename).unlink(missing_ok=True)
+    env.step_writers = {}
 
 
 def write_history(env, slot, index):
@@ -24,16 +57,53 @@ def write_history(env, slot, index):
     document = dict(schema="executed-actions-v1", task=env.task_name, seed=env.seed_manager.eval_seed_for_slot(slot),
                     layout=layout, layout_sha256=layout_hash(env, slot, layout), simulation_run_id=run,
                     config_name=env.config_name, actions=actions)
+    if getattr(env, "continuation_sources", None):
+        document["source_snapshot"] = env.continuation_sources[slot]
+    if not env.seed_manager.explicit_files:
+        document["layout"] = int(Path(env.seed_manager.seed_info[layout]["scene_layout"]).stem.rsplit("_", 1)[1])
     path = Path(env.save_dir, f"episode_{index:07d}_actions.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(".tmp")
     pending.write_text(json.dumps(document, allow_nan=False), encoding="utf-8")
     pending.replace(path)
+    writer = getattr(env, "step_writers", {}).pop(slot, None)
+    if writer is not None:
+        writer.writestr("identity.json", json.dumps({k:v for k,v in document.items() if k != "actions"}))
+        writer.close()
+        Path(writer.filename).replace(path.with_name(f"episode_{index:07d}_frames.zip"))
+
+
+def resume_commands(env, paths):
+    from .command_restore import replay_command
+    if len(paths) != env.num_envs or not all(paths):
+        raise ValueError("每个续跑工位都需要一个快照")
+    prepared = env.prepare_episode_actions()
+    histories = env.command_histories
+    env.command_histories = None  # Capture new policy frames only after the verified boundary.
+    env.continuation_sources = []
+    try:
+        for slot, path in enumerate(paths):
+            request = json.loads(Path(path).read_bytes())
+            saved, source = request["state"], request["source"]
+            layout = env.env_seeds[slot]
+            if (env.task_name, env.config_name, env.seed_manager.eval_seed_for_slot(slot), layout) != (
+                    saved["task"], saved["config_name"], saved["seed"], saved["layout"]):
+                raise ValueError("来源快照与工位配置不匹配")
+            support_arm = getattr(env.robot_manager, "station_support", {}).get(slot)
+            physical = "physical" in snapshot_modes(saved) and not support_arm
+            replay_command(env, slot, saved, layout_hash(env, slot, layout), restore_boundary=physical)
+            if env.end_flag[slot] or env.take_action_cnt[slot] >= env.step_lim:
+                raise ValueError(f"工位 {slot} 已在所选指令结束时终止，无法续跑")
+            histories[slot] = saved["actions"]
+            env.continuation_sources.append(source)
+    finally:
+        env.command_histories = histories
+        env._abort_video_writers()
+    env.render()
+    return prepared
 
 
 def reconstruct(env, request_path):
-    import cv2
-    import numpy as np
     from .command_state import capture
     from .command_restore import restore, replay_command
     directory = Path(request_path).parent
@@ -62,9 +132,17 @@ def reconstruct(env, request_path):
     if "actions" in saved:
         result["actions"] = saved["actions"]
     (directory / "state.json").write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
-    images = {}
     env.render()
     obs = env.get_obs_batch(env_idx_list=[0], last_frame=True)[0]
+    images = camera_images(obs)
+    outcome = dict(report=report, images=images, modes=snapshot_modes(result))
+    (directory / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
+
+
+def camera_images(obs):
+    import cv2
+    import numpy as np
+    images = {}
     for name, camera in obs.get("vision", {}).items():
         image = camera.get("color")
         if image is None:
@@ -77,6 +155,4 @@ def reconstruct(env, request_path):
             images[name] = base64.b64encode(encoded).decode("ascii")
     if not images:
         raise ValueError("The simulator returned no camera frames at the command boundary")
-    from sim_execution.command_replay import validate
-    outcome = dict(report=report, images=images, modes=validate(result))
-    (directory / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
+    return images

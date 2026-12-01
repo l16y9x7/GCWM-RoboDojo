@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from result_store import ResultStore
-from result_store.command_history import result_commands
+from result_store.command_history import result_commands, simulation_run
 
 
 class CommandHistoryTests(unittest.TestCase):
@@ -44,3 +44,19 @@ class CommandHistoryTests(unittest.TestCase):
                              (self.trace, self.turns[::-1])]:
             with self.subTest(trace=trace, turns=turns), self.assertRaises(ValueError):
                 boundaries(trace, turns, result)
+
+    def test_policy_record_directory_and_simulator_run_are_joined_by_identity(self):
+        self.attach("actions.json", self.trace)
+        directory = self.store.record_dir("b", "stack_blocks_l1_s0-1700000000")
+        directory.mkdir(parents=True)
+        metadata = {"batch_id":"b", "simulation_run_id":"r", "eval_seed":0}
+        (directory / "batch_runtime.json").write_text(json.dumps(metadata))
+        (directory / "tool_turns.json").write_text(json.dumps(self.turns))
+        store = ResultStore(self.store.root, history_root=self.store.root)
+        run = simulation_run(store, "b", directory.name)
+        self.assertEqual(run, "r")
+        self.assertEqual(result_commands(store, "b", run, 3)["action_step"], 3)
+        (directory / "batch_runtime.json").write_text(json.dumps({**metadata, "simulation_run_id":"other"}))
+        store = ResultStore(self.store.root, history_root=self.store.root)
+        with self.assertRaisesRegex(ValueError, "tool_turns.json"):
+            result_commands(store, "b", "r")

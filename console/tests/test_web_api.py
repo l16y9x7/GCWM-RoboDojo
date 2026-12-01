@@ -232,6 +232,8 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(resized["configured"], 2)
         self.assertEqual(self.scheduler_service.get_batch(batch["batch_id"])["batch_id"], batch["batch_id"])
+        self.assertEqual(resized["registered"], 1)
+        self.assertEqual(resized["slots"][0]["status"], "error")
 
     def test_workstation_pool_slots_include_their_scheduler_assignment_identity(self):
         self.scheduler_service.register_node({

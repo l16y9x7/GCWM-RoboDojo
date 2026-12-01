@@ -14,22 +14,21 @@
 #snapshot-search{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 #snapshot-search label:first-child,#snapshot-search button{grid-column:1/-1}
 #snapshot-search label{margin:0;display:grid;gap:4px}
-#snapshot-records{max-height:55vh;overflow:auto;align-content:start}
-#snapshot-records>div{border-top:1px solid var(--line);padding:8px 0}
-#snapshot-records p{margin:4px 0 8px;overflow-wrap:anywhere}
-#snapshot-records small{display:block;margin-top:6px;color:var(--muted)}
-#snapshot-job figure{margin:0}
-.snapshot-cameras{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.snapshot-cameras figure:first-child{grid-column:1/-1}
-.snapshot-cameras img{display:block;width:100%;height:auto;border-radius:4px}
+#snapshot-records{display:grid;gap:10px;min-width:0}
+#snapshot-records select{width:100%;min-width:0;text-overflow:ellipsis}
+.snapshot-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.snapshot-actions small{width:100%;color:var(--muted)}
+.snapshot-continuation{border-top:1px solid var(--border);padding-top:12px;min-width:0}
+.snapshot-continuation ul{padding-left:18px;margin:8px 0 12px}
+.snapshot-continuation li{overflow-wrap:anywhere;margin:5px 0}
+#snapshot-job figure{margin:0;min-width:0}
+.snapshot-cameras{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.snapshot-cameras img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#0e171d;border-radius:4px}
 .snapshot-cameras figcaption{color:var(--muted);margin-top:4px}
 [hidden]#episode-snapshots,#episode-snapshots [hidden]{display:none}
 #episode-snapshots[data-source="run"]{display:block}
-#episode-source-tabs{display:flex;gap:8px;margin:0 0 16px}
-#episode-source-tabs [aria-pressed="true"]{border-color:var(--cyan)}
 .episode-command-badge{display:block;font-size:12px;color:var(--cyan);margin-top:5px}
 #snapshot-job a,#snapshot-records a{color:var(--cyan)}
-#snapshot-records a{margin-left:8px}
 @media(max-width:850px){#episode-snapshots{grid-template-columns:minmax(0,1fr)}}
 </style>
 <style>
@@ -389,6 +388,7 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
       <button data-view="policies"><span class="nav-glyph">P</span><span class="nav-label">策略服务</span></button>
       <button data-view="batches"><span class="nav-glyph">B</span><span class="nav-label">创建任务</span></button>
       <button data-view="episodes" aria-label="任务记录"><span class="nav-glyph">T</span><span class="nav-label">任务记录</span></button>
+      <button data-view="snapshots" aria-label="指令快照"><span class="nav-glyph">C</span><span class="nav-label">指令快照</span></button>
     </nav></div>
     <div class="nav-group"><small>系统</small><nav class="nav">
       <button data-view="settings"><span class="nav-glyph">S</span><span class="nav-label">节点状态</span></button>
@@ -404,7 +404,7 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
       <section class="view" id="view-results"></section>
       <section id="episode-snapshots" hidden>
         <div class="episode-panel">
-          <div class="episode-panel-head"><h2>命令快照</h2><span>固定 seed 和布局</span></div>
+          <div class="episode-panel-head"><h2>指令快照</h2></div>
           <form id="snapshot-search" class="episode-picker-body">
             <label>已存快照的任务<select name="task" required></select></label>
             <label>Seed<select name="seed" required></select></label>
@@ -416,9 +416,10 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
             <div id="snapshot-import" aria-live="polite"></div></details>
           <div class="episode-picker-body" id="snapshot-records" aria-live="polite"></div>
         </div>
-        <div class="episode-panel" id="snapshot-output" hidden><div class="episode-panel-head"><h2>重建结果</h2></div><div class="episode-picker-body" id="snapshot-job" aria-live="polite"></div></div>
+        <div class="episode-panel" id="snapshot-output" hidden><div class="episode-panel-head"><h2>指令结束状态</h2></div><div class="episode-picker-body" id="snapshot-job" aria-live="polite"></div></div>
       </section>
       <section class="view" id="view-episodes"></section>
+      <section class="view" id="view-snapshots"><div class="page-head"><div><h1>指令快照</h1><p>选择任务、Seed 和布局，再按运行查看指令结束时的快照。</p></div></div><div data-snapshot-archive></div></section>
       <section class="view" id="view-settings"></section>
     </main>
   </div>

@@ -9,6 +9,7 @@ from isaaclab.app import AppLauncher
 
 MAX_INPROC_RESTARTS = 3
 
+offline_request = os.environ.get("ROBODOJO_OFFLINE_COMMAND")
 parser = argparse.ArgumentParser()
 parser.add_argument("--task_name", type=str)
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to spawn.")
@@ -22,10 +23,11 @@ parser.add_argument("--device_id", type=int, required=True, help="the device id 
 parser.add_argument(
     "--policy_name",
     type=str,
-    required=True,
+    required=not offline_request,
+    default="command_snapshot" if offline_request else None,
     help="XPolicyLab module name for deployment",
 )
-parser.add_argument("--port", type=int, required=True, help="the port for the policy WebSocket server")
+parser.add_argument("--port", type=int, required=not offline_request, help="the port for the policy WebSocket server")
 parser.add_argument(
     "--host",
     type=str,
@@ -263,7 +265,7 @@ def main():
     eval_cfg["num_envs"] = num_envs
     eval_cfg["device_id"] = args_cli.device_id
     wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
-    eval_batch = _eval_batch_from_deploy(args_cli.policy_name) or bool(wave_manifest)
+    eval_batch = not offline_request and (_eval_batch_from_deploy(args_cli.policy_name) or bool(wave_manifest))
     eval_cfg["eval_batch"] = eval_batch
     eval_cfg["policy_name"] = args_cli.policy_name
     eval_cfg["additional_info"] = args_cli.additional_info
@@ -275,7 +277,8 @@ def main():
     deploy_cfg["port"] = args_cli.port
     deploy_cfg["host"] = args_cli.host
     deploy_cfg["protocol"] = args_cli.protocol
-    deploy_cfg["policy_server_url"] = args_cli.policy_server_url or f"ws://{args_cli.host}:{args_cli.port}"
+    if not offline_request:
+        deploy_cfg["policy_server_url"] = args_cli.policy_server_url or f"ws://{args_cli.host}:{args_cli.port}"
     deploy_cfg["evaluation_id"] = os.environ["ROBODOJO_RUN_ID"]
     deploy_cfg["trial_id"] = (
         f"{task_name}-{os.environ['ROBODOJO_RUN_ID']}"
@@ -382,8 +385,8 @@ def main():
                 env.close()
                 simulation_app.close()
             return
-        env.command_histories = [[] for _ in requested_layouts]
         eval_num = len(requested_layouts)
+    env.command_histories = [[] for _ in range(num_envs)]
     if eval_time >= eval_num:
         # Already complete on resume - nothing left to do.
         env.env_seeds = None
@@ -401,7 +404,14 @@ def main():
             env.reset(seed=env.env_seeds)
             if requested_layouts is not None and env.episode_nums != len(requested_layouts):
                 raise RuntimeError(f"Requested layouts failed reset: {requested_layouts}")
-            env.run_eval()
+            paths = [item.get("continuation_path") for item in wave_items] if wave_items else [
+                os.getenv("ROBODOJO_CONTINUATION_PATH")]
+            if any(paths):
+                from src.eval_client.command_run import resume_commands
+                ready = resume_commands(env, paths)
+                env.run_eval(prepared_envs=ready)
+            else:
+                env.run_eval()
             if requested_layouts is not None and env.unstable_envs:
                 raise RuntimeError(f"Requested layouts became unstable: {requested_layouts}")
             env.notify_runtime_episode_finished()

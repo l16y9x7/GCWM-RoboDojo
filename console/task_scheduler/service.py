@@ -699,7 +699,8 @@ class SchedulerService:
             )
         return released_batches
 
-    def create_batch(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_batch(self, payload: dict[str, Any], *, snapshot_job: str | None = None,
+                     continuation_sources: list[dict] | None = None) -> dict[str, Any]:
         policy_id = payload.get("policy_id")
         if policy_id is not None and (not isinstance(policy_id, str) or not policy_id.strip()):
             raise SchedulerError("invalid_batch", "policy_id must be a non-empty string when provided")
@@ -728,7 +729,7 @@ class SchedulerService:
                 plan_models.append(task_model)
             except (TypeError, ValueError) as exc:
                 raise SchedulerError("invalid_batch", str(exc)) from exc
-        batch_id = _id("batch")
+        batch_id = f"batch_{snapshot_job}" if snapshot_job else _id("batch")
         config_version = _id("config")
         now = utc_now()
         try:
@@ -766,6 +767,8 @@ class SchedulerService:
                     }
                     if plan_model.layout_id is not None:
                         item["layout_id"] = plan_model.layout_id
+                    if continuation_sources:
+                        item["source_snapshot"] = continuation_sources[ordinal - 1]
                     items.append(item)
                     self._db.execute("INSERT INTO items VALUES(?,?,?,?,?)", (
                         item_id, batch_id, ordinal, ItemState.QUEUED.value, json.dumps(item),
@@ -776,9 +779,16 @@ class SchedulerService:
                 "gpu_safety_reserve_mib": float(reserve), "task_plan": task_plan,
                 "config_version": config_version,
             }
+            if snapshot_job:
+                config["snapshot_job"] = snapshot_job
+            if continuation_sources:
+                config["snapshot_continuation"] = True
             self._db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (
-                batch_id, BatchState.DRAFT.value, now, now, json.dumps(config),
+                batch_id, BatchState.QUEUED.value if snapshot_job else BatchState.DRAFT.value,
+                now, now, json.dumps(config),
             ))
+            if snapshot_job:
+                self._dispatch_locked()
         return self.get_batch(batch_id)
 
     def start_batch(self, batch_id: str, policy_id: str | None = None) -> dict[str, Any]:
@@ -1758,7 +1768,7 @@ class SchedulerService:
                         "SELECT data_json FROM assignments WHERE state!='released'",
                     ).fetchall()
                 )
-                if active_policy >= policy_capacity:
+                if not config.get("snapshot_job") and active_policy >= policy_capacity:
                     break
                 selection = self._next_candidate(batch_id, config["allocation_mode"])
                 if selection is None:
@@ -1810,6 +1820,10 @@ class SchedulerService:
                         "config_version": config["config_version"],
                     },
                 }
+                if config.get("snapshot_job"):
+                    command_payload["payload"]["snapshot_job"] = config["snapshot_job"]
+                if "source_snapshot" in item:
+                    command_payload["payload"]["source_snapshot"] = item["source_snapshot"]
                 if "layout_id" in item:
                     command_payload["payload"]["layout_id"] = item["layout_id"]
                 self._save_item(item_row["item_id"], item)
@@ -1867,7 +1881,7 @@ class SchedulerService:
         rows = self._db.execute(
             "SELECT w.*,p.resource_pool_id,p.gpu_id,p.observed_at,p.memory_total_mib,p.memory_free_mib,"
             "p.memory_stable,p.active_json,p.stabilizing_execution_id,p.gpu_available,p.degraded_slots,"
-            "n.state AS node_state,n.observed_at AS node_observed "
+            "n.state AS node_state,n.observed_at AS node_observed,n.metadata_json "
             "FROM workstations w JOIN pools p USING(resource_pool_id) JOIN nodes n ON n.node_id=w.node_id "
             "WHERE w.state='idle' AND w.availability_reason IS NULL AND p.gpu_available=1 "
             "AND n.state='online' ORDER BY w.workstation_id"
@@ -1877,6 +1891,12 @@ class SchedulerService:
         ).fetchone()
         configured_capacity = min(30, max(1, int(configured_row[0]) if configured_row else 1))
         rows = [row for row in rows if self._workstation_index(row["workstation_id"]) <= configured_capacity]
+        if config.get("snapshot_job"):
+            rows = [row for row in rows
+                    if (json.loads(row["metadata_json"]).get("runtime") or {}).get("snapshot_jobs") is True]
+        if config.get("snapshot_continuation"):
+            rows = [row for row in rows
+                    if (json.loads(row["metadata_json"]).get("runtime") or {}).get("snapshot_continuation") is True]
         blocker = "no_online_workstation"
         if rows:
             blocker = "no_stable_resource_pool"

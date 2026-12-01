@@ -340,6 +340,24 @@ class HistoryCatalog:
             artifacts, files = found
             return dict(artifacts), dict(files)
 
+    def batch_policy_turns(self, batch_id, simulation_run_id):
+        """Find policy logs saved under the policy's own result directory name."""
+        self._refresh()
+        with self._lock:
+            candidates = {files["tool_turns.json"] for key, files in self._files.items()
+                          if key[0] == batch_id and "tool_turns.json" in files
+                          and self._records[key]["identity"].get("simulation_run_id") == simulation_run_id}
+        matches = []
+        for path in candidates:
+            if not path.is_file() or not contained(path, self.root / batch_id / "results"):
+                continue
+            metadata = read_json(path.parent / "batch_runtime.json")
+            if (metadata.get("batch_id"), metadata.get("simulation_run_id")) == (batch_id, simulation_run_id):
+                matches.append(path)
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
     def agent_result_directory(self, batch_id, simulation_run_id):
         self._refresh()
         with self._lock:

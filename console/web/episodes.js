@@ -1,8 +1,7 @@
 // Episode browsing shares the normalized result API; it never mutates a run.
 function episodeShell() {
   return `<div class="page-head"><div><div class="eyebrow">Episode Replay</div><h1>任务记录</h1><p>查看一次任务的策略执行过程、仿真视频与运行信息。</p></div></div>
-    <div id="episode-source-tabs" aria-label="记录来源"><button type="button" class="button" data-episode-source="run">总台任务记录</button><button type="button" class="button" data-episode-source="archive">原工位池快照</button></div>
-    <div data-snapshot-archive></div><div class="episode-layout"><div class="episode-main" data-slot="episode-content"></div>
+    <div class="episode-layout"><div class="episode-main" data-slot="episode-content"></div>
       <aside class="episode-side"><section class="episode-panel episode-picker"><div class="episode-panel-head"><h2>任务记录</h2><span data-slot="episode-record-count"></span></div>
         <div class="episode-picker-body"><label for="episode-batch">批次</label><div class="episode-batch-controls"><select id="episode-batch"><option value="">请选择批次</option></select>
         <button class="button danger episode-delete-batch" data-delete-batch-open disabled>删除批次</button></div>
@@ -115,19 +114,7 @@ function renderEpisodePicker() {
 }
 
 function renderEpisodePage() {
-  const archive = new URLSearchParams(location.hash.slice(1)).get('source') === 'archive';
-  const layout = document.querySelector('#view-episodes .episode-layout');
-  layout.hidden = archive;
-  layout.style.display = archive ? 'none' : '';
-  for (const button of document.querySelectorAll('[data-episode-source]')) {
-    button.setAttribute('aria-pressed', String(button.dataset.episodeSource === (archive ? 'archive' : 'run')));
-  }
-  const archiveSlot = document.querySelector('[data-snapshot-archive]');
-  archiveSlot.hidden = !archive;
-  if (archive) {
-    mountCommandSnapshots(archiveSlot, 'archive');
-    return;
-  }
+  if (!document.getElementById('view-episodes').classList.contains('active')) return;
   renderEpisodePicker();
   if (!state.selectedEpisodeKey) {
     if (!state.selectedEpisodeBatchId) {
@@ -157,10 +144,14 @@ function renderEpisodePage() {
     }
     return;
   }
-  if (main._result === state.selectedEpisodeData && main._replay === state.selectedEpisodeReplay) return;
-  main._placeholder = null;
-  main._result = state.selectedEpisodeData; main._replay = state.selectedEpisodeReplay;
-  renderEpisodeDetail(state.selectedEpisodeData, state.selectedEpisodeReplay, main, info);
+  if (main._result !== state.selectedEpisodeData || main._replay !== state.selectedEpisodeReplay) {
+    main._placeholder = null;
+    main._result = state.selectedEpisodeData; main._replay = state.selectedEpisodeReplay;
+    renderEpisodeDetail(state.selectedEpisodeData, state.selectedEpisodeReplay, main, info);
+  }
+  const result = state.selectedEpisodeData;
+  mountCommandSnapshots(main.querySelector('[data-episode-commands]'), 'run', result.identity?.batch_id,
+    result.result_id || result.identity?.simulation_run_id);
 }
 
 async function openEpisode(key, pushHistory = true) {
@@ -269,8 +260,8 @@ function renderEpisodeDetail(result, replay, main, info) {
   info.innerHTML = `<section class="episode-panel"><div class="episode-panel-head episode-runtime-head"><h2>运行信息</h2>${tag(verdict)}</div><div class="episode-kv">${kv.map(([label, value]) => `<div><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div></section>
     <section class="episode-panel episode-result-panel"><div class="episode-panel-head"><h2>仿真结果数据</h2></div><div class="episode-result-data">${renderResultValue(result.result || {})}</div></section>`;
   const commands = document.createElement('div');
+  commands.dataset.episodeCommands = '';
   main.prepend(commands);
-  mountCommandSnapshots(commands, 'run', identity.batch_id, runId);
   updateEpisodeReplay();
   main.querySelectorAll('video').forEach(video => video.addEventListener('error', () => {
     video.nextElementSibling.classList.remove('hidden');
@@ -281,15 +272,19 @@ function restoreViewFromLocation() {
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get('episode');
   const view = params.get('view') || 'overview';
-  if (view === 'snapshots') {
+  if (view === 'snapshots' && params.has('run')) {
     params.set('view', 'episodes');
-    if (params.has('run')) params.set('episode', params.get('batch') + '/' + params.get('run'));
-    else params.set('source', 'archive');
+    params.set('episode', params.get('batch') + '/' + params.get('run'));
     history.replaceState({}, '', '#' + params);
     return restoreViewFromLocation();
   }
   if (view === 'episodes' && params.get('source') === 'archive') {
-    showView('episodes', {pushHistory:false});
+    params.set('view', 'snapshots');
+    params.delete('command');
+    params.delete('job');
+    params.delete('source');
+    history.replaceState({}, '', '#' + params);
+    showView('snapshots', {pushHistory:false});
     return;
   }
   if (view === 'episodes') {

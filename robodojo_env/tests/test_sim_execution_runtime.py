@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.request import urlopen
 
 from sim_execution.runtime import (
@@ -740,14 +740,66 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("workstation_id does not belong", response["error"]["message"])
 
+    def test_scheduled_snapshot_uses_assigned_container_and_releases_without_policy(self):
+        from sim_execution.runtime import DockerRuntime
+        self.settings.gpus = ("1",)
+        self.settings.workstations_per_gpu = 4
+        job = "a" * 32
+        command = self.command()
+        payload = command["payload"]
+        payload.update(snapshot_job=job, batch_id="batch_" + job, node_id="test-node", layout_id=4,
+                       workstation_id="test-node-gpu-1-ws-02", resource_pool_id="test-node-gpu-1")
+        del payload["policy_id"], payload["policy_session_id"]
+        request = {"mode": "replay", "snapshot": {"schema": "action-prefix-v1", "task": "stack_blocks",
+                   "seed": 1, "layout": 4, "action_step": 1, "command": {"cell": 1, "start_step": 0, "end_step": 1},
+                   "layout_sha256": "a" * 64, "actions": [{}]}}
+        self.service.result_publisher.snapshot_request = Mock(return_value=request)
+        self.service.result_publisher.save_snapshot = Mock()
+        self.docker.start_snapshot = DockerRuntime(self.settings).start_snapshot
+        with (patch.object(DockerRuntime, "_launch", return_value=Mock(pid=42, wait=lambda: 0)) as launch,
+              patch.object(self.service, "_create_policy_session", side_effect=AssertionError("unexpected policy")),
+              patch.object(self.service, "_emit_resource_stable"),
+              patch.object(self.service, "_wait_for_stable_gpu_free", return_value=24000),
+              patch("sim_execution.runtime.threading.Thread") as thread):
+            response, status = self.service.command(command)
+            self.assertEqual(status, 202, response)
+            kwargs = thread.call_args.kwargs
+            kwargs["target"](*kwargs["args"])
+        args = launch.call_args.args[0]
+        self.assertIn(self.settings.container_name("1"), args)
+        self.assertIn("ROBODOJO_LAYOUT_ID=4", args[-1])
+        self.assertNotIn("--policy_name", args[-1])
+        self.assertNotIn("--port", args[-1])
+        self.service.result_publisher.save_snapshot.assert_called_once()
+        self.assertFalse(self.service.active)
+        self.assertEqual(self.journal.db.execute("SELECT state FROM executions").fetchone()[0], "succeeded")
+
+    def test_continuation_download_is_scoped_to_the_assigned_run(self):
+        payload = self.command()["payload"]
+        command = {"cell": 2, "start_step": 1, "end_step": 2}
+        source = {"job": "b" * 32, "batch": "previous", "run": "original", "command": command}
+        saved = dict(schema="post-command-v2", task=payload["task_name"], config_name="arx_x5",
+                     layout=3, seed=payload["seed"], command=command, action_step=2, actions=[{}, {}],
+                     simulation_run_id="original", objects={}, robots=[{}], physics_step=10, layout_sha256="a"*64)
+        payload.update(source_snapshot=source, layout_id=3)
+        self.service.result_publisher.continuation_state = Mock(return_value=saved)
+        self.service._stage_continuation(payload)
+        file = self.settings.results_path / "_runtime" / "sim-1" / "continuation.json"
+        self.assertEqual(json.loads(file.read_bytes()), {"source": source, "state": saved})
+        self.assertTrue(payload["continuation_path"].endswith("/sim-1/continuation.json"))
+        with self.assertRaises(ValueError):
+            self.service._stage_continuation({**payload, "layout_id": 4})
+
     def test_batch_execution_binds_and_ends_policy_session(self):
         self.settings.policy_access_url = "http://127.0.0.1:25551"
         self.settings.policy_access_token = "node-token"
+        self.settings.policy_start_timeout_s = 1250
         calls = []
 
         def policy_request(method, path, body=None, **kwargs):
             calls.append((method, path, body))
             if path == "/v1/policy-sessions":
+                self.assertEqual(kwargs["timeout_s"], self.settings.policy_start_timeout_s)
                 identity = dict(body["identity"])
                 identity.update({
                     "policy_instance_id": "policy_instance_1",

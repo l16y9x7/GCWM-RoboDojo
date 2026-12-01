@@ -1,9 +1,6 @@
-import json
-from pathlib import Path
-import tempfile
 import unittest
 
-from sim_execution.command_replay import Worker, validate
+from src.eval_client.command_snapshot import snapshot_modes
 from src.eval_client.command_restore import translated_instances
 
 
@@ -17,38 +14,15 @@ class CommandSnapshotsTests(unittest.TestCase):
         self.state.pop("actions")
 
     def test_replay_requires_full_prefix_and_safe_configuration(self):
-        self.assertEqual(validate(self.prefix), ["replay"])
+        self.assertEqual(snapshot_modes(self.prefix), ["replay"])
         for update in ({"actions": []}, {"action_step": 0}, {"config_name": "../outside"}):
             with self.subTest(update=update), self.assertRaises(ValueError):
-                validate({**self.prefix, **update})
+                snapshot_modes({**self.prefix, **update})
 
-    def test_catalog_separates_legacy_capabilities(self):
-        self.assertEqual(validate(self.state), ["physical"])
+    def test_modes_distinguish_legacy_snapshot_capabilities(self):
+        self.assertEqual(snapshot_modes(self.state), ["physical"])
         for obj in ({"kind": "Garment"}, {"kind": "Fluid"}):
-            self.assertEqual(validate({**self.state, "objects": {"asset": obj}}), [])
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root)
-            worker = Worker(path / "archive", path / "jobs")
-            self.addCleanup(worker.executor.shutdown)
-            directory = worker.archive / "stack_blocks/policy/arx_x5/0_test/run/episode_0000001_snapshots"
-            directory.mkdir(parents=True)
-            (directory / "command_0000001.json").write_text(json.dumps(self.state))
-            self.assertEqual(worker.inventory(), [dict(task="stack_blocks", seed=0, layout=1, count=1)])
-            self.assertEqual(worker.catalog("stack_blocks", 0, 1)[0]["modes"], ["physical"])
-            self.assertEqual(worker.catalog("stack_blocks", 1, 1), [])
-
-    def test_completed_reconstruction_is_linked_only_to_its_original_record(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root)
-            worker = Worker(path / "archive", path / "jobs")
-            worker.run = lambda directory, saved, mode: worker.status(directory, "completed")
-            origin = {"batch": "batch-1", "run": "run-1"}
-            result = worker.submit({"snapshot": {**self.prefix, "simulation_run_id": "run-1"},
-                                    "mode": "replay", "origin": origin})
-            worker.executor.shutdown(wait=True)
-            [row] = worker.history()
-            self.assertEqual((row["batch"], row["run"], row["cell"], row["job"], row["status"]),
-                             ("batch-1", "run-1", 1, result["job"], "completed"))
+            self.assertEqual(snapshot_modes({**self.state, "objects": {"asset": obj}}), [])
 
     def test_duplicates_require_consistent_translation_across_whole_layout(self):
         live = {name: ("Rigid", None) for name in ("toy_2_0", "toy_2_1", "pen_0_2")}

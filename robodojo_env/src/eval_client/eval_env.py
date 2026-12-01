@@ -178,7 +178,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             self.deploy_cfg = config.deploy_cfg
             self.port = self.deploy_cfg.get("port", None)
-            if self.port is None:
+            if self.port is None and not os.environ.get("ROBODOJO_OFFLINE_COMMAND"):
                 raise ValueError("Port must be specified in deploy_cfg for the policy server!")
             self.host = self.deploy_cfg.get("host", "localhost")
             _patch_websockets_proxy_compat()
@@ -267,6 +267,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
             if getattr(self, "command_histories", None) is not None:
+                from .command_run import discard_step_writers
+                discard_step_writers(self)
                 self.command_histories = [[] for _ in range(self.num_envs)]
             self.runtime_incomplete_episodes.clear()
             # Discard any writers left open by a previous (e.g. crashed or
@@ -574,9 +576,13 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             if histories is not None:
                 from .command_state import canonical
+                from .command_run import record_step_frames
+                completed = []
                 for slot, action in zip(env_idx_list, actions_list):
                     if self.take_action_cnt[slot] == before[slot] + 1:
                         self.command_histories[slot].append(canonical(action))
+                        completed.append(slot)
+                record_step_frames(self, completed)
 
         def mark_env_unstable(self, env_idx):
             """Flag an env as unstable so run_eval drops it from the eval set.
@@ -893,8 +899,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                         self.query_support_arm_traj(env_idx=env_idx)
             return exist_envs
 
-        def run_eval(self):
-            exist_envs = self.prepare_episode_actions()
+        def run_eval(self, prepared_envs=None):
+            exist_envs = self.prepare_episode_actions() if prepared_envs is None else prepared_envs
             if self.eval_batch:
                 self.eval_one_episode_batch()
             else:
@@ -934,6 +940,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     "success": bool(self.success[env_idx]),
                     "score": episode_score,
                 }
+                if getattr(self, "continuation_sources", None):
+                    self.eval_result["details"][index]["source_snapshot"] = self.continuation_sources[env_idx]
                 if getattr(self, "command_histories", None) is not None:
                     from .command_run import write_history
                     write_history(self, env_idx, index)
@@ -942,6 +950,9 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             # Drop streams for envs not saved this batch (e.g. unstable ones).
             self._abort_video_writers()
+            if getattr(self, "step_writers", None):
+                from .command_run import discard_step_writers
+                discard_step_writers(self)
 
             fail = self.episode_nums - success
             self.success_nums += success

@@ -480,7 +480,7 @@ class SimNodeAgent:
         if command_type == "start_execution":
             required += (
                 "batch_id", "item_id", "simulation_run_id", "resource_pool_id",
-                "task_name", "policy_id",
+                "task_name", "snapshot_job" if payload.get("snapshot_job") else "policy_id",
             )
         missing = [
             name for name in required

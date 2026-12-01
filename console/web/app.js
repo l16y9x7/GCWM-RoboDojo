@@ -1,4 +1,4 @@
-const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', settings: '节点状态'};
+const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', snapshots: '指令快照', settings: '节点状态'};
 const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, officialTaskPlan: [], officialEpisodeCount: 0, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false};
 const stationScrollPositions = new Map();
 let activeEpisodeFramePlayer = null;
@@ -74,6 +74,7 @@ function showView(name, {pushHistory = true} = {}) {
   document.getElementById('crumb-current').textContent = labels[name] || name;
   if (name === 'results') renderResults();
   if (name === 'episodes') renderEpisodePage();
+  if (name === 'snapshots') mountCommandSnapshots(document.querySelector('[data-snapshot-archive]'), 'archive');
   if (name === 'policies') refreshPolicyCatalog();
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
@@ -583,7 +584,9 @@ function renderBatches() {
     const successRate = done ? `${Math.round((counts.succeeded || 0) * 100 / done)}%` : '—';
     const itemRows = !state.batchDataFresh ? '' : items.map(item => {
       const status = itemStatus(item, selected);
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
+      const source = item.source_snapshot;
+      const origin = source ? `<span class="sub">${escapeHtml(source.run)} · 指令 ${escapeHtml(source.command.cell)} · 第 ${escapeHtml(source.command.end_step)} 步</span>` : '';
+      return `<tr><td>${escapeHtml(item.task_name)}${origin}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
