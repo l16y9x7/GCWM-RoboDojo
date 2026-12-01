@@ -45,6 +45,7 @@ class ResultPublisher:
             "task_name": payload["task_name"],
             "policy_id": payload.get("policy_id") or payload.get("policy_name"),
             "seed": int(payload.get("seed", 0)), "result": result,
+            **({"layout_id": payload["layout_id"]} if "layout_id" in payload else {}),
             "report_path": report_path,
         })
 
@@ -109,7 +110,8 @@ class ResultPublisher:
 
     def _upload(self, batch: str, result_id: str, source: Path, kind: str) -> dict:
         size = source.stat().st_size
-        filename = urllib.parse.quote(source.name, safe="")
+        archive_name = "actions.json" if source.name == "episode_0000000_actions.json" else source.name
+        filename = urllib.parse.quote(archive_name, safe="")
         headers = {
             "Content-Type": mimetypes.guess_type(source.name)[0] or "application/octet-stream",
             "Content-Length": str(size), "X-Artifact-Kind": kind,
@@ -193,7 +195,11 @@ def result_files(report_path: str, log_path: str) -> list[tuple[Path, str]]:
     for path in sorted(report.parent.glob("*.mp4")):
         if path.is_file() and path.stat().st_size and ".tmp." not in path.name:
             files.append((path, "video"))
-    for name in ("robodojo.json", "batch_runtime.json"):
+    history = report.parent / "episode_0000000_actions.json"
+    if history.is_file() and not (report.parent / "actions.json").is_file():
+        # The single-workstation evaluator already has its own report directory.
+        files.append((history, "other"))
+    for name in ("robodojo.json", "batch_runtime.json", "actions.json"):
         path = report.parent / name
         if path.is_file():
             files.append((path, "other"))

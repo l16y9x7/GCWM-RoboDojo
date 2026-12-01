@@ -108,6 +108,11 @@ class ResultStore:
             "artifact_status": "pending",
             "artifacts": [],
         }
+        if "layout_id" in body:
+            layout_id = body["layout_id"]
+            if type(layout_id) is not int or layout_id < 0:
+                raise ResultStoreError("invalid_result", "layout_id must be a nonnegative integer")
+            metadata["layout_id"] = layout_id
         directory = self.record_dir(identity["batch_id"], result_id)
         metadata["report_path"] = str(directory / "_result.json")
         metadata["source_report_path"] = str(body.get("report_path") or "")
@@ -118,6 +123,11 @@ class ResultStore:
             if current:
                 if current.get("identity") != metadata["identity"]:
                     raise ResultStoreError("identity_conflict", "result_id is already bound to another execution", 409)
+                if "layout_id" in current or "layout_id" in metadata:
+                    if current["seed"] != seed or (
+                        "layout_id" in metadata and "layout_id" in current and current["layout_id"] != layout_id
+                    ):
+                        raise ResultStoreError("identity_conflict", "result_id is already bound to another seed or layout", 409)
                 # The simulation result is immutable once present. A duplicate
                 # create may enrich metadata but cannot change its verdict.
                 old_result = current.get("result")
@@ -143,6 +153,7 @@ class ResultStore:
                 **metadata["identity"], "evaluation_id": result_id, "run_id": result_id,
                 "task_name": task_name, "policy_id": policy_id,
                 "seed": seed, "result_id": result_id,
+                **({"layout_id": metadata["layout_id"]} if "layout_id" in metadata else {}),
             })
             if metadata.get("result") is not None:
                 self._write_json(directory / "result.json", metadata["result"])

@@ -38,8 +38,9 @@ class ImitateSortingSequenceCommon:
         )
         for env_idx in range(self.num_envs):
             seed = self.get_env_seed(env_idx)
+            eval_seed = self.seed_manager.eval_seed_for_slot(env_idx) if hasattr(self, "seed_manager") else self.eval_seed
             traj_path = os.path.join(
-                ASSETS_PATH, "Traj", f"{BENCHMARK}", "imitate_sorting_sequence", f"{self.eval_seed}", f"{seed}.pkl"
+                ASSETS_PATH, "Traj", f"{BENCHMARK}", "imitate_sorting_sequence", str(eval_seed), f"{seed}.pkl"
             )
             data = load_pkl(traj_path)
             arm_position, arm_velocity = ([], [])

@@ -423,6 +423,9 @@ class DockerRuntime:
         additional_info = _additional_info(payload)
         pid_file = f"/tmp/robodojo-exec-{simulation_run_id}.pid"
         lifecycle_file = f"/workspace/RoboDojo/eval_result/_runtime/{simulation_run_id}.json"
+        layout_env = ""
+        if "layout_id" in payload:
+            layout_env = f"ROBODOJO_NUM_ENVS=1 ROBODOJO_LAYOUT_ID={int(payload['layout_id'])} "
         session_env = ""
         if payload.get("policy_session_id"):
             session_id = _safe(payload["policy_session_id"], "policy_session_id")
@@ -448,7 +451,7 @@ class DockerRuntime:
             "source /root/miniconda3/etc/profile.d/conda.sh && conda activate RoboDojo && "
             f"echo $$ > {shlex.quote(pid_file)} && exec env "
             f"ROBODOJO_RUN_ID={shlex.quote(simulation_run_id)} "
-            f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} {session_env}{command_line}",
+            f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} {session_env}{layout_env}{command_line}",
         ]
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = log_path.open("ab", buffering=0)
@@ -471,6 +474,8 @@ class DockerRuntime:
             raise ValueError("every execution in a wave must have a policy session")
         if len(set(session_ids)) != len(session_ids):
             raise ValueError("policy sessions in a wave must be unique")
+        if len({"layout_id" in m["payload"] for m in members}) != 1:
+            raise ValueError("Explicit and default layouts require separate waves")
         base = members[0]["payload"]
         policy_url = self.settings.policy_ws_url or base.get("policy_ws_url")
         parsed = urllib.parse.urlparse(policy_url)
@@ -490,6 +495,7 @@ class DockerRuntime:
                     "workstation_id": member["payload"]["workstation_id"],
                     "policy_session_id": member["payload"]["policy_session_id"],
                     "seed": int(member["payload"].get("seed", 0)),
+                    **({"layout_id": member["payload"]["layout_id"]} if "layout_id" in member["payload"] else {}),
                     "cancel_path": (
                         f"/workspace/RoboDojo/eval_result/_runtime/cancel/"
                         f"{member['payload']['simulation_run_id']}.json"
@@ -1045,6 +1051,8 @@ class RuntimeService:
             policy = payload.get("policy_name") or self.settings.policy_name or payload["policy_id"]
             _safe(policy, "policy_name")
             _safe(payload["task_name"], "task_name")
+            if "layout_id" in payload and (type(payload["layout_id"]) is not int or payload["layout_id"] < 0):
+                raise ValueError("layout_id must be a nonnegative integer")
             target_wave_size = payload.get("target_wave_size", 1)
             if (isinstance(target_wave_size, bool) or not isinstance(target_wave_size, int)
                     or not 1 <= target_wave_size <= self.settings.workstations_per_gpu):
@@ -1230,6 +1238,14 @@ class RuntimeService:
             wave_completed = return_code == 0 and all(lifecycle_events)
             native = self._read_wave_report(members[0]["payload"], wave_id)
             details = (native or {}).get("details") or {}
+            for index, member in enumerate(members):
+                expected = member["payload"].get("layout_id")
+                detail = details.get(str(index))
+                if expected is not None and detail is not None and (
+                    not isinstance(detail, dict) or detail.get("layout_id") != expected
+                    or detail.get("eval_seed") != member["payload"]["seed"]
+                ):
+                    raise ValueError(f"Wave result seed or layout does not match the assignment for slot {index}")
             if log_path.is_file():
                 import shutil
                 for member in members:
@@ -1414,6 +1430,9 @@ class RuntimeService:
         document["score"] = float(detail.get("score") or 0.0) * 100
         split_report.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
         import shutil
+        history = source_path.parent / f"episode_{index:07d}_actions.json"
+        if history.is_file():
+            shutil.copy2(history, split_dir / "actions.json")
         for source_video in sorted(source_path.parent.glob(f"episode_{index:07d}_cam_*.mp4")):
             if source_video.is_file():
                 shutil.copy2(source_video, split_dir / source_video.name)
@@ -1698,6 +1717,10 @@ class RuntimeService:
         first = next(iter(details.values()), {})
         if not isinstance(first, dict) or not isinstance(first.get("success"), bool):
             return None
+        if "layout_id" in payload and (
+            first.get("layout_id") != payload["layout_id"] or first.get("eval_seed") != payload["seed"]
+        ):
+            raise ValueError("Episode result seed or layout does not match the assignment")
         return {"success": first["success"], "score": first.get("score"),
                 "eval_time": data.get("eval_time"), "success_rate": data.get("success_rate"),
                 "report_path": str(path), "result_dir": str(path.parent), "native_result": data}

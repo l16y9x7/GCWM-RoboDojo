@@ -1,7 +1,8 @@
 // Episode browsing shares the normalized result API; it never mutates a run.
 function episodeShell() {
   return `<div class="page-head"><div><div class="eyebrow">Episode Replay</div><h1>任务记录</h1><p>查看一次任务的策略执行过程、仿真视频与运行信息。</p></div></div>
-    <div class="episode-layout"><div class="episode-main" data-slot="episode-content"></div>
+    <div id="episode-source-tabs" aria-label="记录来源"><button type="button" class="button" data-episode-source="run">总台任务记录</button><button type="button" class="button" data-episode-source="archive">原工位池快照</button></div>
+    <div data-snapshot-archive></div><div class="episode-layout"><div class="episode-main" data-slot="episode-content"></div>
       <aside class="episode-side"><section class="episode-panel episode-picker"><div class="episode-panel-head"><h2>任务记录</h2><span data-slot="episode-record-count"></span></div>
         <div class="episode-picker-body"><label for="episode-batch">批次</label><div class="episode-batch-controls"><select id="episode-batch"><option value="">请选择批次</option></select>
         <button class="button danger episode-delete-batch" data-delete-batch-open disabled>删除批次</button></div>
@@ -90,9 +91,10 @@ function renderEpisodePicker() {
     const key = episodeKey(row);
     const selected = key === state.selectedEpisodeKey;
     const verdict = row.result?.success === true ? 'succeeded' : row.result?.success === false ? 'failed' : 'unknown';
-    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
+    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><small class="episode-command-badge" data-snapshot-badge="${escapeHtml(key)}">正在检查命令记录…</small></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
   }).join('') || `<div class="episode-empty">${!state.selectedEpisodeBatchId ? '选择批次后，在这里选择任务。' : !state.selectedEpisodeTask ? '选择任务后查看已有记录。' : '这个任务在所选批次中暂无结果记录。'}</div>`;
   if (list._html !== html) { list.innerHTML = html; list._html = html; }
+  updateCommandBadges(list);
   if (list._selectedKey !== state.selectedEpisodeKey) {
     list._selectedKey = state.selectedEpisodeKey;
     const selected = list.querySelector('.selected');
@@ -113,6 +115,19 @@ function renderEpisodePicker() {
 }
 
 function renderEpisodePage() {
+  const archive = new URLSearchParams(location.hash.slice(1)).get('source') === 'archive';
+  const layout = document.querySelector('#view-episodes .episode-layout');
+  layout.hidden = archive;
+  layout.style.display = archive ? 'none' : '';
+  for (const button of document.querySelectorAll('[data-episode-source]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.episodeSource === (archive ? 'archive' : 'run')));
+  }
+  const archiveSlot = document.querySelector('[data-snapshot-archive]');
+  archiveSlot.hidden = !archive;
+  if (archive) {
+    mountCommandSnapshots(archiveSlot, 'archive');
+    return;
+  }
   renderEpisodePicker();
   if (!state.selectedEpisodeKey) {
     if (!state.selectedEpisodeBatchId) {
@@ -245,7 +260,7 @@ function renderEpisodeDetail(result, replay, main, info) {
   main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真视频</h2><span>三个视角 · 独立播放</span></div><div class="episode-video-grid">${renderEpisodeVideos(result)}</div></section>
     <section class="episode-panel episode-tui-panel"><div class="episode-panel-head episode-tui-head"><div class="episode-tui-heading"><h2><span class="episode-task-name">${escapeHtml(result.task_name || '未记录任务名')}</span><span class="episode-seed">Seed ${escapeHtml(result.seed ?? '—')}</span></h2><p title="${escapeHtml(runId)}">${escapeHtml(runId)}</p></div>${tag(verdict)}</div><div class="episode-tui-content" data-slot="episode-replay" tabindex="0" aria-label="策略执行内容"></div></section>`;
   const kv = [
-    ['任务', result.task_name || '未记录'], ['Seed', result.seed ?? '—'],
+    ['任务', result.task_name || '未记录'], ['Seed', result.seed ?? '—'], ['布局', result.layout_id ?? '未记录'],
     ['批次', episodeBatchName(identity.batch_id)], ['策略服务', result.policy_id || '未记录'],
     ['GPU / 工位', identity.workstation_id ? workstationLabel(identity) : '未记录'],
     ['运行时长', result.duration_seconds == null ? '未记录' : `${Number(result.duration_seconds).toFixed(1)} 秒`],
@@ -253,6 +268,9 @@ function renderEpisodeDetail(result, replay, main, info) {
   ];
   info.innerHTML = `<section class="episode-panel"><div class="episode-panel-head episode-runtime-head"><h2>运行信息</h2>${tag(verdict)}</div><div class="episode-kv">${kv.map(([label, value]) => `<div><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div></section>
     <section class="episode-panel episode-result-panel"><div class="episode-panel-head"><h2>仿真结果数据</h2></div><div class="episode-result-data">${renderResultValue(result.result || {})}</div></section>`;
+  const commands = document.createElement('div');
+  main.prepend(commands);
+  mountCommandSnapshots(commands, 'run', identity.batch_id, runId);
   updateEpisodeReplay();
   main.querySelectorAll('video').forEach(video => video.addEventListener('error', () => {
     video.nextElementSibling.classList.remove('hidden');
@@ -263,6 +281,17 @@ function restoreViewFromLocation() {
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get('episode');
   const view = params.get('view') || 'overview';
+  if (view === 'snapshots') {
+    params.set('view', 'episodes');
+    if (params.has('run')) params.set('episode', params.get('batch') + '/' + params.get('run'));
+    else params.set('source', 'archive');
+    history.replaceState({}, '', '#' + params);
+    return restoreViewFromLocation();
+  }
+  if (view === 'episodes' && params.get('source') === 'archive') {
+    showView('episodes', {pushHistory:false});
+    return;
+  }
   if (view === 'episodes') {
     state.selectedEpisodeTask = params.get('task') || '';
     if (key) { openEpisode(key, false); return; }

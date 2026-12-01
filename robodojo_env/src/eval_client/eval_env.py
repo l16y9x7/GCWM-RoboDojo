@@ -5,7 +5,6 @@ import inspect
 import json
 import os
 
-from client_server.ws.model_client import WsModelClient
 from src.eval_client.policy_access_client import PolicyAccessModelClient
 from src.eval_client.wave_model_client import WaveModelClient
 import numpy as np
@@ -190,7 +189,9 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             action_case_id = self.deploy_cfg.get("action_case_id", f"{self.task_name}_case")
             access_url = os.environ.get("ROBODOJO_POLICY_ACCESS_URL", "")
             wave_manifest_path = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
-            if wave_manifest_path:
+            if os.environ.get("ROBODOJO_OFFLINE_COMMAND"):
+                self.model_client = None
+            elif wave_manifest_path:
                 if not access_url:
                     raise RuntimeError("policy access URL is required when using a wave manifest")
                 with open(wave_manifest_path, encoding="utf-8") as stream:
@@ -216,6 +217,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 access_session_id = os.environ.get("ROBODOJO_POLICY_SESSION_ID", "")
                 if access_session_id:
                     raise RuntimeError("policy access URL is required when a session ID is configured")
+                from client_server.ws.model_client import WsModelClient
                 self.model_client = WsModelClient(
                     url=policy_server_url,
                     evaluation_id=evaluation_id,
@@ -238,6 +240,20 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.obs_manager.initialize(self)
 
         def reset(self, seed=None, options=None):
+            explicit = self.seed_manager.station_eval_seeds is not None
+            if explicit or (self.num_envs > 1 and os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")):
+                if not hasattr(self, "_initialize_station_world"):
+                    from src.eval_client.batch_physics import install
+
+                    def emit(event, **fields):
+                        print(json.dumps({"event": event, **fields}), flush=True)
+
+                    self._initialize_station_world = install(self, emit)
+                with self._initialize_station_world():
+                    return self._reset_episode(seed, options)
+            return self._reset_episode(seed, options)
+
+        def _reset_episode(self, seed, options):
             seed = list(seed)
             if len(seed) < self.num_envs:
                 seed = seed + [None] * (self.num_envs - len(seed))
@@ -250,6 +266,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.success = [True] * self.num_envs
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
+            if getattr(self, "command_histories", None) is not None:
+                self.command_histories = [[] for _ in range(self.num_envs)]
             self.runtime_incomplete_episodes.clear()
             # Discard any writers left open by a previous (e.g. crashed or
             # unstable) batch before starting a fresh one.
@@ -260,7 +278,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.current_env_seed_map = {}
             for idx in range(self.num_envs):
                 self.scene_manager.layout_manager.set_saved_layout(
-                    idx, self.seed_manager.get_seed_scene_info(self.env_seeds[idx])
+                    idx, self.seed_manager.get_seed_scene_info(self.env_seeds[idx], idx)
                 )
                 if seed[idx] is None:
                     self.success[idx] = False
@@ -275,7 +293,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.robot_manager.set_robot_init_state()
             self.reward_manager.init_state()
 
-            self.model_client.call(func_name="reset")
+            if self.model_client is not None:
+                self.model_client.call(func_name="reset")
 
         def setup_scene(self):
             self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
@@ -442,6 +461,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
             control_info_list = []
+            histories = getattr(self, "command_histories", None)
+            before = list(self.take_action_cnt) if histories is not None else None
             if env_idx_list is None:
                 env_idx_list = list(range(self.num_envs))
             for idx, env_idx in enumerate(env_idx_list):
@@ -545,7 +566,17 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 if hasattr(self, "check_support_arm_stable"):
                     for env_idx in env_idx_list:
                         self.check_support_arm_stable(env_idx=env_idx)
-            self.is_episode_end()
+            if hasattr(self, "_initialize_station_world"):
+                for env_idx in env_idx_list:
+                    self.is_episode_end([env_idx])
+            else:
+                self.is_episode_end()
+
+            if histories is not None:
+                from .command_state import canonical
+                for slot, action in zip(env_idx_list, actions_list):
+                    if self.take_action_cnt[slot] == before[slot] + 1:
+                        self.command_histories[slot].append(canonical(action))
 
         def mark_env_unstable(self, env_idx):
             """Flag an env as unstable so run_eval drops it from the eval set.
@@ -851,7 +882,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
         def get_seeds_for_envs(self, env_idxs) -> set:
             return {self.current_env_seed_map[i] for i in env_idxs if i in self.current_env_seed_map}
 
-        def run_eval(self):
+        def prepare_episode_actions(self):
             self.run_reward()
             if hasattr(self, "get_score"):
                 self.get_score()
@@ -860,6 +891,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 if hasattr(self, "query_support_arm_traj"):
                     for env_idx in exist_envs:
                         self.query_support_arm_traj(env_idx=env_idx)
+            return exist_envs
+
+        def run_eval(self):
+            exist_envs = self.prepare_episode_actions()
             if self.eval_batch:
                 self.eval_one_episode_batch()
             else:
@@ -894,10 +929,14 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 # range(N_layouts), seed == layout_id by construction; use
                 # env_seeds[env_idx] directly.
                 self.eval_result["details"][index] = {
+                    "eval_seed": self.seed_manager.eval_seed_for_slot(env_idx),
                     "layout_id": int(self.env_seeds[env_idx]),
                     "success": bool(self.success[env_idx]),
                     "score": episode_score,
                 }
+                if getattr(self, "command_histories", None) is not None:
+                    from .command_run import write_history
+                    write_history(self, env_idx, index)
                 video_path = os.path.join(self.save_dir, f"episode_{index:07d}.mp4")
                 self.save_video(env_idx, video_path, tag)
 
@@ -921,18 +960,19 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             except Exception as e:
                 print(f"[EvalEnv] persist_resume_manifest after run_eval failed: {e}")
 
-        def is_episode_end(self):
+        def is_episode_end(self, env_idx_list=None):
+            indices = range(self.num_envs) if env_idx_list is None else env_idx_list
             pre_end_flag = deepcopy(self.end_flag)
             pre_success = deepcopy(self.success)
             final_check = False
-            for env_idx in range(self.num_envs):
+            for env_idx in indices:
                 if self.take_action_cnt[env_idx] >= self.step_lim or (
                     not self.success[env_idx] and not self.end_flag[env_idx]
                 ):
                     final_check = True
                     break
-            reward_list = self.reward_manager.get_reward(final_check=final_check)
-            for env_idx in range(self.num_envs):
+            reward_list = self.reward_manager.get_reward(final_check=final_check, env_idx_list=env_idx_list)
+            for env_idx in indices:
                 if self.end_flag[env_idx]:
                     continue
                 if reward_list[env_idx] > 1 - 1e-3:
@@ -944,7 +984,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self.success[env_idx] = False
 
             end_flag_changed_list = [
-                env_idx for env_idx in range(self.num_envs) if self.end_flag[env_idx] != pre_end_flag[env_idx]
+                env_idx for env_idx in indices if self.end_flag[env_idx] != pre_end_flag[env_idx]
             ]
             if len(end_flag_changed_list) > 0:
                 for env_idx in end_flag_changed_list:

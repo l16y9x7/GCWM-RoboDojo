@@ -10,6 +10,27 @@
 @media(max-width:820px){.app{grid-template-columns:64px minmax(0,1fr)}.rail{padding:16px 8px;align-items:center}.brand{padding:2px 0 14px}.brand-mark{justify-content:center}.brand-name,.brand small,.nav-group small,.nav-label,.rail-footer span:last-child{display:none}.nav{width:100%}.nav button{justify-content:center;padding:11px 3px}.nav-glyph{font-size:15px}.rail-footer{padding:13px 0;justify-content:center;width:100%}.topbar{padding:0 16px}.content{padding:20px 16px 32px}.layout,.workspace-grid{grid-template-columns:1fr}.page-head{align-items:flex-start}.process-meta{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:560px){.topbar{height:54px}.crumb{font-size:10px}.node-indicator{font-size:9px;padding:5px 7px}.content{padding:16px 10px 26px}.page-head h1{font-size:19px}.page-head p{max-width:28ch}.page-head>.button{padding:8px;font-size:10px;white-space:nowrap}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.metric{padding:10px}.metric-value{font-size:19px}.layout{gap:10px}.section-body{padding:11px}.section-head{padding:12px}.stations{grid-template-columns:1fr}.process-meta{grid-template-columns:repeat(2,minmax(0,1fr))}.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.table-scroll table{min-width:640px}}
 .status-text.failed{color:var(--red)}.batch-pause-reason{margin:0;padding:8px 10px;border-left:2px solid var(--red);background:#2b2021;color:#efaaa3;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.policy-row[data-policy]{cursor:pointer}.policy-row[data-policy]:hover{background:#1b2d35}.task-builder .task-item{grid-template-columns:minmax(130px,1fr) 60px 70px minmax(130px,1fr) 34px}.task-item input[name=task_name]{height:30px;min-width:0;background:#0f1a21;border:1px solid #34474e;border-radius:4px;color:var(--text);padding:0 7px;font-size:10px}dialog::backdrop{background:#000b}dialog{width:min(460px,calc(100vw - 28px));border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:16px;box-shadow:0 18px 70px #0008}dialog .section-head{min-height:0}
+#episode-snapshots{display:grid;grid-template-columns:minmax(280px,360px) minmax(0,1fr);gap:16px;align-items:start}
+#snapshot-search{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#snapshot-search label:first-child,#snapshot-search button{grid-column:1/-1}
+#snapshot-search label{margin:0;display:grid;gap:4px}
+#snapshot-records{max-height:55vh;overflow:auto;align-content:start}
+#snapshot-records>div{border-top:1px solid var(--line);padding:8px 0}
+#snapshot-records p{margin:4px 0 8px;overflow-wrap:anywhere}
+#snapshot-records small{display:block;margin-top:6px;color:var(--muted)}
+#snapshot-job figure{margin:0}
+.snapshot-cameras{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.snapshot-cameras figure:first-child{grid-column:1/-1}
+.snapshot-cameras img{display:block;width:100%;height:auto;border-radius:4px}
+.snapshot-cameras figcaption{color:var(--muted);margin-top:4px}
+[hidden]#episode-snapshots,#episode-snapshots [hidden]{display:none}
+#episode-snapshots[data-source="run"]{display:block}
+#episode-source-tabs{display:flex;gap:8px;margin:0 0 16px}
+#episode-source-tabs [aria-pressed="true"]{border-color:var(--cyan)}
+.episode-command-badge{display:block;font-size:12px;color:var(--cyan);margin-top:5px}
+#snapshot-job a,#snapshot-records a{color:var(--cyan)}
+#snapshot-records a{margin-left:8px}
+@media(max-width:850px){#episode-snapshots{grid-template-columns:minmax(0,1fr)}}
 </style>
 <style>
 .current-items-table{table-layout:fixed;min-width:680px}
@@ -271,17 +292,24 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
 .batch-create-form .task-plan-settings .field label{font-size:12px}
 .batch-create-form .task-plan-settings .field input{height:38px;font-size:14px}
 .batch-create-form .task-plan-settings .field input:disabled{border-color:#2e3b40;background:#172229;color:#74868a;opacity:.72;cursor:not-allowed}
-.batch-create-form .task-item{grid-template-columns:minmax(0,360px) 90px 108px 36px;align-items:end;gap:10px;padding:12px 14px}
+.batch-create-form .task-item{grid-template-columns:minmax(0,1fr) 36px;align-items:end;gap:10px;padding:12px 14px}
+.batch-create-form .task-fields{display:flex;align-items:end;justify-content:space-between;gap:10px;min-width:0}
+.batch-create-form .task-fields select{flex:0 1 360px}
+.batch-create-form .task-seed-field{flex:0 0 70px}
+.batch-create-form .task-layout-field{flex:0 1 25%}
+.batch-create-form .task-count-field{flex:0 0 110px}
 .batch-create-form .task-item select,.batch-create-form .task-item input{height:38px;font-size:14px;padding:0 10px}
-.batch-create-form .task-item select{width:100%;max-width:360px}
-.batch-create-form .task-seed-field,.batch-create-form .task-repeat-field{display:grid;gap:5px;margin:0;color:#aebfc0;font-size:12px;line-height:1.2}
-.batch-create-form .task-seed-field input,.batch-create-form .task-repeat-field input{width:100%;font-variant-numeric:tabular-nums}
+.batch-create-form .task-item select{width:100%;min-width:0}
+.batch-create-form .task-seed-field,.batch-create-form .task-layout-field,.batch-create-form .task-count-field{display:grid;min-width:0;gap:5px;margin:0;color:#aebfc0;font-size:12px;line-height:1.2}
+.batch-create-form .task-item input{width:100%;min-width:0;font-variant-numeric:tabular-nums}
+.batch-create-form .layout-summary{grid-column:1/-1;color:var(--muted);font-size:12px;line-height:1.5}
 .batch-create-form .task-seed-field input:disabled{border-color:#2e3b40;background:#172229;color:#74868a;opacity:.72;cursor:not-allowed}
 .batch-create-form .task-item .icon-btn{width:36px;height:38px;font-size:18px}
 .batch-create-form .add-row{padding:11px 14px;font-size:13px}
 .batch-create-form .form-actions{padding-top:2px}
-@media(max-width:1000px){.batch-create-form .task-item{grid-template-columns:minmax(0,1fr) 82px 96px 36px}.batch-create-form .task-item select{max-width:360px}}
-@media(max-width:560px){.batch-create-form .task-builder-head{align-items:flex-start;flex-direction:column;gap:3px}.batch-create-form .task-plan-settings{gap:10px;padding:10px}.batch-create-form .task-plan-settings [data-slot="scope-seed-option"]{width:82px}.batch-create-form .task-plan-settings [data-slot="scope-repeat-option"]{width:150px}.batch-create-form .task-item{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px;gap:7px;padding:10px}.batch-create-form .task-item select{grid-column:1/-1;max-width:none;font-size:13px;padding:0 7px}.batch-create-form .task-item .icon-btn{width:34px}}
+@media(max-width:1120px){#view-batches .workspace-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1000px){.batch-create-form .task-seed-field{flex-basis:58px}.batch-create-form .task-count-field{flex-basis:92px}}
+@media(max-width:560px){.batch-create-form .task-builder-head{align-items:flex-start;flex-direction:column;gap:3px}.batch-create-form .task-plan-settings{gap:10px;padding:10px}.batch-create-form .task-plan-settings [data-slot="scope-seed-option"]{width:82px}.batch-create-form .task-plan-settings [data-slot="scope-repeat-option"]{width:150px}.batch-create-form .task-item{grid-template-columns:minmax(0,1fr) 34px;gap:7px;padding:10px}.batch-create-form .task-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.batch-create-form .task-item select{font-size:13px;padding:0 7px}.batch-create-form .task-item .icon-btn{align-self:start;width:34px}}
 </style>
 <style>
 #view-overview .layout{align-items:start}
@@ -374,6 +402,22 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
       <section class="view" id="view-policies"></section>
       <section class="view" id="view-batches"></section>
       <section class="view" id="view-results"></section>
+      <section id="episode-snapshots" hidden>
+        <div class="episode-panel">
+          <div class="episode-panel-head"><h2>命令快照</h2><span>固定 seed 和布局</span></div>
+          <form id="snapshot-search" class="episode-picker-body">
+            <label>已存快照的任务<select name="task" required></select></label>
+            <label>Seed<select name="seed" required></select></label>
+            <label>布局编号<select name="layout" required></select></label>
+            <button class="button" type="submit">查看此布局的命令</button>
+          </form>
+          <details class="episode-picker-body"><summary>打开已下载的命令快照</summary>
+            <label>状态文件<input type="file" id="snapshot-file" accept=".json,application/json"></label>
+            <div id="snapshot-import" aria-live="polite"></div></details>
+          <div class="episode-picker-body" id="snapshot-records" aria-live="polite"></div>
+        </div>
+        <div class="episode-panel" id="snapshot-output" hidden><div class="episode-panel-head"><h2>重建结果</h2></div><div class="episode-picker-body" id="snapshot-job" aria-live="polite"></div></div>
+      </section>
       <section class="view" id="view-episodes"></section>
       <section class="view" id="view-settings"></section>
     </main>
@@ -387,6 +431,7 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
 <script src="/vendor/marked.min.js" defer></script>
 <script src="/vendor/highlight.min.js" defer></script>
 <script src="/vendor/python.min.js" defer></script>
+<script src="/command_snapshots.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>

@@ -350,16 +350,46 @@ def main():
     resume_state = _load_resume_manifest(eval_cfg, run_id)
     env = create_eval_env(env_cfg, simulation_app, resume_state=resume_state)
     eval_time = env.success_nums + env.fail_nums
-    if eval_time >= eval_num:
-        # Already complete on resume - nothing left to do.
-        env.env_seeds = None
-    else:
-        env.env_seeds = env.seed_manager.get_seeds(max_count=eval_num - eval_time)
+    requested_layouts = None
+    requested_seeds = None
+    wave_items = []
     if wave_manifest:
         with open(wave_manifest, encoding="utf-8") as stream:
             wave_items = json.load(stream).get("items", [])
         if len(wave_items) != num_envs:
             raise RuntimeError("wave manifest item count does not match num_envs")
+        if any("layout_id" in item for item in wave_items):
+            if not all("layout_id" in item and "seed" in item for item in wave_items):
+                raise ValueError("Every explicit wave member requires a seed and layout")
+            requested_seeds = [item["seed"] for item in wave_items]
+            requested_layouts = [item["layout_id"] for item in wave_items]
+    elif "ROBODOJO_LAYOUT_ID" in os.environ:
+        requested_layouts = [int(os.environ["ROBODOJO_LAYOUT_ID"])]
+    if requested_layouts is not None:
+        if eval_time and eval_time < len(requested_layouts):
+            raise RuntimeError("Cannot remap partially completed explicit layouts to live policy sessions")
+        env.seed_manager.select_layouts(requested_layouts, requested_seeds)
+        offline = os.environ.get("ROBODOJO_OFFLINE_COMMAND")
+        if offline:
+            from src.eval_client.command_run import reconstruct
+            try:
+                reconstruct(env, offline)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                raise
+            finally:
+                env.close()
+                simulation_app.close()
+            return
+        env.command_histories = [[] for _ in requested_layouts]
+        eval_num = len(requested_layouts)
+    if eval_time >= eval_num:
+        # Already complete on resume - nothing left to do.
+        env.env_seeds = None
+    else:
+        env.env_seeds = env.seed_manager.get_seeds(max_count=eval_num - eval_time)
+    if wave_items and requested_layouts is None:
         env.env_seeds = [int(item["seed"]) for item in wave_items]
     fatal_error = None
     while env.env_seeds is not None:
@@ -369,7 +399,11 @@ def main():
         bad_envs = None
         try:
             env.reset(seed=env.env_seeds)
+            if requested_layouts is not None and env.episode_nums != len(requested_layouts):
+                raise RuntimeError(f"Requested layouts failed reset: {requested_layouts}")
             env.run_eval()
+            if requested_layouts is not None and env.unstable_envs:
+                raise RuntimeError(f"Requested layouts became unstable: {requested_layouts}")
             env.notify_runtime_episode_finished()
             env.seed_manager.eval_step()
 
@@ -386,7 +420,10 @@ def main():
             # Monitor caught the warning in time.
             bad_envs = sorted(e.broken_envs)
 
-        except UnStableError:
+        except UnStableError as error:
+            if requested_layouts is not None:
+                fatal_error = error
+                break
             env.seed_manager.eval_step()
         except Exception as e:
             import traceback
@@ -408,7 +445,7 @@ def main():
                     f"monitor broken_envs={sorted(bad)}; treating as PhysX break."
                 )
                 bad_envs = sorted(bad)
-            elif wave_manifest:
+            elif wave_manifest or requested_layouts is not None:
                 # A failed wave must fail as one simulator process. Advancing
                 # seeds here would keep a broken shared EvalEnv alive and leave
                 # its executions looking active to the runtime.
@@ -417,6 +454,9 @@ def main():
             else:
                 env.seed_manager.eval_step()
 
+        if bad_envs is not None and requested_layouts is not None:
+            fatal_error = RuntimeError(f"Physics failure in requested layouts {requested_layouts}, slots {bad_envs}")
+            break
         if bad_envs is not None:
             # Abandon broken-env seeds, refill from the seed queue, and
             # retry this round iff there is at least one real seed left.

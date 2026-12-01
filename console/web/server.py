@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from core.task_catalog import TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
 from policy_xpolicylab.src.catalog import discover_packages
 from result_store import ResultStore, ResultStoreError
+from result_store.command_history import result_commands
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +51,29 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path)
+        if path.path == "/api/command-snapshots/history":
+            self._proxy("replay", "GET", "/history")
+            return
+        if path.path == "/api/command-snapshots/inventory":
+            self._proxy("replay", "GET", "/inventory")
+            return
+        if path.path == "/api/command-snapshots/source":
+            self._proxy("replay", "GET", "/source?" + path.query)
+            return
+        if path.path == "/api/command-snapshots/catalog":
+            self._proxy("replay", "GET", "/catalog?" + path.query)
+            return
+        match = re.fullmatch(r"/api/command-snapshots/jobs/([a-f0-9]{32})(/state)?", path.path)
+        if match:
+            self._proxy("replay", "GET", "/jobs/" + match[1] + (match[2] or ""))
+            return
+        match = re.fullmatch(r"/api/command-snapshots/results/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", path.path)
+        if match:
+            try:
+                self._json(200, result_commands(self.server.result_store, *match.groups()))
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self._json(200, {"commands": [], "reason": str(exc)})
+            return
         if path.path == "/api/health":
             scheduler = self._upstream("scheduler", "GET", "/health")
             policy = self._upstream("policy", "GET", "/v1/policies")
@@ -138,6 +162,19 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except ValueError as exc:
             self._json(400, {"error": {"code": "invalid_json", "message": str(exc)}})
+            return
+        if parts == ["api", "command-snapshots", "jobs"]:
+            if "result_id" in body:
+                try:
+                    if type(body.get("cell")) is not int:
+                        raise ValueError("命令编号无效")
+                    snapshot = result_commands(self.server.result_store, body["batch_id"], body["result_id"], body["cell"])
+                    body = {"mode": "replay", "snapshot": snapshot,
+                            "origin": {"batch": body["batch_id"], "run": body["result_id"]}}
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    self._json(400, {"error": {"message": str(exc)}})
+                    return
+            self._proxy("replay", "POST", "/jobs", body)
             return
         if parts == ["api", "records", "clear"]:
             self._proxy("scheduler", "POST", "/v1/records/clear", body)
@@ -447,7 +484,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _upstream(self, service: str, method: str, path: str,
                   body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any] | None, str | None]:
-        if service == "scheduler":
+        if service == "replay":
+            base = os.getenv("COMMAND_REPLAY_URL", "").rstrip("/")
+            token = os.getenv("COMMAND_REPLAY_TOKEN")
+            if not base or not token:
+                return 0, None, "此控制台尚未连接独立仿真回放服务"
+        elif service == "scheduler":
             base, token = self.server.scheduler_url, self.server.scheduler_token
         else:
             base, token = self.server.policy_url, self.server.policy_token
@@ -458,7 +500,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/json"
         request = Request(base + path, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=8 if method == "GET" else 30) as response:
+            with urlopen(request, timeout=90 if service == "replay" else (8 if method == "GET" else 30)) as response:
                 raw = response.read()
                 payload = json.loads(raw) if raw else {}
                 return response.status, payload, None
@@ -482,8 +524,9 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise ValueError("invalid Content-Length") from exc
-        if length < 0 or length > 1024 * 1024:
-            raise ValueError("request body exceeds 1 MiB")
+        limit = 96 if urlsplit(self.path).path == "/api/command-snapshots/jobs" else 1
+        if not 0 <= length <= limit * 1024 * 1024:
+            raise ValueError(f"request body exceeds {limit} MiB")
         try:
             value = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

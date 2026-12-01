@@ -538,6 +538,34 @@ class SchedulerRecoveryTests(unittest.TestCase):
             service.close()
             temp.cleanup()
 
+    def test_explicit_layout_plan_dispatches_different_seeds_together(self):
+        with tempfile.TemporaryDirectory() as temp:
+            service = SchedulerService(f"{temp}/scheduler.sqlite3")
+            try:
+                service.register_policy("policy-test", max_instances_per_gpu=6)
+                service.workstation_pool(6)
+                stations = [
+                    {"workstation_id": f"station-{i}", "resource_pool_id": self.pool_id, "state": "idle"}
+                    for i in range(6)
+                ]
+                service.register_node({**self.node_payload, "workstations": stations})
+                combinations = [(seed, layout) for seed in range(3) for layout in range(5)]
+                batch = service.create_batch({
+                    "policy_id": "policy-test",
+                    "task_plan": [
+                        {"task_name": "stack_blocks", "seed": seed, "layout_id": layout}
+                        for seed, layout in combinations
+                    ],
+                })
+                self.assertEqual([(item["seed"], item["layout_id"]) for item in batch["items"]], combinations)
+                service.start_batch(batch["batch_id"])
+                commands = [c["payload"] for c in service.poll_commands(self.node_id, 0)]
+                self.assertEqual(sorted((p["seed"], p["layout_id"]) for p in commands), combinations[:6])
+                self.assertEqual({p["target_wave_size"] for p in commands}, {6})
+                self.assertEqual(len({p["workstation_id"] for p in commands}), 6)
+            finally:
+                service.close()
+
     def test_dispatches_full_30_slot_wave_in_one_poll(self):
         temp = tempfile.TemporaryDirectory()
         service = SchedulerService(f"{temp.name}/scheduler.sqlite3")

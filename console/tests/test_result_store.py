@@ -42,6 +42,16 @@ class ResultStoreTests(unittest.TestCase):
         self.assertEqual(json.loads((directory / "batch_runtime.json").read_text())["duration_seconds"], 12.5)
         self.assertEqual(json.loads((directory / "batch_runtime.json").read_text())["episode_duration_seconds"], 12.5)
 
+    def test_explicit_layout_survives_duplicate_registration_and_sidecar_write(self):
+        record = self.store.create({**self.body, "layout_id": 0})
+        self.store.create(self.body)
+        directory = Path(record["record_path"])
+        for name in ("manifest.json", "robodojo.json"):
+            data = json.loads((directory / name).read_text())
+            self.assertEqual((data["seed"], data["layout_id"]), (1, 0))
+        with self.assertRaises(ResultStoreError):
+            self.store.create({**self.body, "layout_id": 2})
+
     def test_list_exposes_episode_timing_from_legacy_runtime_sidecar(self):
         registered = self.store.create(self.body)
         directory = Path(registered["record_path"])

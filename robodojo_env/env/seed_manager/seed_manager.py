@@ -30,17 +30,12 @@ class SeedManager:
         abandoned_layout_ids: Iterable[int] | None = None,
     ):
         self.eval_seed = self.config.get("seed", 0)
-        layout_dir = Path(ASSETS_PATH, "Eval_Layout", BENCHMARK, self.config_name, str(self.eval_seed))
-        pattern = re.compile(rf"{re.escape(self.task_name)}_\d+\.json")
-        matching_files = sorted(
-            [p for p in layout_dir.iterdir() if pattern.fullmatch(p.name)],
-            key=lambda p: int(p.stem.rsplit("_", 1)[-1]),
-        )
-
-        matching_files = [str(p) for p in matching_files]
+        self.station_eval_seeds: list[int] | None = None
+        self.explicit_files: dict[tuple[int, int], Path] = {}
+        matching_files = self._layout_files(self.eval_seed)
         self.seed_info = {}
         for idx, file_path in enumerate(matching_files):
-            self.seed_info[idx] = {"scene_layout": file_path}
+            self.seed_info[idx] = {"scene_layout": str(file_path)}
 
         all_layout_ids = list(range(len(matching_files)))
         excluded = set(int(s) for s in (completed_layout_ids or [])) | set(int(s) for s in (abandoned_layout_ids or []))
@@ -58,6 +53,37 @@ class SeedManager:
         self.type = "eval"
         self.idx = 0
         self._current_batch_seeds = None
+
+    def _layout_files(self, eval_seed: int) -> list[Path]:
+        directory = Path(ASSETS_PATH, "Eval_Layout", BENCHMARK, self.config_name, str(eval_seed))
+        pattern = re.compile(rf"{re.escape(self.task_name)}_\d+\.json")
+        return sorted((p for p in directory.iterdir() if pattern.fullmatch(p.name) and p.is_file()),
+                      key=lambda p: int(p.stem.rsplit("_", 1)[1]))
+
+    def select_layouts(self, layout_ids: list[int], eval_seeds: list[int] | None = None) -> None:
+        """Bind each slot to its asset directory, keeping native per-layout reset seeds."""
+        seeds = [self.eval_seed] * len(layout_ids) if eval_seeds is None else eval_seeds
+        if len(seeds) != len(layout_ids) or len(seeds) != self.num_envs:
+            raise ValueError("Expected one evaluation seed and layout per workstation")
+        files = {}
+        indexed_seeds = set()
+        for seed, layout in zip(seeds, layout_ids):
+            if type(seed) is not int or seed < 0 or type(layout) is not int or layout < 0:
+                raise ValueError(f"Invalid evaluation seed or layout: {(seed, layout)}")
+            if seed not in indexed_seeds:
+                for path in self._layout_files(seed):
+                    key = (seed, int(path.stem.rsplit("_", 1)[1]))
+                    if key in files:
+                        raise ValueError(f"Ambiguous layout for {self.task_name}: {key}")
+                    files[key] = path
+                indexed_seeds.add(seed)
+            if (seed, layout) not in files:
+                raise ValueError(f"Unknown layout {layout} for {self.task_name}, eval seed {seed}")
+        self.station_eval_seeds = list(seeds)
+        self.explicit_files = files
+        self.seed_list = list(layout_ids)
+        self.idx = self.st_idx = 0
+        self.ed_idx = len(layout_ids)
 
     def get_seeds(self, max_count: int | None = None) -> List[int] | None:
         """Return a list of seeds for the next `reset()` call.
@@ -86,7 +112,12 @@ class SeedManager:
         self._current_batch_seeds = batch
         return batch
 
-    def get_seed_scene_info(self, seed: int) -> Dict[str, Any]:
+    def eval_seed_for_slot(self, env_idx: int) -> int:
+        return self.eval_seed if self.station_eval_seeds is None else self.station_eval_seeds[env_idx]
+
+    def get_seed_scene_info(self, seed: int, env_idx: int = 0) -> Dict[str, Any]:
+        if self.station_eval_seeds is not None:
+            return load_json(self.explicit_files[self.eval_seed_for_slot(env_idx), seed])
         seed_info = self.seed_info.get(seed)
         if seed_info is None:
             raise ValueError(f"Seed {seed} not found in seed list.")

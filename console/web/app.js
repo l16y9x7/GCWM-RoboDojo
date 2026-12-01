@@ -108,7 +108,7 @@ function renderShell() {
       <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务</option><option value="all">全量任务 · ${Object.values(state.taskGroups).flat().length || 54} 项</option><option value="official">标准任务 · 官方配置</option></select></div>
       <div class="field"><label for="seed-mode">Seed 分配</label><select id="seed-mode"><option value="auto" selected>自动分配</option><option value="manual">手动分配</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div></div>
-      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint">逐项选择任务和重复次数</span></div>
+      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint"></span></div>
       <div class="task-plan-settings"><div class="field hidden" data-slot="scope-seed-option"><label for="scope-seed">Seed</label><input id="scope-seed" type="number" min="0" max="2" step="1" value="0" inputmode="numeric" required disabled></div>
       <div class="field hidden" data-slot="scope-repeat-option"><label for="scope-repeat">每个任务重复次数</label><input id="scope-repeat" type="number" min="1" max="1000" value="1"></div></div>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">+ 添加任务</button></div>
@@ -153,18 +153,70 @@ function syncTaskPlanMode() {
     input.required = selected && manualSeed;
   });
   form.querySelector('[data-slot="task-plan-hint"]').textContent = selected
-    ? '逐项选择任务和重复次数'
+    ? '布局留空时，每个 Seed 按编号取前 N 个布局'
     : allTasks ? '全量任务使用统一重复次数' : '标准任务使用统一重复次数';
+  if (selected) form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
 }
 
 function taskRow(task = {}) {
   const taskOptions = Object.entries(state.taskGroups).map(([group, tasks]) => `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${tasks.map(name => `<option value="${escapeHtml(name)}" ${name === task.task_name ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')}</optgroup>`).join('');
   const seedDisabled = document.querySelector('#seed-mode')?.value !== 'manual';
   return `<div class="task-item">
+    <div class="task-fields">
     <select name="task_name" required aria-label="任务组与任务">${taskOptions || '<option value="">加载任务目录…</option>'}</select>
     <label class="task-seed-field"><span>Seed</span><input name="seed" type="number" min="0" max="2" step="1" value="${task.seed ?? 0}" inputmode="numeric" aria-label="Seed" ${seedDisabled ? 'disabled' : 'required'}></label>
-    <label class="task-repeat-field"><span>重复次数</span><input name="repeat_count" type="number" min="1" max="10000" value="${task.repeat_count || 1}" aria-label="重复次数"></label>
-    <button class="icon-btn" type="button" data-action="remove-task" title="移除任务" aria-label="移除任务">×</button></div>`;
+    <label class="task-layout-field"><span>布局（可选）</span><input name="layout_ids" placeholder="如 0–4 或 0,2,4" aria-label="布局编号" value="${escapeHtml(String(task.layout_id ?? ''))}"></label>
+    <label class="task-count-field"><span>每 Seed 布局数</span><input name="layout_count" type="number" min="1" max="10000" value="1" required aria-label="每 Seed 布局数"></label>
+    </div><button class="icon-btn" type="button" data-action="remove-task" title="移除任务" aria-label="移除任务">×</button>
+    <div class="layout-summary" aria-live="polite"></div></div>`;
+}
+
+function taskLayoutSelection(row) {
+  const task = row.querySelector('[name="task_name"]').value;
+  const seeds = document.getElementById('seed-mode').value === 'manual'
+    ? [row.querySelector('[name="seed"]').valueAsNumber] : [0, 1, 2];
+  return {task, seeds, catalog: state.layoutCatalog?.[task],
+    text: row.querySelector('[name="layout_ids"]').value.trim(),
+    count: row.querySelector('[name="layout_count"]').valueAsNumber};
+}
+
+function buildLayoutPlan({task, seeds, catalog, text, count}) {
+  if (!catalog) throw new Error('此任务的布局目录尚未加载');
+  const explicit = parseLayoutIds(text);
+  if (!explicit.length && (!Number.isSafeInteger(count) || count < 1)) throw new Error('每 Seed 布局数须为正整数');
+  const plans = [];
+  for (const seed of seeds) {
+    if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择 Seed 0、1 或 2');
+    const available = catalog[seed] || [];
+    if (!explicit.length && count > available.length) throw new Error(`Seed ${seed} 只有 ${available.length} 个布局，请调小数量`);
+    const ids = explicit.length ? explicit : available.slice(0, count);
+    const missing = explicit.filter(id => !available.includes(id));
+    if (missing.length) throw new Error(`Seed ${seed} 没有布局 ${missing.join(', ')}`);
+    for (const layout_id of ids) plans.push({task_name: task, seed, layout_id, repeat_count: 1});
+  }
+  return plans;
+}
+
+function updateTaskLayouts(row) {
+  const input = row.querySelector('[name="layout_count"]');
+  const explicit = Boolean(row.querySelector('[name="layout_ids"]').value.trim());
+  if (explicit && !input.readOnly) input.dataset.firstCount = input.value;
+  if (!explicit && input.readOnly) input.value = input.dataset.firstCount ?? '1';
+  input.readOnly = explicit;
+  input.disabled = explicit;
+  if (explicit) input.value = '';
+  const selection = taskLayoutSelection(row);
+  const available = selection.seeds.filter(Number.isInteger).map(seed =>
+    `Seed ${seed} 可用 ${selection.catalog?.[seed]?.length || 0} 个`).join(' · ');
+  const summary = row.querySelector('.layout-summary');
+  let message;
+  try {
+    const plan = buildLayoutPlan(selection);
+    const perSeed = plan.length / selection.seeds.length;
+    if (explicit) input.value = perSeed;
+    message = `每 Seed ${explicit ? '已选' : '取前'} ${perSeed} 个，共 ${plan.length} 次`;
+  } catch (error) { message = error.message; }
+  summary.textContent = [selection.catalog && available, message].filter(Boolean).join(' ｜ ');
 }
 
 function batchesOfState(...states) { return state.batches.filter(batch => states.includes(batch.state)); }
@@ -425,7 +477,6 @@ async function refreshTaskCatalog() {
     const allTaskCount = Object.values(state.taskGroups).flat().length;
     const allOption = document.querySelector('#task-scope option[value="all"]');
     if (allOption) allOption.textContent = `全量任务 · ${allTaskCount} 项`;
-    syncTaskPlanMode();
     document.querySelectorAll('[data-slot="task-rows"] .task-item').forEach(row => {
       const select = row.querySelector('[name="task_name"]');
       const selected = select.value || 'stack_bowls';
@@ -433,6 +484,11 @@ async function refreshTaskCatalog() {
       select.innerHTML = options;
       select.value = state.taskGroups && Object.values(state.taskGroups).some(tasks => tasks.includes(selected)) ? selected : (state.taskGroups.generalization?.[0] || '');
     });
+    syncTaskPlanMode();
+    const response = await fetch('/layout_catalog.json', {cache: 'no-cache'});
+    if (!response.ok) throw new Error('无法读取布局目录');
+    state.layoutCatalog = await response.json();
+    syncTaskPlanMode();
   } catch (error) { toast(`任务目录加载失败：${error.message}`, true); }
 }
 
@@ -527,14 +583,14 @@ function renderBatches() {
     const successRate = done ? `${Math.round((counts.succeeded || 0) * 100 / done)}%` : '—';
     const itemRows = !state.batchDataFresh ? '' : items.map(item => {
       const status = itemStatus(item, selected);
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
+      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
     const taskRows = !state.batchDataFresh
-      ? '<tr><td colspan="4" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
-      : itemRows || '<tr><td colspan="4" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${counts.succeeded || 0}</strong></div><div><span>失败</span><strong>${counts.failed || 0}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>工位</th><th>状态</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+      ? '<tr><td colspan="5" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
+      : itemRows || '<tr><td colspan="5" class="empty">该批次暂无任务</td></tr>';
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${counts.succeeded || 0}</strong></div><div><span>失败</span><strong>${counts.failed || 0}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -1121,12 +1177,16 @@ async function submitBatch(button) {
     taskPlan = taskNames.flatMap(task_name => expandSeedPlan(task_name, planRepeatCount, seedMode, scopeSeed));
   } else {
     if (!rows.length) { toast('至少添加一项任务', true); return; }
-    taskPlan = rows.flatMap(row => expandSeedPlan(
-      row.querySelector('[name="task_name"]').value.trim(),
-      Number(row.querySelector('[name="repeat_count"]').value),
-      seedMode,
-      Number(row.querySelector('[name="seed"]').value),
-    ));
+    taskPlan = [];
+    try {
+      for (const row of rows) {
+        taskPlan.push(...buildLayoutPlan(taskLayoutSelection(row)));
+        if (taskPlan.length > 10000) throw new Error('任务总数上限为 10000');
+      }
+    } catch (error) {
+      toast(error.message, true);
+      return;
+    }
   }
   const manualSeeds = scope === 'selected'
     ? rows.map(row => Number(row.querySelector('[name="seed"]').value))
@@ -1157,6 +1217,25 @@ async function submitBatch(button) {
     toast(`批次操作失败：${error.message}`, true);
     await refreshAll();
   } finally { button.disabled = false; }
+}
+
+function parseLayoutIds(value) {
+  if (!value.trim()) return [];
+  const ids = new Set();
+  for (const part of value.trim().split(/[,，]/)) {
+    const match = /^(\d+)(?:\s*[-–]\s*(\d+))?$/.exec(part.trim());
+    if (!match) throw new Error('布局请输入非负整数或范围，如 0–4 或 0,2,4');
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (!Number.isSafeInteger(end) || start > end || end - start + 1 + ids.size > 10000) {
+      throw new Error('布局范围无效或超过 10000 个');
+    }
+    for (let id = start; id <= end; id++) {
+      if (ids.has(id)) throw new Error('布局编号重复');
+      ids.add(id);
+    }
+  }
+  return [...ids];
 }
 
 function expandSeedPlan(task_name, repeatCount, seedMode, seedValue) {
@@ -1424,6 +1503,8 @@ document.addEventListener('toggle', event => {
 }, true);
 
 document.addEventListener('input', event => {
+  const row = event.target.closest('.task-item');
+  if (row) { updateTaskLayouts(row); return; }
   if (!event.target.matches('[data-frame-seek]')) return;
   const player = event.target.closest('[data-frame-player]');
   updateEpisodeFrame(player, event.target.value);
@@ -1436,6 +1517,7 @@ document.addEventListener('submit', event => {
   submitBatch(button);
 });
 document.addEventListener('change', event => {
+  if (event.target.matches('.task-item select')) updateTaskLayouts(event.target.closest('.task-item'));
   if (event.target.matches('[data-frame-camera]')) {
     const player = event.target.closest('[data-frame-player]');
     if (activeEpisodeFramePlayer?.element === player) pauseEpisodeVideos();
