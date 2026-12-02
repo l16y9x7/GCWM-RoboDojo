@@ -8,8 +8,8 @@ with three differences, each because of that:
   request longer than a few seconds, so the client's request timeout stays what it is);
 * an empty answer means the program has finished: the episode ends there and RoboDojo judges
   the scene as it stands;
-* every observation carries the episode's step count and limit, which the program needs to
-  budget its motions (``additional_info["GCWM"]``); the benchmark's verdict is reported
+* every observation carries the executed action count, which the program uses to
+  track its motions (``additional_info["GCWM"]``); the benchmark's verdict is reported
   to the policy server once the episode is over (the protocol's ``trial_end``).
 
 Nothing else is read from the environment: the observation is the one RoboDojo's client
@@ -32,12 +32,6 @@ def _status(task_env: Any, env_idx: int = 0) -> dict[str, Any]:
     except (TypeError, IndexError, ValueError):
         if isinstance(getattr(task_env, "episode_step", None), int):
             info["step"] = task_env.episode_step
-    for name in ("step_lim", "episode_step_limit"):
-        try:
-            info["step_limit"] = int(getattr(task_env, name))
-            break
-        except (TypeError, ValueError, AttributeError):
-            continue
     # The task's name, the eval seed and the layout are the evaluator's: none of them is sent
     # to the policy (RoboDojo Agent Track rule, sections 1, 2 and 6)
     return info

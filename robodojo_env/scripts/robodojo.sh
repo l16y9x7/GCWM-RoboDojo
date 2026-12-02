@@ -393,7 +393,7 @@ Batch mode:
 
 Required:
   --task TASK            RoboDojo task name
-  --policy-name NAME     XPolicyLab deploy module (XPolicyLab/policy/<NAME>/deploy.py)
+  --policy-name NAME     Policy label for API sessions; XPolicyLab module for direct WS
                          Omit when --policy-dir is set (name inferred from directory)
   --policy-dir PATH      Same as eval's --policy-dir; sets --policy-name from basename
   --policy-host HOST     Policy server IP / hostname reachable from this client
@@ -426,7 +426,9 @@ EOF
   done
 
   if [[ -n "${policy_dir}" ]]; then
-    validate_policy_dir "${policy_dir}" "client"
+    if [[ -z "${ROBODOJO_POLICY_ACCESS_URL:-}" ]]; then
+      validate_policy_dir "${policy_dir}" "client"
+    fi
     if [[ -z "${policy_name}" ]]; then
       policy_name="$(resolve_policy_name "${policy_dir}")"
     fi
@@ -438,7 +440,7 @@ EOF
   fi
 
   local deploy_file="${ROOT_DIR}/XPolicyLab/policy/${policy_name}/deploy.py"
-  if [[ ! -f "${deploy_file}" ]]; then
+  if [[ -z "${ROBODOJO_POLICY_ACCESS_URL:-}" && ! -f "${deploy_file}" ]]; then
     echo "[robodojo client] policy deploy adapter not found: ${deploy_file}" >&2
     echo "[robodojo client] --policy-name must match a directory under XPolicyLab/policy/" >&2
     exit 1
@@ -539,7 +541,9 @@ EOF
     return 0
   fi
 
-  if probe_tcp "${policy_host}" "${policy_port}" "${connect_timeout}"; then
+  if [[ -n "${ROBODOJO_POLICY_ACCESS_URL:-}" ]]; then
+    echo "[robodojo client] using Policy Access sessions; no local policy package required"
+  elif probe_tcp "${policy_host}" "${policy_port}" "${connect_timeout}"; then
     echo "[robodojo client] policy server reachable at ${policy_host}:${policy_port}"
   else
     echo "[robodojo client] WARNING: could not reach ${policy_host}:${policy_port} within ${connect_timeout}s" >&2

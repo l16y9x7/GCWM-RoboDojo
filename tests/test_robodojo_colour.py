@@ -351,7 +351,7 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     task_env = TaskEnv(scene, step_lim=200)
     bridge, client, thread = _episode(task_env)
     env = xb.BridgeEnv(bridge)
-    assert env.get_status() == {"step": 0, "step_limit": 200}
+    assert env.get_status() == {"step": 0}
     toolkit = native.NativeToolkit(
         env, Segmenter(scene), tmp_path, verdict=lambda: bool((bridge.over or {}).get("success"))
     )
@@ -418,7 +418,7 @@ def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
         assert done is expected_done
     thread.join(5.0)
     assert bridge.over["success"] is True and bridge.over["step"] == 3
-    assert info["status"]["over"] is True and info["status"]["step_limit"] == info["status"]["step"]
+    assert info["status"]["over"] is True and "step_limit" not in info["status"]
     with pytest.raises(xb.EpisodeOver):
         bridge.step({})
 
@@ -1078,7 +1078,7 @@ def test_the_adapter_holds_still_in_xpolicylabs_debug_loop(monkeypatch):
         f"{arm}_{part}" for arm in kin.ARMS for part in ("arm_joint_state", "ee_joint_state")
     )
     assert env.seen[0]["left_arm_joint_state"] == pytest.approx([0.1] * 6)
-    assert deploy._status(env)["step"] == 4 and deploy._status(env)["step_limit"] == 4
+    assert deploy._status(env) == {"step": 4}
 
 
 # -- RoboDojo Agent Track rule: no task identity or seed reaches the policy ------------------
@@ -1094,19 +1094,78 @@ def test_the_task_card_names_neither_the_task_nor_the_seed():
         task_language="put the cube in the bowl",
         object_names=[],
         images={"cam_head": "/runs/x/card/cam_head.png"},
-        max_env_steps=700,
         robot="robodojo_xpl_rgb",
         facts={"native action budget": "700"},
     )
     text = card.render()
     assert "secret_task_name" not in text and "7319" not in text
+    assert "700" not in text and "native action budget" not in text
     assert "- task:" not in text and "- seed:" not in text and "seed " not in text
     assert "put the cube in the bowl" in text  # the instruction itself stays
 
 
 def test_deploy_sends_the_policy_no_task_name_seed_or_layout():
     task_env = TaskEnv(Scene([CUBE]), step_lim=10)
-    assert set(_deploy()._status(task_env)) == {"step", "step_limit"}
+    assert set(_deploy()._status(task_env)) == {"step"}
+
+
+def test_prompt_keeps_initial_grippers_but_hides_evaluator_limit(world, tmp_path):
+    from robodojo.hosts.xpolicylab_robodojo import Cell, dump_card
+    from robodojo.play import build_prompt
+
+    scene, sam3, _prim = world
+    scene.grip.update(left=0.25, right=0.8)
+    scene.step_limit = 987654321
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path)
+    card = dump_card(toolkit, Cell(suite="arx_x5", task="test", seed=0), tmp_path)
+    for mode in ("calls", "wall"):
+        prompt = build_prompt(card, budget_s=60, budget_mode=mode)
+        assert "left gripper opening: 0.25" in prompt
+        assert "right gripper opening: 0.80" in prompt
+        assert "987654321" not in prompt and "step_limit" not in prompt
+        assert "native action budget" not in prompt and "simulator step budget" not in prompt
+    assert "max_env_steps" not in json.loads((tmp_path / "card.json").read_text())
+    robot = get_adapter("robodojo_xpl_rgb").robot_cls(native.NativeBackend(toolkit))
+    assert robot.state().left.gripper == pytest.approx(0.25)
+    result = robot.set_gripper("right", robot.OPEN)
+    assert result.opening == pytest.approx(1.0)
+    assert result.steps_used > 0 and result.step is not None
+    assert not hasattr(result, "step_limit")
+    assert "step_limit" not in repr(robot._ledger.records[-1].summary)
+
+
+def test_bridge_filters_legacy_action_limits_without_changing_gripper_observation():
+    bridge = xb.Bridge()
+    observation = {
+        "state": {"left_ee_joint_state": [0.25]},
+        "additional_info": {"frequency": 30, xb.STATUS_KEY: {
+            "step": 2, "step_limit": 550, "step_lim": 550, "episode_step_limit": 550,
+        }},
+    }
+    bridge.update_obs(observation)
+    assert bridge.get_obs()["state"] == observation["state"]
+    assert bridge.get_obs()["additional_info"][xb.STATUS_KEY] == {"step": 2}
+    assert bridge.status() == {"step": 2}
+    assert observation["additional_info"][xb.STATUS_KEY]["step_limit"] == 550
+    bridge.episode_end({"step": 3, "step_limit": 550, "success": False})
+    assert bridge.status()["over"] is True
+    assert "step_limit" not in bridge.status() and "step_limit" not in bridge.over
+
+
+def test_evaluator_still_stops_at_its_limit_without_telling_the_policy(tmp_path):
+    task_env = TaskEnv(Scene([CUBE]), step_lim=3)
+    bridge, _client, thread = _episode(task_env)
+    env = xb.BridgeEnv(bridge)
+    toolkit = native.NativeToolkit(env, None, tmp_path)
+    robot = get_adapter("robodojo_xpl_rgb").robot_cls(native.NativeBackend(toolkit))
+    result = robot.move_to([0.25, 0.0, 0.95], arm="right", pitch=45)
+    thread.join(5.0)
+    assert not thread.is_alive()
+    assert task_env.take_action_cnt[0] == 3
+    assert result.truncated is True and bridge.status()["over"] is True
+    assert "step_limit" not in bridge.status()
+    with pytest.raises(EpisodeFinished):
+        robot.set_gripper("right", robot.CLOSE)
 
 
 # -- RoboDojo Agent Track rule: the instruction is the official Detail Description -----------

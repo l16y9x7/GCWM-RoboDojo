@@ -2,7 +2,12 @@
 
 本文展示 XPolicyLab 当前部署配置下，每个回合拼装并发送给模型的完整提示词文本。正文由代码生成，覆盖控制约定、交互协议、机器人 API 参考、RoboDojo RGB 知识和任务卡。OpenAI 请求中的工具 JSON Schema 通过独立的 `tools` 字段传递，不属于这段提示词文本。
 
-任务变体、任务指令、初始图像、两臂状态和环境步数会随运行变化；本文用 `<运行时...>` 标记这些字段。任务编号和种子不进入提示词（RoboDojo Agent Track 规则第 1、6 节）。其他部分按当前代码及配置展开。每次真实运行的精确提示词保存在该运行目录的 `prompt.txt` 中，因为任务卡和环境状态不能由静态文档预先确定。
+任务变体、任务指令、初始图像和两臂状态会随运行变化；
+本文用 `<运行时...>` 标记这些字段。
+任务编号、种子和任务动作步数上限不进入提示词；
+两臂初始位姿和夹爪实测开度仍会提供。其他部分按当前代码及配置展开。
+每次真实运行的精确提示词保存在该运行目录的 `prompt.txt` 中，
+因为任务卡和环境状态不能由静态文档预先确定。
 
 当前快照使用 `integrations/xpolicylab/robodojo/deploy.yml` 中的设置：`robodojo_xpl_rgb`、`cells`、`on-primitive`、`pure`、5400 秒和 100 次工具调用预算。提示词中的任务卡使用占位数据；模型实际收到的相机图片作为同一条初始用户消息中的图像内容发送。
 
@@ -34,8 +39,8 @@ workspace; code that reaches for Python internals (`__globals__`,
   has ended.  Nothing reports it while you work: no result carries a
   task-success flag, so judge progress from the images and the robot state.
 - The number of `python` calls in an episode is limited (every call counts,
-  including calls that only look, print or display); the episode also ends
-  after <运行时环境步数> simulator steps.  At either limit the scene is judged
+  including calls that only look, print or display); the environment may also
+  end the episode.  When it ends the scene is judged
   as it is, so make every call do purposeful work and verify results in code.
 - When the scene shows that the instruction is satisfied, call
   `finish(status="success", ...)` and stop.  If you cannot make progress, call
@@ -630,7 +635,6 @@ class Gripper(
     width_m: float | None,
     steps_used: int,
     step: int | None,
-    step_limit: int | None,
     truncated: bool,
 )
     Outcome of ``set_gripper``.
@@ -644,8 +648,7 @@ class Gripper(
     width_m: after a close, the width of what is held, across the fingers
         (0.0 when nothing is), else None.
     steps_used: native actions consumed.
-    step / step_limit: native actions executed so far and the episode budget
-        (None if the runtime did not report them).
+    step: native actions executed so far (None if the runtime did not report it).
     truncated: the native-action budget ran out.
 
 class Home(
@@ -850,9 +853,9 @@ asset.
   not from `reached`.
 - For budgeting: a 10 cm line costs about 5 native actions, a 40 cm swing
   with a 90 degree turn about 15; `steps_used` reports it.  Every native action
-  counts against the episode's budget (the task card states it; `Gripper.step`
-  / `Gripper.step_limit` tell you where you stand).  When it is spent the
-  state reports `truncated` and no motion is possible.
+  contributes to `Gripper.step`, the number of actions already executed.
+  The environment can end the episode; when the state reports `truncated`,
+  no further motion is possible.
 
 ## Gripper
 - Two conventions.  Commands are signed: `robo.CLOSE` (1) closes / holds,
@@ -1018,7 +1021,6 @@ asset.
 - robot: robodojo_xpl_rgb
 - variant: <运行时任务变体>
 - initial arm state: <运行时两臂状态>
-- simulator step budget: <运行时环境步数>
 - attached images: cam_head (<初始头部相机图像>), cam_left_wrist (<初始左腕相机图像>), cam_right_wrist (<初始右腕相机图像>). They are step 0 of your run, exactly what `robo.image('cam_head')`, `robo.image('cam_left_wrist')`, `robo.image('cam_right_wrist')` return before any motion.
 
 ## Task description (official, authoritative)

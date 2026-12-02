@@ -115,8 +115,8 @@ is held unhealthy and reported as `unknown`; it is never automatically rerun.
 
 For each batch execution, the runtime creates a policy session through
 `SIM_EXEC_POLICY_ACCESS_URL` (the 211 public Policy Access endpoint), binds it to the execution identity, and passes
-the session ID and access URL to RoboDojo. RoboDojo's existing eval loop keeps
-its observation/action behavior; its model-client adapter sends observations
+the session ID and access URL to RoboDojo. Simulator-owned episode loops keep
+the observation/action behavior; the model-client adapter sends observations
 to the session API and polls that session for actions. A `wait` response keeps
 the eval loop polling, an action is returned to the existing `take_action`
 path, and an explicit episode-finished response ends policy generation before
@@ -127,8 +127,18 @@ all use `SIM_EXEC_POLICY_ACCESS_URL` directly. They do not use the scheduler
 gateway or a policy WebSocket. RoboDojo's CLI still requires a syntactically valid
 policy host and port; the runtime supplies an inert placeholder for those CLI
 arguments, while the session adapter sends all policy traffic to Policy Access.
-`SIM_EXEC_POLICY_NAME` can map a scheduler `policy_id` to the corresponding
-`XPolicyLab/policy/<name>` directory when the IDs differ.
+In this API mode, `policy_name` (or the `SIM_EXEC_POLICY_NAME` override) is a
+label for execution metadata and result paths. Neither `deploy.py` nor
+`deploy.yml` under `XPolicyLab/policy/<name>` is read or required. Single-session
+runs use `src/eval_client/session_eval.py`; vector runs use `wave_eval.py`.
+Adding a policy on the policy server does not require copying its package to
+the simulator, downloading it when a task is claimed, or rebuilding the simulator
+image. Direct WebSocket evaluation still uses the policy's XPolicyLab adapter.
+
+To upgrade an existing simulator to this behavior, deploy the updated simulator
+source, rebuild its image, then recreate its managed containers after active
+jobs have stopped. Restarting containers from an old image does not update the
+launch checks or episode loops. Future policy additions need no such image update.
 
 ## Capacity Boundary
 

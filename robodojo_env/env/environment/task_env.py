@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Any, List
 
 from env.camera_manager.camera_manager import CameraManager
@@ -81,13 +82,28 @@ class TaskEnv(BaseEnv):
             self.camera_manager.update_env_seeds(self.env_seeds)
 
     def reset(self, seed: Any | None = None, options: dict[str, Any] | None = None):
-        super().reset(seed=seed, options=options)
-        self.scene_manager.reload_scene()
-        self.robot_manager.reset()
-        for _ in range(300):
-            self.sim_step(render=False)
-        self.camera_manager.reset()
-        self.capture_manager.reset()
+        phase = getattr(self, "_preparation_phase", lambda _name: nullcontext())
+        with phase("launch_and_reset_world"):
+            super().reset(seed=seed, options=options)
+        with phase("load_scene_objects"):
+            self.scene_manager.reload_scene()
+        with phase("settle_robot"):
+            self.robot_manager.reset()
+            self.settle_robot(self.sim_step)
+        with phase("initialize_cameras"):
+            self.camera_manager.reset()
+            self.capture_manager.reset()
+
+    def settle_robot(self, step, env_ids=None):
+        fast = getattr(self, "preparation_mode", "official") == "fast"
+        stable_samples = 0
+        for count in range(1, 301):
+            step(render=False)
+            if fast and count % 5 == 0:
+                stable = self.robot_manager.at_initial_pose(env_ids)
+                stable_samples = stable_samples + 1 if stable else 0
+                if stable_samples >= 4:
+                    break
 
     def step(self, meta_control_list: List[ControlSeq]):
         self.robot_manager.control_robot(meta_control_list=meta_control_list)

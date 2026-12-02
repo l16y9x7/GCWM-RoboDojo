@@ -148,6 +148,17 @@ class SimNodeTests(unittest.TestCase):
         self.assertEqual([item["state"] for item in registration["workstations"]], ["idle", "idle"])
         self.assertEqual([item["memory_stable"] for item in registration["resource_pools"]], [False, False])
 
+    def test_runtime_gpu_index_matches_nvidia_uuid_in_heartbeat(self):
+        status = self.runtime.status()
+        status["resource_pools"] = [{"gpu_index": "2", "gpu_id": "host-gpu-2", "gpu_available": False}]
+        self.runtime.status = lambda: status
+        self.agent._sample_host()
+        self.agent._refresh_runtime(force=True)
+        self.agent._heartbeat()
+        pools = self.scheduler.heartbeats[-1][1]["resource_pools"]
+        self.assertEqual([(p["gpu_id"], p["gpu_available"]) for p in pools],
+                         [("GPU-2", False), ("GPU-3", True)])
+
     def test_gpu_memory_stability_requires_consecutive_samples(self):
         self.agent._sample_host()
         self.assertEqual(self.agent._gpu_stable["2"], False)

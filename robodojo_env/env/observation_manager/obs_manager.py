@@ -78,6 +78,11 @@ class ObsManager:
         self.desc_manager.reset()
         self.instruction, self.detailed_instruction = self.desc_manager.get_one_description_pair()
 
+    def reset_station(self, slot):
+        self.desc_manager.reset([slot])
+        short, detailed = self.desc_manager.get_one_description_pair([slot])
+        self.instruction[slot], self.detailed_instruction[slot] = short[0], detailed[0]
+
     def render_for_capture(self):
         """Render until the camera buffers hold the current physics state.
 

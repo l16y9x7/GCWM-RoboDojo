@@ -195,8 +195,7 @@ class Gripper:
     width_m: after a close, the width of what is held, across the fingers
         (0.0 when nothing is), else None.
     steps_used: native actions consumed.
-    step / step_limit: native actions executed so far and the episode budget
-        (None if the runtime did not report them).
+    step: native actions executed so far (None if the runtime did not report it).
     truncated: the native-action budget ran out.
     """
 
@@ -207,7 +206,6 @@ class Gripper:
     width_m: float | None
     steps_used: int
     step: int | None
-    step_limit: int | None
     truncated: bool
 
 
@@ -874,9 +872,6 @@ class RobodojoRobot(RobotBase):
                 width_m=float(width) if width is not None else None,
                 steps_used=int(p.get("steps_used", 0)),
                 step=int(status["step"]) if status.get("step") is not None else None,
-                step_limit=(
-                    int(status["step_limit"]) if status.get("step_limit") is not None else None
-                ),
                 truncated=state.truncated,
             )
 

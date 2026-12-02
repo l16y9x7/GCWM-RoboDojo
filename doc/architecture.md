@@ -64,7 +64,7 @@ tools/render_actual_prompt.py 生成 doc/actual-prompt*.md 用的提示词快照
 
 `eval_one_episode` 是 XPolicyLab demo_policy 循环的改写，改动有三处：
 
-1. 每次 `update_obs` 前，在 `additional_info["robodojo"]` 里加上当前步数和步数上限，程序要靠它分配动作预算。任务名、评测种子和布局号不发给策略（Agent Track 规则第 1、2、6 节）。
+1. 每次 `update_obs` 前，在 `additional_info["robodojo"]` 里加上已执行的动作数。任务步数上限由评测端保留并执行，不发送给策略；Bridge 同时过滤旧客户端可能携带的上限字段。初始夹爪开度和两臂状态仍由观测提供。
 2. `get_action` 回答 `[{"robodojo": "wait"}]` 表示模型还在想，客户端立即再问一次。这样单次请求不会超过 `poll_s`（默认 20 秒），客户端的请求超时设置不用改。
 3. 回答空列表表示程序结束。循环退出后 `_judge_as_it_stands` 让 RoboDojo 按当前场景做最终判定，再用 `trial_end` 把成败告诉策略服务端。
 
@@ -119,7 +119,7 @@ robo.move_to(...)
 | 控制约定 | `arms.arm_contract` | 工具用法、预算、图像策略、反馈模式、交互范式 |
 | API 参考 | `prompt.api_reference` | 用 `inspect` 从机器人类的公开方法、签名、docstring 和返回 dataclass 生成 |
 | 操作知识 | `knowledge/robodojo_xpl_rgb.md` | 手写，与任务无关，所有任务相同 |
-| 任务卡 | `TaskCard.render` | 官方 Detail Description、两臂初始位姿和夹爪开度、动作步数预算 |
+| 任务卡 | `TaskCard.render` | 官方 Detail Description、两臂初始位姿和夹爪实测开度；不包含任务步数上限 |
 
 API 参考是从代码生成的，所以模型看到的函数和运行时注入的 `robo` 完全一致。机器人类里不打算给模型用的成员必须以下划线开头。
 

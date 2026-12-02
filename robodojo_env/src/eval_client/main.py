@@ -11,6 +11,7 @@ MAX_INPROC_RESTARTS = 3
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--task_name", type=str)
+parser.add_argument("--station-inbox", type=str, help="Serve independent station assignments within this GPU process")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to spawn.")
 parser.add_argument(
     "--env_cfg_type",
@@ -23,7 +24,7 @@ parser.add_argument(
     "--policy_name",
     type=str,
     required=True,
-    help="XPolicyLab module name for deployment",
+    help="Policy label for API sessions, or XPolicyLab module name for direct WebSocket deployment",
 )
 parser.add_argument("--port", type=int, required=True, help="the port for the policy WebSocket server")
 parser.add_argument(
@@ -108,7 +109,7 @@ def _physx_monitor_needed(task_name) -> bool:
 if not os.environ.get("ROBODOJO_RUN_ID"):
     os.environ["ROBODOJO_RUN_ID"] = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
-enable_monitor = _physx_monitor_needed(args_cli.task_name)
+enable_monitor = bool(args_cli.station_inbox) or _physx_monitor_needed(args_cli.task_name)
 print(f"[main] PhysX monitor enabled={enable_monitor} (task={args_cli.task_name})")
 if enable_monitor:
     # Start before AppLauncher so Kit inherits the redirected stdout/stderr fds.
@@ -125,8 +126,24 @@ from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
 add_zero_delay_kit_args(args_cli)
 
+if args_cli.station_inbox:
+    # Independent CPU PhysX scenes publish their transforms to USD. Render
+    # those prims directly, including prims replaced while another slot runs.
+    args_cli.kit_args += (" --/app/useFabricSceneDelegate=false"
+                          " --/rtx/hydra/readTransformsFromFabricInRenderDelegate=false")
+
 # launch omniverse app
-app_launcher = AppLauncher(args_cli)
+if args_cli.station_inbox and (threads := int(os.getenv("SIM_EXEC_CPU_THREADS", "16"))) > 0:
+    # Isaac Lab 2.3 filters unknown SimulationApp options. Supply the native
+    # option after Lab has resolved the renderer, camera flags and experience.
+    class ResidentAppLauncher(AppLauncher):
+        def _create_app(self):
+            self._sim_app_config["limit_cpu_threads"] = threads
+            super()._create_app()
+
+    app_launcher = ResidentAppLauncher(args_cli)
+else:
+    app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
 from omegaconf import OmegaConf
@@ -141,6 +158,10 @@ BENCHMARK_PATH = os.path.join(ROOT_DIR, "task", BENCHMARK)
 
 
 def _eval_batch_from_deploy(policy_name):
+    # API sessions use simulator-owned loops. A local policy config must not
+    # change execution mode (or be required just to add a remote policy).
+    if os.environ.get("ROBODOJO_POLICY_ACCESS_URL"):
+        return False
     deploy_yml_path = os.path.join(ROOT_DIR, "XPolicyLab", "policy", policy_name, "deploy.yml")
     deploy_yml = load_yaml(deploy_yml_path) if os.path.isfile(deploy_yml_path) else {}
     return bool(deploy_yml.get("eval_batch", False))
@@ -251,27 +272,22 @@ def _exit_for_shell_restart(env, fatal_msg):
     os._exit(99)
 
 
-def main():
-    """Assemble the env config, build the eval env, and run the eval loop with
-    PhysX crash/resume recovery until the requested episode count is reached.
-    """
-    task_name = args_cli.task_name
-    num_envs = int(os.environ.get("ROBODOJO_NUM_ENVS", args_cli.num_envs))
+def build_config(task_name, num_envs, policy_name, seed):
     eval_cfg_name = args_cli.env_cfg_type
     eval_cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, eval_cfg_name + ".yml"))
     eval_cfg["task_name"] = task_name
     eval_cfg["num_envs"] = num_envs
     eval_cfg["device_id"] = args_cli.device_id
     wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
-    eval_batch = _eval_batch_from_deploy(args_cli.policy_name) or bool(wave_manifest)
+    eval_batch = bool(args_cli.station_inbox or wave_manifest) or _eval_batch_from_deploy(policy_name)
     eval_cfg["eval_batch"] = eval_batch
-    eval_cfg["policy_name"] = args_cli.policy_name
+    eval_cfg["policy_name"] = policy_name
     eval_cfg["additional_info"] = args_cli.additional_info
-    eval_cfg["seed"] = args_cli.seed
+    eval_cfg["seed"] = seed
     eval_cfg["physx_monitor_enabled"] = enable_monitor
 
     deploy_cfg = {}
-    deploy_cfg["policy_name"] = args_cli.policy_name
+    deploy_cfg["policy_name"] = policy_name
     deploy_cfg["port"] = args_cli.port
     deploy_cfg["host"] = args_cli.host
     deploy_cfg["protocol"] = args_cli.protocol
@@ -313,7 +329,7 @@ def main():
             "deploy_cfg": deploy_cfg,
         }
     )
-    capped_num_envs = resolve_random_task_num_envs(task_name, num_envs, env_cfg.sim)
+    capped_num_envs = num_envs if args_cli.station_inbox else resolve_random_task_num_envs(task_name, num_envs, env_cfg.sim)
     if capped_num_envs != num_envs:
         print(
             f"[main] Random task {task_name}: num_envs capped "
@@ -321,8 +337,13 @@ def main():
         )
     num_envs = capped_num_envs
     if not eval_batch and num_envs != 1:
+        reason = (
+            "a single Policy Access session requires one environment"
+            if os.environ.get("ROBODOJO_POLICY_ACCESS_URL")
+            else f"eval_batch=false in XPolicyLab/policy/{policy_name}/deploy.yml"
+        )
         print(
-            f"[main] eval_batch=false in XPolicyLab/policy/{args_cli.policy_name}/deploy.yml; "
+            f"[main] {reason}; "
             f"forcing num_envs {num_envs} -> 1"
         )
         num_envs = 1
@@ -336,7 +357,7 @@ def main():
         _env_eval_num = os.environ.get("EVAL_NUM")
         if str(_env_eval_num).lower() != "native":
             eval_num = min(int(_env_eval_num), int(eval_num))
-    eval_cfg["eval_num"] = eval_num
+    OmegaConf.update(env_cfg, "eval_cfg.eval_num", eval_num, force_add=True)
 
     OmegaConf.update(
         env_cfg,
@@ -346,6 +367,40 @@ def main():
     )
 
     env_cfg.sim.seed = [0 for _ in range(num_envs)]
+    return env_cfg, eval_num
+
+
+def main():
+    if args_cli.station_inbox:
+        from src.eval_client.resident import WorkerInbox, serve
+        profiles = load_yaml(os.path.join(BENCHMARK_PATH, "config", "_task.yml"))
+        inbox = WorkerInbox(args_cli.station_inbox, profiles)
+
+        def build(inbox, items):
+            if enable_monitor:
+                get_monitor().reset()
+            first = next(item for item in items if item is not None)
+            cfg, _ = build_config(first["task_name"], len(items), first["policy_name"], first["seed"])
+            return create_eval_env(cfg, simulation_app, station_items=items, inbox=inbox)
+
+        try:
+            return serve(inbox, build)
+        except Exception:
+            # Native teardown can hang after a PhysX tensor failure. The node
+            # supervises this child and the per-run outcomes are already durable.
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        finally:
+            simulation_app.close()
+    task_name = args_cli.task_name
+    num_envs = int(os.environ.get("ROBODOJO_NUM_ENVS", args_cli.num_envs))
+    env_cfg, eval_num = build_config(task_name, num_envs, args_cli.policy_name, args_cli.seed)
+    eval_cfg = env_cfg.eval_cfg
+    num_envs = eval_cfg.num_envs
+    wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
     run_id = os.environ["ROBODOJO_RUN_ID"]
     resume_state = _load_resume_manifest(eval_cfg, run_id)
     env = create_eval_env(env_cfg, simulation_app, resume_state=resume_state)

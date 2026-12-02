@@ -334,8 +334,13 @@ class SimNodeAgent:
             return self._snapshot_payload_locked()
 
     def _snapshot_payload_locked(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        runtime_pools = {item.get("gpu_id"): item for item in self._runtime_status.get("resource_pools", [])
-                         if isinstance(item, dict)}
+        runtime_pools = {}
+        for item in self._runtime_status.get("resource_pools", []):
+            if isinstance(item, dict):
+                # The runtime uses the host GPU index. Older snapshots may supply only a UUID.
+                for key in ("gpu_index", "gpu_id"):
+                    if item.get(key) is not None:
+                        runtime_pools[str(item[key])] = item
         runtime_stations = {item.get("workstation_id"): item for item in self._runtime_status.get("workstations", [])
                             if isinstance(item, dict)}
         runtime_processes = {str(item.get("gpu_index")): item for item in self._runtime_status.get("processes", [])
@@ -350,7 +355,7 @@ class SimNodeAgent:
                 active_by_gpu[gpu_index].add(str(station["execution_id"]))
         for reading in self._gpu_readings:
             pool_id = reading.resource_pool_id(self.config.node_id)
-            runtime_pool = runtime_pools.get(reading.gpu_id, {})
+            runtime_pool = runtime_pools.get(reading.gpu_index) or runtime_pools.get(reading.gpu_id, {})
             stable = self._gpu_stable.get(reading.gpu_index, False) and ready
             if runtime_pool.get("memory_stable") is False:
                 stable = False

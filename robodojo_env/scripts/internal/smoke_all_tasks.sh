@@ -179,14 +179,18 @@ if [[ "${execution_mode}" == "eval" ]]; then
   policy_name="$(basename "$(cd "${policy_dir}" && pwd)")"
 elif [[ "${execution_mode}" == "client" ]]; then
   if [[ -n "${policy_dir}" ]]; then
-    policy_name="$(basename "$(cd "${policy_dir}" && pwd)")"
+    if [[ -n "${ROBODOJO_POLICY_ACCESS_URL:-}" ]]; then
+      policy_name="$(basename "${policy_dir}")"
+    else
+      policy_name="$(basename "$(cd "${policy_dir}" && pwd)")"
+    fi
   fi
   if [[ -z "${policy_name}" || -z "${policy_host}" || -z "${policy_port}" ]]; then
     echo "[smoke_all_tasks] client mode requires --policy-name or --policy-dir, plus --policy-host and --policy-port" >&2
     usage >&2
     exit 2
   fi
-  if [[ ! -f "${ROOT_DIR}/XPolicyLab/policy/${policy_name}/deploy.py" ]]; then
+  if [[ -z "${ROBODOJO_POLICY_ACCESS_URL:-}" && ! -f "${ROOT_DIR}/XPolicyLab/policy/${policy_name}/deploy.py" ]]; then
     echo "[smoke_all_tasks] policy deploy adapter not found: ${ROOT_DIR}/XPolicyLab/policy/${policy_name}/deploy.py" >&2
     exit 1
   fi

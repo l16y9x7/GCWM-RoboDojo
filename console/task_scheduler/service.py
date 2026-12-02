@@ -2059,7 +2059,7 @@ class SchedulerService:
         rows = self._db.execute(
             "SELECT w.*,p.resource_pool_id,p.gpu_id,p.observed_at,p.memory_total_mib,p.memory_free_mib,"
             "p.memory_stable,p.active_json,p.stabilizing_execution_id,p.gpu_available,p.degraded_slots,"
-            "n.state AS node_state,n.observed_at AS node_observed "
+            "n.state AS node_state,n.observed_at AS node_observed,n.metadata_json AS node_metadata "
             "FROM workstations w JOIN pools p USING(resource_pool_id) JOIN nodes n ON n.node_id=w.node_id "
             "WHERE w.state='idle' AND w.availability_reason IS NULL AND p.gpu_available=1 "
             "AND n.state='online' ORDER BY w.workstation_id"
@@ -2118,8 +2118,13 @@ class SchedulerService:
                 pending_groups.add((active_item.get("task_name"), int(active_item.get("seed", 0))))
             candidate_value = json.loads(item["item_json"])
             candidate_group = (candidate_value.get("task_name"), int(candidate_value.get("seed", 0)))
+            runtime = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
+            resident = runtime.get("resident_stations") is True
             startup_budget = 0 if candidate_group in pending_groups else GPU_STARTUP_BUDGET_MIB
             reserved_budget = GPU_STARTUP_BUDGET_MIB * len(pending_groups)
+            if resident:
+                reserved_budget = 0
+                startup_budget = 0 if station["resource_pool_id"] in runtime.get("warm_worker_pools", []) else GPU_STARTUP_BUDGET_MIB
             if station["memory_free_mib"] - reserved_budget - startup_budget < config["gpu_safety_reserve_mib"]:
                 blocker = "gpu_safety_reserve"
                 continue
@@ -2137,6 +2142,8 @@ class SchedulerService:
                         for assignment in active_assignments)
                     and len(active_assignments) < effective_capacity
                 )
+                if resident:
+                    pending_wave = len(active_assignments) < effective_capacity
                 if not pending_wave:
                     continue
             if (not station["memory_stable"] or station["stabilizing_execution_id"]) and not pending_wave:

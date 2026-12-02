@@ -76,7 +76,6 @@ def build_prompt(
     adapter = adapter or get_adapter(getattr(card, "robot", "robodojo_xpl_rgb"))
     contract = arm_contract(
         budget_s=budget_s,
-        max_env_steps=card.max_env_steps,
         images=images,
         feedback=feedback,
         budget_mode=budget_mode,

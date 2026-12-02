@@ -220,6 +220,35 @@ class SceneManager:
         for _ in range(20):
             self.sim.sim_step(render=False)
 
+    def clear_station(self, slot):
+        """Remove the outgoing layout by USD subtree without accessing deleted PhysX handles."""
+        for objects in (self._rigid_and_dynamic_objects, self._articulation_objects,
+                        self._garment_objects, self._geometry_objects, self._fluid_objects):
+            objects[slot].clear()
+        for kind in ("rigid", "dynamic", "geometry", "articulation", "garment", "fluid"):
+            path = f"{self.env_roots[slot]}/{kind}"
+            if is_prim_path_valid(path):
+                delete_prim(path)
+        for category in ("Light", "Ground", "Room", "Table"):
+            self.delete_fixture_prims(slot, category)
+        self._rooms[slot] = self._tables[slot] = None
+        self._grounds[slot].clear()
+        self._lights[slot].clear()
+        particles = f"/Particle_Attribute/env_{slot}"
+        if is_prim_path_valid(particles):
+            delete_prim(particles)
+
+    def populate_station(self, slot):
+        """Build the next layout against the current physics simulation view."""
+        self.config[f"env{slot}"] = self.layout_manager.load_saved_layout(slot)
+        self.reload_lights(slot)
+        self.reload_ground(slot)
+        self.reload_room(slot)
+        self.reload_table(slot)
+        self.spawn_scene_objects(slot)
+        pending, self.pending_initialization = self.pending_initialization, []
+        return pending
+
     def reload_env_scene(self, env_id: int, object_types: List[str] = None):
         """Reload scene objects for the specified environment.
         Resets lights, room, and recreates objects.

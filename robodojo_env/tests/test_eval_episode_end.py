@@ -5,6 +5,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from src.eval_client.policy_access_client import PolicyAccessModelClient
+from src.eval_client.wave_model_client import WaveModelClient
+
 
 class TwoStationTask:
     num_envs = 2
@@ -43,6 +46,36 @@ def make_eval_env():
 
 
 class EpisodeEndTests(unittest.TestCase):
+    def test_api_session_dispatch_does_not_import_a_policy_package(self):
+        env = make_eval_env()
+        env.deploy_cfg["policy_name"] = "cloud_only_policy_without_local_files"
+        env.model_client = PolicyAccessModelClient.__new__(PolicyAccessModelClient)
+        with patch("src.eval_client.session_eval.eval_session") as run:
+            env.eval_one_episode()
+            run.assert_called_once_with(env, env.model_client)
+            run.reset_mock()
+            env.eval_one_episode_batch()
+            run.assert_called_once_with(env, env.model_client)
+
+    def test_wave_dispatch_does_not_import_a_policy_package(self):
+        env = make_eval_env()
+        env.deploy_cfg["policy_name"] = "cloud_only_policy_without_local_files"
+        env.model_client = WaveModelClient.__new__(WaveModelClient)
+        with patch("src.eval_client.wave_eval.eval_wave") as run:
+            env.eval_one_episode_batch()
+        run.assert_called_once_with(env, env.model_client)
+
+    def test_direct_websocket_still_uses_the_policy_deploy_module(self):
+        env = make_eval_env()
+        env.deploy_cfg["policy_name"] = "legacy_test_policy"
+        env.model_client = object()
+        deploy = SimpleNamespace(eval_one_episode=Mock(), eval_one_episode_batch=Mock())
+        with patch.dict(sys.modules, {"XPolicyLab.policy.legacy_test_policy.deploy": deploy}):
+            env.eval_one_episode()
+            env.eval_one_episode_batch()
+        deploy.eval_one_episode.assert_called_once_with(TASK_ENV=env, model_client=env.model_client)
+        deploy.eval_one_episode_batch.assert_called_once_with(TASK_ENV=env, model_client=env.model_client)
+
     def test_episode_started_notification_is_idempotent_per_station(self):
         env = make_eval_env()
         env.runtime_started_envs = set()

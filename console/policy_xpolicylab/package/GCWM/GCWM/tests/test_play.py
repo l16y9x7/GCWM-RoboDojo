@@ -6,7 +6,7 @@ from GCWM.arms import arm_contract
 
 
 def test_the_contract_includes_planning_motion_and_image_context_rules():
-    contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
+    contract = arm_contract(budget_s=60, images="on-primitive")
     assert "## Module 1: Planning and Summary Pattern" in contract
     assert "## Module 2: Planning Principles" in contract
     assert "## Module 3: Motion Rules" in contract

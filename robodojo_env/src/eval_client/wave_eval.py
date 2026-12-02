@@ -37,8 +37,8 @@ def _policy_done(actions: Any) -> bool:
 
 
 def _status(task_env: Any, env_idx: int) -> dict[str, Any]:
-    info = {"step": int(task_env.take_action_cnt[env_idx]),
-            "step_limit": int(task_env.step_lim), "task_name": task_env.task_name}
+    name = task_env.station_name(env_idx) if getattr(task_env, "inbox", None) else task_env.task_name
+    info = {"step": int(task_env.take_action_cnt[env_idx]), "task_name": name}
     seeds = getattr(task_env, "env_seeds", None)
     if seeds is not None and seeds[env_idx] is not None:
         info["layout"] = int(seeds[env_idx])
@@ -50,7 +50,7 @@ def _status(task_env: Any, env_idx: int) -> dict[str, Any]:
     return info
 
 
-def eval_wave(task_env: Any, model_client: Any) -> None:
+def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
     """Run independent conversations while stepping ready env slots together.
 
     Isaac owns all environment and robot access on this thread. Network action
@@ -76,7 +76,12 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
             )}
             for item in manifest.get("items", [])
         ]
-    trial_ended: set[int] = set()
+    if inbox is not None:
+        for slot, item in enumerate(task_env.station_items):
+            if item:
+                trace_identities[slot] = {key: item[key] for key in ("execution_id", "simulation_run_id", "workstation_id", "policy_session_id")}
+                cancel_paths[slot] = str(inbox.runtime / "cancel" / (item["simulation_run_id"] + ".json"))
+    trial_ended = {slot for slot in ended if inbox is not None and task_env.station_items[slot] is None}
     control_pending: set[int] = set()
     control_cursor = 0
 
@@ -104,6 +109,31 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
             return
         verdict = _status(task_env, env_idx)
         verdict["success"] = bool(task_env.success[env_idx])
+        if inbox is not None:
+            item = task_env.station_items[env_idx]
+            finish_video = inbox.complete(task_env, env_idx)
+            verdict["success"] = bool(task_env.success[env_idx])
+            client = model_client.detach(env_idx)
+
+            def finish():
+                try:
+                    if finish_video:
+                        finish_video()
+                except Exception as error:
+                    print(f"[resident] video finalization failed for {item['simulation_run_id']}: {error}", flush=True)
+                try:
+                    if client is not None:
+                        client.call("trial_end", obs=verdict)
+                except Exception as error:
+                    print(f"[resident] policy end failed for {item['simulation_run_id']}: {error}", flush=True)
+                finally:
+                    if client is not None:
+                        client.close()
+                    inbox.released(item)
+            pool.submit(finish)
+            task_env.station_items[env_idx] = None
+            trial_ended.add(env_idx)
+            return
         try:
             model_client.call("trial_end", obs=verdict, env_idx=env_idx)
         except Exception as error:
@@ -128,13 +158,52 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
             )
         ended.add(env_idx)
 
+    first = next(item for item in task_env.station_items if item) if inbox is not None else None
     try:
         model_client.call("reset")
-        with ThreadPoolExecutor(max_workers=max(2, task_env.num_envs * 2)) as pool:
+        with ThreadPoolExecutor(max_workers=max(2, task_env.num_envs * (3 if inbox is not None else 2))) as pool:
             in_flight = {}
             submit_in_flight = {}
             poll_started = {}
-            while len(ended) < task_env.num_envs or in_flight or submit_in_flight:
+            while True:
+                pending = set(in_flight.values()) | {i for i, _ in submit_in_flight.values()}
+                for slot in sorted(ended - pending - trial_ended):
+                    finish_policy_session(slot)
+                if inbox is not None:
+                    inbox.refresh()
+                    for candidate in list(inbox.compatible(first)):
+                        slot = candidate["slot_index"]
+                        if slot not in ended or slot in pending:
+                            continue
+                        item = inbox.take(candidate)
+                        try:
+                            model_client.bind(slot, item)
+                            model_client.clients[slot].call("reset")
+                            layout = task_env.station_layout(item=item)
+                        except Exception as error:
+                            inbox.fail(item, f"{type(error).__name__}: {error}")
+                            model_client.unbind(slot)
+                            continue
+                        # Structural failures propagate to the owner of the shared world.
+                        started = time.perf_counter()
+                        task_env.assign_station(slot, item, layout)
+                        _timing_event("resident_station_prepared", simulation_run_id=item["simulation_run_id"],
+                                      task_name=item["task_name"], slot=slot, ready=not task_env.end_flag[slot],
+                                      duration_ms=round((time.perf_counter() - started) * 1000, 3))
+                        queues[slot].clear()
+                        awaiting[slot] = False
+                        cancel_paths[slot] = str(inbox.runtime / "cancel" / (item["simulation_run_id"] + ".json"))
+                        trace_identities[slot] = {key: item[key] for key in ("execution_id", "simulation_run_id", "workstation_id", "policy_session_id")}
+                        trial_ended.discard(slot)
+                        if not task_env.end_flag[slot]:
+                            ended.discard(slot)
+                        else:
+                            finish_policy_session(slot)
+                if len(ended) == task_env.num_envs and not pending:
+                    if inbox is None or inbox.pending:
+                        break
+                    time.sleep(0.2)
+                    continue
                 for env_idx in range(task_env.num_envs):
                     cancel_path = cancel_paths[env_idx]
                     if env_idx in ended or not cancel_path or not Path(cancel_path).exists():
@@ -142,9 +211,8 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                     cancel_env(env_idx)
                     control_pending.discard(env_idx)
                 active = [i for i in range(task_env.num_envs) if i not in ended]
-                if not active and not in_flight and len(ended) == task_env.num_envs:
-                    break
-                observation_slots = [i for i in active if not queues[i] and not awaiting[i] and i not in submitting]
+                observation_slots = [i for i in active if not queues[i] and not awaiting[i]
+                                     and i not in submitting and i not in control_pending]
                 if observation_slots:
                     capture_started = time.perf_counter()
                     observations = task_env.get_obs_batch(env_idx_list=observation_slots)
@@ -254,7 +322,7 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                         if not task_env.success[env_idx]:
                             print(
                                 f"[wave_eval] env{env_idx} policy ended before task success "
-                                f"at step {task_env.take_action_cnt[env_idx]}/{task_env.step_lim}",
+                                f"at step {task_env.take_action_cnt[env_idx]}",
                                 flush=True,
                             )
                         ended.add(env_idx)
@@ -301,10 +369,5 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                         control_pending.discard(env_idx)
                         ended.add(env_idx)
 
-                pending = set(in_flight.values()) | {
-                    env_idx for env_idx, _started in submit_in_flight.values()
-                }
-                for env_idx in ended - pending:
-                    finish_policy_session(env_idx)
     finally:
         model_client.close()

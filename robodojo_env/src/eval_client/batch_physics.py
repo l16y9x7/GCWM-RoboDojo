@@ -90,8 +90,7 @@ def install(env, emit):
         env.stage = omni.usd.get_context().get_stage()
         result = previous_setup(sim)
         stage = env.stage
-        # Console batches use one task type. Its native robot manager has
-        # already spawned both target and support arms under each env root.
+        # The native robot manager has spawned the hardware for this world.
         originals = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
         if len(originals) != 1:
             raise RuntimeError("Expected one initial physics scene per new batch world")
@@ -123,6 +122,8 @@ def install(env, emit):
             paths.append(prim.GetPath())
             scenes.append(PhysicsSchemaTools.sdfPathToInt(prim.GetPath()))
             clocks.append(0)
+        for slot in range(env.num_envs):
+            configure_station(stage, slot)
         bind_owners(stage)
         startup_context = sim.sim.get_physics_context()
         original_simulation = startup_context._physx_sim_interface
@@ -141,6 +142,21 @@ def install(env, emit):
             return native_settle(*args, **kwargs)
         env.scene_manager.sim.sim_step = first_settle
         return result
+
+    def configure_station(stage, slot):
+        if getattr(env, "inbox", None) is None or env.station_items[slot] is None:
+            return
+        settings = env.inbox.config(env.station_items[slot])
+        scene = PhysxSchema.PhysxSceneAPI.Apply(stage.GetPrimAtPath(paths[slot]))
+        scene.CreateEnableStabilizationAttr().Set(settings.get("data_source") == "teleop")
+        root = stage.GetPrimAtPath(env.scene_manager.env_roots[slot])
+        for robot in root.GetChildren():
+            if not robot.GetName().startswith("robot"):
+                continue
+            for body in Usd.PrimRange(robot):
+                if body.HasAPI(UsdPhysics.ArticulationRootAPI):
+                    api = PhysxSchema.PhysxArticulationAPI.Apply(body)
+                    api.CreateEnabledSelfCollisionsAttr().Set(settings.get("robot_self_collision", True))
 
     def bind_owners(stage, slots=None):
         changed = False
@@ -192,6 +208,104 @@ def install(env, emit):
             env.render()
 
     @contextmanager
+    def spawning():
+        from env.scene_manager.objects import rigid
+        original_reference = rigid.add_reference_to_stage
+        def owned_reference(usd_path, prim_path, *args, **kwargs):
+            prim = original_reference(usd_path, prim_path, *args, **kwargs)
+            parts = str(prim_path).split("/")
+            if len(parts) >= 5 and parts[1:3] == ["World", "envs"]:
+                scene = paths[int(parts[3].removeprefix("env_"))]
+                for child in Usd.PrimRange(prim):
+                    if child == prim or child.HasAPI(UsdPhysics.RigidBodyAPI) or child.HasAPI(UsdPhysics.CollisionAPI):
+                        rel = child.CreateRelationship("physics:simulationOwner", custom=False)
+                        if rel.GetTargets() != [scene] and not rel.SetTargets([scene]):
+                            raise RuntimeError(f"Failed to bind {child.GetPath()}")
+            return prim
+        with ExitStack() as cleanup:
+            rigid.add_reference_to_stage = owned_reference
+            cleanup.callback(setattr, rigid, "add_reference_to_stage", original_reference)
+            from env.scene_manager.objects import garment
+            native_particles = garment.SingleParticleSystem
+
+            def station_particles(prim_path, **kwargs):
+                # Native garment systems live under /Particle_Attribute/env_<slot>/.
+                # Set their owner before the cloth is attached to the solver.
+                slot = int(prim_path.split("/")[2].removeprefix("env_"))
+                return native_particles(prim_path=prim_path, simulation_owner=str(paths[slot]), **kwargs)
+
+            garment.SingleParticleSystem = station_particles
+            cleanup.callback(setattr, garment, "SingleParticleSystem", native_particles)
+            from env.scene_manager.objects.fluid import FluidObject
+            from inspect import signature
+
+            native_fluid_init = FluidObject.__init__
+            fluid_parameters = signature(native_fluid_init)
+
+            @wraps(native_fluid_init)
+            def station_fluid(obj, *args, **kwargs):
+                # The native constructor attaches the point instancer to its
+                # system immediately. Give that system its scene first.
+                params = fluid_parameters.bind(obj, *args, **kwargs).arguments
+                parts = str(params["prim_path"]).split("/")
+                env_name, category, instance = parts[-4], parts[-2], parts[-1]
+                slot = int(env_name.removeprefix("env_"))
+                physics = params["inst_config"].get("physics", {})
+                name = ("particle_system" if physics.get("interaction_with_object", False)
+                        else "fluid_particle_system")
+                system_path = f"/Particle_Attribute/{env_name}/{category}/{instance}/{name}"
+                stage = omni.usd.get_context().get_stage()
+                system = PhysxSchema.PhysxParticleSystem.Define(stage, system_path)
+                target = paths[slot]
+                if not system.CreateSimulationOwnerRel().SetTargets([target]):
+                    raise RuntimeError(f"Cannot bind {system_path} to {target}")
+                native_fluid_init(obj, *args, **kwargs)
+                if (str(obj.particle_system_path) != system_path or
+                        obj.particle_system.GetSimulationOwnerRel().GetTargets() != [target]):
+                    raise RuntimeError(f"Unexpected fluid system or owner at {params['prim_path']}")
+
+            FluidObject.__init__ = station_fluid
+            cleanup.callback(setattr, FluidObject, "__init__", native_fluid_init)
+            cleanup.enter_context(_articulation_kit_updates())
+            yield
+
+
+    @contextmanager
+    def reset_station(slot):
+        # All prim changes and steps happen on the Isaac thread. Do not call the
+        # global Gym reset or reinitialize the other stations' camera products.
+        nonlocal active
+        from .view_rebind import prepare, rebind
+
+        old_active = active
+        active = (slot,)
+        clocks[slot] = 0
+        sim = env.scene_manager.sim
+        original_step = sim.sim_step
+        sim.sim_step = simulate
+        try:
+            with spawning():
+                surviving = prepare(env)
+                env.scene_manager.clear_station(slot)
+                configure_station(env.stage, slot)
+                # Deleting even one rigid body invalidates the native global
+                # tensor view. New SingleRigidPrim wrappers read velocities in
+                # their constructors, before their explicit initialize() call.
+                rebind(env, surviving, emit)
+                pending = env.scene_manager.populate_station(slot)
+                rows = prepare(env)
+                if bind_owners(env.stage, [slot]):
+                    rebind(env, rows, emit)
+                for obj in pending:
+                    obj.initialize()
+                if bind_owners(env.stage, [slot]):
+                    rebind(env, prepare(env), emit)
+                yield
+        finally:
+            sim.sim_step = original_step
+            active = old_active
+
+    @contextmanager
     def initialize_world():
         nonlocal initializing, startup_context, original_simulation
         from isaacsim.core.simulation_manager import SimulationManager
@@ -214,64 +328,7 @@ def install(env, emit):
         paths.clear()
         clocks.clear()
         try:
-            from env.scene_manager.objects import rigid
-            original_reference = rigid.add_reference_to_stage
-            def owned_reference(usd_path, prim_path, *args, **kwargs):
-                prim = original_reference(usd_path, prim_path, *args, **kwargs)
-                parts = str(prim_path).split("/")
-                if len(parts) >= 5 and parts[1:3] == ["World", "envs"]:
-                    scene = paths[int(parts[3].removeprefix("env_"))]
-                    for child in Usd.PrimRange(prim):
-                        if child == prim or child.HasAPI(UsdPhysics.RigidBodyAPI) or child.HasAPI(UsdPhysics.CollisionAPI):
-                            rel = child.CreateRelationship("physics:simulationOwner", custom=False)
-                            if rel.GetTargets() != [scene] and not rel.SetTargets([scene]):
-                                raise RuntimeError(f"Failed to bind {child.GetPath()}")
-                return prim
-            with ExitStack() as cleanup:
-                rigid.add_reference_to_stage = owned_reference
-                cleanup.callback(setattr, rigid, "add_reference_to_stage", original_reference)
-                from env.scene_manager.objects import garment
-                native_particles = garment.SingleParticleSystem
-
-                def station_particles(prim_path, **kwargs):
-                    # Native garment systems live under /Particle_Attribute/env_<slot>/.
-                    # Set their owner before the cloth is attached to the solver.
-                    slot = int(prim_path.split("/")[2].removeprefix("env_"))
-                    return native_particles(prim_path=prim_path, simulation_owner=str(paths[slot]), **kwargs)
-
-                garment.SingleParticleSystem = station_particles
-                cleanup.callback(setattr, garment, "SingleParticleSystem", native_particles)
-                from env.scene_manager.objects.fluid import FluidObject
-                from inspect import signature
-
-                native_fluid_init = FluidObject.__init__
-                fluid_parameters = signature(native_fluid_init)
-
-                @wraps(native_fluid_init)
-                def station_fluid(obj, *args, **kwargs):
-                    # The native constructor attaches the point instancer to its
-                    # system immediately. Give that system its scene first.
-                    params = fluid_parameters.bind(obj, *args, **kwargs).arguments
-                    parts = str(params["prim_path"]).split("/")
-                    env_name, category, instance = parts[-4], parts[-2], parts[-1]
-                    slot = int(env_name.removeprefix("env_"))
-                    physics = params["inst_config"].get("physics", {})
-                    name = ("particle_system" if physics.get("interaction_with_object", False)
-                            else "fluid_particle_system")
-                    system_path = f"/Particle_Attribute/{env_name}/{category}/{instance}/{name}"
-                    stage = omni.usd.get_context().get_stage()
-                    system = PhysxSchema.PhysxParticleSystem.Define(stage, system_path)
-                    target = paths[slot]
-                    if not system.CreateSimulationOwnerRel().SetTargets([target]):
-                        raise RuntimeError(f"Cannot bind {system_path} to {target}")
-                    native_fluid_init(obj, *args, **kwargs)
-                    if (str(obj.particle_system_path) != system_path or
-                            obj.particle_system.GetSimulationOwnerRel().GetTargets() != [target]):
-                        raise RuntimeError(f"Unexpected fluid system or owner at {params['prim_path']}")
-
-                FluidObject.__init__ = station_fluid
-                cleanup.callback(setattr, FluidObject, "__init__", native_fluid_init)
-                cleanup.enter_context(_articulation_kit_updates())
+            with spawning():
                 yield
             if len(scenes) != env.num_envs:
                 raise RuntimeError("Batch reset did not create all station physics scenes")
@@ -287,6 +344,7 @@ def install(env, emit):
             SimulationManager._physx_sim_interface = simulation
             initializing = False
 
+    env._reset_station_physics = reset_station
     env.step = step
     env.sim_step = simulate
     env._post_setup_scene = setup

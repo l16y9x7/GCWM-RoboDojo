@@ -241,6 +241,8 @@ def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
 
 
 def _spent(status: dict[str, Any]) -> bool:
+    if status.get("over"):
+        return True
     try:
         return int(status.get("step", 0)) >= int(status.get("step_limit", 1 << 30))
     except (TypeError, ValueError):
@@ -565,7 +567,7 @@ def grip(
         "holding": holding,
         "width_m": round(width, 4) if closing else None,
         "steps_used": steps,
-        "status": {k: status[k] for k in ("step", "step_limit") if k in status},
+        "status": {"step": status["step"]} if "step" in status else {},
     }
 
 

@@ -143,6 +143,7 @@ class Settings:
         self.workstations_per_gpu = 1
         self.pool_sizes: dict[str, int] = {}
         self.image = os.environ.get("SIM_EXEC_IMAGE", "robodojo-go-sim:local")
+        self.resident_workers = os.environ.get("SIM_EXEC_RESIDENT_WORKER", "1").lower() in {"1", "true", "yes"}
         self.scene_prep_mode = os.environ.get("SIM_EXEC_SCENE_PREP_MODE", "fast")
         if self.scene_prep_mode not in {"fast", "official"}:
             raise ValueError("SIM_EXEC_SCENE_PREP_MODE must be fast or official")
@@ -150,7 +151,7 @@ class Settings:
         if self.gpu_device_mode not in {"gpus", "cdi"}:
             raise ValueError("SIM_EXEC_GPU_DEVICE_MODE must be gpus or cdi")
         self.asset_path = _env_mount_path("SIM_EXEC_ASSETS_PATH", str(ROOT / "Assets"))
-        self.asset_mount_path = self.asset_path.resolve()
+        self.asset_mount_path = _env_path("SIM_EXEC_ASSETS_SOURCE", str(self.asset_path))
         asset_compat_path = os.environ.get("SIM_EXEC_ASSETS_COMPAT_PATH", "").strip()
         self.asset_compat_path = Path(asset_compat_path).expanduser() if asset_compat_path else None
         if self.asset_compat_path is not None and not self.asset_compat_path.is_absolute():
@@ -317,8 +318,8 @@ class DockerRuntime:
         return result.stdout.strip()
 
     def ensure_containers(self) -> None:
-        if not self.settings.asset_path.is_dir():
-            raise RuntimeError(f"assets directory is not mounted or does not exist: {self.settings.asset_path}")
+        if not self.settings.asset_mount_path.is_dir():
+            raise RuntimeError(f"assets directory is not mounted or does not exist: {self.settings.asset_mount_path}")
         self.settings.results_path.mkdir(parents=True, exist_ok=True)
         self.settings.cache_path.mkdir(parents=True, exist_ok=True)
         for gpu in self.settings.gpus:
@@ -327,8 +328,8 @@ class DockerRuntime:
     def ensure_container(self, gpu: str) -> None:
         if gpu not in self.settings.gpus:
             raise ValueError(f"GPU index is not configured: {gpu}")
-        if not self.settings.asset_path.is_dir():
-            raise RuntimeError(f"assets directory is not mounted or does not exist: {self.settings.asset_path}")
+        if not self.settings.asset_mount_path.is_dir():
+            raise RuntimeError(f"assets directory is not mounted or does not exist: {self.settings.asset_mount_path}")
         self.settings.results_path.mkdir(parents=True, exist_ok=True)
         self.settings.cache_path.mkdir(parents=True, exist_ok=True)
         name = self.settings.container_name(gpu)
@@ -360,6 +361,13 @@ class DockerRuntime:
                         f"{self.settings.asset_compat_path}; stop sim_execution, remove this managed "
                         "container, then start sim_execution again to recreate it"
                     )
+            if os.environ.get("SIM_EXEC_ASSETS_SOURCE"):
+                mounts = json.loads(self._run(["docker", "inspect", "--format", "{{json .Mounts}}", name]))
+                sources = {m["Destination"]: Path(m["Source"]).resolve() for m in mounts}
+                expected = {"/workspace/RoboDojo/Assets": self.settings.asset_mount_path,
+                            "/root/.cache": self.settings.cache_path}
+                if any(sources.get(dest) != path for dest, path in expected.items()):
+                    raise RuntimeError(f"{name} has stale data mounts; recreate the idle managed container")
             self._run(["docker", "start", name], check=False)
             return
         mounts = [
@@ -722,6 +730,10 @@ class RuntimeService:
     def __init__(self, settings: Settings, docker: DockerRuntime | None = None, journal: Journal | None = None):
         self.settings = settings
         self.docker = docker or DockerRuntime(settings)
+        self.station_workers = None
+        if isinstance(self.docker, DockerRuntime) and getattr(settings, "resident_workers", False):
+            from .station_worker import StationWorkers
+            self.station_workers = StationWorkers(self.docker)
         self.journal = journal or Journal(settings.state_path)
         self.result_publisher = ResultPublisher(
             settings.result_api_url, settings.result_api_token, settings.result_api_timeout_s,
@@ -737,7 +749,7 @@ class RuntimeService:
         self._release_recovery_thread: Thread | None = None
         for row in self.journal.executions():
             if row["state"] in {
-                "accepted", "preparing", "running", "stopping", "unhealthy",
+                "accepted", "preparing", "scene_ready", "running", "stopping", "unhealthy",
                 "succeeded_unreleased", "failed_unreleased", "exception_unreleased", "stopped_unreleased",
             }:
                 self.unresolved[row["execution_id"]] = {**row, "state": "unknown"}
@@ -755,7 +767,7 @@ class RuntimeService:
 
     def _recover_interrupted_executions(self) -> None:
         """Reconcile journaled work after a manager restart before advertising readiness."""
-        states = {"accepted", "preparing", "running", "stopping", "unhealthy"}
+        states = {"accepted", "preparing", "scene_ready", "running", "stopping", "unhealthy"}
         for row in self.journal.executions():
             if row["state"] not in states:
                 continue
@@ -794,6 +806,30 @@ class RuntimeService:
                 clear_marker = getattr(self.docker, "clear_execution_marker", None)
                 if container["running"] and clear_marker:
                     clear_marker(gpu, run_id)
+                marker = self._episode_terminal_event(run_id)
+                if wave_id and wave_id.startswith("resident_") and marker and marker["event_type"] == "episode_finished":
+                    finished_at = marker["occurred_at"]
+                    started_at = marker.get("episode_started_at") or row.get("started_at")
+                    duration = self._duration(started_at, finished_at)
+                    report = self._read_result(payload) if payload.get("task_name") else None
+                    result = {"success": bool(marker["success"]), "score": marker.get("score"),
+                              "source": "robodojo_result", "simulation_run_id": run_id,
+                              "started_at": started_at, "finished_at": finished_at, "duration_seconds": duration}
+                    final_state = "succeeded" if result["success"] else "failed"
+                    self.emit("execution_finished", payload, command_id=row["command_id"], result=result,
+                              finished_at=finished_at, duration_seconds=duration,
+                              event_id=f"evt_execution_finished_{execution_id}")
+                    if report:
+                        self._publish_result(payload, {**report, **result}, row["log_path"])
+                    self.journal.command_state(row["command_id"], "completed")
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute(
+                            "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
+                            (final_state + "_unreleased", finished_at, json.dumps(result), execution_id),
+                        )
+                    self._end_policy_session(payload)
+                    self._remember_unresolved(execution_id, payload, {**row, "state": final_state + "_unreleased"})
+                    continue
                 finished_at = utc_now()
                 result = {"success": False, "source": "robodojo_runtime",
                           "error": {"code": "runtime_restarted", "message": "runtime restarted before execution completed"},
@@ -855,7 +891,7 @@ class RuntimeService:
                 running = self.docker.container_status(gpu)["running"]
                 with self.lock:
                     enabled = self.settings.workstation_capacity(gpu) > 0
-                    if enabled and running:
+                    if enabled and running and (gpu in self._ready_containers or not os.environ.get("SIM_EXEC_ASSETS_SOURCE")):
                         self._ready_containers.add(gpu)
                         continue
                     self._ready_containers.discard(gpu)
@@ -939,7 +975,7 @@ class RuntimeService:
                 if active and "members" in active else ({active["identity"]["execution_id"]} if active else set())
             if execution_id in active_ids and not allow_active:
                 return False
-            if active and active_ids and execution_id not in active_ids:
+            if active and active.get("state") != "resident" and active_ids and execution_id not in active_ids:
                 return False
             with self.journal.lock:
                 row = self.journal.db.execute(
@@ -958,7 +994,9 @@ class RuntimeService:
                     "UPDATE executions SET state=? WHERE execution_id=? AND state=?",
                     (final_state, execution_id, unreleased_state),
                 )
-            if not active or "members" not in active:
+            if active and active.get("state") == "resident":
+                active["members"][:] = [m for m in active["members"] if m["identity"]["execution_id"] != execution_id]
+            if not active or not active.get("members"):
                 self.active.pop(gpu, None)
             self.unresolved.pop(execution_id, None)
             return True
@@ -1078,7 +1116,9 @@ class RuntimeService:
                 stations.append(station)
         return {"ready": all_ready, "workstations_per_gpu": default_capacity, "pool_sizes": pool_sizes,
                 "processes": processes, "resource_pools": pools,
-                "workstations": stations, "runtime_version": "0.1.0"}
+                "workstations": stations, "runtime_version": "0.1.0",
+                "resident_stations": self.station_workers is not None,
+                "warm_worker_pools": self.station_workers.ready_pools() if self.station_workers is not None else []}
 
     def command(self, command: dict[str, Any]) -> tuple[dict[str, Any], int]:
         if not isinstance(command, dict):
@@ -1159,7 +1199,16 @@ class RuntimeService:
                     unresolved_gpu = any(item.get("gpu_index") == gpu for item in self.unresolved.values())
                     busy = (payload["workstation_id"] in member_ids or unresolved_gpu
                             or (active is not None and not can_join_wave))
+                    if self.station_workers is not None:
+                        busy = payload["workstation_id"] in member_ids or unresolved_gpu
                     if busy:
+                        with self.journal.lock:
+                            recorded = self.journal.db.execute(
+                                "SELECT 1 FROM commands WHERE command_id=?", (command_id,)
+                            ).fetchone()
+                        if recorded:
+                            response, _ = self.journal.accept(command)
+                            return response, 200
                         return {"accepted": False, "message": "workstation is occupied or unresolved"}, 200
                 response, fresh = self.journal.accept(command)
                 if not fresh and command_type == "start_execution":
@@ -1201,11 +1250,12 @@ class RuntimeService:
         gpu = self.settings.workstation_gpu(payload["workstation_id"])
         if gpu is None:
             raise ValueError("workstation_id does not belong to this node")
-        if self.settings.workstation_capacity(gpu) > 1:
+        resident = self.station_workers is not None
+        if not resident and self.settings.workstation_capacity(gpu) > 1:
             self._queue_wave_member(gpu, command, payload)
             return
         with self.lock:
-            if gpu in self.active:
+            if not resident and gpu in self.active:
                 self.journal.command_state(
                     command["command_id"], "rejected",
                     {"accepted": False, "reason": "workstation_busy"},
@@ -1226,12 +1276,18 @@ class RuntimeService:
                 "batch_id", "item_id", "execution_id", "simulation_run_id", "node_id",
                 "workstation_id", "resource_pool_id", "gpu_id", "process_id", "policy_id",
                 "policy_instance_id", "policy_session_id", "config_version",
+                "task_name", "policy_name", "seed", "layout_id",
             ) if payload.get(key) is not None}
             log_path = self.settings.log_path.parent / "executions" / f"{payload['simulation_run_id']}.log"
             execution = {"gpu_index": gpu, "command_id": command["command_id"], "identity": identity,
                          "started_at": utc_now(), "cancel": threading.Event(), "log_path": str(log_path),
                          "workstation_state": "preparing"}
-            self.active[gpu] = execution
+            if resident:
+                execution["payload"] = payload
+                active = self.active.setdefault(gpu, {"state": "resident", "members": []})
+                active["members"].append(execution)
+            else:
+                self.active[gpu] = execution
             with self.journal.lock, self.journal.db:
                 self.journal.db.execute(
                     "INSERT OR REPLACE INTO executions("
@@ -1884,10 +1940,20 @@ class RuntimeService:
             container = self.docker.container_status(gpu)
             if not container["running"]:
                 raise RuntimeError(f"managed simulator container is not running on GPU {gpu}")
-            process = self.docker.start_eval(gpu, payload, Path(execution["log_path"]))
+            if self.station_workers is not None:
+                def record_generation(generation):
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute("UPDATE executions SET wave_id=? WHERE execution_id=?",
+                                                (generation, identity["execution_id"]))
+                process = self.station_workers.submit(gpu, payload, Path(execution["log_path"]), record_generation)
+            else:
+                process = self.docker.start_eval(gpu, payload, Path(execution["log_path"]))
             execution["process"] = process
             if execution["cancel"].is_set():
-                self.docker.signal_execution(gpu, identity["simulation_run_id"])
+                if self.station_workers is not None:
+                    self.station_workers.cancel(identity["simulation_run_id"])
+                else:
+                    self.docker.signal_execution(gpu, identity["simulation_run_id"])
             with self.journal.lock, self.journal.db:
                 self.journal.db.execute("UPDATE executions SET state='preparing',pid=? WHERE execution_id=?",
                                         (process.pid, identity["execution_id"]))
@@ -1914,10 +1980,19 @@ class RuntimeService:
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
                                             (started_at, identity["execution_id"]))
-            self._emit_resource_stable(gpu, payload, execution["cancel"])
-            return_code = self._wait_for_group_progress(
-                {"process": process, "members": [execution]}, execution["cancel"],
-            )
+            if self.station_workers is None:
+                self._emit_resource_stable(gpu, payload, execution["cancel"])
+            elif episode_start:
+                free = self._gpu_free_memory(gpu)
+                if free is not None:
+                    self.emit("resource_stable", payload, resource_pool_id=payload["resource_pool_id"],
+                              memory_free_mib=free, observed_at=utc_now())
+            if self.station_workers is not None:
+                return_code = process.wait_result(self._episode_terminal_event)
+            else:
+                return_code = self._wait_for_group_progress(
+                    {"process": process, "members": [execution]}, execution["cancel"],
+                )
             with self.lock:
                 execution["process_finished"] = True
                 was_cancelled = execution["cancel"].is_set()
@@ -1953,7 +2028,7 @@ class RuntimeService:
                     if runtime_error:
                         result["error"] = {
                             "code": "result_missing",
-                            "message": f"eval exited with code {return_code} without a terminal result",
+                            "message": (terminal_event or {}).get("reason") or f"eval exited with code {return_code} without a terminal result",
                         }
                 elif terminal_event and terminal_event.get("event_type") in {"execution_failed", "episode_incomplete"}:
                     result["error"] = {
@@ -1987,13 +2062,20 @@ class RuntimeService:
                 result["started_at"] = started_at if episode_start else None
                 result["finished_at"] = finished_at
                 result["duration_seconds"] = duration
-                self._publish_result(payload, result, execution["log_path"])
-                result.pop("native_result", None)
-                result.pop("result_dir", None)
-                result.pop("report_path", None)
+                artifact_result = result.copy()
+                for field in ("native_result", "result_dir", "report_path"):
+                    result.pop(field, None)
                 event_type = "execution_failed" if runtime_error else "execution_finished"
                 self.emit(event_type, payload, command_id=execution["command_id"], result=result,
+                          event_id=f"evt_{event_type}_{identity['execution_id']}",
                           error=result.get("error"), finished_at=finished_at, duration_seconds=duration)
+                if self.station_workers is not None:
+                    # Video encoders and the policy end callback finish after the grade is visible.
+                    process.wait()
+                try:
+                    self._publish_result(payload, artifact_result, execution["log_path"])
+                except Exception:
+                    LOG.exception("result_publication_failed execution_id=%s", identity["execution_id"])
                 self.journal.command_state(execution["command_id"], "completed")
                 final_state = ("exception" if runtime_error or (result.get("error") or {}).get("code")
                                in {"gpu_memory_exhausted", "gpu_unavailable"}
@@ -2007,11 +2089,15 @@ class RuntimeService:
             LOG.exception("execution_failed execution_id=%s", identity["execution_id"])
             if process is not None and process.poll() is None:
                 try:
-                    self.docker.signal_execution(gpu, identity["simulation_run_id"], "TERM")
+                    if self.station_workers is not None:
+                        self.station_workers.cancel(identity["simulation_run_id"])
+                    else:
+                        self.docker.signal_execution(gpu, identity["simulation_run_id"], "TERM")
                     process.wait(timeout=10)
                 except Exception:
                     try:
-                        self.docker.signal_execution(gpu, identity["simulation_run_id"], "KILL")
+                        if self.station_workers is None:
+                            self.docker.signal_execution(gpu, identity["simulation_run_id"], "KILL")
                         process.wait(timeout=10)
                     except Exception:
                         LOG.warning("execution_timeout_kill_failed execution_id=%s",
@@ -2053,7 +2139,7 @@ class RuntimeService:
                 payload, status=("execution_stopped" if final_state == "stopped" else
                                  "execution_failed" if final_state == "exception" else "execution_finished"),
             )
-            if process is not None and process.poll() is not None:
+            if self.station_workers is None and process is not None and process.poll() is not None:
                 clear_marker = getattr(self.docker, "clear_execution_marker", None)
                 if clear_marker:
                     try:
@@ -2070,7 +2156,12 @@ class RuntimeService:
             if not released:
                 with self.lock:
                     active = self.active.get(gpu)
-                    if active and active["identity"].get("execution_id") == identity["execution_id"]:
+                    if active and active.get("state") == "resident":
+                        if execution in active["members"]:
+                            active["members"].remove(execution)
+                        if not active["members"]:
+                            self.active.pop(gpu, None)
+                    elif active and active["identity"].get("execution_id") == identity["execution_id"]:
                         self.active.pop(gpu, None)
                     execution["runtime_state"] = "unhealthy"
                     self.unresolved[identity["execution_id"]] = {
@@ -2319,6 +2410,8 @@ class RuntimeService:
                 if isinstance(started_at, str):
                     LOG.info("episode_started simulation_run_id=%s occurred_at=%s", simulation_run_id, started_at)
                     return started_at
+                if event.get("event_type") in {"execution_failed", "episode_incomplete", "episode_finished"}:
+                    return None
             except (OSError, json.JSONDecodeError):
                 pass
             if process.poll() is not None:
@@ -2446,7 +2539,7 @@ class RuntimeService:
             return False
         memory_free = (
             self._gpu_free_memory(gpu)
-            if final_state == "stopped"
+            if final_state == "stopped" or self.station_workers is not None
             else self._wait_for_stable_gpu_free(gpu)
         )
         if memory_free is not None:
@@ -2477,9 +2570,11 @@ class RuntimeService:
                 if member:
                     if member["identity"].get("workstation_id") != payload.get("workstation_id"):
                         raise ValueError("stop workstation_id does not match execution")
-                    process = active.get("process")
+                    process = member.get("process") if active.get("state") == "resident" else active.get("process")
                     found = (gpu, active, member)
-                    if member.get("workstation_state") != "cleaning" and (process is None or process.poll() is None):
+                    graded = (active.get("state") == "resident"
+                              and self._episode_terminal_event(member["identity"]["simulation_run_id"]))
+                    if not graded and member.get("workstation_state") != "cleaning" and (process is None or process.poll() is None):
                         member["stop_requested"] = True
                         member["cancel"].set()
                     else:
@@ -2493,7 +2588,9 @@ class RuntimeService:
                 # stopped; the stop command is still idempotently completed.
                 self.journal.command_state(command["command_id"], "completed")
                 return
-            if "members" in active:
+            if active.get("state") == "resident":
+                self.station_workers.cancel(member["identity"]["simulation_run_id"])
+            elif "members" in active:
                 if active.get("state") == "collecting":
                     finished_at = utc_now()
                     result = {"success": False, "source": "robodojo_runtime",
@@ -2825,8 +2922,8 @@ def manage(action: str, gpu: str | None = None) -> None:
             print(json.dumps({"gpu_index": gpu, **info}))
         return
     if action == "check":
-        if not settings.asset_path.is_dir():
-            raise SystemExit(f"Assets path missing: {settings.asset_path}")
+        if not settings.asset_mount_path.is_dir():
+            raise SystemExit(f"Assets path missing: {settings.asset_mount_path}")
         docker._run(["docker", "image", "inspect", settings.image])
         print(f"configuration OK; image={settings.image}; GPUs={','.join(settings.gpus)}")
         return

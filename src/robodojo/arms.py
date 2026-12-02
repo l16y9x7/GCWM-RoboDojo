@@ -765,13 +765,13 @@ SCORING_NOTES = (
 ENDING_NOTES = {
     "wall": (
         "- The episode ends after {budget_s} s of wall clock in total (your thinking\n"
-        "  included) or {max_env_steps} simulator steps; the scene is judged as it is\n"
+        "  included), or when the environment ends it; the scene is judged as it is\n"
         "  then."
     ),
     "calls": (
         "- The number of `{tool}` calls in an episode is limited (every call counts,\n"
-        "  including calls that only look, print or display); the episode also ends\n"
-        "  after {max_env_steps} simulator steps.  At either limit the scene is judged\n"
+        "  including calls that only look, print or display); the environment may also\n"
+        "  end the episode.  When it ends the scene is judged\n"
         "  as it is, so make every call do purposeful work and verify results in code."
     ),
 }
@@ -794,7 +794,6 @@ DEFAULT_ROBOT = {
 def arm_contract(
     *,
     budget_s: int,
-    max_env_steps: int,
     images: str = "on-motion",
     feedback: str = "rich",
     budget_mode: str = "wall",
@@ -812,7 +811,6 @@ def arm_contract(
         raise ValueError(f"budget_mode must be one of {BUDGET_MODES}, got {budget_mode!r}")
     return _arm_contract(
         budget_s=budget_s,
-        max_env_steps=max_env_steps,
         images=images,
         feedback=feedback,
         budget_mode=budget_mode,
@@ -838,7 +836,6 @@ def robot_words(adapter: Any) -> dict[str, str]:
 def _arm_contract(
     *,
     budget_s: int,
-    max_env_steps: int,
     images: str = "on-motion",
     feedback: str = "rich",
     budget_mode: str = "wall",
@@ -853,13 +850,11 @@ def _arm_contract(
     feedback_note = FEEDBACK_NOTES[feedback]
     ending_note = ENDING_NOTES[budget_mode].format(
         budget_s=budget_s,
-        max_env_steps=max_env_steps,
         tool="python",
     )
     scoring_head, scoring_tail = SCORING_NOTES
     return CELLS_CONTRACT.format(
         budget_s=budget_s,
-        max_env_steps=max_env_steps,
         image_note=image_note,
         feedback_note=feedback_note,
         ending_note=ending_note,

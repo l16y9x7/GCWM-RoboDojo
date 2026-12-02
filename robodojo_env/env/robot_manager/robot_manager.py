@@ -94,11 +94,20 @@ class RobotManager:
                 key.set_joint_position_target(target_joints)
                 key.set_joint_velocity_target(target_vel)
 
+    def at_initial_pose(self, env_ids=None):
+        indices = slice(None) if env_ids is None else list(env_ids)
+        for key in self.robot_key:
+            data = key.data
+            position_error = data.joint_pos[indices] - data.default_joint_pos[indices]
+            if not bool((position_error.abs() <= 0.005).all() and (data.joint_vel[indices].abs() <= 0.02).all()):
+                return False
+        return bool(self.robot_key)
+
     def set_robot_init_state(self, env_idx_list=None):
         if env_idx_list is None:
             env_idx_list = range(self.num_envs)
 
-        state_dict = [{} for _ in range(len(env_idx_list))]
+        state_dict = {index: {} for index in env_idx_list}
         for idx, robot in enumerate(self.robot_list):
             if robot.robot_type == "arm":
                 joint_list = self.get_joint(robot=robot)
@@ -122,11 +131,26 @@ class RobotManager:
         for env_idx in env_idx_list:
             self.control_manager.update_prev_control(env_idx, MetaControl(state_dict[env_idx]))
 
-    def set_origin_endpose(self):
+    def set_origin_endpose(self, env_idx_list=None):
+        indices = range(self.num_envs) if env_idx_list is None else env_idx_list
         for idx, robot in enumerate(self.robot_list):
-            delta_endpose = self.get_delta_endpose(robot)
-            for env_idx in range(self.num_envs):
+            delta_endpose = self.get_delta_endpose(robot, env_idx_list=indices)
+            for env_idx in indices:
                 self.robot_origin_endpose[env_idx][robot.arm_name] = deepcopy(delta_endpose[env_idx])
+
+    def reset_station(self, slot):
+        self.control_manager.clear(slot)
+        self.control_manager.prev_control[slot] = {}
+        self.robot_origin_endpose[slot] = {}
+        self.robot_init_joint[slot] = {}
+        ids = torch.tensor([slot], dtype=torch.long, device=self.sim.sim.device)
+        for key in self.robot_key:
+            pos = key.data.default_joint_pos[ids].clone()
+            vel = key.data.default_joint_vel[ids].clone()
+            key.write_joint_state_to_sim(pos, vel, env_ids=ids)
+            key.set_joint_position_target(pos, env_ids=ids)
+            key.set_joint_velocity_target(vel, env_ids=ids)
+            key.reset(env_ids=ids)
 
     def get_real_endpose(self, robot, env_idx_list=None, is_relative=True):
         link_name = robot.ee_link_name

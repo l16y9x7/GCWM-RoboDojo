@@ -18,7 +18,7 @@ when the client has taken it and sent the observation that followed.
 A model thinks for minutes between two actions, far longer than the client waits for one
 answer, so ``get_action`` never holds the client longer than ``poll_s``: when no tool has
 stepped by then it answers :data:`WAIT`, and the adapter's ``deploy.py`` asks again.  An empty
-answer means the program has finished.  ``deploy.py`` adds the episode's step count and limit
+answer means the program has finished.  ``deploy.py`` adds the executed action count
 to each observation (``additional_info["GCWM"]``) and reports the benchmark's verdict
 when the episode is over (the protocol's ``trial_end``, which the server hands to
 ``on_trial_end``).
@@ -38,6 +38,12 @@ from typing import Any
 WAIT = [{"GCWM": "wait"}]
 #: The key ``deploy.py`` puts the episode's status under, in an observation's additional_info.
 STATUS_KEY = "GCWM"
+
+
+def _without_action_limit(info: dict[str, Any]) -> dict[str, Any]:
+    """Keep evaluator-side action limits out of the policy's observation and status."""
+    return {key: value for key, value in info.items()
+            if key not in {"step_limit", "step_lim", "episode_step_limit"}}
 
 
 class EpisodeOver(RuntimeError):
@@ -72,7 +78,10 @@ class Bridge:
         with self._cv:
             info = (obs.get("additional_info") or {}).get(STATUS_KEY)
             if isinstance(info, dict):
-                self._status = dict(info)
+                self._status = _without_action_limit(info)
+                obs = {**obs, "additional_info": {
+                    **obs["additional_info"], STATUS_KEY: dict(self._status),
+                }}
             self._obs = obs
             self._serial += 1
             callbacks = tuple(self._frame_subscribers)
@@ -110,7 +119,7 @@ class Bridge:
 
     def episode_end(self, info: dict[str, Any] | None) -> None:
         with self._cv:
-            self._over = dict(info or {})
+            self._over = _without_action_limit(info or {})
             self._cv.notify_all()
 
     # -- the tools' side ------------------------------------------------------------------------
@@ -144,8 +153,6 @@ class Bridge:
             status = dict(self._status)
             if self._over is not None:
                 status["over"] = True
-                # nothing more can be done: the budget is what has been spent
-                status["step_limit"] = status.get("step", 0)
             return status
 
     @property

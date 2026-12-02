@@ -45,7 +45,6 @@ def _prompt(args: argparse.Namespace) -> int:
         task_language="<the task's official description>",
         object_names=[],
         images={camera: f"<{camera} at step 0>" for camera in adapter.cameras},
-        max_env_steps="<the task's step budget>",  # type: ignore[arg-type]
         robot=args.robot,
         facts={"initial arm state": "<both arms' initial state>"},
     )

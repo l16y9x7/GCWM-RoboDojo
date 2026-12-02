@@ -51,18 +51,24 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
     task_registry = importlib.import_module(f"task.{BENCHMARK}.task_registry")
     task_name, task_class = task_registry.load_task_class(task_name)
+    station_items = kwargs.get("station_items")
+    inbox = kwargs.pop("inbox", None)
+    if station_items is not None:
+        from src.eval_client.station_tasks import StationWorld
+        task_class = StationWorld
     config.eval_cfg["task_name"] = task_name
 
     class EvalEnv(task_class):
         def __init__(self, config, app, resume_state=None, **kwargs):
             super().__init__(config, app, **kwargs)
+            self.inbox = inbox
             self.eval_cfg = config.eval_cfg
             self.config_name = self.eval_cfg.get("config_name", None)
             self.task_name = self.eval_cfg.get("task_name", None)
             self.eval_batch = self.eval_cfg.get("eval_batch", False)
             self.eval_num = int(self.eval_cfg.get("eval_num", 50))
             self.policy_name = self.eval_cfg.get("policy_name", None)
-            managed_run = os.getenv("ROBODOJO_WAVE_MANIFEST_PATH") or os.getenv("ROBODOJO_POLICY_SESSION_ID")
+            managed_run = inbox or os.getenv("ROBODOJO_WAVE_MANIFEST_PATH") or os.getenv("ROBODOJO_POLICY_SESSION_ID")
             self.preparation_mode = os.getenv("ROBODOJO_SCENE_PREP_MODE", "fast" if managed_run else "official")
             if self.preparation_mode not in {"fast", "official"}:
                 raise ValueError("ROBODOJO_SCENE_PREP_MODE must be fast or official")
@@ -178,10 +184,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     f"completed={len(completed_layout_ids)} "
                     f"abandoned={len(abandoned_layout_ids)}"
                 )
-            self.seed_manager.init_eval(
-                completed_layout_ids=completed_layout_ids,
-                abandoned_layout_ids=abandoned_layout_ids,
-            )
+            if inbox is None:
+                self.seed_manager.init_eval(
+                    completed_layout_ids=completed_layout_ids, abandoned_layout_ids=abandoned_layout_ids,
+                )
 
             self.deploy_cfg = config.deploy_cfg
             self.port = self.deploy_cfg.get("port", None)
@@ -196,7 +202,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             action_case_id = self.deploy_cfg.get("action_case_id", f"{self.task_name}_case")
             access_url = os.environ.get("ROBODOJO_POLICY_ACCESS_URL", "")
             wave_manifest_path = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
-            if wave_manifest_path:
+            if inbox is not None:
+                from src.eval_client.wave_model_client import ResidentModelClient
+                self.model_client = ResidentModelClient(access_url, station_items, os.getenv("ROBODOJO_POLICY_ACCESS_TOKEN", ""))
+            elif wave_manifest_path:
                 if not access_url:
                     raise RuntimeError("policy access URL is required when using a wave manifest")
                 with open(wave_manifest_path, encoding="utf-8") as stream:
@@ -245,7 +254,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.obs_manager.initialize(self)
 
         def reset(self, seed=None, options=None):
-            if self.num_envs > 1 and os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH"):
+            if self.inbox is not None or (self.num_envs > 1 and os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")):
                 if not hasattr(self, "_initialize_station_world"):
                     from src.eval_client.batch_physics import install
 
@@ -280,9 +289,11 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
             self.current_env_seed_map = {}
             for idx in range(self.num_envs):
-                self.scene_manager.layout_manager.set_saved_layout(
-                    idx, self.seed_manager.get_seed_scene_info(self.env_seeds[idx])
-                )
+                if self.inbox is None:
+                    layout = self.seed_manager.get_seed_scene_info(self.env_seeds[idx])
+                else:
+                    layout = self.station_layout(idx)
+                self.scene_manager.layout_manager.set_saved_layout(idx, layout)
                 if seed[idx] is None:
                     self.success[idx] = False
                     self.end_flag[idx] = True
@@ -297,7 +308,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.robot_manager.set_robot_init_state()
             self.reward_manager.init_state()
 
-            self.model_client.call(func_name="reset")
+            if self.inbox is None:
+                self.model_client.call(func_name="reset")
             self._notify_runtime_scene_ready()
 
         @contextmanager
@@ -323,11 +335,21 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
             self.unstable_nums += len(unstable_envs)
             self.episode_nums -= len(unstable_envs)
-            if not success or self.episode_nums <= 0:
+            if self.inbox is not None:
+                for slot in self.current_env_seed_map:
+                    if self.end_flag[slot] or slot in unstable_envs:
+                        self.unstable_envs.add(slot)
+                        self.success[slot], self.end_flag[slot] = False, True
+                if all(self.end_flag):
+                    return
+            elif not success or self.episode_nums <= 0:
                 raise UnStableError("All scene Unstable Error!")
+            self.warmup_observations([i for i in self.current_env_seed_map if not self.end_flag[i]])
+
+        def warmup_observations(self, env_ids):
+            fast = self.preparation_mode == "fast"
             with self._preparation_phase("camera_warmup"):
                 if fast:
-                    env_ids = [i for i in self.current_env_seed_map if not self.end_flag[i]]
                     try:
                         self.obs_manager.warmup_cameras(env_ids)
                     except TimeoutError as exc:
@@ -340,7 +362,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                         self.sim_step()
                         if idx % 5 == 0:
                             self.obs_manager.render_for_capture()
-                            self.obs_manager.get_obs()
+                            self.obs_manager.get_obs(env_idx_list=env_ids)
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
 
@@ -366,6 +388,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             return data_list
 
         def eval_one_episode(self):
+            if isinstance(self.model_client, PolicyAccessModelClient):
+                from src.eval_client.session_eval import eval_session
+
+                return eval_session(self, self.model_client)
             policy_name = self.deploy_cfg["policy_name"]
             try:
                 eval_module = __import__(
@@ -391,6 +417,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             eval_module.eval_one_episode(TASK_ENV=self, model_client=self.model_client)
 
         def eval_one_episode_batch(self):
+            if isinstance(self.model_client, WaveModelClient):
+                from src.eval_client.wave_eval import eval_wave
+
+                return eval_wave(self, self.model_client)
+            if isinstance(self.model_client, PolicyAccessModelClient):
+                return self.eval_one_episode()
             policy_name = self.deploy_cfg["policy_name"]
             try:
                 eval_module = __import__(
@@ -413,14 +445,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 )
                 raise AttributeError("Missing eval_one_episode_batch in policy module")
 
-            if isinstance(self.model_client, WaveModelClient):
-                from src.eval_client.wave_eval import eval_wave
-
-                eval_wave(self, self.model_client)
-            else:
-                eval_module.eval_one_episode_batch(TASK_ENV=self, model_client=self.model_client)
+            eval_module.eval_one_episode_batch(TASK_ENV=self, model_client=self.model_client)
 
         def _write_runtime_lifecycle(self, event_type, env_idx=None):
+            if self.inbox is not None:
+                slots = range(self.num_envs) if env_idx is None else [env_idx]
+                for slot in slots:
+                    if self.station_items[slot] is not None and not (event_type == "scene_ready" and self.end_flag[slot]):
+                        self.inbox.marker(self.station_items[slot], event_type)
+                return
             marker_path = os.environ.get("ROBODOJO_LIFECYCLE_PATH")
             payload = {
                 "event_type": event_type,
@@ -493,6 +526,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self._notify_runtime_progress(0)
 
         def _notify_runtime_progress(self, env_idx=None):
+            if self.inbox is not None:
+                item = self.station_items[env_idx]
+                (self.inbox.runtime / (item["simulation_run_id"] + ".progress")).touch()
+                return
             progress_path = os.environ.get("ROBODOJO_PROGRESS_PATH")
             wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
             paths = [progress_path] if progress_path else []
@@ -536,6 +573,9 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.validate_action_dict(action)
             self.take_action_batch([action], env_idx_list=[0])
 
+        def step_limit_for(self, slot):
+            return self.station_step_limit(slot) if self.inbox is not None else self.step_lim
+
         def _queue_action_batch(self, actions_list, env_idx_list=None):
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
@@ -547,12 +587,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 action = actions_list[idx]
                 self.validate_action_dict(action)
                 action_type = self.get_action_type(action)
-                if self.take_action_cnt[env_idx] == self.step_lim or self.end_flag[env_idx]:
+                if self.take_action_cnt[env_idx] >= self.step_limit_for(env_idx) or self.end_flag[env_idx]:
                     continue
 
                 self.take_action_cnt[env_idx] += 1
                 print(
-                    f"env{env_idx} step: \033[92m{self.take_action_cnt[env_idx]} / {self.step_lim}\033[0m",
+                    f"env{env_idx} step: \033[92m{self.take_action_cnt[env_idx]} / {self.step_limit_for(env_idx)}\033[0m",
                     end="\r",
                 )
                 control_info = dict()
@@ -1070,13 +1110,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             indices = range(self.num_envs) if env_idx_list is None else env_idx_list
             pre_end_flag = deepcopy(self.end_flag)
             pre_success = deepcopy(self.success)
-            final_check = False
-            for env_idx in indices:
-                if self.take_action_cnt[env_idx] >= self.step_lim or (
-                    not self.success[env_idx] and not self.end_flag[env_idx]
-                ):
-                    final_check = True
-                    break
+            final_check = any(self.take_action_cnt[i] >= self.step_limit_for(i)
+                              or (not self.success[i] and not self.end_flag[i]) for i in indices)
             reward_list = self.reward_manager.get_reward(final_check=final_check, env_idx_list=env_idx_list)
             for env_idx in indices:
                 if self.end_flag[env_idx]:
@@ -1085,7 +1120,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self.end_flag[env_idx] = True
                     self.success[env_idx] = True
                     continue
-                if self.take_action_cnt[env_idx] >= self.step_lim or not self.success[env_idx]:
+                if self.take_action_cnt[env_idx] >= self.step_limit_for(env_idx) or not self.success[env_idx]:
                     self.end_flag[env_idx] = True
                     self.success[env_idx] = False
 
@@ -1094,12 +1129,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             ]
             if len(end_flag_changed_list) > 0:
                 for env_idx in end_flag_changed_list:
-                    if self.take_action_cnt[env_idx] < self.step_lim:
+                    if self.take_action_cnt[env_idx] < self.step_limit_for(env_idx):
                         reason = "task_success" if self.success[env_idx] else "task_failure"
                         print(
                             "[EvalEnv] episode_ended_before_step_limit "
-                            f"env_idx={env_idx} task={self.task_name} "
-                            f"steps={self.take_action_cnt[env_idx]}/{self.step_lim} "
+                            f"env_idx={env_idx} task={self.station_name(env_idx) if self.inbox is not None else self.task_name} "
+                            f"steps={self.take_action_cnt[env_idx]}/{self.step_limit_for(env_idx)} "
                             f"reason={reason} success_before={bool(pre_success[env_idx])} "
                             f"success={bool(self.success[env_idx])} reward={reward_list[env_idx]}",
                             flush=True,
@@ -1140,7 +1175,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     continue
                 if cam_key not in writers:
                     height, width, channels = color.shape
-                    tmp_path = os.path.join(self._stream_dir, f"env{env_idx}_{cam_key}.tmp.mp4")
+                    prefix = self.station_items[env_idx]["simulation_run_id"] if self.inbox is not None else f"env{env_idx}"
+                    tmp_path = os.path.join(self._stream_dir, f"{prefix}_{cam_key}.tmp.mp4")
                     writers[cam_key] = VideoStreamWriter(tmp_path, height, width, channels, fps=fps)
                 writers[cam_key].append(color)
 
@@ -1169,7 +1205,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                         pass
 
         def save_video(self, env_idx, video_path, tag):
-            writers = self.video_writers.pop(env_idx, {})
+            self.save_video_writers(env_idx, self.video_writers.pop(env_idx, {}), video_path, tag)
+
+        @staticmethod
+        def save_video_writers(env_idx, writers, video_path, tag):
             for cam_key, writer in writers.items():
                 tmp_path = writer.out_path
                 final_path = video_path.replace(".mp4", f"_{cam_key}_{tag}.mp4")

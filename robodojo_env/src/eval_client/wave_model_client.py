@@ -47,3 +47,47 @@ class WaveModelClient:
     def close(self) -> None:
         for client in self.clients:
             client.close()
+
+
+class ResidentModelClient(WaveModelClient):
+    """Each assignment binds a fresh session. A reused physical slot has no previous client."""
+
+    def __init__(self, base_url, items, token=""):
+        self.base_url = base_url
+        self.token = token
+        self.clients = [None] * len(items)
+        try:
+            for index, item in enumerate(items):
+                if item is not None:
+                    self.bind(index, item)
+        except Exception:
+            self.close()
+            raise
+
+    def bind(self, slot, item):
+        if self.clients[slot] is not None:
+            raise RuntimeError(f"station {slot} already has a policy session")
+        client = PolicyAccessModelClient(self.base_url, item["policy_session_id"], self.token)
+        for field in ("policy_session_id", "execution_id", "simulation_run_id", "workstation_id"):
+            if client.identity.get(field) != item[field]:
+                client.close()
+                raise RuntimeError(f"station session identity mismatch: {field}")
+        self.clients[slot] = client
+
+    def call(self, func_name, *args, **kwargs):
+        if func_name == "reset":
+            return [client.call("reset") for client in self.clients if client is not None]
+        return super().call(func_name, *args, **kwargs)
+
+    def detach(self, slot):
+        client, self.clients[slot] = self.clients[slot], None
+        return client
+
+    def unbind(self, slot):
+        client = self.detach(slot)
+        if client is not None:
+            client.close()
+
+    def close(self):
+        for slot in range(len(self.clients)):
+            self.unbind(slot)

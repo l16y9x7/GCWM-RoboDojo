@@ -82,7 +82,10 @@ if [[ ! -f "$sim_cfg_file" ]]; then
   exit 1
 fi
 
-if [[ -z "${protocol}" ]]; then
+if [[ -n "${ROBODOJO_POLICY_ACCESS_URL:-}" ]]; then
+  # The session client ignores the legacy WebSocket arguments and policy files.
+  protocol="ws"
+elif [[ -z "${protocol}" ]]; then
   policy_deploy_file="./XPolicyLab/policy/${policy_name}/deploy.yml"
   if [[ -f "$policy_deploy_file" ]]; then
     protocol="$(python3 -c "import sys,yaml;print((yaml.safe_load(open(sys.argv[1])) or {}).get('protocol','ws'))" "$policy_deploy_file")"
@@ -93,12 +96,14 @@ fi
 if [[ "${protocol}" == "ws" && -z "${policy_server_url}" ]]; then
   policy_server_url="ws://${host}:${port}"
 fi
-if [[ "${protocol}" == "ws" ]]; then
+if [[ -n "${ROBODOJO_POLICY_ACCESS_URL:-}" ]]; then
+  echo "[INFO] policy transport = Policy Access session API"
+elif [[ "${protocol}" == "ws" ]]; then
   echo "[INFO] policy transport = WebSocket (protocol: ws)"
 else
   echo "[INFO] policy transport = ${protocol}"
 fi
-if [[ -n "${policy_server_url}" ]]; then
+if [[ -z "${ROBODOJO_POLICY_ACCESS_URL:-}" && -n "${policy_server_url}" ]]; then
   echo "[INFO] policy_server_url = ${policy_server_url}"
 fi
 

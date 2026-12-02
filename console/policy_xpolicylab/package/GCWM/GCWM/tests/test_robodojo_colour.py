@@ -351,7 +351,7 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     task_env = TaskEnv(scene, step_lim=200)
     bridge, client, thread = _episode(task_env)
     env = xb.BridgeEnv(bridge)
-    assert env.get_status() == {"step": 0, "step_limit": 200}
+    assert env.get_status() == {"step": 0}
     toolkit = native.NativeToolkit(
         env, Segmenter(scene), tmp_path, verdict=lambda: bool((bridge.over or {}).get("success"))
     )
@@ -418,7 +418,7 @@ def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
         assert done is expected_done
     thread.join(5.0)
     assert bridge.over["success"] is True and bridge.over["step"] == 3
-    assert info["status"]["over"] is True and info["status"]["step_limit"] == info["status"]["step"]
+    assert info["status"]["over"] is True and "step_limit" not in info["status"]
     with pytest.raises(xb.EpisodeOver):
         bridge.step({})
 
@@ -1078,7 +1078,7 @@ def test_the_adapter_holds_still_in_xpolicylabs_debug_loop(monkeypatch):
         f"{arm}_{part}" for arm in kin.ARMS for part in ("arm_joint_state", "ee_joint_state")
     )
     assert env.seen[0]["left_arm_joint_state"] == pytest.approx([0.1] * 6)
-    assert deploy._status(env)["step"] == 4 and deploy._status(env)["step_limit"] == 4
+    assert deploy._status(env) == {"step": 4}
 
 
 # -- RoboDojo Agent Track rule: no task identity or seed reaches the policy ------------------
@@ -1094,19 +1094,19 @@ def test_the_task_card_names_neither_the_task_nor_the_seed():
         task_language="put the cube in the bowl",
         object_names=[],
         images={"cam_head": "/runs/x/card/cam_head.png"},
-        max_env_steps=700,
         robot="robodojo_xpl_rgb",
         facts={"native action budget": "700"},
     )
     text = card.render()
     assert "secret_task_name" not in text and "7319" not in text
+    assert "700" not in text and "native action budget" not in text
     assert "- task:" not in text and "- seed:" not in text and "seed " not in text
     assert "put the cube in the bowl" in text  # the instruction itself stays
 
 
 def test_deploy_sends_the_policy_no_task_name_seed_or_layout():
     task_env = TaskEnv(Scene([CUBE]), step_lim=10)
-    assert set(_deploy()._status(task_env)) == {"step", "step_limit"}
+    assert set(_deploy()._status(task_env)) == {"step"}
 
 
 # -- RoboDojo Agent Track rule: the instruction is the official Detail Description -----------

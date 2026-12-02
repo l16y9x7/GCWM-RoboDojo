@@ -839,6 +839,23 @@ class SchedulerRecoveryTests(unittest.TestCase):
         self.assertTrue(all(station.get("availability_reason") is None
                             for station in self.service.get_node(self.node_id)["workstations"]))
 
+    def test_warm_resident_pool_reuses_its_startup_memory(self):
+        self._event("execution_finished", result={"success": True})
+        self._event("execution_released", memory_free_mib=10000, observed_at=utc_now())
+        pool = {**self.node_payload["resource_pools"][0], "gpu_id": "GPU-test-uuid", "memory_free_mib": 10000}
+        runtime = {"resident_stations": True, "warm_worker_pools": []}
+        snapshot = {"resource_pools": [pool], "metadata": {"runtime": runtime},
+                    "workstations": [{**self.node_payload["workstations"][0], "state": "idle"}]}
+        self.service.heartbeat(self.node_id, snapshot)
+        batch = self.service.create_batch({"policy_id": "policy-test", "gpu_safety_reserve_mib": 8192,
+                                           "task_plan": [{"task_name": "stack_bowls", "seed": 0}]})
+        batch_id = batch["batch_id"]
+        self.service.start_batch(batch_id)
+        self.assertEqual(self.service.get_batch(batch_id)["items"][0]["state"], "queued")
+        runtime["warm_worker_pools"] = [self.pool_id]
+        self.service.heartbeat(self.node_id, snapshot)
+        self.assertEqual(self.service.get_batch(batch_id)["items"][0]["state"], "assigned")
+
     def test_startup_memory_budget_limits_admitted_distinct_task_groups(self):
         temp = tempfile.TemporaryDirectory()
         service = SchedulerService(f"{temp.name}/scheduler.sqlite3", default_safety_reserve_mib=8192)

@@ -8,8 +8,8 @@ with three differences, each because of that:
   request longer than a few seconds, so the client's request timeout stays what it is);
 * an empty answer means the program has finished: the episode ends there and RoboDojo judges
   the scene as it stands;
-* every observation carries the episode's step count and limit, which the program needs to
-  budget its motions, and whether this client's pictures run an observation behind its state
+* every observation carries the executed action count, which the program uses to
+  track its motions, and whether this client's pictures run an observation behind its state
   (``additional_info["robodojo"]``); the benchmark's verdict is reported to the policy
   server once the episode is over (the protocol's ``trial_end``).
 
@@ -49,12 +49,6 @@ def _status(task_env: Any, env_idx: int = 0) -> dict[str, Any]:
     except (TypeError, IndexError, ValueError):
         if isinstance(getattr(task_env, "episode_step", None), int):
             info["step"] = task_env.episode_step
-    for name in ("step_lim", "episode_step_limit"):
-        try:
-            info["step_limit"] = int(getattr(task_env, name))
-            break
-        except (TypeError, ValueError, AttributeError):
-            continue
     for name in ("task_name", "eval_seed"):
         value = getattr(task_env, name, None)
         if value is not None:

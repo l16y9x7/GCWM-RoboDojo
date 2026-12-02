@@ -577,33 +577,30 @@ class LayoutManager:
                         )
         return (result_list, radius)
 
-    def check_layout_stability(self, env, render=False, *, ready_window=0):
-        first_pose = []
-        stable = []
-        unstable = []
-        history_pose = []
+    def check_layout_stability(self, env, render=False, *, ready_window=0, env_ids=None):
+        selected = list(range(self.num_envs)) if env_ids is None else list(env_ids)
+        first_pose = [{} for _ in range(self.num_envs)]
+        stable = [set() for _ in range(self.num_envs)]
+        unstable = [[] for _ in range(self.num_envs)]
+        history_pose = [{} for _ in range(self.num_envs)]
         anchors = [{} for _ in range(self.num_envs)]
         quiet_steps = [0] * self.num_envs
-        for env_idx in range(self.num_envs):
+        for env_idx in selected:
             actors = []
             for object_type in ["Rigid", "Articulation"]:
                 for obj in self.object_records_by_type[object_type].layout_records_by_env[env_idx]:
                     check = True
-                    relative_plane = obj.get("relative_plane", None)
-                    relative_plane = relative_plane.split("/")[0]
+                    relative_plane = (obj.get("relative_plane") or "").partition("/")[0]
                     if not obj.get("need_check_stable", True):
                         check = False
-                    if relative_plane is not None and relative_plane not in ["table", "ground"]:
+                    if relative_plane and relative_plane not in ["table", "ground"]:
                         inst_name = self.get_instance_name(env_idx, relative_plane)
                         physics_type = self.instance_type_by_env[env_idx].get(inst_name, None)
                         if physics_type == "dynamic":
                             check = False
                     if check:
                         actors.append(obj["inst_name"])
-            first_pose.append({})
-            stable.append(set(actors))
-            unstable.append([])
-            history_pose.append({})
+            stable[env_idx] = set(actors)
             history_pose[env_idx] = {actor: [] for actor in set(actors)}
 
         def rot_diff(r1, r2):
@@ -632,7 +629,7 @@ class LayoutManager:
         unstable_envs = []
         for step in range(maxstep):
             env.sim_step(render=render)
-            for env_idx in range(self.num_envs):
+            for env_idx in selected:
                 if not env.success[env_idx]:
                     continue
                 if unstable[env_idx] is not None and len(unstable[env_idx]) > 0:
@@ -667,11 +664,11 @@ class LayoutManager:
                         quiet_steps[env_idx] = 0
                         anchors[env_idx].clear()
             if ready_window and all(
-                not env.success[i] or unstable[i] or quiet_steps[i] >= ready_window for i in range(self.num_envs)
+                not env.success[i] or unstable[i] or quiet_steps[i] >= ready_window for i in selected
             ):
                 break
             if step >= maxstep - window:
-                for env_idx in range(self.num_envs):
+                for env_idx in selected:
                     if env.success[env_idx] is False:
                         continue
                     for actor in list(stable[env_idx]):
@@ -684,7 +681,7 @@ class LayoutManager:
                             env.success[env_idx] = False
                             env.end_flag[env_idx] = True
         num_fail = 0
-        for env_idx in range(self.num_envs):
+        for env_idx in selected:
             if env.success[env_idx] is False:
                 num_fail += 1
                 env.end_flag[env_idx] = True
@@ -697,7 +694,7 @@ class LayoutManager:
             print(f"Unstable envs: {unstable_envs}")
         if ready_window:
             print(f"[scene_ready] stability steps={step + 1}/{maxstep} quiet_steps={quiet_steps}", flush=True)
-        return (num_fail != self.num_envs, unstable_envs)
+        return (num_fail != len(selected), unstable_envs)
 
     @staticmethod
     def required_keys(data: dict, keys: str | List[str], sep: str = "/") -> bool:

@@ -330,7 +330,7 @@ def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     assert empty["gripper"] == "closed" and empty["opening"] == 0.0 and not empty["holding"]
     assert empty["width_m"] == 0.0 and empty["opening_before"] == 1.0
     assert 2 <= empty["steps_used"] <= tools.GRIP_MAX_ACTIONS
-    assert empty["status"] == {"step": env.step_count, "step_limit": 500}
+    assert empty["status"] == {"step": env.step_count}
     for action in env.actions:  # neither arm moves
         assert action["left_arm_joint_state"] == [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]
         assert action["right_arm_joint_state"] == [0.0] * 6

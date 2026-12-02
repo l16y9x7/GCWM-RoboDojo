@@ -45,12 +45,12 @@ class DescManager:
         self.layout_manager = env.scene_manager.layout_manager
         self.reset()
 
-    def reset(self):
-        self.instruction = [[] for _ in range(self.num_envs)]
-        self.detailed_instruction = [[] for _ in range(self.num_envs)]
+    def reset(self, env_ids=None):
         if hasattr(self.env, "env_seeds"):
             self.update_env_seeds(self.env.env_seeds)
-        for env_idx in range(self.num_envs):
+        for env_idx in range(self.num_envs) if env_ids is None else env_ids:
+            self.instruction[env_idx] = []
+            self.detailed_instruction[env_idx] = []
             # Regenerate both templates from the current eval layout.
             self._set_env_seed(env_idx)
             self.templates[env_idx] = (
@@ -97,11 +97,11 @@ class DescManager:
         """Compatibility accessor for callers that only need the short instruction."""
         return self.get_one_description_pair()[0]
 
-    def get_one_description_pair(self):
+    def get_one_description_pair(self, env_ids=None):
         """Select both instructions using the same candidate index for each env."""
         desc = []
         detailed_desc = []
-        for env_idx in range(self.num_envs):
+        for env_idx in range(self.num_envs) if env_ids is None else env_ids:
             if len(self.instruction[env_idx]) > 0:
                 self._set_env_seed(env_idx)
                 selected_idx = int(np.random.choice(len(self.instruction[env_idx])))

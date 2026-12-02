@@ -96,9 +96,9 @@ asset.
   not from `reached`.
 - For budgeting: a 10 cm line costs about 5 native actions, a 40 cm swing
   with a 90 degree turn about 15; `steps_used` reports it.  Every native action
-  counts against the episode's budget (the task card states it; `Gripper.step`
-  / `Gripper.step_limit` tell you where you stand).  When it is spent the
-  state reports `truncated` and no motion is possible.
+  contributes to `Gripper.step`, the number of actions already executed.
+  The environment can end the episode; when the state reports `truncated`,
+  no further motion is possible.
 
 ## Gripper
 - Two conventions.  Commands are signed: `robo.CLOSE` (1) closes / holds,
