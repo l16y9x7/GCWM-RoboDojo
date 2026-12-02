@@ -6,19 +6,20 @@ import http.client
 import json
 import os
 import re
-import http.client
+import shutil
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from core.task_catalog import TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
 from policy_xpolicylab.src.catalog import discover_packages
 from result_store import ResultStore, ResultStoreError
 from result_store.command_history import result_commands
+from result_store.history import contained, read_json
 
 
 ROOT = Path(__file__).resolve().parent
@@ -135,6 +136,33 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "GET", f"/v1/batches{suffix}")
             return
         parts = [part for part in path.path.split("/") if part]
+        if (len(parts) >= 5 and parts[:2] == ["api", "batches"] and parts[3] == "live-progress"
+                and _BATCH_ID.fullmatch(parts[2]) and _ITEM_ID.fullmatch(parts[4])):
+            batch_id, run = parts[2], parts[4]
+            if len(parts) == 5:
+                status, batch, error = self._upstream("scheduler", "GET", f"/v1/batches/{batch_id}")
+                if status != 200:
+                    self._json(status or 503, batch or {"error": {"message": error or "scheduler unavailable"}})
+                    return
+                item = next((row for row in batch.get("items", []) if row.get("simulation_run_id") == run), None)
+                if not item:
+                    self._json(404, {"error": {"message": "run not found in batch"}})
+                    return
+                store = self.server.result_store
+                try:
+                    detail = store.live_replay(batch_id, item, parse_qs(path.query).get("since", [""])[0])
+                except FileNotFoundError:
+                    # An agent can rename its output while the snapshot is being read.
+                    self._json(503, {"error": {"message": "运行记录正在归档，请稍后刷新"}})
+                    return
+                manifest = read_json(store.record_dir(batch_id, run) / "manifest.json")
+                detail["video_status"] = manifest.get("video_status")
+                detail["registered"] = bool(manifest)
+                self._json(200, detail)
+                return
+            if parts[5] == "images":
+                self._live_image(batch_id, run, [unquote(component) for component in parts[6:]])
+                return
         if (len(parts) == 5 and parts[:2] == ["api", "results"] and
                 _BATCH_ID.fullmatch(parts[2]) and _ITEM_ID.fullmatch(parts[3]) and parts[4] == "replay"):
             self._proxy("scheduler", "GET", f"/v1/results/{parts[2]}/{parts[3]}/replay")
@@ -658,6 +686,29 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(value, dict):
             raise ValueError("request body must be an object")
         return value
+
+    def _live_image(self, batch_id, run, components):
+        directory = self.server.result_store.history.live_directory(batch_id, run)
+        if (directory and len(components) >= 2 and components[0] in {"steps", "card", "images"}
+                and all(part not in {".", ".."} and re.fullmatch(r"[\w.-]+", part) for part in components)):
+            path = directory.joinpath(*components)
+            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".webp": "image/webp", ".gif": "image/gif"}.get(path.suffix.lower())
+            if mime and contained(path, directory) and not path.is_symlink() and path.is_file():
+                try:
+                    with path.open("rb") as stream:
+                        self.send_response(200)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                        self.send_header("Cache-Control", "private, max-age=60")
+                        self.end_headers()
+                        shutil.copyfileobj(stream, self.wfile)
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except FileNotFoundError:
+                    pass
+        self._json(404, {"error": {"message": "camera image unavailable"}})
 
     def _serve_static(self, path: str) -> None:
         relative = "index.html" if path in {"", "/"} else path.lstrip("/")

@@ -74,7 +74,8 @@ function showView(name, {pushHistory = true} = {}) {
     const params = new URLSearchParams({view: name});
     if (name === 'episodes') {
       if (state.selectedEpisodeBatchId) params.set('batch', state.selectedEpisodeBatchId);
-      if (state.selectedEpisodeKey) params.set('episode', state.selectedEpisodeKey);
+      if (liveEpisode) params.set('live', liveEpisode.run);
+      else if (state.selectedEpisodeKey) params.set('episode', state.selectedEpisodeKey);
     }
     history.pushState({view: name}, '', `#${params}`);
   }
@@ -1019,6 +1020,7 @@ function renderResultValue(value, depth = 0) {
 
 function safeReplayImageSource(value) {
   const source = String(value || '').trim();
+  if (/^\/api\/batches\/[\w.-]+\/live-progress\/[\w.-]+\/images\/(?:steps|card|images)\/[\w%./-]+$/.test(source) && !source.includes('..')) return source;
   if (/^https?:\/\//i.test(source) || /^\/api\/results\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/artifacts\/[A-Za-z0-9_.-]+$/.test(source)) return source;
   if (/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source) && source.length <= 3_000_000) return source;
   return '';
@@ -1049,31 +1051,45 @@ async function loadEpisodeFrames(player) {
   if (placeholder) placeholder.textContent = '正在读取仿真帧索引…';
   const identity = state.selectedEpisodeData?.identity || {};
   try {
-    const response = await api(`/results/${encodeURIComponent(identity.batch_id)}/${encodeURIComponent(state.selectedEpisodeData.result_id)}/frames/${player.dataset.observationStep}`);
+    const response = liveEpisode
+      ? {frames: (liveEpisode.frames || []).filter(f => String(f.observation_step) === player.dataset.observationStep)}
+      : await api(`/results/${encodeURIComponent(identity.batch_id)}/${encodeURIComponent(state.selectedEpisodeData.result_id)}/frames/${player.dataset.observationStep}`);
     if (!player.isConnected || player.dataset.frameRequest !== String(requestId)) return;
-    const cameras = {};
-    for (const frame of response.frames || []) {
-      for (const [camera, src] of Object.entries(frame.images || {})) {
-        (cameras[camera] ||= []).push({sim_step: frame.sim_step, src});
-      }
-    }
-    const available = Object.keys(cameras);
-    if (!available.length) {
-      player.remove();
-      return;
-    }
-    const selected = available.includes('cam_head') ? 'cam_head' : available[0];
-    state.episodeFramePlayers.set(player.dataset.framePlayer, cameras);
-    const cameraSelect = player.querySelector('[data-frame-camera]');
-    cameraSelect.innerHTML = available.map(camera => `<option value="${escapeHtml(camera)}"${camera === selected ? ' selected' : ''}>${escapeHtml(camera.replace(/^cam_/, '').replaceAll('_', ' '))}</option>`).join('');
-    player.querySelector('.episode-frame-controls').hidden = false;
-    player.dataset.frameInitialized = 'true';
-    if (placeholder) placeholder.hidden = true;
-    updateEpisodeFrame(player, 0);
-    preloadEpisodeFrames(player, cameras[selected], 0);
+    if (!applyEpisodeFrames(player, response.frames || []) && !liveEpisode) player.remove();
   } catch {
     if (player.dataset.frameRequest === String(requestId)) player.remove();
   }
+}
+
+function applyEpisodeFrames(player, frames, followLatest = false) {
+  const cameras = {};
+  for (const frame of frames) {
+    for (const [camera, src] of Object.entries(frame.images || {})) {
+      (cameras[camera] ||= []).push({sim_step: frame.sim_step, observation_step: frame.observation_step, src});
+    }
+  }
+  const available = Object.keys(cameras);
+  if (!available.length) {
+    player.dataset.frameInitialized = 'false';
+    return false;
+  }
+  const cameraSelect = player.querySelector('[data-frame-camera]');
+  const selected = cameras[cameraSelect.value] ? cameraSelect.value : available.includes('cam_head') ? 'cam_head' : available[0];
+  const seek = player.querySelector('[data-frame-seek]');
+  const follow = followLatest && player.dataset.playing !== 'true' && Number(seek.value) >= Number(seek.max);
+  state.episodeFramePlayers.set(player.dataset.framePlayer, cameras);
+  if ([...cameraSelect.options].map(o => o.value).join() !== available.join()) {
+    cameraSelect.innerHTML = available.map(camera => `<option value="${escapeHtml(camera)}">${escapeHtml(camera.replace(/^cam_/, '').replaceAll('_', ' '))}</option>`).join('');
+  }
+  cameraSelect.value = selected;
+  player.querySelector('.episode-frame-controls').hidden = false;
+  player.dataset.frameInitialized = 'true';
+  const placeholder = player.querySelector('.episode-frame-placeholder');
+  if (placeholder) placeholder.hidden = true;
+  const index = follow ? cameras[selected].length - 1 : Number(seek.value);
+  updateEpisodeFrame(player, index);
+  preloadEpisodeFrames(player, cameras[selected], index);
+  return true;
 }
 
 function updateEpisodeFrame(player, index) {
@@ -1086,13 +1102,14 @@ function updateEpisodeFrame(player, index) {
   const image = player.querySelector('[data-frame-image]');
   const placeholder = player.querySelector('.episode-frame-placeholder');
   const seek = player.querySelector('[data-frame-seek]');
-  image.src = frame.src;
-  image.alt = `${camera} · 仿真步 ${frame.sim_step}`;
+  if (image.getAttribute('src') !== frame.src) image.src = frame.src;
+  const position = frame.sim_step == null ? `观测 ${frame.observation_step ?? current + 1}` : `仿真步 ${frame.sim_step}`;
+  image.alt = `${camera} · ${position}`;
   image.hidden = false;
   if (placeholder) placeholder.hidden = true;
   seek.max = String(frames.length - 1);
   seek.value = String(current);
-  player.querySelector('[data-frame-position]').textContent = `${current + 1} / ${frames.length} · 仿真步 ${frame.sim_step}`;
+  player.querySelector('[data-frame-position]').textContent = `${current + 1} / ${frames.length} · ${position}`;
 }
 
 function preloadEpisodeFrames(player, frames, start, count = 4) {
@@ -1127,7 +1144,7 @@ function playEpisodeFrames(player) {
   activeEpisodeFramePlayer = active;
   let previous = performance.now();
   const advance = async now => {
-    if (!player.isConnected || !player.closest('details')?.open || activeEpisodeFramePlayer !== active) return pauseEpisodeVideos();
+    if (!player.isConnected || player.closest('details')?.open === false || activeEpisodeFramePlayer !== active) return pauseEpisodeVideos();
     if (now - previous < 200) {
       active.animationFrame = requestAnimationFrame(advance);
       return;
@@ -1192,26 +1209,31 @@ function renderReplay(replay) {
     const type = row.type || 'event';
     const initialPrompt = type === 'user' && !promptRendered;
     if (initialPrompt) promptRendered = true;
-    const label = ({user: 'USER', assistant: 'ASSISTANT', function_call: `ASSISTANT · CELL ${String((row.index ?? index) + 1).padStart(3, '0')}`, tool_output: 'TOOL OUTPUT', episode_result: 'EPISODE RESULT'})[type] || type.toUpperCase();
-    const cls = ({user: 'user', assistant: 'assistant', function_call: 'call', tool_output: 'output', episode_result: 'result'})[type] || 'assistant';
-    const body = type === 'function_call' ? '' : replayText(row);
-    const steps = Array.isArray(row.steps) ? row.steps.filter(step => step && typeof step === 'object' && !Array.isArray(step)) : [];
-    const primitiveSteps = steps.length ? `<details class="episode-steps-fold"><summary>原语步 <small>${steps.length} 步</small></summary><div class="episode-primitive-list">${steps.map((step, i) => `<details class="episode-primitive${step.observation_step ? ' observation-step' : ' action-step'}"><summary><span class="primitive-check">${step.ok === false || step.error ? '!' : '✓'}</span><span>原语步 ${String(step.observation_step || i + 1).padStart(3, '0')} · <code>robo.${escapeHtml(step.tool || step.name || 'unknown')}</code></span><small>${step.elapsed_s == null ? '—' : `${Number(step.elapsed_s).toFixed(2)}s`}${step.env_steps == null ? '' : ` · ${escapeHtml(step.env_steps)} 仿真步`}</small></summary>${renderReplayImages(step.observation_images || step.images || [])}${step.observation_step ? framePlayerMarkup(step.observation_step) : ''}<pre>${escapeHtml(JSON.stringify(step.summary || step.error || {...step, simulation_frames: undefined}, null, 2))}</pre></details>`).join('')}</div></details>` : '';
-    const output = row.output ? `<details class="episode-tool-result"><summary>执行结果</summary><pre>${escapeHtml(row.output.text || '无输出内容')}</pre>${renderReplayImages(row.output.images || [])}</details>` : '';
-    const extra = type === 'function_call' ? `${row.text ? `<div class="episode-markdown">${replayMarkdown(row.text)}</div>` : ''}<details class="episode-code-fold"><summary><span>Python cell</span><small>${String(row.code || '').split('\n').length} 行</small></summary>${replayCode(row.code || '# Python cell 代码未随结果上传。')}</details>${primitiveSteps}${output}${row.steps?.length ? `<div class="episode-step-count">${row.steps.length} 个原语步骤 · ${escapeHtml(row.turn?.elapsed_s == null ? '耗时未知' : `${Number(row.turn.elapsed_s).toFixed(2)}s`)}</div>` : ''}` : '';
-    const extraDetails = row.reasoning ? `<details class="episode-reasoning"><summary>查看策略推理</summary><pre>${escapeHtml(row.reasoning)}</pre></details>` : '';
-    const eventImages = Array.isArray(row.images) ? row.images : [];
-    const imageNotice = type === 'user' && eventImages.length > 0
-      && /^Images returned by tool call .+; they are not part of the text result\.$/s.test(String(body || '').trim());
-    const text = imageNotice ? '' : String(body || '');
-    const bodyHtml = initialPrompt
-      ? `<details class="episode-prompt-fold"><summary>任务输入与策略提示词</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(text)}</div></details>`
-      : text.length > 1600 && type === 'tool_output'
-        ? `<details class="episode-long-text"><summary>工具输出 · ${text.length.toLocaleString()} 字符<span>展开全文</span></summary><pre>${escapeHtml(text)}</pre></details>`
-      : text ? ['assistant', 'user'].includes(type) ? `<div class="episode-markdown">${replayMarkdown(text)}</div>` : `<pre>${escapeHtml(text)}</pre>` : type === 'function_call' || eventImages.length ? '' : '<span class="muted">无文本内容</span>';
-    const images = renderReplayImages(eventImages);
-    return `<article class="episode-tui-entry ${cls}"><div class="episode-tui-role"><span>${label}</span><small>${escapeHtml(row.turn?.elapsed_s == null ? '' : `${Number(row.turn.elapsed_s).toFixed(2)}s`)}</small></div><div class="episode-tui-body">${bodyHtml}${images}${extra}${extraDetails}</div></article>`;
+    return renderReplayEntry(row, index, initialPrompt);
   }).join('')}</div>`;
+}
+
+function renderReplayEntry(row, index, initialPrompt) {
+  const type = row.type || 'event';
+  const label = ({user: 'USER', assistant: 'ASSISTANT', function_call: `ASSISTANT · CELL ${String((row.index ?? index) + 1).padStart(3, '0')}`, tool_output: 'TOOL OUTPUT', episode_result: 'EPISODE RESULT'})[type] || type.toUpperCase();
+  const cls = ({user: 'user', assistant: 'assistant', function_call: 'call', tool_output: 'output', episode_result: 'result'})[type] || 'assistant';
+  const body = type === 'function_call' ? '' : replayText(row);
+  const steps = Array.isArray(row.steps) ? row.steps.filter(step => step && typeof step === 'object' && !Array.isArray(step)) : [];
+  const primitiveSteps = steps.length ? `<details class="episode-steps-fold"><summary>原语步 <small>${steps.length} 步</small></summary><div class="episode-primitive-list">${steps.map((step, i) => `<details class="episode-primitive${step.observation_step ? ' observation-step' : ' action-step'}"><summary><span class="primitive-check">${step.ok === false || step.error ? '!' : '✓'}</span><span>原语步 ${String(step.observation_step || i + 1).padStart(3, '0')} · <code>robo.${escapeHtml(step.tool || step.name || 'unknown')}</code></span><small>${step.elapsed_s == null ? '—' : `${Number(step.elapsed_s).toFixed(2)}s`}${step.env_steps == null ? '' : ` · ${escapeHtml(step.env_steps)} 仿真步`}</small></summary>${renderReplayImages(step.observation_images || step.images || [])}${step.observation_step ? framePlayerMarkup(step.observation_step) : ''}<pre>${escapeHtml(JSON.stringify(step.summary || step.error || {...step, simulation_frames: undefined}, null, 2))}</pre></details>`).join('')}</div></details>` : '';
+  const output = row.output ? `<details class="episode-tool-result"><summary>执行结果</summary><pre>${escapeHtml(row.output.text || '无输出内容')}</pre>${renderReplayImages(row.output.images || [])}</details>` : '';
+  const extra = type === 'function_call' ? `${row.text ? `<div class="episode-markdown">${replayMarkdown(row.text)}</div>` : ''}<details class="episode-code-fold"><summary><span>Python cell</span><small>${String(row.code || '').split('\n').length} 行</small></summary>${replayCode(row.code || '# Python cell 代码未随结果上传。')}</details>${primitiveSteps}${output}${row.steps?.length ? `<div class="episode-step-count">${row.steps.length} 个原语步骤 · ${escapeHtml(row.turn?.elapsed_s == null ? '耗时未知' : `${Number(row.turn.elapsed_s).toFixed(2)}s`)}</div>` : ''}` : '';
+  const extraDetails = row.reasoning ? `<details class="episode-reasoning"><summary>查看策略推理</summary><pre>${escapeHtml(row.reasoning)}</pre></details>` : '';
+  const eventImages = Array.isArray(row.images) ? row.images : [];
+  const imageNotice = type === 'user' && eventImages.length > 0
+    && /^Images returned by tool call .+; they are not part of the text result\.$/s.test(String(body || '').trim());
+  const text = imageNotice ? '' : String(body || '');
+  const bodyHtml = initialPrompt
+    ? `<details class="episode-prompt-fold"><summary>任务输入与策略提示词</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(text)}</div></details>`
+    : text.length > 1600 && type === 'tool_output'
+      ? `<details class="episode-long-text"><summary>工具输出 · ${text.length.toLocaleString()} 字符<span>展开全文</span></summary><pre>${escapeHtml(text)}</pre></details>`
+    : text ? ['assistant', 'user'].includes(type) ? `<div class="episode-markdown">${replayMarkdown(text)}</div>` : `<pre>${escapeHtml(text)}</pre>` : type === 'function_call' || eventImages.length ? '' : '<span class="muted">无文本内容</span>';
+  const images = renderReplayImages(eventImages);
+  return `<article class="episode-tui-entry ${cls}"><div class="episode-tui-role"><span>${label}</span><small>${escapeHtml(row.turn?.elapsed_s == null ? '' : `${Number(row.turn.elapsed_s).toFixed(2)}s`)}</small></div><div class="episode-tui-body">${bodyHtml}${images}${extra}${extraDetails}</div></article>`;
 }
 
 function renderNodes() {
@@ -1583,6 +1605,11 @@ document.addEventListener('click', async event => {
     }
     return;
   }
+  const liveRun = event.target.closest('[data-live-run]');
+  if (liveRun) {
+    openLiveEpisode(state.selectedEpisodeBatchId, liveRun.dataset.liveRun);
+    return;
+  }
   const episodeOpen = event.target.closest('[data-episode-open]');
   if (episodeOpen) {
     openEpisode(episodeOpen.dataset.episodeOpen);
@@ -1813,6 +1840,7 @@ document.addEventListener('change', event => {
     }
   }
   if (event.target.id === 'episode-task') {
+    if (liveEpisode) resetEpisodeSelection(state.selectedEpisodeBatchId);
     state.selectedEpisodeTask = event.target.value || '';
     state.episodePage = 1;
     const first = (state.selectedEpisodeTask || !episodeBatchIsActive()) && episodeTaskRecords()[0];

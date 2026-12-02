@@ -16,10 +16,11 @@ import re
 import shutil
 import threading
 from typing import Any, BinaryIO
+from urllib.parse import quote
 
 from core.task_catalog import TASK_GROUPS
 
-from .history import HistoryCatalog, contained
+from .history import HistoryCatalog, contained, read_json
 
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -489,12 +490,84 @@ class ResultStore:
 
     def replay(self, batch_id: str, result_id: str) -> dict[str, Any]:
         manifest = self.get(batch_id, result_id, include_all_artifacts=True)
+        return self._build_replay(batch_id, result_id, manifest,
+                                  lambda name: self.artifact_path(batch_id, result_id, name)[0],
+                                  lambda name: f"/api/results/{batch_id}/{result_id}/artifacts/{name}")
+
+    def live_replay(self, batch_id, item, since=""):
+        run = item["simulation_run_id"]
+        current = {key: item.get(key) for key in ("task_name", "seed", "layout_id", "state", "workstation_id",
+                                                   "simulation_run_id", "execution_id", "last_error")}
+        response = {"item": current}
+        directory = self.history.live_directory(batch_id, run) if self.history else None
+        if not directory:
+            return response
+        metadata = read_json(directory / "batch_runtime.json")
+        if any(metadata.get(key) != item.get(key) for key in ("item_id", "execution_id")):
+            return response
+        latest = max((directory / "model_io").glob("request_*/attempt_*/metadata.json"), default=None)
+        if latest and contained(latest, directory):
+            request = read_json(latest)
+            if item.get("state") == "running" and request.get("state") == "pending":
+                response["pending_request"] = {k: request.get(k) for k in ("request", "attempt", "started_at")}
+        version = hashlib.sha256()
+        # Steps are append-only. Poll the active writers before indexing older images.
+        watched = [directory / name for name in ("messages.json", "openai_events.jsonl", "calls.live.jsonl",
+                   "calls.jsonl", "tool_turns.json", "workspace", "images", "prompt.txt", "card", "steps")]
+        steps = directory / "steps"
+        if steps.is_dir() and contained(steps, directory):
+            newest = max((p for p in steps.iterdir() if p.name.isdecimal()), key=lambda p: int(p.name), default=None)
+            if newest:
+                watched.extend((newest, newest / "frames.json", newest / "final"))
+        for path in watched:
+            if contained(path, directory) and path.exists():
+                stat = path.stat()
+                version.update(f"{path.name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+        response["revision"] = version.hexdigest()
+        if since == response["revision"]:
+            return response
+        artifacts, files = self.history.live_artifacts(directory)
+
+        def image_url(name):
+            relative = files[name].relative_to(directory).as_posix()
+            return f"/api/batches/{batch_id}/live-progress/{run}/images/{quote(relative)}"
+
+        manifest = {"artifacts": artifacts, "record_path": str(directory), "task_name": item.get("task_name")}
+        response["replay"] = self._build_replay(batch_id, run, manifest, files.__getitem__, image_url, live=True)
+        # A step can already have intermediate head-camera frames before the
+        # primitive returns its final observations. Show both in recording order.
+        images = {a["source_relative_path"]: image_url(a["filename"]) for a in artifacts if a["kind"] == "image"}
+        timeline = []
+        for step in sorted({p.split("/")[1] for p in images if re.match(r"^steps/\d+/", p)}, key=int):
+            folder = directory / "steps" / step
+            def add_frame(relative, sim_step=None):
+                cameras = {}
+                for camera in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
+                    url = images.get(f"steps/{step}/{relative}{camera}.png")
+                    if url:
+                        cameras[camera] = url
+                if cameras:
+                    timeline.append({"observation_step": int(step), "sim_step": sim_step, "images": cameras})
+            entries = folder / "frames.json"
+            if contained(entries, directory):
+                try:
+                    rows = json.loads(entries.read_bytes())
+                except (OSError, ValueError):
+                    rows = []
+                for frame in rows if isinstance(rows, list) else []:
+                    if isinstance(frame, dict) and re.fullmatch(r"sim_\d+", str(frame.get("name", ""))):
+                        add_frame(frame["name"] + "/", frame.get("sim_step"))
+            add_frame("final/" if (folder / "final").is_dir() else "")
+        response["frames"] = timeline
+        return response
+
+    def _build_replay(self, batch_id, result_id, manifest, artifact_path, artifact_url, *, live=False):
         registered = {row.get("filename") for row in manifest.get("artifacts", [])}
 
         def read_json_artifact(filename: str, default: Any) -> Any:
             if filename not in registered:
                 return default
-            path, _ = self.artifact_path(batch_id, result_id, filename)
+            path = artifact_path(filename)
             try:
                 if path.stat().st_size > 8 * 1024 * 1024:
                     return default
@@ -506,23 +579,27 @@ class ResultStore:
         turns = read_json_artifact("tool_turns.json", [])
         runtime_events: list[dict[str, Any]] = []
         if "openai_events.jsonl" in registered:
-            path, _ = self.artifact_path(batch_id, result_id, "openai_events.jsonl")
+            path = artifact_path("openai_events.jsonl")
             try:
-                if path.stat().st_size <= 8 * 1024 * 1024:
+                with path.open(encoding="utf-8") as stream:
                     runtime_events = [
                         row for row in (
                             self._json_line(line)
-                            for line in path.read_text(encoding="utf-8").splitlines()
+                            for line in stream
                         ) if row
                     ]
             except (OSError, UnicodeError):
                 runtime_events = []
         calls: Any = []
-        if "calls.jsonl" in registered:
-            path, _ = self.artifact_path(batch_id, result_id, "calls.jsonl")
+        calls_name = "calls.jsonl" if "calls.jsonl" in registered else "calls.live.jsonl"
+        if calls_name in registered:
+            path = artifact_path(calls_name)
             try:
-                if path.stat().st_size <= 8 * 1024 * 1024:
-                    calls = [self._json_line(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                with path.open(encoding="utf-8") as stream:
+                    calls = [self._json_line(line) for line in stream]
+                if calls_name == "calls.live.jsonl":
+                    # Start and end carry the same primitive index.
+                    calls = list({c["index"]: c for c in calls if isinstance(c.get("index"), int)}.values())
             except (OSError, UnicodeError):
                 calls = []
         if not isinstance(messages, list):
@@ -549,7 +626,7 @@ class ResultStore:
             if index >= len(cell_files):
                 return ''
             try:
-                path, _ = self.artifact_path(batch_id, result_id, cell_files[index])
+                path = artifact_path(cell_files[index])
                 return path.read_text(encoding='utf-8') if path.stat().st_size <= 1024 * 1024 else ''
             except (ResultStoreError, OSError, UnicodeError):
                 return ''
@@ -564,10 +641,10 @@ class ResultStore:
             if not isinstance(filename, str):
                 continue
             try:
-                image_path, _ = self.artifact_path(batch_id, result_id, filename)
+                image_path = artifact_path(filename)
             except (ResultStoreError, ValueError, OSError):
                 continue
-            url = f"/api/results/{batch_id}/{result_id}/artifacts/{filename}"
+            url = artifact_url(filename)
             references = [str(image_path)]
             try:
                 relative = image_path.relative_to(record_root).as_posix()
@@ -650,8 +727,9 @@ class ResultStore:
                     observation_index += 1
                     row["observation_step"] = observation_index
                     references = row.get("observation_images") or [
-                        f"steps/{observation_index:04d}/{camera}.png"
+                        f"steps/{observation_index:04d}/{subdir}{camera}.png"
                         for camera in ("cam_head", "cam_left_wrist", "cam_right_wrist")
+                        for subdir in ("final/", "")
                     ]
                     row["observation_images"] = image_refs(references)
                 row["images"] = image_refs(row)
@@ -722,12 +800,33 @@ class ResultStore:
                                "images": image_refs(payload)})
 
         if not messages:
+            if live and "prompt.txt" in registered:
+                prompt = artifact_path("prompt.txt").read_text(encoding="utf-8")
+                events.append({"type": "user", "text": prompt, "images": image_refs(
+                    [a.get("source_relative_path") for a in manifest["artifacts"]
+                     if a.get("kind") == "image" and str(a.get("source_relative_path")).startswith("steps/0000/")])})
             fallback_call_index = 0
             result_call_ids = {row.get('call_id') for row in runtime_events
                                if row.get('type') == 'tool_result' and row.get('call_id')}
+            assistant = {}
             for row in runtime_events:
-                if row.get("type") == "assistant":
-                    for offset, tool_call in enumerate(row.get("tool_calls") or []):
+                if live and row.get("type") == "request":
+                    assistant = {}
+                    exchange = row.get("model_io") or ""
+                    if row.get("ok") and re.fullmatch(r"model_io/request_\d+/attempt_\d+", exchange):
+                        path = record_root / exchange / "response.json"
+                        if contained(path, record_root):
+                            choices = read_json(path).get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                assistant = choices[0].get("message") or {}
+                    elif not row.get("ok"):
+                        events.append({"type": "request_error", "reason": str(row.get("error") or row.get("status_code"))})
+                elif row.get("type") == "assistant":
+                    tool_calls = assistant.get("tool_calls") or row.get("tool_calls") or []
+                    content = assistant.get("content") or row.get("content") or ""
+                    if not tool_calls and content:
+                        events.append({"type": "assistant", "text": content, "reasoning": row.get("reasoning_content")})
+                    for offset, tool_call in enumerate(tool_calls):
                         if isinstance(tool_call, str):
                             ids = row.get('tool_call_ids') or []
                             tool_call = {'function': {'name': tool_call},
@@ -743,6 +842,7 @@ class ResultStore:
                         events.append({
                             "type": "function_call", "index": fallback_call_index,
                             "tool": function.get("name", "python"),
+                            "text": content if offset == 0 else "",
                             "code": (arguments.get("code", "") if isinstance(arguments, dict) else "") or cell_code(fallback_call_index),
                             "reasoning": row.get("reasoning_content") or row.get("reasoning") or "",
                             "call_id": tool_call.get("id"),

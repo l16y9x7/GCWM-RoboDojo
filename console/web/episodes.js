@@ -14,14 +14,15 @@ function episodeShell() {
     <dialog id="episode-image-dialog" class="episode-image-dialog" aria-label="图片预览"><img alt="放大图片预览" draggable="false"></dialog>`;
 }
 
-function pauseEpisodeVideos() {
-  document.querySelectorAll('#view-episodes video').forEach(video => video.pause());
-}
+let liveEpisode = null;
 
 function resetEpisodeSelection(batchId = null) {
+  liveEpisode?.request?.abort();
+  liveEpisode = null;
   state.episodeRequest?.abort();
   state.episodeRequest = null;
   pauseEpisodeVideos();
+  state.episodeFramePlayers.clear();
   state.selectedEpisodeBatchId = batchId;
   state.selectedEpisodeTask = '';
   state.episodePage = 1;
@@ -38,7 +39,8 @@ function episodeRoute({replace = false} = {}) {
   const params = new URLSearchParams({view: 'episodes'});
   if (state.selectedEpisodeBatchId) params.set('batch', state.selectedEpisodeBatchId);
   if (state.selectedEpisodeTask) params.set('task', state.selectedEpisodeTask);
-  if (state.selectedEpisodeKey) params.set('episode', state.selectedEpisodeKey);
+  if (liveEpisode) params.set('live', liveEpisode.run);
+  else if (state.selectedEpisodeKey) params.set('episode', state.selectedEpisodeKey);
   history[replace ? 'replaceState' : 'pushState']({view: 'episodes'}, '', `#${params}`);
 }
 
@@ -73,6 +75,7 @@ function episodeLiveItems() {
 function refreshEpisodeLive() {
   const id = state.selectedEpisodeBatchId;
   if (!id) return;
+  if (liveEpisode?.batch === id) refreshLiveEpisode(liveEpisode);
   if (episodeLive.batchId !== id) episodeLive = {batchId: id, requestedAt: 0};
   const live = episodeLive;
   if (live.pending || Date.now() - live.requestedAt < 3000) return;
@@ -101,9 +104,10 @@ function renderEpisodeLive() {
   const body = rows.map(row => {
     const step = row.sim_step == null ? '—' : `${escapeHtml(row.sim_step)}${row.step_limit ? ' / ' + escapeHtml(row.step_limit) : ''}`;
     const phase = {start: '执行中', end: '已结束'}[row.tool_phase];
-    return `<tr><td>${escapeHtml(row.task_name)}</td><td>${escapeHtml(row.layout_id ?? '—')} / ${escapeHtml(row.seed ?? '—')}</td><td>${escapeHtml(workstationLabel(row))}</td><td>${tag(row.state)}</td><td>${step}</td><td>${escapeHtml(row.tool || '—')}${phase ? ' · ' + phase : ''}</td></tr>`;
+    const open = row.simulation_run_id ? `<button class="text-link" data-live-run="${escapeHtml(row.simulation_run_id)}">查看记录</button>` : '—';
+    return `<tr><td>${escapeHtml(row.task_name)}</td><td>${escapeHtml(row.layout_id ?? '—')} / ${escapeHtml(row.seed ?? '—')}</td><td>${escapeHtml(workstationLabel(row))}</td><td>${tag(row.state)}</td><td>${step}</td><td>${escapeHtml(row.tool || '—')}${phase ? ' · ' + phase : ''}</td><td>${open}</td></tr>`;
   }).join('');
-  const html = `<div class="episode-panel-head"><h2>实时执行进度</h2><span>${error ? '进度刷新失败 · ' + escapeHtml(error) : '每 5 秒刷新'}</span></div><div class="table-scroll"><table><thead><tr><th>任务</th><th>布局 / Seed</th><th>工位</th><th>阶段</th><th>仿真步 / 上限</th><th>最近动作</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  const html = `<div class="episode-panel-head"><h2>实时执行进度</h2><span>${error ? '进度刷新失败 · ' + escapeHtml(error) : '每 5 秒刷新'}</span></div><div class="table-scroll"><table><thead><tr><th>任务</th><th>布局 / Seed</th><th>工位</th><th>阶段</th><th>仿真步 / 上限</th><th>最近动作</th><th>执行记录</th></tr></thead><tbody>${body}</tbody></table></div>`;
   if (panel._html !== html) { panel.innerHTML = html; panel._html = html; }
 }
 
@@ -191,6 +195,7 @@ function renderEpisodePage() {
   refreshEpisodeLive();
   renderEpisodePicker();
   renderEpisodeLive();
+  if (liveEpisode?.batch === state.selectedEpisodeBatchId) return;
   if (!state.selectedEpisodeKey && (state.selectedEpisodeTask || !episodeBatchIsActive())) {
     const firstRecord = episodeTaskRecords()[0];
     if (firstRecord) {
@@ -220,6 +225,8 @@ function renderEpisodePage() {
 
 async function openEpisode(key, pushHistory = true) {
   if (!key || !key.includes('/')) return;
+  liveEpisode?.request?.abort();
+  liveEpisode = null;
   state.episodeRequest?.abort();
   pauseEpisodeVideos();
   const request = new AbortController();
@@ -281,6 +288,84 @@ async function openEpisode(key, pushHistory = true) {
   }
 }
 
+function openLiveEpisode(batch, run, pushHistory = true) {
+  resetEpisodeSelection(batch);
+  const item = episodeLiveItems().find(row => row.simulation_run_id === run);
+  const live = {batch, run, item, revision: '', frames: [], requestedAt: 0};
+  liveEpisode = live;
+  state.selectedEpisodeTask = item?.task_name || '';
+  const main = document.querySelector('[data-slot="episode-content"]');
+  main._result = null;
+  main._placeholder = null;
+  main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真画面</h2><span>截至当前的相机观测</span></div>${framePlayerMarkup(0)}</section>
+    <section class="episode-panel episode-tui-panel"><div class="episode-panel-head"><h2 data-live-title>策略执行记录</h2><span data-live-status role="status"></span></div><div class="episode-tui-content" tabindex="0"><div class="episode-tui-stream" data-live-entries></div></div></section>`;
+  main.querySelector('.episode-frame-placeholder').textContent = '等待工位首帧';
+  document.querySelector('[data-slot="episode-info"]').replaceChildren();
+  if (pushHistory) episodeRoute();
+  showView('episodes', {pushHistory: false});
+  refreshLiveEpisode(live);
+}
+
+async function refreshLiveEpisode(live) {
+  if (live.request || Date.now() - live.requestedAt < 4000) return;
+  live.requestedAt = Date.now();
+  live.request = new AbortController();
+  const panel = document.querySelector('[data-slot="episode-content"]');
+  const status = panel.querySelector('[data-live-status]');
+  if (!status) { live.request = null; return; }
+  try {
+    const url = `/batches/${encodeURIComponent(live.batch)}/live-progress/${encodeURIComponent(live.run)}?since=${encodeURIComponent(live.revision)}`;
+    const data = await api(url, {signal: live.request.signal});
+    if (liveEpisode !== live) return;
+    const item = data.item;
+    panel.querySelector('[data-live-title]').textContent = `${item.task_name} · 布局 ${item.layout_id ?? '—'} · Seed ${item.seed ?? '—'}`;
+    const published = data.registered && ['complete', 'none', 'partial', 'failed'].includes(data.video_status);
+    if (published) {
+      const key = `${live.batch}/${live.run}`;
+      state.episodeCache.delete(key);
+      openEpisode(key, false);
+      episodeRoute({replace: true});
+      return;
+    }
+    status.textContent = activeEpisodeStates.has(item.state) ? stateText(item.state)
+      : item.last_error?.message || (data.registered ? '视频回传中' : stateText(item.state));
+    if (data.pending_request) {
+      const seconds = Math.max(0, Math.floor(Date.now() / 1000 - data.pending_request.started_at));
+      status.textContent = `等待第 ${data.pending_request.request} 次模型回复 · ${seconds} 秒`;
+    }
+    if (!data.replay) return;
+    live.frames = data.frames || [];
+    applyEpisodeFrames(panel.querySelector('[data-frame-player]'), live.frames, true);
+    const stream = panel.querySelector('[data-live-entries]');
+    const groups = replayGroups(data.replay.events || []);
+    const firstPrompt = groups.findIndex(row => row.type === 'user');
+    for (const [index, row] of groups.entries()) {
+      const previous = stream.children[index];
+      const signature = JSON.stringify(row);
+      if (previous?._entry === signature) continue;
+      const fragment = document.createElement('template');
+      fragment.innerHTML = renderReplayEntry(row, index, index === firstPrompt);
+      const entry = fragment.content.firstElementChild;
+      entry._entry = signature;
+      if (previous) {
+        const folds = new Map([...previous.querySelectorAll('details')].map((fold, i) => [i + fold.className, fold.open]));
+        entry.querySelectorAll('details').forEach((fold, i) => { fold.open = folds.get(i + fold.className) === true; });
+        previous.querySelectorAll('[data-frame-player]').forEach(p => state.episodeFramePlayers.delete(p.dataset.framePlayer));
+        previous.replaceWith(entry);
+      } else stream.append(entry);
+    }
+    while (stream.children.length > groups.length) stream.lastElementChild.remove();
+    for (const player of stream.querySelectorAll('details[open] > [data-frame-player]')) {
+      applyEpisodeFrames(player, live.frames.filter(f => String(f.observation_step) === player.dataset.observationStep));
+    }
+    live.revision = data.revision;
+  } catch (error) {
+    if (liveEpisode === live && !live.request.signal.aborted) status.textContent = `刷新失败，正在重试 · ${error.message}`;
+  } finally {
+    live.request = null;
+  }
+}
+
 function renderEpisodeVideos(result) {
   const videos = (result.artifacts || []).filter(row => row.kind === 'video');
   const cameras = [['head', '头部视角'], ['left_wrist', '左腕视角'], ['right_wrist', '右腕视角']];
@@ -288,6 +373,43 @@ function renderEpisodeVideos(result) {
     const video = videos.find(row => row.camera === camera || (!row.camera && new RegExp(`(?:^|_)cam_${camera}(?:_|\\.)`).test(row.source_filename || row.filename)));
     return `<figure class="episode-camera"><figcaption><span class="episode-camera-dot"></span>${label}<small>${video ? '已收集' : '暂无视频'}</small></figcaption>${video ? `<video class="episode-video" aria-label="${label}视频" controls controlslist="noplaybackrate" preload="metadata" playsinline src="${escapeHtml(artifactUrl(result, video))}"></video><div class="episode-media-error hidden" role="status">视频无法播放，可下载查看。<a href="${escapeHtml(artifactUrl(result, video))}" download>下载视频</a></div>` : '<div class="episode-video-placeholder"><span aria-hidden="true">▷</span><strong>该视角暂无视频</strong></div>'}</figure>`;
   }).join('');
+}
+
+function previewRecordedFirstFrame(video) {
+  // Older Isaac recordings can begin with a dark grayscale material-loading frame.
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 24;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true});
+  function colors() {
+    if (!ctx || !video.videoWidth || video.readyState < 2) return null;
+    try {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let brightness = 0, chroma = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const [r, g, b] = pixels.subarray(i, i + 3);
+        brightness += (r + g + b) / 3;
+        chroma += Math.max(r, g, b) - Math.min(r, g, b);
+      }
+      return {brightness: brightness / (pixels.length / 4), chroma: chroma / (pixels.length / 4)};
+    } catch { return null; }
+  }
+  function ready() {
+    if (!video.paused || video.currentTime > 0 || !(video.duration > 0.05)) return;
+    const first = colors();
+    if (!first || first.chroma > 3 || first.brightness > 70) return;
+    // Native recordings are 25 fps. Leave normal footage and manual scrubbing alone.
+    const nextTime = 0.05;
+    video.addEventListener('seeked', () => {
+      if (!video.paused || Math.abs(video.currentTime - nextTime) > 0.01) return;
+      const next = colors();
+      if (!next || next.chroma <= first.chroma + 3 || next.brightness <= first.brightness + 8) video.currentTime = 0;
+    }, {once: true});
+    video.currentTime = nextTime;
+  }
+  if (video.readyState >= 2) ready();
+  else video.addEventListener('loadeddata', ready, {once: true});
 }
 
 function updateEpisodeReplay() {
@@ -327,9 +449,10 @@ function renderEpisodeDetail(result, replay, main, info) {
   main.prepend(commands);
   mountCommandSnapshots(commands, 'run', identity.batch_id, runId);
   updateEpisodeReplay();
-  main.querySelectorAll('video').forEach(video => video.addEventListener('error', () => {
-    video.nextElementSibling.classList.remove('hidden');
-  }));
+  main.querySelectorAll('video').forEach(video => {
+    previewRecordedFirstFrame(video);
+    video.addEventListener('error', () => video.nextElementSibling.classList.remove('hidden'));
+  });
 }
 
 function restoreViewFromLocation() {
@@ -348,6 +471,7 @@ function restoreViewFromLocation() {
     return;
   }
   if (view === 'episodes') {
+    if (params.get('live') && params.get('batch')) { openLiveEpisode(params.get('batch'), params.get('live'), false); return; }
     state.selectedEpisodeTask = params.get('task') || '';
     if (key) { openEpisode(key, false); return; }
     resetEpisodeSelection(params.get('batch'));
