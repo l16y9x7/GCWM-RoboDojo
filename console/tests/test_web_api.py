@@ -260,6 +260,56 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(slot["assignment"]["batch_id"], batch["batch_id"])
         self.assertEqual(slot["assignment"]["policy_id"], "slot-policy")
 
+    def test_per_gpu_limits_reach_dispatch_and_keep_same_numbered_slots_separate(self):
+        pool_ids = [f"sim-test-gpu-{gpu}" for gpu in range(4)]
+        self.scheduler_service.register_node({
+            "node_id": "sim-test",
+            "resource_pools": [{"resource_pool_id": pool, "gpu_id": str(gpu),
+                                "memory_total_mib": 24576, "memory_free_mib": 20000}
+                               for gpu, pool in enumerate(pool_ids)],
+            "workstations": [{"resource_pool_id": pool, "workstation_id": f"{pool}-ws-{index:02d}"}
+                             for pool in pool_ids for index in range(1, 6)],
+        })
+        self.request("POST", "/api/workstation-pool", {"size": 3})
+        for pool, size in zip(pool_ids, [1, 2, 5]):
+            self.request("POST", "/api/workstation-pool", {"resource_pool_id": pool, "size": size})
+        _, view = self.request("GET", "/api/workstation-pool")
+        expected = dict(zip(pool_ids, [1, 2, 5, 3]))
+        self.assertEqual(view["pool_sizes"], expected)
+        self.assertEqual(view["total_configured"], 11)
+        self.assertEqual(sum(slot["index"] == 1 for slot in view["slots"]), 4)
+        self.assertEqual(len(view["slots"]), 11)
+        self.scheduler_service.register_policy("test-policy")
+        batch = self.scheduler_service.create_batch({
+            "policy_id": "test-policy", "task_plan": [{"task_name": "stack_blocks", "repeat_count": 12}],
+        })
+        self.scheduler_service.start_batch(batch["batch_id"])
+        starts = self.scheduler_service.poll_commands("sim-test", 0)
+        self.assertEqual(len(starts), 11)
+        for pool, size in expected.items():
+            assigned = [c["payload"] for c in starts if c["payload"]["resource_pool_id"] == pool]
+            self.assertEqual({p["workstation_id"] for p in assigned},
+                             {f"{pool}-ws-{i:02d}" for i in range(1, size + 1)})
+            self.assertEqual({p["target_wave_size"] for p in assigned}, {size})
+
+        # New work obeys the lower target immediately. Commands in transit can finish
+        # collecting their original wave before the node shrinks its physical slots.
+        _, shrunk = self.request("POST", "/api/workstation-pool", {"resource_pool_id": pool_ids[2], "size": 2})
+        self.assertEqual(shrunk["pool_sizes"][pool_ids[2]], 2)
+        self.assertEqual(shrunk["occupied"], 11)
+        config = self.scheduler_service.workstation_pool_config("sim-test")
+        self.assertEqual(config["pool_sizes"][pool_ids[2]], 5)
+        for command in starts:
+            self.scheduler_service.node_event("sim-test", {
+                "event_type": "command_accepted", "event_id": f"ack-{command['command_id']}",
+                "command_id": command["command_id"], "execution_id": command["payload"]["execution_id"],
+            })
+        config = self.scheduler_service.workstation_pool_config("sim-test")
+        self.assertEqual(config["pool_sizes"], dict(zip(pool_ids, [1, 2, 2])))
+        _, restored = self.request("POST", "/api/workstation-pool", {"resource_pool_id": pool_ids[1], "size": None})
+        self.assertEqual(restored["pool_sizes"], dict(zip(pool_ids, [1, 3, 2, 3])))
+        self.assertNotIn(pool_ids[1], restored["overridden_pools"])
+
     def test_clear_records_requires_confirmation_and_removes_batch_and_result_records(self):
         self.scheduler_service.register_policy("cleanup-policy")
         batch = self.scheduler_service.create_batch({

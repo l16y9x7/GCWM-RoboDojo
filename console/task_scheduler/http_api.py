@@ -95,7 +95,9 @@ class _Handler(BaseHTTPRequestHandler):
             if parts == ["v1", "results"]:
                 self._json(201, self._result_store().create(body))
             elif parts == ["v1", "workstation-pool"]:
-                self._json(200, self.server.service.workstation_pool(body.get("size")))
+                if "resource_pool_id" in body and ("size" not in body or not isinstance(body["resource_pool_id"], str)):
+                    raise SchedulerError("invalid_workstation_pool", "provide size and an optional GPU resource pool ID")
+                self._json(200, self.server.service.workstation_pool(body.get("size"), body.get("resource_pool_id")))
             elif len(parts) == 5 and parts[:2] == ["v1", "videos"] and parts[4] == "finalize":
                 self._json(200, self._result_store().finalize_video(parts[2], parts[3], body))
             elif len(parts) == 5 and parts[:2] == ["v1", "results"] and parts[4] == "finalize":

@@ -140,6 +140,7 @@ class Settings:
         # The 211 scheduler is authoritative. The node agent synchronizes this
         # bootstrap capacity over the outbound control channel after startup.
         self.workstations_per_gpu = 1
+        self.pool_sizes: dict[str, int] = {}
         self.image = os.environ.get("SIM_EXEC_IMAGE", "robodojo-go-sim:local")
         self.asset_path = _env_mount_path("SIM_EXEC_ASSETS_PATH", str(ROOT / "Assets"))
         self.asset_mount_path = self.asset_path.resolve()
@@ -184,8 +185,11 @@ class Settings:
     def workstation_id(self, gpu: str, slot: int = 1) -> str:
         return f"{self.node_id}-gpu-{gpu}-ws-{slot:02d}"
 
+    def workstation_capacity(self, gpu: str) -> int:
+        return self.pool_sizes.get(f"{self.node_id}-gpu-{gpu}", self.workstations_per_gpu)
+
     def workstation_ids(self, gpu: str) -> tuple[str, ...]:
-        return tuple(self.workstation_id(gpu, slot) for slot in range(1, self.workstations_per_gpu + 1))
+        return tuple(self.workstation_id(gpu, slot) for slot in range(1, self.workstation_capacity(gpu) + 1))
 
     def workstation_gpu(self, workstation_id: str) -> str | None:
         for gpu in self.gpus:
@@ -945,6 +949,10 @@ class RuntimeService:
         pools = []
         stations = []
         all_ready = True
+        with self.lock:
+            default_capacity = self.settings.workstations_per_gpu
+            pool_sizes = self.settings.pool_sizes.copy()
+            configured_ids = {gpu: self.settings.workstation_ids(gpu) for gpu in self.settings.gpus}
         for gpu in self.settings.gpus:
             container = self.docker.container_status(gpu)
             gpu_probe = getattr(self.docker, "gpu_access_status", None)
@@ -970,7 +978,7 @@ class RuntimeService:
             } if active and "members" in active else (
                 {active["identity"].get("workstation_id"): active} if active else {}
             )
-            visible_ids = set(self.settings.workstation_ids(gpu)) | set(active_members) | set(unknowns)
+            visible_ids = set(configured_ids[gpu]) | set(active_members) | set(unknowns)
             for workstation_id in sorted(visible_ids):
                 member = active_members.get(workstation_id)
                 unknown = unknowns.get(workstation_id)
@@ -984,7 +992,7 @@ class RuntimeService:
                 elif unknown:
                     station.update({"execution_id": unknown.get("execution_id"), "state": "unhealthy"})
                 stations.append(station)
-        return {"ready": all_ready, "workstations_per_gpu": self.settings.workstations_per_gpu,
+        return {"ready": all_ready, "workstations_per_gpu": default_capacity, "pool_sizes": pool_sizes,
                 "processes": processes, "resource_pools": pools,
                 "workstations": stations, "runtime_version": "0.1.0"}
 
@@ -1002,11 +1010,22 @@ class RuntimeService:
             capacity = payload.get("workstations_per_gpu")
             if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 30:
                 return {"error": {"code": "invalid_command", "message": "capacity must be between 1 and 30"}}, 400
+            pool_sizes = payload.get("pool_sizes", {})
+            known_pools = {f"{self.settings.node_id}-gpu-{gpu}" for gpu in self.settings.gpus}
+            if not isinstance(pool_sizes, dict) or any(
+                pool_id not in known_pools or type(size) is not int or not 1 <= size <= 30
+                for pool_id, size in pool_sizes.items()
+            ):
+                return {"error": {"code": "invalid_command", "message": "invalid per-GPU workstation capacity"}}, 400
             if not isinstance(payload.get("revision"), str):
                 return {"error": {"code": "invalid_command", "message": "capacity revision is required"}}, 400
-            self.journal.accept(command)
             with self.lock:
+                try:
+                    self.journal.accept(command)
+                except ValueError as exc:
+                    return {"error": {"code": "invalid_command", "message": str(exc)}}, 400
                 self.settings.workstations_per_gpu = capacity
+                self.settings.pool_sizes = pool_sizes.copy()
                 active_ids = {
                     member["identity"].get("workstation_id")
                     for active in self.active.values()
@@ -1018,7 +1037,7 @@ class RuntimeService:
                     and workstation_id not in self.settings.workstation_ids(gpu)
                 )
             response = {"accepted": True, "command_id": command_id,
-                        "workstations_per_gpu": capacity, "draining_workstations": draining}
+                        "workstations_per_gpu": capacity, "pool_sizes": pool_sizes, "draining_workstations": draining}
             self.journal.command_state(command_id, "completed", response)
             return response, 200
         if command_type == "reconcile_node":
@@ -1030,8 +1049,8 @@ class RuntimeService:
                 "error": {"code": "unsupported_command", "message": "start_execution or stop_execution required"}
             }, 400
         try:
-            self._validate(command, payload)
             with self.lock:
+                self._validate(command, payload)
                 if command_type == "start_execution":
                     gpu = self.settings.workstation_gpu(payload["workstation_id"])
                     if gpu is None or payload["workstation_id"] not in self.settings.workstation_ids(gpu):
@@ -1041,9 +1060,10 @@ class RuntimeService:
                         if active and "members" in active else (
                             {active["identity"].get("workstation_id")} if active else set()
                         )
-                    can_join_wave = bool(active and self.settings.workstations_per_gpu > 1
+                    capacity = self.settings.workstation_capacity(gpu)
+                    can_join_wave = bool(active and capacity > 1
                                          and active.get("state") == "collecting"
-                                         and len(active.get("members", [])) < self.settings.workstations_per_gpu
+                                         and len(active.get("members", [])) < capacity
                                          and all(member["payload"].get("policy_id") == payload.get("policy_id")
                                                  for member in active.get("members", [])))
                     unresolved_gpu = any(item.get("gpu_index") == gpu for item in self.unresolved.values())
@@ -1084,14 +1104,14 @@ class RuntimeService:
             _safe(payload["task_name"], "task_name")
             target_wave_size = payload.get("target_wave_size", 1)
             if (isinstance(target_wave_size, bool) or not isinstance(target_wave_size, int)
-                    or not 1 <= target_wave_size <= self.settings.workstations_per_gpu):
+                    or not 1 <= target_wave_size <= self.settings.workstation_capacity(gpu)):
                 raise ValueError("target_wave_size must be between 1 and configured workstation capacity")
 
     def _start(self, command: dict[str, Any], payload: dict[str, Any]) -> None:
         gpu = self.settings.workstation_gpu(payload["workstation_id"])
         if gpu is None:
             raise ValueError("workstation_id does not belong to this node")
-        if self.settings.workstations_per_gpu > 1:
+        if self.settings.workstation_capacity(gpu) > 1:
             self._queue_wave_member(gpu, command, payload)
             return
         with self.lock:
@@ -1190,7 +1210,7 @@ class RuntimeService:
                   wave_id=wave["wave_id"], wave_size=count)
         LOG.info("wave_member_queued wave_id=%s gpu_index=%s workstation_id=%s wave_size=%d target=%d capacity=%d",
                  wave["wave_id"], gpu, workstation_id, count, target_wave_size,
-                 self.settings.workstations_per_gpu)
+                 self.settings.workstation_capacity(gpu))
         if should_launch:
             Thread(target=self._run_wave, args=(gpu, wave), name=wave["wave_id"], daemon=True).start()
         elif count == 1:

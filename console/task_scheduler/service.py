@@ -1,6 +1,7 @@
 """SQLite-backed batch scheduling and sim_node command coordination."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -35,6 +36,7 @@ MAX_ITEM_RETRIES = 3
 RESOURCE_HEALTH_SAMPLES_TO_RECOVER = 3
 RECONCILIATION_RETRY_INTERVAL_S = 30
 MAX_COMMANDS_PER_POLL = 30
+OCCUPIED_STATION_STATES = {"reserved", "preparing", "scene_ready", "running", "cleaning"}
 
 
 def _wave_task(item: dict[str, Any]) -> tuple[str, bool]:
@@ -141,6 +143,9 @@ class SchedulerService:
         CREATE TABLE IF NOT EXISTS settings (
           setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS workstation_pool_limits (
+          resource_pool_id TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 30)
+        );
         CREATE TABLE IF NOT EXISTS nodes (
           node_id TEXT PRIMARY KEY, state TEXT NOT NULL, observed_at TEXT NOT NULL,
           metadata_json TEXT NOT NULL
@@ -227,106 +232,109 @@ class SchedulerService:
             self._db.execute("ALTER TABLE workstations ADD COLUMN availability_reason TEXT")
         self._db.commit()
 
-    def workstation_pool(self, size: int | None = None) -> dict[str, Any]:
-        """Read or update the operator's desired workstation-pool size.
+    def _workstation_limits(self) -> tuple[int, dict[str, int]]:
+        row = self._db.execute(
+            "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
+        ).fetchone()
+        default = min(30, max(1, int(row[0]) if row else 1))
+        return default, dict(self._db.execute("SELECT resource_pool_id,size FROM workstation_pool_limits"))
 
-        The configured size is not a reservation: registered and occupied counts
-        come from the node snapshots and remain authoritative for allocation.
-        """
-        if size is not None:
-            if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= 30:
-                raise SchedulerError("invalid_workstation_pool", "workstation pool size must be between 1 and 30")
+    def workstation_pool(self, size: int | None = None, resource_pool_id: str | None = None) -> dict[str, Any]:
+        """Read capacities, set the default, or set/reset one registered GPU's override."""
+        if size is not None and (type(size) is not int or not 1 <= size <= 30):
+            raise SchedulerError("invalid_workstation_pool", "workstation pool size must be between 1 and 30")
         with self._lock, self._db:
-            if size is not None:
+            pools = dict(self._db.execute("SELECT resource_pool_id,node_id FROM pools ORDER BY node_id,resource_pool_id"))
+            if resource_pool_id is not None:
+                if not isinstance(resource_pool_id, str) or resource_pool_id not in pools:
+                    raise SchedulerError("resource_pool_not_found", "unknown GPU resource pool", 404)
+                if size is None:
+                    self._db.execute("DELETE FROM workstation_pool_limits WHERE resource_pool_id=?", (resource_pool_id,))
+                else:
+                    self._db.execute(
+                        "INSERT INTO workstation_pool_limits(resource_pool_id,size) VALUES(?,?) "
+                        "ON CONFLICT(resource_pool_id) DO UPDATE SET size=excluded.size", (resource_pool_id, size),
+                    )
+            elif size is not None:
                 self._db.execute(
                     "INSERT INTO settings(setting_key,setting_value,updated_at) VALUES('workstation_pool_size',?,?) "
                     "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
                     (str(size), utc_now()),
                 )
-            row = self._db.execute(
-                "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
-            ).fetchone()
-            configured = min(30, max(1, int(row[0]) if row else 1))
+            default, overrides = self._workstation_limits()
+            pool_sizes = {pool_id: overrides.get(pool_id, default) for pool_id in pools}
             stations = self._db.execute(
                 "SELECT w.workstation_id,w.node_id,w.resource_pool_id,w.state,w.current_execution_id,w.availability_reason,"
                 "n.state AS node_state,n.observed_at AS node_observed,a.data_json AS assignment_json "
-                "FROM workstations w JOIN pools p USING(resource_pool_id) "
-                "JOIN nodes n ON n.node_id=w.node_id "
-                "LEFT JOIN assignments a ON a.execution_id=w.current_execution_id "
-                "WHERE p.resource_pool_id LIKE '%-gpu-3' ORDER BY w.workstation_id",
+                "FROM workstations w JOIN pools p USING(resource_pool_id) JOIN nodes n ON n.node_id=w.node_id "
+                "LEFT JOIN assignments a ON a.execution_id=w.current_execution_id ORDER BY w.workstation_id",
             ).fetchall()
-            occupied_states = {"reserved", "preparing", "running", "cleaning"}
-            registered = len(stations)
-            occupied = sum(row["state"] in occupied_states for row in stations)
-            by_index: dict[int, sqlite3.Row] = {}
-            fallback_index = 1
+            by_pool: dict[str, dict[int, sqlite3.Row]] = {pool_id: {} for pool_id in pools}
             for station in stations:
+                by_index = by_pool[station["resource_pool_id"]]
                 match = re.search(r"-ws-(\d+)$", station["workstation_id"])
-                index = int(match.group(1)) if match else fallback_index
-                fallback_index = max(fallback_index + 1, index + 1)
+                index = int(match.group(1)) if match else max(by_index, default=0) + 1
                 by_index[index] = station
-
             slots = []
-            for index in range(1, configured + 1):
-                station = by_index.get(index)
-                if station is None:
-                    slots.append({
-                        "index": index, "workstation_id": None, "registered": False,
-                        "state": "idle", "status": "idle", "execution_id": None,
-                        "assignment": None, "availability_reason": None,
-                    })
-                    continue
-                node_online = (
-                    station["node_state"] == NodeState.ONLINE.value
-                    and self._fresh(station["node_observed"])
-                )
-                if station["availability_reason"] or station["state"] == WorkstationState.ERROR.value or not node_online:
-                    status = "error"
-                elif station["state"] in occupied_states:
-                    status = "busy"
-                else:
-                    status = "idle"
-                identity = json.loads(station["assignment_json"]) if station["assignment_json"] else None
-                assignment = None
-                if identity:
-                    assignment = {
-                        key: identity.get(key) for key in (
-                            "batch_id", "item_id", "execution_id", "policy_id",
-                            "policy_instance_id", "policy_session_id",
-                        )
-                    }
-                slots.append({
-                    "index": index, "workstation_id": station["workstation_id"],
-                    "node_id": station["node_id"], "registered": True,
-                    "state": station["state"], "status": status,
-                    "execution_id": station["current_execution_id"],
-                    "assignment": assignment,
-                    "availability_reason": station["availability_reason"],
-                })
+            for pool_id, by_index in by_pool.items():
+                indices = set(range(1, pool_sizes[pool_id] + 1))
+                # Occupied slots above a reduced limit stay visible until release.
+                indices.update(index for index, station in by_index.items()
+                               if station["current_execution_id"] or station["state"] in OCCUPIED_STATION_STATES)
+                slots.extend(self._pool_slot(pool_id, pools[pool_id], index, by_index.get(index))
+                             for index in sorted(indices))
             return {
-                "configured": configured,
-                "registered": registered,
-                "occupied": occupied,
-                "slots": slots,
-                "observed_at": utc_now(),
+                "configured": default, "pool_sizes": pool_sizes, "total_configured": sum(pool_sizes.values()),
+                "overridden_pools": [pool_id for pool_id in pools if pool_id in overrides],
+                "registered": len(stations),
+                "occupied": sum(bool(station["current_execution_id"]) or station["state"] in OCCUPIED_STATION_STATES
+                                for station in stations),
+                "slots": slots, "observed_at": utc_now(),
             }
+
+    def _pool_slot(self, pool_id: str, node_id: str, index: int, station: sqlite3.Row | None) -> dict[str, Any]:
+        slot = {"index": index, "resource_pool_id": pool_id, "node_id": node_id,
+                "workstation_id": None, "registered": False, "state": "idle", "status": "idle",
+                "execution_id": None, "assignment": None, "availability_reason": None}
+        if station is None:
+            return slot
+        status = "idle"
+        if (station["availability_reason"] or station["state"] == WorkstationState.ERROR.value
+                or station["node_state"] != NodeState.ONLINE.value or not self._fresh(station["node_observed"])):
+            status = "error"
+        elif station["state"] in OCCUPIED_STATION_STATES or station["current_execution_id"]:
+            status = "busy"
+        slot.update(workstation_id=station["workstation_id"], registered=True, state=station["state"],
+                    status=status, execution_id=station["current_execution_id"],
+                    availability_reason=station["availability_reason"])
+        if station["assignment_json"]:
+            identity = json.loads(station["assignment_json"])
+            slot["assignment"] = {key: identity.get(key) for key in (
+                "batch_id", "item_id", "execution_id", "policy_id", "policy_instance_id", "policy_session_id",
+            )}
+        return slot
 
     def workstation_pool_config(self, node_id: str) -> dict[str, Any]:
-        """Return the controller-owned target capacity for a node.
-
-        Nodes fetch this over their existing outbound connection, so the
-        simulator host never needs to accept an inbound connection from 211.
-        """
+        """Return the default and applicable GPU overrides over the node's outbound channel."""
         with self._lock:
             self._require_node(node_id)
-            row = self._db.execute(
-                "SELECT setting_value,updated_at FROM settings WHERE setting_key='workstation_pool_size'",
-            ).fetchone()
-            return {
-                "node_id": node_id,
-                "workstations_per_gpu": min(30, max(1, int(row["setting_value"]) if row else 1)),
-                "revision": row["updated_at"] if row else "default-1",
-            }
+            default, overrides = self._workstation_limits()
+            pool_sizes = {row[0]: overrides[row[0]] for row in self._db.execute(
+                "SELECT resource_pool_id FROM pools WHERE node_id=?", (node_id,),
+            ) if row[0] in overrides}
+            # A resize can race with a start already handed to the node. Keep its slot
+            # and wave valid until the runtime acknowledges that immutable command.
+            for row in self._db.execute(
+                "SELECT payload_json FROM commands WHERE node_id=? AND command_type='start_execution' "
+                "AND state IN ('pending','delivered')", (node_id,),
+            ):
+                start = json.loads(row[0])["payload"]
+                pool_id = start["resource_pool_id"]
+                required = max(self._workstation_index(start["workstation_id"]), start.get("target_wave_size", 1))
+                if required > pool_sizes.get(pool_id, default):
+                    pool_sizes[pool_id] = required
+            revision = hashlib.sha256(json.dumps([default, pool_sizes], sort_keys=True).encode()).hexdigest()[:16]
+            return {"node_id": node_id, "workstations_per_gpu": default, "pool_sizes": pool_sizes, "revision": revision}
 
     def register_policy(
         self, policy_id: str, *, ready: bool = True, max_instances_per_gpu: int = 30,
@@ -1713,10 +1721,8 @@ class SchedulerService:
             "SELECT workstation_id FROM workstations WHERE resource_pool_id=? ORDER BY workstation_id",
             (pool_id,),
         ).fetchall()
-        setting = self._db.execute(
-            "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
-        ).fetchone()
-        configured = min(30, max(1, int(setting[0]) if setting else 1))
+        default, overrides = self._workstation_limits()
+        configured = overrides.get(pool_id, default)
         eligible = [row["workstation_id"] for row in stations
                     if self._workstation_index(row["workstation_id"]) <= configured]
         if category == "gpu_memory_exhausted":
@@ -1874,11 +1880,9 @@ class SchedulerService:
             "WHERE w.state='idle' AND w.availability_reason IS NULL AND p.gpu_available=1 "
             "AND n.state='online' ORDER BY w.workstation_id"
         ).fetchall()
-        configured_row = self._db.execute(
-            "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
-        ).fetchone()
-        configured_capacity = min(30, max(1, int(configured_row[0]) if configured_row else 1))
-        rows = [row for row in rows if self._workstation_index(row["workstation_id"]) <= configured_capacity]
+        default, overrides = self._workstation_limits()
+        rows = [row for row in rows if self._workstation_index(row["workstation_id"])
+                <= overrides.get(row["resource_pool_id"], default)]
         blocker = "no_online_workstation"
         if rows:
             blocker = "no_stable_resource_pool"
@@ -1929,11 +1933,7 @@ class SchedulerService:
                     "SELECT COUNT(*) FROM workstations WHERE resource_pool_id=? AND availability_reason IS NULL",
                     (station["resource_pool_id"],),
                 ).fetchone()[0]
-                configured_row = self._db.execute(
-                    "SELECT setting_value FROM settings WHERE setting_key='workstation_pool_size'",
-                ).fetchone()
-                configured_capacity = min(30, max(1, int(configured_row[0]) if configured_row else 1))
-                effective_capacity = min(configured_capacity, station_capacity)
+                effective_capacity = min(overrides.get(station["resource_pool_id"], default), station_capacity)
                 pending_wave = (
                     all(assignment["state"] == "reserved"
                         and assignment["batch_id"] == batch_id

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
@@ -225,25 +226,35 @@ class SimNodeAgent:
             config = self.scheduler.workstation_config(self.config.node_id)
             capacity = config.get("workstations_per_gpu")
             revision = config.get("revision")
+            overrides = config.get("pool_sizes", {})
             if (isinstance(capacity, bool) or not isinstance(capacity, int)
-                    or not 1 <= capacity <= 30 or not isinstance(revision, str)):
+                    or not 1 <= capacity <= 30 or not isinstance(revision, str) or not isinstance(overrides, dict)
+                    or any(type(size) is not int or not 1 <= size <= 30 for size in overrides.values())):
                 raise HttpApiError("scheduler workstation config is invalid")
+            configured_pools = {f"{self.config.node_id}-gpu-{gpu}" for gpu in self.config.gpu_indices}
+            pool_sizes = {key: size for key, size in overrides.items() if key in configured_pools}
             effective_capacity = self._runtime_status.get("workstations_per_gpu")
-            if revision == self._capacity_revision and effective_capacity == capacity:
+            if (revision == self._capacity_revision and effective_capacity == capacity
+                    and self._runtime_status.get("pool_sizes", {}) == pool_sizes):
                 return
-            revision_hash = hashlib.sha256(revision.encode("utf-8")).hexdigest()[:12]
+            payload = {"workstations_per_gpu": capacity, "revision": revision}
+            if pool_sizes:
+                payload["pool_sizes"] = pool_sizes
+            revision_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
             command = {
                 "command_id": f"cmd_capacity_{capacity}_{revision_hash}",
                 "command_type": "configure_workstations",
                 "node_id": self.config.node_id,
-                "payload": {"workstations_per_gpu": capacity, "revision": revision},
+                "payload": payload,
             }
             response = self.runtime.command(command)
             if response.get("accepted") is not True:
                 raise HttpApiError("runtime did not accept workstation capacity")
+            if response.get("pool_sizes", {}) != pool_sizes:
+                raise HttpApiError("runtime did not apply per-GPU workstation capacities")
             self._capacity_revision = revision
             log_event(self.logger, logging.INFO, "runtime_capacity_synchronized",
-                      node_id=self.config.node_id, workstations_per_gpu=capacity,
+                      node_id=self.config.node_id, workstations_per_gpu=capacity, pool_sizes=pool_sizes,
                       revision=revision, draining=response.get("draining_workstations", []))
         except HttpApiError as exc:
             log_event(self.logger, logging.WARNING, "runtime_capacity_sync_failed",

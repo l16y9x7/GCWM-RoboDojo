@@ -22,9 +22,9 @@ cp sim_execution/.env.example sim_execution/.env
 ./sim_execution/start.sh status
 ```
 
-The 211 scheduler owns the desired workstation count (1-30). `sim_node` reads
-it over the existing outbound scheduler connection and applies it to the local
-runtime; the runtime environment does not set a fixed workstation capacity.
+The 211 scheduler stores a default workstation count and optional limits for
+individual GPU resource pools (1–30 workstations each). `sim_node` applies these
+settings over the existing outbound scheduler connection.
 During shrink, active stations drain and remain visible until their executions
 are released.
 At `1`, each execution follows the existing single-env path.
