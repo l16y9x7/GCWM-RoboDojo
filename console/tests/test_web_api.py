@@ -200,6 +200,17 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(node["node_id"], "node-via-public-web")
 
+        with (
+            patch.object(self.scheduler_service, "poll_commands", return_value=[]) as poll,
+            patch("web.server.urlopen", wraps=urllib.request.urlopen) as upstream,
+        ):
+            status, response = self.request(
+                "GET", "/_node/v1/nodes/node-via-public-web/commands?timeout_s=30", headers=auth,
+            )
+        self.assertEqual((status, response["commands"]), (200, []))
+        poll.assert_called_once_with("node-via-public-web", 30)
+        self.assertGreater(upstream.call_args.kwargs["timeout"], 30)
+
         self.result_store.create({
             "result_id": "run-via-web",
             "identity": {

@@ -590,13 +590,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _upstream(self, service: str, method: str, path: str,
                   body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any] | None, str | None]:
+        timeout = 8 if method == "GET" else 30
         if service == "replay":
             base = os.getenv("COMMAND_REPLAY_URL", "").rstrip("/")
             token = os.getenv("COMMAND_REPLAY_TOKEN")
             if not base or not token:
                 return 0, None, "此控制台尚未连接独立仿真回放服务"
+            timeout = 90
         elif service == "scheduler":
             base, token = self.server.scheduler_url, self.server.scheduler_token
+            if method == "GET" and urlsplit(path).path.endswith("/commands"):
+                # The scheduler can hold a command poll open for up to 30 seconds.
+                timeout = 35
         else:
             base, token = self.server.policy_url, self.server.policy_token
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
@@ -606,7 +611,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/json"
         request = Request(base + path, data=data, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=90 if service == "replay" else (8 if method == "GET" else 30)) as response:
+            with urlopen(request, timeout=timeout) as response:
                 raw = response.read()
                 payload = json.loads(raw) if raw else {}
                 return response.status, payload, None
