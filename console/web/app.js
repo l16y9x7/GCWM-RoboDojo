@@ -1,7 +1,7 @@
 const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', settings: '节点状态'};
 const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsAt: 0, resultsLoading: false, taskCatalogLoaded: false, resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false, refreshAt: {}, apiHealth: null};
-const stationScrollPositions = new Map();
 let savingPoolSize = false;
+let renderedGpuCards = '';
 let activeEpisodeFramePlayer = null;
 let scrollInteractionAt = 0;
 let refreshAfterCurrent = false;
@@ -89,6 +89,7 @@ function showView(name, {pushHistory = true} = {}) {
     }).catch(() => {});
   }
   if (name === 'policies') refreshPolicyCatalog();
+  if (name === 'batches') renderWorkstationProfiles();
   if (name === 'batches' && !state.taskCatalogLoaded) refreshTaskCatalog();
   if ((name === 'results' || name === 'episodes') && Date.now() - state.resultsAt > 5000) {
     if (state.busy) refreshAfterCurrent = true;
@@ -131,7 +132,19 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Simulation Operations</div><h1>运行总览</h1><p>节点资源、工位占用与当前批次状态。</p></div><button class="button secondary" data-refresh>刷新状态</button></div>
     <div class="metrics" data-slot="metrics"></div>
     <div class="overview-stack">
-      <section class="section"><div class="section-head"><div><h2>仿真资源</h2><p>211 与 63 GPU 显存、工位占用和并发配置</p></div><div class="form-actions"><span>每卡默认工位</span><div data-slot="default-pool-size"></div><button class="text-link" data-go="settings">节点详情</button></div></div><div class="section-body"><div class="process-list" data-slot="processes"></div></div></section>
+      <section class="section"><div class="section-head"><h2>仿真资源</h2><button class="text-link" data-go="settings">节点详情</button></div>
+        <div class="section-body">
+          <div class="resource-summary">
+            <div class="meta"><label>211 策略服务显存</label><strong data-slot="policy-memory">—</strong><div class="memory"><i data-slot="policy-memory-bar"></i></div></div>
+            <div class="meta"><label>工位状态</label><strong class="station-counts" data-slot="station-counts">—</strong></div>
+          </div>
+          <details class="station-details"><summary>工位明细</summary><div class="stations" data-slot="station-details" tabindex="0" aria-label="各 GPU 的工位明细"></div></details>
+          <div class="gpu-config-heading"><div><h3>63 GPU 配置</h3><small data-slot="active-workstation-profile"></small></div>
+            <div class="gpu-config-tools"><div class="form-actions"><span>每卡默认工位</span><div data-slot="default-pool-size"></div></div>
+            <form id="save-workstation-profile"><input name="profile_name" aria-label="GPU 配置名称" placeholder="配置名称" maxlength="64" required><button type="submit" class="button secondary">保存配置</button></form></div>
+          </div>
+          <div class="gpu-config-grid" data-slot="processes"></div>
+        </div></section>
       <section class="section current-items-section"><div class="section-head current-items-head"><div><h2>任务记录</h2><select class="batch-selector current-batch-selector" data-slot="current-batch-selector" aria-label="选择运行总览批次"></select><div class="current-batch-caption" data-slot="current-batch-caption"></div></div><div class="form-actions"><span class="current-batch-actions" data-slot="current-batch-actions"></span><button class="text-link" data-go="batches">批次详情</button></div></div><div class="table-scroll"><table class="current-items-table"><thead><tr><th>任务</th><th>进度</th><th>状态</th><th>平均仿真耗时</th><th>平均推理耗时</th><th>Token 输入量</th><th>Token 成本</th><th>操作</th></tr></thead><tbody data-slot="current-items"></tbody></table></div><div class="current-items-pagination" data-slot="current-items-pagination"></div></section>
     </div>`;
   document.getElementById('view-policies').innerHTML = `
@@ -145,7 +158,8 @@ function renderShell() {
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
       <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open">34 个非 Open 任务</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
-      <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div></div>
+      <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
+      <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint"></span></div>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
@@ -159,6 +173,7 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Simulation Node</div><h1>节点状态</h1><p>节点心跳、资源池采样与工位运行状态。</p></div><button class="button secondary" data-refresh>检查节点</button></div>
     <div class="stack" data-slot="node-details"></div>`;
   document.querySelectorAll('.task-builder [data-slot="task-rows"]').forEach(slot => slot.innerHTML = taskRow());
+  enableStationDragging(document.querySelector('[data-slot="station-details"]'));
   syncTaskPlanMode();
   document.querySelector('.content').style.visibility = 'visible';
 }
@@ -344,7 +359,7 @@ function poolStepper(size, poolId, label) {
   const reset = state.workstationPool.overridden_pools?.includes(poolId)
     ? `<button class="text-link" data-pool-adjust="default" aria-label="${escapeHtml(label)}恢复默认" ${locked ? 'disabled' : ''}>恢复默认</button>` : '';
   return `<div class="pool-stepper" data-pool-id="${escapeHtml(poolId)}">
-    <button class="icon-btn" data-pool-adjust="-1" aria-label="减少${escapeHtml(label)}" ${locked || size <= 1 ? 'disabled' : ''}>−</button>
+    <button class="icon-btn" data-pool-adjust="-1" aria-label="减少${escapeHtml(label)}" ${locked || size <= (poolId ? 0 : 1) ? 'disabled' : ''}>−</button>
     <output>${Number(size)}</output>
     <button class="icon-btn" data-pool-adjust="1" aria-label="增加${escapeHtml(label)}" ${locked || size >= 30 ? 'disabled' : ''}>+</button>${reset}</div>`;
 }
@@ -380,114 +395,128 @@ function renderMetrics() {
     ? policyGpuSamples.reduce((sum, gpu) => sum + Number(gpu.memory_total_mib || 0), 0) : null;
   const defaultControl = document.querySelector('[data-slot="default-pool-size"]');
   if (defaultControl) defaultControl.innerHTML = poolStepper(state.workstationPool.configured, '', '默认工位');
-  state.overviewResourceSummary = {policyUsed, policyTotal, policyGpuCount: policyGpuSamples.length};
+  renderWorkstationProfiles();
+  document.querySelector('[data-slot="policy-memory"]').textContent = policyUsed == null
+    ? (state.policyGpuError ? '不可用' : '暂无占用') : `${fmtMib(policyUsed)} / ${fmtMib(policyTotal)}`;
+  document.querySelector('[data-slot="policy-memory-bar"]').style.width =
+    `${policyTotal ? Math.min(100, policyUsed * 100 / policyTotal) : 0}%`;
   const indicator = document.querySelector('.node-indicator');
   if (indicator) {
     indicator.innerHTML = `<span class="dot" style="background:${onlineNodes ? 'var(--green)' : 'var(--red)'}"></span> ${onlineNodes} 个节点在线`;
   }
 }
 
-function renderProcesses() {
-  const processList = document.querySelector('[data-slot="processes"]');
-  if (!processList) return;
-  const existingStations = [...processList.querySelectorAll('.stations[data-pool-id]')];
-  if (existingStations.some(container => container.classList.contains('dragging'))) return;
-  for (const container of existingStations) {
-    stationScrollPositions.set(container.dataset.poolId, container.scrollLeft);
+function renderWorkstationProfiles() {
+  const {profiles = [], active_profile} = state.workstationPool;
+  const select = document.getElementById('batch-workstation-profile');
+  const existing = Array.from(select.options).slice(1);
+  if (existing.length !== profiles.length || existing.some((option, i) => option.value !== profiles[i])) {
+    const previous = select.value;
+    select.replaceChildren(new Option('沿用当前全局配置', ''), ...profiles.map(name => new Option(name, name)));
+    select.value = profiles.includes(previous) ? previous : '';
   }
-  const items = allItems();
-  const cards = state.nodes.flatMap(node => {
-    const pools = node.resource_pools || [];
-    const stations = node.workstations || [];
+  const form = document.getElementById('save-workstation-profile');
+  const button = form.querySelector('button');
+  button.disabled = savingPoolSize || !Object.keys(state.workstationPool.pool_sizes || {}).length;
+  button.textContent = profiles.includes(form.elements.profile_name.value.trim()) ? '更新配置' : '保存配置';
+  document.querySelector('[data-slot="active-workstation-profile"]').textContent =
+    active_profile ? `当前全局配置 · ${active_profile}` : '当前全局配置 · 自定义';
+}
+
+function enableStationDragging(container) {
+  let startX, startScroll;
+  container.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || event.pointerType !== 'mouse') return;
+    startX = event.clientX;
+    startScroll = container.scrollLeft;
+    container.setPointerCapture(event.pointerId);
+  });
+  container.addEventListener('pointermove', event => {
+    if (startX == null) return;
+    const delta = event.clientX - startX;
+    if (Math.abs(delta) > 3) container.classList.add('dragging');
+    container.scrollLeft = startScroll - delta;
+  });
+  container.addEventListener('lostpointercapture', () => {
+    startX = null;
+    container.classList.remove('dragging');
+  });
+}
+
+function renderProcesses() {
+  const cards = [];
+  const stationCards = [];
+  const counts = {idle: 0, occupied: 0, error: 0, unregistered: 0};
+  const itemByExecution = new Map(allItems().filter(item => item.execution_id).map(item => [item.execution_id, item]));
+  const batchNames = new Map(state.batches.map(batch => [batch.batch_id, batch.name]));
+  const now = Date.now();
+  for (const node of state.nodes) {
     const runtime = node.metadata?.runtime || {};
-    const processRows = runtime.processes || [];
-    return pools.map(pool => {
-      const poolStations = stations.filter(station => station.resource_pool_id === pool.resource_pool_id)
-        .sort((a, b) => String(a.workstation_id).localeCompare(String(b.workstation_id)));
-      const occupied = poolStations.filter(station => station.current_execution_id || ['reserved', 'preparing', 'running', 'cleaning'].includes(station.state)).length;
-      const used = Math.max(0, Number(pool.memory_used_mib ?? (Number(pool.memory_total_mib || 0) - Number(pool.memory_free_mib || 0))));
-      const stationError = poolStations.some(station => station.state === 'error');
-      const poolProcessIds = new Set(poolStations.map(station => station.process_id).filter(Boolean));
-      const gpuIndex = pool.resource_pool_id?.match(/-gpu-(.+)$/)?.[1]
-        ?? (node.metadata?.gpu_samples || []).find(sample => sample.gpu_id === pool.gpu_id)?.gpu_index;
-      const poolProcesses = processRows.filter(process => poolProcessIds.has(process.process_id) || String(process.gpu_index) === String(gpuIndex));
-      const poolProcessError = poolProcesses.some(process => !['ready', 'running'].includes(process.state));
-      const failed = node.state === 'offline' || stationError || poolProcessError || (runtime.ready === false && !poolProcesses.length);
-      const status = failed ? 'error' : occupied ? 'running' : 'idle';
-      const statusText = failed ? '异常' : occupied ? '忙碌' : '空闲';
-      const runtimeProcess = poolProcesses[0];
-      const currentTime = new Date();
-      const stationCapacity = state.workstationPool.pool_sizes?.[pool.resource_pool_id];
-      const slots = (state.workstationPool.slots || []).filter(slot => slot.resource_pool_id === pool.resource_pool_id);
-      const configuredStations = slots.length ? slots : poolStations;
-      const stationCounts = {idle: 0, occupied: 0, error: 0, unregistered: 0};
-      const stationHtml = configuredStations.map(station => {
-        const stationExecutionId = station.current_execution_id || station.execution_id;
-        const item = stationExecutionId
-          ? items.find(candidate => candidate.execution_id === stationExecutionId)
-          : null;
-        const elapsed = item?.started_at ? Math.max(0, Math.floor((currentTime - new Date(item.started_at)) / 1000)) : null;
+    const pools = [...(node.resource_pools || [])].sort((a, b) =>
+      a.resource_pool_id.localeCompare(b.resource_pool_id, undefined, {numeric: true}));
+    for (const pool of pools) {
+      const poolId = pool.resource_pool_id;
+      const gpuIndex = poolId.match(/-gpu-(.+)$/)?.[1]
+        ?? node.metadata?.gpu_samples?.find(sample => sample.gpu_id === pool.gpu_id)?.gpu_index;
+      const gpuLabel = gpuIndex == null ? (pool.gpu_id || 'GPU') : `GPU ${gpuIndex}`;
+      const label = state.nodes.length > 1 ? `${node.node_id} · ${gpuLabel}` : gpuLabel;
+      const capacity = state.workstationPool.pool_sizes?.[poolId];
+      const poolStations = (node.workstations || []).filter(station => station.resource_pool_id === poolId);
+      const stations = capacity != null && Array.isArray(state.workstationPool.slots)
+        ? state.workstationPool.slots.filter(slot => slot.resource_pool_id === poolId)
+        : poolStations;
+      let occupied = 0;
+      let hasError = false;
+      for (const station of stations) {
+        const executionId = station.current_execution_id || station.execution_id;
+        const busy = Boolean(executionId || ACTIVE_WORKSTATION_STATES.has(station.state) || station.status === 'busy');
+        const error = station.status === 'error' || ['error', 'unhealthy'].includes(station.state);
+        const status = station.registered === false ? 'unregistered' : error ? 'error' : busy ? 'occupied' : 'idle';
+        counts[status]++;
+        if (busy) occupied++;
+        if (error) hasError = true;
+        const item = itemByExecution.get(executionId);
+        const elapsed = item?.started_at ? Math.max(0, Math.floor((now - new Date(item.started_at)) / 1000)) : null;
         const elapsedText = elapsed == null ? '—' : `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
-        const stationNumber = String(station.index ?? station.workstation_id?.match(/-ws-(\d+)$/)?.[1] ?? 1);
-        const occupied = Boolean(stationExecutionId || ACTIVE_WORKSTATION_STATES.has(station.state));
-        const stationStatus = station.registered === false ? 'unregistered' : station.status === 'error' || station.state === 'error' ? 'error' : occupied ? 'occupied' : 'idle';
-        stationCounts[stationStatus]++;
-        const task = station.registered === false ? '待分配' : item?.task_name || '—';
-        const policy = station.registered === false ? '待分配' : item?.policy_id || '—';
-        const stationHint = station.availability_reason || '';
-        return `<article class="station"${stationHint ? ` title="${escapeHtml(stationHint)}"` : ''}><div class="station-top"><strong>工位 ${stationNumber.padStart(3, '0')}</strong>${tag(stationStatus)}</div>
-          <div class="station-info"><div>任务<b>${escapeHtml(task)}</b></div><div>策略服务<b>${escapeHtml(policy)}</b></div>
-          <div>批次<b>${escapeHtml(item?.batch_name || '—')}</b></div><div>运行时长<b>${elapsedText}</b></div></div></article>`;
-      }).join('') || '<div class="empty">暂无登记工位</div>';
-      const gpuLabel = gpuIndex == null ? 'GPU' : `GPU ${gpuIndex}`;
-      const processState = runtimeProcess?.state ? stateText(runtimeProcess.state) : '未上报';
-      const resourceSummary = state.overviewResourceSummary || {};
-      const policyMemory = resourceSummary.policyUsed == null
-        ? (state.policyGpuError ? '不可用' : '暂无占用')
-        : `${fmtMib(resourceSummary.policyUsed)} / ${fmtMib(resourceSummary.policyTotal)}`;
-      const simMemory = `${fmtMib(used)} / ${fmtMib(pool.memory_total_mib)}`;
-      const policyPercent = resourceSummary.policyTotal ? Math.min(100, Number(resourceSummary.policyUsed || 0) * 100 / resourceSummary.policyTotal) : 0;
-      const simPercent = pool.memory_total_mib ? Math.min(100, used * 100 / pool.memory_total_mib) : 0;
-      const title = `${node.node_id} · ${gpuLabel} · Isaac Sim ${processState}`;
-      const capacityControl = stationCapacity == null ? `${poolStations.length} 个工位`
-        : poolStepper(stationCapacity, pool.resource_pool_id, `${gpuLabel} 的并发工位`);
-      return `<article class="process"><div class="process-head"><div class="process-title"><span class="dot" style="background:${failed ? 'var(--red)' : occupied ? 'var(--amber)' : 'var(--green)'}"></span><div class="process-identity"><strong>${escapeHtml(title)}</strong></div></div><span class="state ${status}">${statusText}</span></div>
-        <div class="process-meta resource-meta"><div class="meta"><label>211 策略服务显存</label><strong title="${resourceSummary.policyGpuCount || 0} 张策略服务实际使用的 GPU">${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
-        <div class="meta"><label>63 GPU 显存</label><strong>${escapeHtml(simMemory)}</strong><div class="memory"><i style="width:${simPercent.toFixed(1)}%"></i></div></div>
-        <div class="meta station-state-meta"><label>工位状态</label><strong><span class="station-count idle">${stationCounts.idle} 空闲</span> · <span class="station-count busy">${stationCounts.occupied} 忙碌</span> · <span class="station-count error">${stationCounts.error} 异常</span>${stationCounts.unregistered ? ` · ${stationCounts.unregistered} 待注册` : ''}</strong></div>
-        <div class="meta"><label>并发工位上限</label>${capacityControl}</div></div><div class="stations" data-pool-id="${escapeHtml(pool.resource_pool_id)}">${stationHtml}</div></article>`;
-    });
-  });
+        const number = String(station.index ?? station.workstation_id?.match(/-ws-(\d+)$/)?.[1] ?? 1).padStart(3, '0');
+        const policy = item?.policy_id || station.assignment?.policy_id;
+        const batch = item?.batch_name || batchNames.get(station.assignment?.batch_id) || station.assignment?.batch_id;
+        stationCards.push(`<article class="station" title="${escapeHtml(station.availability_reason || node.node_id)}"><div class="station-top"><strong>${escapeHtml(label)} · 工位 ${escapeHtml(number)}</strong>${tag(status)}</div>
+          <div class="station-info"><div>任务<b>${escapeHtml(item?.task_name || '—')}</b></div><div>策略服务<b>${escapeHtml(policy || '—')}</b></div>
+          <div>批次<b>${escapeHtml(batch || '—')}</b></div><div>运行时长<b>${elapsedText}</b></div></div></article>`);
+      }
+      const processes = (runtime.processes || []).filter(process => String(process.gpu_index) === String(gpuIndex)
+        || poolStations.some(station => station.process_id && station.process_id === process.process_id));
+      const failed = node.state === 'offline' || hasError || processes.some(process => process.state === 'error')
+        || (capacity !== 0 && (processes.some(process => !['ready', 'running'].includes(process.state))
+          || (runtime.ready === false && !processes.length)));
+      let status = failed ? 'error' : occupied ? 'running' : 'idle';
+      let statusText = failed ? '异常' : occupied ? '忙碌' : '空闲';
+      if (capacity === 0 && !failed) {
+        status = occupied ? 'running' : 'off';
+        statusText = occupied ? '等待工位释放' : processes.some(process => process.state === 'stopping') ? '容器停止中' : '已停用';
+      }
+      const total = pool.memory_total_mib;
+      const used = pool.memory_used_mib ?? (total != null && pool.memory_free_mib != null ? Math.max(0, total - pool.memory_free_mib) : null);
+      const memory = used == null || total == null ? '暂无采样' : `${fmtMib(used)} / ${fmtMib(total)}`;
+      const percent = total && used != null ? Math.min(100, used * 100 / total) : 0;
+      const capacityControl = capacity == null ? '等待工位配置' : poolStepper(capacity, poolId, `${label} 的并发工位`);
+      cards.push(`<article class="gpu-config-card" data-gpu-pool="${escapeHtml(poolId)}"><div class="gpu-card-head"><strong title="${escapeHtml(node.node_id)}">${escapeHtml(label)}</strong><span class="state ${status}">${statusText}</span></div>
+        <div class="meta"><label>仿真显存</label><strong>${escapeHtml(memory)}</strong><div class="memory"><i style="width:${percent.toFixed(1)}%"></i></div></div>
+        <div class="meta"><label>并发工位上限</label>${capacityControl}</div></article>`);
+    }
+  }
+  document.querySelector('[data-slot="station-counts"]').innerHTML =
+    `<span class="station-count idle">${counts.idle} 空闲</span><span class="station-count busy">${counts.occupied} 忙碌</span><span class="station-count error">${counts.error} 异常</span>`
+    + (counts.unregistered ? `<span class="station-count">${counts.unregistered} 待注册</span>` : '');
+  document.querySelector('[data-slot="station-details"]').innerHTML = stationCards.join('') || '<div class="empty">暂无工位</div>';
+  const grid = document.querySelector('[data-slot="processes"]');
   const markup = cards.join('') || '<div class="empty">暂无仿真节点资源</div>';
-  if (processList.innerHTML === markup) return;
-  processList.innerHTML = markup;
-  processList.querySelectorAll('.stations').forEach(container => {
-    container.scrollLeft = stationScrollPositions.get(container.dataset.poolId) || 0;
-    let startX = 0;
-    let startScroll = 0;
-    let dragging = false;
-    container.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
-      startX = event.clientX;
-      startScroll = container.scrollLeft;
-      dragging = true;
-      container.setPointerCapture(event.pointerId);
-    });
-    container.addEventListener('pointermove', event => {
-      if (!dragging) return;
-      const delta = event.clientX - startX;
-      if (Math.abs(delta) > 3) container.classList.add('dragging');
-      container.scrollLeft = startScroll - delta;
-    });
-    const stopDragging = () => {
-      dragging = false;
-      container.classList.remove('dragging');
-      stationScrollPositions.set(container.dataset.poolId, container.scrollLeft);
-    };
-    container.addEventListener('pointerup', stopDragging);
-    container.addEventListener('pointercancel', stopDragging);
-    container.addEventListener('lostpointercapture', stopDragging);
-  });
+  // Keep keyboard focus on the capacity controls across polling updates.
+  if (renderedGpuCards !== markup) {
+    grid.innerHTML = markup;
+    renderedGpuCards = markup;
+  }
 }
 
 function renderPolicyLists() {
@@ -664,7 +693,7 @@ function renderBatches() {
     const taskRows = !state.batchDataFresh
       ? '<tr><td colspan="6" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
       : itemRows || '<tr><td colspan="6" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>启动时 GPU 配置</span><strong>${escapeHtml(selected.workstation_profile?.name || '沿用当前全局配置')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -680,7 +709,8 @@ function renderBatches() {
   const groupedRows = [...groups.entries()].map(([taskName, items]) => {
     const terminalItems = items.filter(itemTerminal);
     const completedItems = items.filter(item => item.state === 'succeeded');
-    const active = items.some(item => ACTIVE_WORKSTATION_STATES.has(item.state));
+    const activeCount = items.filter(item => activeEpisodeStates.has(item.state)).length;
+    const active = activeCount > 0;
     const failed = items.some(item => itemVerdict(item) === 'failed');
     const errors = items.filter(item => itemVerdict(item) === 'error').length;
     const failures = items.filter(item => itemVerdict(item) === 'failed').length;
@@ -702,8 +732,8 @@ function renderBatches() {
     const costs = terminalMetrics.map(row => row.cost_usd).filter(value => value != null).map(Number);
     const cost = tokenRows.length && costs.length === tokenRows.length
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
-    const hasRecords = state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
-    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
+    const hasRecords = active || state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
+    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}${active ? ` · ${activeCount} 进行中` : ''}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
   });
   const itemPageSize = 10;
   const itemPageCount = Math.max(1, Math.ceil(groups.size / itemPageSize));
@@ -1292,7 +1322,7 @@ async function refreshAll(showMessage = false) {
     }
     if (activeView === 'overview') { renderMetrics(); renderProcesses(); renderBatches(); }
     if (activeView === 'policies') renderPolicyLists();
-    if (activeView === 'batches') renderBatches();
+    if (activeView === 'batches') { renderWorkstationProfiles(); renderBatches(); }
     if (activeView === 'settings') renderNodes();
     if (activeView === 'results') renderResults();
     if (activeView === 'episodes') renderEpisodePage();
@@ -1356,6 +1386,26 @@ for (const eventName of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
   document.addEventListener(eventName, () => { scrollInteractionAt++; }, {capture: true, passive: true});
 }
 
+async function saveWorkstationProfile(form) {
+  const name = form.elements.profile_name.value.trim();
+  if (savingPoolSize) return;
+  if (!name) { toast('请输入配置名称', true); form.elements.profile_name.focus(); return; }
+  savingPoolSize = true;
+  renderMetrics();
+  renderProcesses();
+  try {
+    state.workstationPool = await post('/workstation-pool/profiles', {name});
+    form.reset();
+    toast(`已保存 GPU 配置「${name}」`);
+  } catch (error) {
+    toast(`GPU 配置保存失败：${error.message}`, true);
+  } finally {
+    savingPoolSize = false;
+    renderMetrics();
+    renderProcesses();
+  }
+}
+
 async function submitBatch(button) {
   const form = document.getElementById('batch-form');
   if (!form.reportValidity()) return;
@@ -1398,6 +1448,8 @@ async function submitBatch(button) {
     gpu_safety_reserve_mib: Number(document.getElementById('reserve').value),
     task_plan: taskPlan,
   };
+  const profile = form.querySelector('#batch-workstation-profile').value;
+  if (profile) payload.workstation_profile_name = profile;
   button.disabled = true;
   try {
     const batch = await post('/batches', payload);
@@ -1465,7 +1517,7 @@ document.addEventListener('click', async event => {
     const current = poolId ? state.workstationPool.pool_sizes?.[poolId] : state.workstationPool.configured;
     if (current == null) return;
     const adjustment = poolAdjust.dataset.poolAdjust;
-    const requestedSize = adjustment === 'default' ? null : Math.max(1, Math.min(30, current + Number(adjustment)));
+    const requestedSize = adjustment === 'default' ? null : Math.max(poolId ? 0 : 1, Math.min(30, current + Number(adjustment)));
     if (requestedSize === current) return;
     const body = {size: requestedSize};
     if (poolId) body.resource_pool_id = poolId;
@@ -1517,7 +1569,7 @@ document.addEventListener('click', async event => {
   if (go) return showView(go.dataset.go);
   const episodeTask = event.target.closest('[data-episode-task]');
   if (episodeTask) {
-    state.selectedEpisodeBatchId = episodeTask.dataset.episodeBatch || null;
+    resetEpisodeSelection(episodeTask.dataset.episodeBatch || null);
     state.selectedEpisodeTask = episodeTask.dataset.episodeTask || '';
     const first = episodeTaskRecords()[0];
     if (first) openEpisode(episodeKey(first));
@@ -1709,6 +1761,7 @@ document.addEventListener('toggle', event => {
 }, true);
 
 document.addEventListener('input', event => {
+  if (event.target.form?.id === 'save-workstation-profile') { renderWorkstationProfiles(); return; }
   const row = event.target.closest('.task-item');
   if (row) { updateTaskLayouts(row); return; }
   if (!event.target.matches('[data-frame-seek]')) return;
@@ -1720,6 +1773,11 @@ document.addEventListener('input', event => {
 });
 
 document.addEventListener('submit', event => {
+  if (event.target.id === 'save-workstation-profile') {
+    event.preventDefault();
+    saveWorkstationProfile(event.target);
+    return;
+  }
   if (event.target.id !== 'batch-form') return;
   event.preventDefault();
   const button = event.submitter || event.target.querySelector('[data-submit-mode="create"]');
@@ -1744,7 +1802,7 @@ document.addEventListener('change', event => {
   }
   if (event.target.id === 'episode-batch') {
     resetEpisodeSelection(event.target.value || null);
-    const first = episodeRecords()[0];
+    const first = !episodeBatchIsActive() && episodeRecords()[0];
     if (first) {
       state.selectedEpisodeTask = first.task_name || '';
       openEpisode(episodeKey(first));
@@ -1757,7 +1815,7 @@ document.addEventListener('change', event => {
   if (event.target.id === 'episode-task') {
     state.selectedEpisodeTask = event.target.value || '';
     state.episodePage = 1;
-    const first = episodeTaskRecords()[0];
+    const first = (state.selectedEpisodeTask || !episodeBatchIsActive()) && episodeTaskRecords()[0];
     if (first) openEpisode(episodeKey(first));
     else {
       state.episodeRequest?.abort();
@@ -1796,7 +1854,10 @@ document.getElementById('sheet')?.addEventListener('click', event => {
 restoreViewFromLocation();
 refreshAll();
 setInterval(() => {
-  if (!document.hidden) refreshAll();
+  if (document.hidden) return;
+  if (document.getElementById('view-episodes').classList.contains('active') &&
+      new URLSearchParams(location.hash.slice(1)).get('source') !== 'archive') refreshEpisodeLive();
+  refreshAll();
 }, 5000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshAll();

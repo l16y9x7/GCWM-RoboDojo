@@ -92,6 +92,38 @@ class ObsManager:
             max_passes=self.capture_render_max_passes,
         )
 
+    def warmup_cameras(self, env_ids):
+        """Wait for a new delivered frame and valid buffers on each active station."""
+        from env.camera_manager.capture.render_sync import CameraFrameUnavailable, wait_for_latest_cameras
+
+        capture = self.capture_manager
+        if capture is None or not capture.num_cams:
+            return 0
+
+        def frames_ready():
+            try:
+                data = capture.step(env_ids=env_ids)
+            except CameraFrameUnavailable:
+                return False
+            for camera, annotators in enumerate(capture.annotator_type):
+                width, height = capture.tiled_cameras[camera].camera_resolution
+                for annotator in annotators:
+                    frames = data[camera].get(annotator, [])
+                    if len(frames) != len(env_ids):
+                        return False
+                    for frame in frames:
+                        pixels = frame["data"]
+                        if pixels.shape[:2] != (height, width):
+                            return False
+                        if annotator == "rgb" and (pixels.ndim != 3 or pixels.shape[2] < 3):
+                            return False
+            return True
+
+        return wait_for_latest_cameras(
+            self.env, min_passes=self.capture_render_passes,
+            max_passes=self.capture_render_max_passes, frame_ready=frames_ready,
+        )
+
     def get_obs(self, env_idx_list=None):  # batch
         if env_idx_list is None:
             env_idx_list = range(self.num_envs)

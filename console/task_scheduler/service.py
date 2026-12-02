@@ -136,8 +136,8 @@ class SchedulerService:
         CREATE TABLE IF NOT EXISTS settings (
           setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS workstation_pool_limits (
-          resource_pool_id TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK(size BETWEEN 1 AND 30)
+        CREATE TABLE IF NOT EXISTS workstation_profiles (
+          name TEXT PRIMARY KEY, default_size INTEGER NOT NULL, overrides_json TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS nodes (
           node_id TEXT PRIMARY KEY, state TEXT NOT NULL, observed_at TEXT NOT NULL,
@@ -196,6 +196,22 @@ class SchedulerService:
           message TEXT
         );
         """)
+        # SQLite cannot alter a CHECK constraint. Keep saved limits when upgrading
+        # a running installation, including overrides for temporarily offline GPUs.
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            schema = self._db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='workstation_pool_limits'"
+            ).fetchone()
+            migrate_limits = schema is not None and re.search(r"\bBETWEEN\s+1\s+AND\s+30\b", schema[0], re.I)
+            if migrate_limits:
+                self._db.execute("ALTER TABLE workstation_pool_limits RENAME TO workstation_pool_limits_v1")
+            self._db.execute("""CREATE TABLE IF NOT EXISTS workstation_pool_limits (
+                resource_pool_id TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 30)
+            )""")
+            if migrate_limits:
+                self._db.execute("INSERT INTO workstation_pool_limits SELECT resource_pool_id,size FROM workstation_pool_limits_v1")
+                self._db.execute("DROP TABLE workstation_pool_limits_v1")
         execution_columns = {
             row[1] for row in self._db.execute("PRAGMA table_info(executions)").fetchall()
         }
@@ -234,29 +250,72 @@ class SchedulerService:
         default = min(30, max(1, int(row[0]) if row else 1))
         return default, dict(self._db.execute("SELECT resource_pool_id,size FROM workstation_pool_limits"))
 
+    def _set_setting(self, key: str, value: str) -> None:
+        self._db.execute(
+            "INSERT INTO settings(setting_key,setting_value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            (key, value, utc_now()),
+        )
+
+    def save_workstation_profile(self, name: str | None) -> dict[str, Any]:
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
+            raise SchedulerError("invalid_profile", "配置名称须为 1–64 个字符")
+        name = name.strip()
+        with self._lock, self._db:
+            default, overrides = self._workstation_limits()
+            self._db.execute(
+                "INSERT INTO workstation_profiles(name,default_size,overrides_json) VALUES(?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET default_size=excluded.default_size,overrides_json=excluded.overrides_json",
+                (name, default, json.dumps(overrides, sort_keys=True)),
+            )
+            self._set_setting("active_workstation_profile", name)
+        return self.workstation_pool()
+
+    def _apply_batch_workstation_profile(self, config: dict[str, Any]) -> None:
+        profile = config.get("workstation_profile")
+        if profile is None:
+            return
+        # Called in the same transaction as starting the batch, before dispatch.
+        self._set_setting("workstation_pool_size", str(profile["default_size"]))
+        self._db.execute("DELETE FROM workstation_pool_limits")
+        self._db.executemany(
+            "INSERT INTO workstation_pool_limits(resource_pool_id,size) VALUES(?,?)", profile["overrides"].items(),
+        )
+        saved = self._db.execute(
+            "SELECT default_size,overrides_json FROM workstation_profiles WHERE name=?", (profile["name"],),
+        ).fetchone()
+        if saved and saved["default_size"] == profile["default_size"] and json.loads(saved["overrides_json"]) == profile["overrides"]:
+            self._set_setting("active_workstation_profile", profile["name"])
+        else:
+            # An older draft can still apply its snapshot after this name was reused.
+            self._db.execute("DELETE FROM settings WHERE setting_key='active_workstation_profile'")
+
     def workstation_pool(self, size: int | None = None, resource_pool_id: str | None = None) -> dict[str, Any]:
         """Read capacities, set the default, or set/reset one registered GPU's override."""
-        if size is not None and (type(size) is not int or not 1 <= size <= 30):
-            raise SchedulerError("invalid_workstation_pool", "workstation pool size must be between 1 and 30")
+        minimum = 0 if resource_pool_id is not None else 1
+        if size is not None and (type(size) is not int or not minimum <= size <= 30):
+            raise SchedulerError("invalid_workstation_pool", f"workstation pool size must be between {minimum} and 30")
         with self._lock, self._db:
             pools = dict(self._db.execute("SELECT resource_pool_id,node_id FROM pools ORDER BY node_id,resource_pool_id"))
+            default, overrides = self._workstation_limits()
             if resource_pool_id is not None:
                 if not isinstance(resource_pool_id, str) or resource_pool_id not in pools:
                     raise SchedulerError("resource_pool_not_found", "unknown GPU resource pool", 404)
+                if overrides.get(resource_pool_id) != size:
+                    self._db.execute("DELETE FROM settings WHERE setting_key='active_workstation_profile'")
                 if size is None:
+                    overrides.pop(resource_pool_id, None)
                     self._db.execute("DELETE FROM workstation_pool_limits WHERE resource_pool_id=?", (resource_pool_id,))
                 else:
+                    overrides[resource_pool_id] = size
                     self._db.execute(
                         "INSERT INTO workstation_pool_limits(resource_pool_id,size) VALUES(?,?) "
                         "ON CONFLICT(resource_pool_id) DO UPDATE SET size=excluded.size", (resource_pool_id, size),
                     )
-            elif size is not None:
-                self._db.execute(
-                    "INSERT INTO settings(setting_key,setting_value,updated_at) VALUES('workstation_pool_size',?,?) "
-                    "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
-                    (str(size), utc_now()),
-                )
-            default, overrides = self._workstation_limits()
+            elif size is not None and size != default:
+                default = size
+                self._set_setting("workstation_pool_size", str(size))
+                self._db.execute("DELETE FROM settings WHERE setting_key='active_workstation_profile'")
             pool_sizes = {pool_id: overrides.get(pool_id, default) for pool_id in pools}
             stations = self._db.execute(
                 "SELECT w.workstation_id,w.node_id,w.resource_pool_id,w.state,w.current_execution_id,w.availability_reason,"
@@ -278,7 +337,10 @@ class SchedulerService:
                                if station["current_execution_id"] or station["state"] in OCCUPIED_STATION_STATES)
                 slots.extend(self._pool_slot(pool_id, pools[pool_id], index, by_index.get(index))
                              for index in sorted(indices))
+            active = self._db.execute("SELECT setting_value FROM settings WHERE setting_key='active_workstation_profile'").fetchone()
             return {
+                "active_profile": active[0] if active else None,
+                "profiles": [row[0] for row in self._db.execute("SELECT name FROM workstation_profiles ORDER BY name")],
                 "configured": default, "pool_sizes": pool_sizes, "total_configured": sum(pool_sizes.values()),
                 "overridden_pools": [pool_id for pool_id in pools if pool_id in overrides],
                 "registered": len(stations),
@@ -359,8 +421,8 @@ class SchedulerService:
             raise SchedulerError("invalid_node", "state must be online or degraded")
         if not isinstance(pools, list) or not isinstance(stations, list):
             raise SchedulerError("invalid_node", "resource_pools and workstations must be arrays")
-        if state == "online" and (not pools or not stations):
-            raise SchedulerError("invalid_node", "online nodes require resource pools and workstations")
+        if state == "online" and not pools:
+            raise SchedulerError("invalid_node", "online nodes require resource pools")
         now = utc_now()
         metadata = payload.get("metadata", {})
         if not isinstance(metadata, dict):
@@ -405,6 +467,13 @@ class SchedulerService:
                      int(stable), json.dumps(sorted(set(pool.get("active_execution_ids", [])))),
                      int(gpu_available)),
                 )
+            if state == "online" and not stations:
+                default, limits = self._workstation_limits()
+                runtime = metadata.get("runtime")
+                reported = runtime.get("pool_sizes") if isinstance(runtime, dict) else None
+                if any(limits.get(pool_id, default) > 0 and not (isinstance(reported, dict) and reported.get(pool_id) == 0)
+                       for pool_id in pool_ids):
+                    raise SchedulerError("invalid_node", "online nodes require workstations unless all GPUs are disabled")
             for station in stations:
                 workstation_id = self._text(station, "workstation_id")
                 pool_id = self._text(station, "resource_pool_id")
@@ -770,6 +839,18 @@ class SchedulerService:
         except (TypeError, ValueError) as exc:
             raise SchedulerError("invalid_batch", str(exc)) from exc
         with self._lock, self._db:
+            profile = None
+            profile_name = payload.get("workstation_profile_name")
+            if profile_name is not None:
+                if not isinstance(profile_name, str) or not profile_name.strip():
+                    raise SchedulerError("invalid_profile", "请选择已保存的 GPU 配置")
+                saved = self._db.execute(
+                    "SELECT name,default_size,overrides_json FROM workstation_profiles WHERE name=?", (profile_name,),
+                ).fetchone()
+                if saved is None:
+                    raise SchedulerError("profile_not_found", "所选 GPU 配置不存在", 404)
+                profile = {"name": saved["name"], "default_size": saved["default_size"],
+                           "overrides": json.loads(saved["overrides_json"])}
             if policy_id is not None:
                 policy = self._db.execute("SELECT state FROM policies WHERE policy_id=?", (policy_id,)).fetchone()
                 if policy is None or policy["state"] != "ready":
@@ -805,6 +886,8 @@ class SchedulerService:
                 "gpu_safety_reserve_mib": float(reserve), "task_plan": task_plan,
                 "config_version": config_version,
             }
+            if profile is not None:
+                config["workstation_profile"] = profile
             self._db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (
                 batch_id, BatchState.DRAFT.value, now, now, json.dumps(config),
             ))
@@ -844,6 +927,7 @@ class SchedulerService:
                     item = json.loads(item_row["item_json"])
                     item["policy_id"] = selected_policy_id
                     self._save_item(item["item_id"], item)
+            self._apply_batch_workstation_profile(config)
             self._set_batch_state(batch_id, BatchState.QUEUED.value)
             self._dispatch_locked()
             self._refresh_batch_state(batch_id)
@@ -1023,6 +1107,7 @@ class SchedulerService:
                     "UPDATE manual_requests SET state='pending',message=NULL WHERE batch_id=? AND item_id=?",
                     (batch_id, item["item_id"]),
                 )
+            self._apply_batch_workstation_profile(json.loads(row["config_json"]))
             self._set_batch_state(batch_id, BatchState.QUEUED.value)
             self._dispatch_locked()
             self._refresh_batch_state(batch_id)

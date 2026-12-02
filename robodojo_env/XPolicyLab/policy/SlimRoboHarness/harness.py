@@ -1,0 +1,441 @@
+"""Code-as-harness scaffolding for SlimRoboHarness.
+
+Implements the survey view of *code as agent harness*: episode-local, executable,
+inspectable, and stateful artifacts that mediate planning, memory, and verification.
+All artifacts are created at test time inside the episode workspace and never reused
+across episodes.
+"""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+from typing import Any
+
+#: Files seeded into the agent's sandbox workspace before the first model turn.
+HARNESS_PACKAGE = "harness"
+HARNESS_FILES: dict[str, str] = {
+    f"{HARNESS_PACKAGE}/__init__.py": textwrap.dedent(
+        '''\
+        """Episode-local code harness: plan, memory, verify.
+
+        Import with ``import harness``.  All state lives as files under
+        ``harness/`` in the workspace so later cells can read, revise, and
+        verify progress through executable artifacts rather than latent text.
+        """
+
+        from .memory import Memory
+        from .plan import Plan
+        from .verify import Verify
+
+        __all__ = ["Plan", "Memory", "Verify"]
+        '''
+    ),
+    f"{HARNESS_PACKAGE}/plan.py": textwrap.dedent(
+        '''\
+        """Executable plan artifact (Plan-Execute-Verify)."""
+
+        from __future__ import annotations
+
+        import json
+        from pathlib import Path
+
+        _PATH = Path("harness") / "plan.json"
+
+
+        class Plan:
+            """Structured milestones the agent revises through the episode."""
+
+            def __init__(self, path: Path | None = None) -> None:
+                self.path = Path(path) if path is not None else _PATH
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if not self.path.exists():
+                    self._write({"goal": "", "milestones": [], "next": None, "notes": []})
+
+            def _read(self) -> dict:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+
+            def _write(self, data: dict) -> None:
+                self.path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\\n",
+                    encoding="utf-8",
+                )
+
+            def set_goal(self, goal: str) -> dict:
+                data = self._read()
+                data["goal"] = str(goal)
+                self._write(data)
+                return data
+
+            def add_milestone(
+                self,
+                name: str,
+                *,
+                target: str = "",
+                evidence: str = "",
+                status: str = "not_started",
+            ) -> dict:
+                data = self._read()
+                data["milestones"].append(
+                    {
+                        "name": str(name),
+                        "target": str(target),
+                        "evidence": str(evidence),
+                        "status": str(status),
+                    }
+                )
+                if data.get("next") is None:
+                    data["next"] = str(name)
+                self._write(data)
+                return data
+
+            def mark(self, name: str, status: str, *, note: str = "") -> dict:
+                data = self._read()
+                for item in data["milestones"]:
+                    if item["name"] == name:
+                        item["status"] = str(status)
+                        if note:
+                            item["last_note"] = str(note)
+                        break
+                else:
+                    raise KeyError(f"unknown milestone: {name!r}")
+                self._write(data)
+                return data
+
+            def set_next(self, name: str | None) -> dict:
+                data = self._read()
+                data["next"] = name
+                self._write(data)
+                return data
+
+            def note(self, text: str) -> dict:
+                data = self._read()
+                data.setdefault("notes", []).append(str(text))
+                self._write(data)
+                return data
+
+            def show(self) -> dict:
+                return self._read()
+        '''
+    ),
+    f"{HARNESS_PACKAGE}/memory.py": textwrap.dedent(
+        '''\
+        """Episode-local memory artifact for reusable notes and helpers."""
+
+        from __future__ import annotations
+
+        import json
+        from pathlib import Path
+
+        _PATH = Path("harness") / "memory.json"
+
+
+        class Memory:
+            """Short-lived notes and skills for *this episode only*."""
+
+            def __init__(self, path: Path | None = None) -> None:
+                self.path = Path(path) if path is not None else _PATH
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if not self.path.exists():
+                    self._write({"facts": [], "skills": [], "failures": []})
+
+            def _read(self) -> dict:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+
+            def _write(self, data: dict) -> None:
+                self.path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\\n",
+                    encoding="utf-8",
+                )
+
+            def remember_fact(self, fact: str) -> dict:
+                data = self._read()
+                data["facts"].append(str(fact))
+                self._write(data)
+                return data
+
+            def remember_skill(self, name: str, how: str) -> dict:
+                data = self._read()
+                data["skills"].append({"name": str(name), "how": str(how)})
+                self._write(data)
+                return data
+
+            def remember_failure(self, what: str, fix: str = "") -> dict:
+                data = self._read()
+                data["failures"].append({"what": str(what), "fix": str(fix)})
+                self._write(data)
+                return data
+
+            def show(self) -> dict:
+                return self._read()
+        '''
+    ),
+    f"{HARNESS_PACKAGE}/verify.py": textwrap.dedent(
+        '''\
+        """Verification artifact: record evidence after each action phase."""
+
+        from __future__ import annotations
+
+        import json
+        from pathlib import Path
+
+        _PATH = Path("harness") / "verify.jsonl"
+
+
+        class Verify:
+            """Append-only evidence log used by the Plan-Execute-Verify loop."""
+
+            def __init__(self, path: Path | None = None) -> None:
+                self.path = Path(path) if path is not None else _PATH
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if not self.path.exists():
+                    self.path.write_text("", encoding="utf-8")
+
+            def check(
+                self,
+                milestone: str,
+                *,
+                ok: bool,
+                evidence: str,
+                observation: str = "",
+            ) -> dict:
+                record = {
+                    "milestone": str(milestone),
+                    "ok": bool(ok),
+                    "evidence": str(evidence),
+                    "observation": str(observation),
+                }
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
+                return record
+
+            def recent(self, n: int = 5) -> list:
+                lines = [
+                    line
+                    for line in self.path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                return [json.loads(line) for line in lines[-max(0, int(n)) :]]
+        '''
+    ),
+}
+
+
+PRIMITIVES_CONTRACT = textwrap.dedent(
+    """\
+    # Embodied Primitives (preferred action syntax)
+
+    An episode-local package `primitives` wraps the low-level `robo` API as
+    task-agnostic skills. Bind once, then prefer staged primitives over raw
+    `robo.move_to` / `robo.set_gripper` for ordinary pick-place work:
+
+    ```python
+    import primitives
+    sk = primitives.bind(robo)
+
+    obj = sk.find("the red cube")                 # perceive → Result
+    sk.approach_top("right", obj)                 # accepts find Result; INSPECT
+    sk.descend_grasp("right", obj)                # descend; INSPECT alignment
+    grip = sk.close("right")                      # irreversible; confirm holding
+    sk.lift("right", dz=0.08)
+    support = sk.find("the blue cube")
+    sk.place_on("right", support)                 # carry + descend; do not open yet
+    sk.open("right")                              # release; INSPECT placement
+    sk.home()
+    ```
+
+
+    Primitive catalogue (all return `Result(ok, evidence, data, error)`):
+
+    | Primitive | Role |
+    | --- | --- |
+    | `find(query)` / `relocalize(query, arm)` | perceive / wrist re-measure |
+    | `goto(arm, xyz, ...)` | atomic move |
+    | `approach_top(arm, obj)` | move above object, pitch=90 |
+    | `descend_grasp(arm, obj)` | descend to grasp height (no close) |
+    | `close(arm)` / `open(arm)` | gripper |
+    | `lift(arm, dz=...)` | lift while keeping hold |
+    | `place_at(arm, xyz)` / `place_on(arm, support)` | carry and descend (no open) |
+    | `push_along(arm, start, end)` | contact push |
+    | `home(arm=\"both\")` | return to start pose |
+    | `holding(arm)` / `snapshot()` | readonly evidence helpers |
+
+    Grammar rules:
+    - Keep observe → approach → descend → close → lift → place → open → home
+      in **separate cells** whenever the next action depends on new evidence.
+    - After each motion-bearing primitive, feed `result.ok` / `result.evidence`
+      into `verify.check(...)` and `plan.mark(...)`.
+    - Composites like `place_on` still do **not** open the gripper; release is
+      always an explicit `open` cell.
+    - Low-level `robo.*` remains available for unusual motions; prefer primitives
+      for the common path.
+    - Primitives are general skills, not task recipes: choose arguments from the
+      current official description and live observations only.
+    """
+)
+
+
+HARNESS_CONTRACT = textwrap.dedent(
+    """\
+    # Code as Agent Harness
+
+    You are SlimRoboHarness. Code is not only the action you emit — it is the harness
+    that keeps reasoning, acting, and environment state executable, inspectable,
+    and stateful across cells.
+
+    An episode-local Python package `harness` is already in your workspace:
+
+    ```python
+    import harness
+    import primitives
+
+    plan = harness.Plan()
+    memory = harness.Memory()
+    verify = harness.Verify()
+    sk = primitives.bind(robo)
+    ```
+
+    Follow a closed Plan-Execute-Verify loop using these artifacts:
+
+    1. **Plan (first `python` cell, before any motion).**
+       - `plan.set_goal(...)` from the official task description and current images.
+       - Add ordered milestones with `plan.add_milestone(name, target=..., evidence=...)`.
+       - Each milestone needs observable evidence of completion (images / gripper /
+         robot state). A successful command alone is not evidence.
+       - Call `plan.show()` so later cells can reload the same plan from disk.
+       - Bind primitives once: `sk = primitives.bind(robo)`.
+
+    2. **Execute (bounded action phase).**
+       - Advance only the plan's current `next` milestone.
+       - Prefer `primitives` staged skills (find / approach_top / descend_grasp /
+         close / lift / place_on / open / home).
+       - Keep observe → approach → confirm → irreversible-action in separate cells.
+
+    3. **Verify (after every motion-bearing cell).**
+       - Inspect returned images and state.
+       - `verify.check(milestone, ok=result.ok, evidence=result.evidence, observation=...)`.
+       - `plan.mark(milestone, "confirmed"|"blocked"|"in_progress", note=...)`.
+       - On failure: `memory.remember_failure(...)`, recover, then continue.
+       - On useful reusable procedure: `memory.remember_skill(name, how=...)`.
+
+    4. **Finish.**
+       - Call `finish` only after the final milestone is confirmed by evidence, or
+         when stuck after recovery attempts. Summarize remaining uncertainty.
+
+    Harness rules:
+    - Treat `harness/plan.json`, `harness/memory.json`, and `harness/verify.jsonl`
+      as the source of truth across cells — reload with `Plan().show()` /
+      `Memory().show()` / `Verify().recent()` when needed.
+    - Do not invent task-specific recipes prepared before this episode. Build the
+      plan from the current official description and live observations only.
+    - Do not reuse notes from other episodes; this workspace is episode-local.
+    """
+)
+
+
+def _package_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def _copy_tree(src: Path, dst: Path, prefix: str) -> list[str]:
+    written: list[str] = []
+    if not src.is_dir():
+        return written
+    for path in sorted(src.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.name == "__pycache__" or path.suffix == ".pyc":
+            continue
+        rel = path.relative_to(src)
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes())
+        written.append(f"{prefix}/{rel.as_posix()}")
+    return written
+
+
+def seed_workspace(workspace: Path) -> list[str]:
+    """Write harness + primitives packages into ``workspace``."""
+
+    root = Path(workspace)
+    written: list[str] = []
+    for relative, source in HARNESS_FILES.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        written.append(relative.replace("\\", "/"))
+
+    seed_root = _package_dir() / "workspace_seed"
+    written.extend(_copy_tree(seed_root / "primitives", root / "primitives", "primitives"))
+
+    marker = {
+        "system": "slimroboharness",
+        "harness": "plan-execute-verify",
+        "primitives": "embodied-skills-v1",
+        "files": written,
+    }
+    (root / HARNESS_PACKAGE / "meta.json").write_text(
+        json.dumps(marker, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    written.append(f"{HARNESS_PACKAGE}/meta.json")
+    (root / "primitives" / "meta.json").write_text(
+        json.dumps(
+            {
+                "system": "slimroboharness",
+                "primitives": "embodied-skills-v1",
+                "api": [
+                    "find",
+                    "relocalize",
+                    "goto",
+                    "approach_top",
+                    "descend_grasp",
+                    "close",
+                    "open",
+                    "lift",
+                    "place_at",
+                    "place_on",
+                    "push_along",
+                    "home",
+                    "holding",
+                    "snapshot",
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    written.append("primitives/meta.json")
+    return written
+
+
+def build_slimroboharness_prompt(base_prompt: str) -> str:
+    """Prepend harness + primitives contracts to the standard robot prompt."""
+
+    return (
+        "\n\n".join(
+            [
+                HARNESS_CONTRACT.strip(),
+                PRIMITIVES_CONTRACT.strip(),
+                base_prompt.strip(),
+            ]
+        )
+        + "\n"
+    )
+
+
+def harness_result_fields(written: list[str]) -> dict[str, Any]:
+    """Extra fields recorded into ``result.json`` for SlimRoboHarness episodes."""
+
+    return {
+        "system": "slimroboharness",
+        "harness": {
+            "paradigm": "code-as-agent-harness",
+            "loop": "plan-execute-verify",
+            "primitives": "embodied-skills-v1",
+            "seeded_files": list(written),
+        },
+    }

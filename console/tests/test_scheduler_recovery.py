@@ -186,12 +186,14 @@ class SchedulerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.service.workstation_pool()["pool_sizes"], {self.pool_id: 2, other_pool: 5})
         self.assertEqual(self.service.workstation_pool_config(self.node_id)["pool_sizes"], {self.pool_id: 2})
         self.assertEqual(self.service.workstation_pool_config("other-node")["pool_sizes"], {})
-        for size in (False, 0, 31):
+        for size in (False, -1, 31):
             with self.subTest(size=size), self.assertRaises(SchedulerError):
                 self.service.workstation_pool(size, other_pool)
         with self.assertRaises(SchedulerError):
             self.service.workstation_pool(4, "other-node-gpu-9")
         self.assertEqual(self.service.workstation_pool(4)["pool_sizes"], {self.pool_id: 2, other_pool: 4})
+        self.service.workstation_pool(0, other_pool)
+        self.assertEqual(self.service.workstation_pool_config("other-node")["pool_sizes"], {other_pool: 0})
 
     def test_accepted_execution_event_refreshes_node_liveness(self):
         with self.service._lock, self.service._db:

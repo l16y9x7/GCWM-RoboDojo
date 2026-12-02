@@ -1,0 +1,19 @@
+[Unit]
+Description=RoboDojo simulation runtime on node 63
+Requires=robodojo-docker.service
+After=robodojo-docker.service network-online.target
+RequiresMountsFor=/data3/RoboDojoGo/RoboDojo
+
+[Service]
+Type=exec
+User=skylar
+WorkingDirectory=/data3/RoboDojoGo/RoboDojo
+ExecStart=/bin/bash -ec 'set -a; . sim_execution/.env; exec /usr/bin/python3 -u -m sim_execution.runtime serve'
+ExecStartPost=/bin/sh -c 'echo "$MAINPID" > var/sim_execution.pid'
+StandardOutput=append:/data3/RoboDojoGo/RoboDojo/var/sim_execution.log
+StandardError=inherit
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

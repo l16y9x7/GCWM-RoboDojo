@@ -174,5 +174,18 @@ class SimNodeHTTPIntegrationTests(unittest.TestCase):
         self.assertEqual(RuntimeState.commands[-1], RuntimeState.commands[-2])
         self.assertEqual(RuntimeState.status["pool_sizes"], {"http-node-gpu-2": 5})
 
+        for gpu in ("2", "3"):
+            self.scheduler_service.workstation_pool(0, f"http-node-gpu-{gpu}")
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(RuntimeState.status["pool_sizes"], {"http-node-gpu-2": 0, "http-node-gpu-3": 0})
+        RuntimeState.status["workstations"] = []
+        for process in RuntimeState.status["processes"]:
+            process["state"] = "stopped"
+        self.agent._refresh_runtime(force=True)
+        self.agent._register()
+        node = self.scheduler_service.get_node("http-node")
+        self.assertEqual(node["state"], "online")
+        self.assertEqual(node["workstations"], [])
+
 if __name__ == "__main__":
     unittest.main()

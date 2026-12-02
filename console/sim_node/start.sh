@@ -325,32 +325,32 @@ usage() {
 
 action="${1:-start}"
 case "$action" in
+  start|stop|restart|status|check|clear-event) load_config ;;
+esac
+if [[ -n "${SIM_NODE_SYSTEMD_UNIT:-}" ]]; then
+  case "$action" in start|stop|restart) exec systemctl "$action" "$SIM_NODE_SYSTEMD_UNIT" ;; esac
+fi
+case "$action" in
   start)
-    load_config
     start_agent
     ;;
   stop)
-    load_config
     stop_agent
     ;;
   restart)
-    load_config
     stop_agent
     start_agent
     ;;
   status)
-    load_config
     show_status
     ;;
   logs)
     show_logs
     ;;
   check)
-    load_config
     check_config
     ;;
   clear-event)
-    load_config
     clear_event "${@:2}"
     ;;
   -h|--help|help)

@@ -1,5 +1,7 @@
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from time import perf_counter
 import importlib
 import inspect
 import json
@@ -60,6 +62,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.eval_batch = self.eval_cfg.get("eval_batch", False)
             self.eval_num = int(self.eval_cfg.get("eval_num", 50))
             self.policy_name = self.eval_cfg.get("policy_name", None)
+            managed_run = os.getenv("ROBODOJO_WAVE_MANIFEST_PATH") or os.getenv("ROBODOJO_POLICY_SESSION_ID")
+            self.preparation_mode = os.getenv("ROBODOJO_SCENE_PREP_MODE", "fast" if managed_run else "official")
+            if self.preparation_mode not in {"fast", "official"}:
+                raise ValueError("ROBODOJO_SCENE_PREP_MODE must be fast or official")
             self.additional_info = self.eval_cfg.get("additional_info", "")
             self.eval_seed = self.eval_cfg.get("seed", 0)
             self.physx_monitor_enabled = bool(self.eval_cfg.get("physx_monitor_enabled", False))
@@ -283,7 +289,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 else:
                     self.current_env_seed_map[idx] = seed[idx]
 
-            super().reset(seed=self.env_seeds, options=options)
+            with self._preparation_phase("load_layout"):
+                super().reset(seed=self.env_seeds, options=options)
             self.obs_manager.reset()  # Reset observation manager for the next episode
             self.setup_scene()
             self.robot_manager.set_origin_endpose()
@@ -293,22 +300,47 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.model_client.call(func_name="reset")
             self._notify_runtime_scene_ready()
 
+        @contextmanager
+        def _preparation_phase(self, phase):
+            fields = {"run_id": self.run_id, "phase": phase, "mode": self.preparation_mode}
+            print(json.dumps({"event": "scene_preparation_started", **fields}), flush=True)
+            started = perf_counter()
+            try:
+                yield
+            finally:
+                print(json.dumps({"event": "scene_preparation_timing", **fields,
+                                  "seconds": round(perf_counter() - started, 3)}), flush=True)
+
         def setup_scene(self):
-            self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
+            with self._preparation_phase("apply_poses"):
+                self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
             self._align_layout_success()
-            success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
+            fast = self.preparation_mode == "fast"
+            with self._preparation_phase("layout_stability"):
+                success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(
+                    self, ready_window=20 if fast else 0,
+                )
             unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
             self.unstable_nums += len(unstable_envs)
             self.episode_nums -= len(unstable_envs)
             if not success or self.episode_nums <= 0:
                 raise UnStableError("All scene Unstable Error!")
-            for _ in range(10):
-                self.render()
-            for idx in range(200):
-                self.sim_step()
-                if idx % 5 == 0:
-                    self.obs_manager.render_for_capture()
-                    self.obs_manager.get_obs()
+            with self._preparation_phase("camera_warmup"):
+                if fast:
+                    env_ids = [i for i in self.current_env_seed_map if not self.end_flag[i]]
+                    try:
+                        self.obs_manager.warmup_cameras(env_ids)
+                    except TimeoutError as exc:
+                        print(f"[scene_ready] {exc}; using full camera warmup", flush=True)
+                        fast = False
+                if not fast:
+                    for _ in range(10):
+                        self.render()
+                    for idx in range(200):
+                        self.sim_step()
+                        if idx % 5 == 0:
+                            self.obs_manager.render_for_capture()
+                            self.obs_manager.get_obs()
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
 

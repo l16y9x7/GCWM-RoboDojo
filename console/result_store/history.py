@@ -58,6 +58,47 @@ def contained(path: Path, root: Path) -> bool:
         return False
 
 
+def _live_trace(directory: Path) -> dict:
+    progress = {}
+    card = directory / "card.json"
+    if contained(card, directory):
+        limit = read_json(card).get("max_env_steps")
+        if isinstance(limit, int) and limit > 0:
+            progress["step_limit"] = limit
+    steps = directory / "steps"
+    if steps.is_dir() and contained(steps, directory):
+        folders = sorted((p for p in steps.iterdir() if p.name.isdecimal()),
+                         key=lambda p: int(p.name), reverse=True)
+        for folder in folders:
+            path = folder / "frames.json"
+            if not contained(path, directory):
+                continue
+            try:
+                frames = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if isinstance(frames, list):
+                last = next((f for f in reversed(frames) if isinstance(f, dict)
+                             and isinstance(f.get("sim_step"), int)), None)
+                if last:
+                    progress.update(sim_step=last["sim_step"], tool=last.get("tool"))
+                    break
+    calls = directory / "calls.live.jsonl"
+    if contained(calls, directory) and calls.is_file():
+        with calls.open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 65536))
+            for line in reversed(stream.read().splitlines()):
+                try:
+                    call = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(call, dict) and isinstance(call.get("tool"), str):
+                    progress.update(tool=call["tool"], tool_phase=call.get("phase"))
+                    break
+    return progress
+
+
 class HistoryCatalog:
     def __init__(self, root: str | Path, video_root: str | Path | None = None, *,
                  agent_results_root: str | Path | None = None, cache_seconds=10):
@@ -74,6 +115,8 @@ class HistoryCatalog:
         self._files: dict[tuple[str, str], dict[str, Path]] = {}
         self._agent_runs: dict[tuple[str, str], tuple[dict[str, dict], dict[str, Path]]] = {}
         self._agent_result_dirs: dict[tuple[str, str], str] = {}
+        self._live_dirs = {}
+        self._live_index_at = 0.0
 
     def _video_index(self):
         index = {}
@@ -186,6 +229,33 @@ class HistoryCatalog:
             if batch and run and _SAFE.fullmatch(str(batch)) and _SAFE.fullmatch(str(run)):
                 index[(str(batch), str(run))] = directory
         return index
+
+    def live_items(self, batch_id, items):
+        fields = ("item_id", "task_name", "layout_id", "seed", "state", "workstation_id",
+                  "simulation_run_id", "execution_id")
+        active = [{key: item.get(key) for key in fields} for item in items
+                  if item.get("state") in {"assigned", "preparing", "scene_ready", "running"}]
+        tracing = [row for row in active if row["simulation_run_id"] and row["state"] in {"running", "scene_ready"}]
+        if not tracing:
+            return active
+        with self._lock:
+            if (any((batch_id, row["simulation_run_id"]) not in self._live_dirs for row in tracing)
+                    and time.monotonic() - self._live_index_at >= 2):
+                self._live_dirs = self._agent_run_index()
+                self._live_index_at = time.monotonic()
+            directories = self._live_dirs
+        for row in tracing:
+            directory = directories.get((batch_id, row["simulation_run_id"]))
+            if not directory:
+                continue
+            metadata = read_json(directory / "batch_runtime.json")
+            if any(metadata.get(key) != row[key] for key in ("item_id", "execution_id", "simulation_run_id")):
+                continue
+            try:
+                row.update(_live_trace(directory))
+            except OSError:
+                continue  # Artifacts can move while a run is being finalized.
+        return active
 
     def _attach_agent_run(self, row, files, directory):
         root = self.agent_results_root

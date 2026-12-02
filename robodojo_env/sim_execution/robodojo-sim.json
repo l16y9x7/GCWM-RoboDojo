@@ -1,0 +1,15 @@
+{
+  "data-root": "/data2/skylar/robodojo-docker",
+  "exec-root": "/run/robodojo-docker/exec",
+  "pidfile": "/run/robodojo-docker/dockerd.pid",
+  "hosts": ["unix:///run/robodojo-docker/docker.sock"],
+  "group": "skylar",
+  "bridge": "none",
+  "iptables": false,
+  "ip6tables": false,
+  "ip-forward": false,
+  "ip-masq": false,
+  "userland-proxy": false,
+  "containerd-namespace": "robodojo",
+  "containerd-plugins-namespace": "plugins.robodojo"
+}

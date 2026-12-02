@@ -156,6 +156,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "GET", f"/v1/batches/{parts[2]}")
             return
         if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
+                _BATCH_ID.fullmatch(parts[2]) and parts[3] == "live-progress"):
+            batch_id = parts[2]
+            status, batch, error = self._upstream("scheduler", "GET", f"/v1/batches/{batch_id}")
+            if status != 200:
+                self._json(status or 503, batch or {"error": {"message": error or "scheduler unavailable"}})
+                return
+            items = self.server.result_store.history.live_items(batch_id, batch.get("items", []))
+            self._json(200, {"batch_id": batch_id, "items": items})
+            return
+        if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
                 _BATCH_ID.fullmatch(parts[2]) and parts[3] == "status"):
             self._proxy("scheduler", "GET", f"/v1/batches/{parts[2]}/status")
             return
@@ -200,6 +210,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if parts == ["api", "workstation-pool"]:
             self._proxy("scheduler", "POST", "/v1/workstation-pool", body)
+            return
+        if parts == ["api", "workstation-pool", "profiles"]:
+            self._proxy("scheduler", "POST", "/v1/workstation-pool/profiles", body)
             return
         if parts == ["api", "batches"]:
             policy_id = body.get("policy_id")

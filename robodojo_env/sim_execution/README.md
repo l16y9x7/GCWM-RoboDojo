@@ -22,11 +22,17 @@ cp sim_execution/.env.example sim_execution/.env
 ./sim_execution/start.sh status
 ```
 
-The 211 scheduler stores a default workstation count and optional limits for
-individual GPU resource pools (1–30 workstations each). `sim_node` applies these
-settings over the existing outbound scheduler connection.
-During shrink, active stations drain and remain visible until their executions
-are released.
+The 211 scheduler stores a default workstation count (1–30) and optional limits for
+individual GPU resource pools (0–30). At startup the runtime waits for `sim_node`
+to fetch the limits over the outbound scheduler connection. A limit of zero stops
+new assignments and stops the GPU's managed container once outstanding work has
+been released. Raising the limit starts that container again.
+
+Set `DOCKER_HOST` in the 63 runtime's `.env` to use a project-specific Docker socket.
+The Docker daemon's data root determines where images and container layers are stored.
+The asset, cache, and result bind mounts use their respective `SIM_EXEC_*` host paths.
+Node 63 uses `SIM_EXEC_GPU_DEVICE_MODE=cdi` to bind each container to
+`nvidia.com/gpu=<index>`. Other hosts can use the default `gpus` mode.
 At `1`, each execution follows the existing single-env path.
 Above `1`, the scheduler gives each start command the expected wave size. A wave
 may contain multiple tasks when it uses one policy and one GPU resource pool. The

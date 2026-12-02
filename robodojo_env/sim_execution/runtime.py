@@ -143,6 +143,12 @@ class Settings:
         self.workstations_per_gpu = 1
         self.pool_sizes: dict[str, int] = {}
         self.image = os.environ.get("SIM_EXEC_IMAGE", "robodojo-go-sim:local")
+        self.scene_prep_mode = os.environ.get("SIM_EXEC_SCENE_PREP_MODE", "fast")
+        if self.scene_prep_mode not in {"fast", "official"}:
+            raise ValueError("SIM_EXEC_SCENE_PREP_MODE must be fast or official")
+        self.gpu_device_mode = os.environ.get("SIM_EXEC_GPU_DEVICE_MODE", "gpus")
+        if self.gpu_device_mode not in {"gpus", "cdi"}:
+            raise ValueError("SIM_EXEC_GPU_DEVICE_MODE must be gpus or cdi")
         self.asset_path = _env_mount_path("SIM_EXEC_ASSETS_PATH", str(ROOT / "Assets"))
         self.asset_mount_path = self.asset_path.resolve()
         asset_compat_path = os.environ.get("SIM_EXEC_ASSETS_COMPAT_PATH", "").strip()
@@ -364,10 +370,11 @@ class DockerRuntime:
             mounts.extend([
                 "-v", f"{self.settings.asset_mount_path}:{self.settings.asset_compat_path}:ro",
             ])
+        device = ["--device", f"nvidia.com/gpu={gpu}"] if self.settings.gpu_device_mode == "cdi" else ["--gpus", f"device={gpu}"]
         self._run([
                 "docker", "run", "-d", "--name", name,
                 "--label", f"{self.OWNER_LABEL}=true", "--label", f"com.robodojo-go-sim.gpu={gpu}",
-                "--gpus", f"device={gpu}", "--network", "host", "--ipc", "host", "--shm-size", "16g",
+                *device, "--network", "host", "--ipc", "host", "--shm-size", "16g",
                 "-e", "OMNI_KIT_ACCEPT_EULA=YES", "-e", "ACCEPT_EULA=Y", "-e", "PRIVACY_CONSENT=Y",
                 *mounts,
                 "-v", f"{self.settings.results_path}:/workspace/RoboDojo/eval_result",
@@ -385,7 +392,13 @@ class DockerRuntime:
             name,
         ], check=False)
         if not result:
-            return {"container_id": name, "state": "missing", "running": False}
+            # Recovery must distinguish a genuinely absent container from an unreachable daemon.
+            try:
+                found = self._run(["docker", "ps", "-aq", "--filter", f"name=^{name}$"])
+                state = "unknown" if found else "missing"
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                state = "unavailable"
+            return {"container_id": name, "state": state, "running": False}
         parts = result.split("|", 4)
         if len(parts) != 5 or parts[3] != "true" or parts[4] != gpu:
             return {"container_id": name, "state": "unmanaged_name_conflict", "running": False}
@@ -484,6 +497,7 @@ class DockerRuntime:
             "source /root/miniconda3/etc/profile.d/conda.sh && conda activate RoboDojo && "
             f"echo $$ > {shlex.quote(pid_file)} && exec env "
             f"ROBODOJO_RUN_ID={shlex.quote(simulation_run_id)} "
+            f"ROBODOJO_SCENE_PREP_MODE={self.settings.scene_prep_mode} "
             f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} "
             f"ROBODOJO_SCENE_READY_PATH={shlex.quote(scene_ready_file)} "
             f"ROBODOJO_PROGRESS_PATH={shlex.quote(progress_file)} {session_env}{command_line}",
@@ -573,6 +587,7 @@ class DockerRuntime:
             f"echo $$ > {shlex.quote(pid_file)} && exec env "
             "-u ROBODOJO_POLICY_SESSION_ID "
             f"ROBODOJO_RUN_ID={shlex.quote(wave_id)} "
+            f"ROBODOJO_SCENE_PREP_MODE={self.settings.scene_prep_mode} "
             f"ROBODOJO_NUM_ENVS={len(members)} "
             f"ROBODOJO_WAVE_MANIFEST_PATH={shlex.quote(manifest_container)} "
             f"ROBODOJO_LIFECYCLE_PATH=/workspace/RoboDojo/eval_result/_runtime/waves/{wave_id}.lifecycle.json "
@@ -714,18 +729,24 @@ class RuntimeService:
         self.lock = threading.RLock()
         self.active: dict[str, dict[str, Any]] = {}
         self.unresolved: dict[str, dict[str, Any]] = {}
+        self._capacity_configured = False
+        self._ready_containers: set[str] = set()
+        self._container_wakeup = threading.Event()
+        self._container_thread: Thread | None = None
         self._release_recovery_stop = threading.Event()
         self._release_recovery_thread: Thread | None = None
         for row in self.journal.executions():
             if row["state"] in {
                 "accepted", "preparing", "running", "stopping", "unhealthy",
-                "succeeded_unreleased", "failed_unreleased", "stopped_unreleased",
+                "succeeded_unreleased", "failed_unreleased", "exception_unreleased", "stopped_unreleased",
             }:
                 self.unresolved[row["execution_id"]] = {**row, "state": "unknown"}
 
     def start(self) -> None:
-        self.docker.ensure_containers()
         self._recover_interrupted_executions()
+        if self._container_thread is None:
+            self._container_thread = Thread(target=self._container_loop, name="sim-gpu-containers", daemon=True)
+            self._container_thread.start()
         if self._release_recovery_thread is None:
             self._release_recovery_thread = Thread(
                 target=self._release_recovery_loop, name="sim-release-recovery", daemon=True,
@@ -746,8 +767,11 @@ class RuntimeService:
                 LOG.error("execution_recovery_missing_run_id execution_id=%s", execution_id)
                 continue
             try:
+                container = self.docker.container_status(gpu)
+                if not container["running"] and container["state"] not in {"missing", "exited", "created", "dead"}:
+                    raise RuntimeError(f"cannot confirm managed container state for GPU {gpu}")
                 wave_id = row.get("wave_id") or self._find_wave_id(execution_id)
-                if wave_id:
+                if container["running"] and wave_id:
                     if not row.get("wave_id"):
                         with self.journal.lock, self.journal.db:
                             self.journal.db.execute(
@@ -761,14 +785,14 @@ class RuntimeService:
                     clear_wave = getattr(self.docker, "clear_wave_marker", None)
                     if clear_wave:
                         clear_wave(gpu, wave_id)
-                else:
+                elif container["running"]:
                     terminate = getattr(self.docker, "terminate_execution", None)
                     if terminate is None:
                         raise RuntimeError("Docker runtime cannot verify and stop an orphaned execution")
                     if terminate(gpu, run_id) is False:
                         raise RuntimeError("execution process exit was not confirmed")
                 clear_marker = getattr(self.docker, "clear_execution_marker", None)
-                if clear_marker:
+                if container["running"] and clear_marker:
                     clear_marker(gpu, run_id)
                 finished_at = utc_now()
                 result = {"success": False, "source": "robodojo_runtime",
@@ -808,9 +832,48 @@ class RuntimeService:
 
     def close(self) -> None:
         self._release_recovery_stop.set()
+        self._container_wakeup.set()
+        if self._container_thread is not None:
+            self._container_thread.join(timeout=5)
         if self._release_recovery_thread is not None:
             self._release_recovery_thread.join(timeout=5)
         self.journal.close()
+
+    def _container_loop(self) -> None:
+        while not self._release_recovery_stop.is_set():
+            self._container_wakeup.clear()
+            self._sync_containers()
+            self._container_wakeup.wait(5)
+
+    def _sync_containers(self) -> None:
+        if not self._capacity_configured:
+            return
+        for gpu in self.settings.gpus:
+            if self._release_recovery_stop.is_set():
+                return
+            try:
+                running = self.docker.container_status(gpu)["running"]
+                with self.lock:
+                    enabled = self.settings.workstation_capacity(gpu) > 0
+                    if enabled and running:
+                        self._ready_containers.add(gpu)
+                        continue
+                    self._ready_containers.discard(gpu)
+                    if not enabled and (not running or gpu in self.active or any(
+                        row.get("gpu_index") == gpu for row in self.unresolved.values()
+                    )):
+                        continue
+                # Docker calls may take seconds. Heartbeats and other GPUs must stay responsive.
+                if enabled:
+                    self.docker.ensure_container(gpu)
+                    if self.docker.container_status(gpu)["running"]:
+                        with self.lock:
+                            if self.settings.workstation_capacity(gpu) > 0:
+                                self._ready_containers.add(gpu)
+                else:
+                    self.docker.stop_container(gpu)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                LOG.exception("container_capacity_sync_failed gpu_index=%s", gpu)
 
     def _release_recovery_loop(self) -> None:
         while not self._release_recovery_stop.is_set():
@@ -954,25 +1017,40 @@ class RuntimeService:
         processes = []
         pools = []
         stations = []
-        all_ready = True
         with self.lock:
-            default_capacity = self.settings.workstations_per_gpu
+            configured = self._capacity_configured
+            all_ready = configured
+            default_capacity = self.settings.workstations_per_gpu if configured else None
             pool_sizes = self.settings.pool_sizes.copy()
-            configured_ids = {gpu: self.settings.workstation_ids(gpu) for gpu in self.settings.gpus}
+            configured_ids = {gpu: self.settings.workstation_ids(gpu) if configured else () for gpu in self.settings.gpus}
+            ready_containers = self._ready_containers.copy()
         for gpu in self.settings.gpus:
             container = self.docker.container_status(gpu)
+            with self.lock:
+                active = self.active.get(gpu)
+                unknowns = {item.get("workstation_id"): item for item in self.unresolved.values()
+                            if item.get("gpu_index") == gpu}
+            if not active and not unknowns and (not configured_ids[gpu] or gpu not in ready_containers):
+                if not configured or configured_ids[gpu]:
+                    state = "starting"
+                    all_ready = False
+                else:
+                    state = "stopping" if container["running"] else "stopped"
+                processes.append({"process_id": f"container-{container['container_id']}", "gpu_index": gpu,
+                                  "state": state, "runtime_kind": "managed_container", "container_id": container["container_id"]})
+                pools.append({"gpu_id": f"host-gpu-{gpu}", "gpu_index": gpu})
+                continue
             gpu_probe = getattr(self.docker, "gpu_access_status", None)
             gpu_available, gpu_error = gpu_probe(gpu) if gpu_probe and container["running"] else (
                 bool(container["running"]), None if container["running"] else "managed container is not running",
             )
             process_id = f"container-{container['container_id']}"
-            active = self.active.get(gpu)
-            unknowns = {item.get("workstation_id"): item for item in self.unresolved.values()
-                        if item.get("gpu_index") == gpu}
             state = "error" if not container["running"] or not gpu_available or unknowns else (
                 "running" if active else "ready"
             )
-            all_ready = all_ready and container["running"] and gpu_available and not unknowns
+            all_ready = all_ready and container["running"] and gpu_available and not unknowns and (
+                not configured_ids[gpu] or gpu in ready_containers
+            )
             processes.append({"process_id": process_id, "gpu_index": gpu, "state": state,
                               "runtime_kind": "managed_container", "container_id": container["container_id"],
                               "gpu_available": gpu_available, "gpu_error": gpu_error})
@@ -1019,7 +1097,7 @@ class RuntimeService:
             pool_sizes = payload.get("pool_sizes", {})
             known_pools = {f"{self.settings.node_id}-gpu-{gpu}" for gpu in self.settings.gpus}
             if not isinstance(pool_sizes, dict) or any(
-                pool_id not in known_pools or type(size) is not int or not 1 <= size <= 30
+                pool_id not in known_pools or type(size) is not int or not 0 <= size <= 30
                 for pool_id, size in pool_sizes.items()
             ):
                 return {"error": {"code": "invalid_command", "message": "invalid per-GPU workstation capacity"}}, 400
@@ -1032,6 +1110,10 @@ class RuntimeService:
                     return {"error": {"code": "invalid_command", "message": str(exc)}}, 400
                 self.settings.workstations_per_gpu = capacity
                 self.settings.pool_sizes = pool_sizes.copy()
+                self._capacity_configured = True
+                self._ready_containers.intersection_update(gpu for gpu in self.settings.gpus
+                                                          if self.settings.workstation_capacity(gpu) > 0)
+                self._container_wakeup.set()
                 active_ids = {
                     member["identity"].get("workstation_id")
                     for active in self.active.values()
@@ -1061,6 +1143,8 @@ class RuntimeService:
                     gpu = self.settings.workstation_gpu(payload["workstation_id"])
                     if gpu is None or payload["workstation_id"] not in self.settings.workstation_ids(gpu):
                         raise ValueError("workstation_id is outside the configured capacity")
+                    if gpu not in self._ready_containers:
+                        return {"accepted": False, "message": "GPU container is waiting for capacity or startup"}, 200
                     active = self.active.get(gpu)
                     member_ids = {item["identity"].get("workstation_id") for item in active.get("members", [])} \
                         if active and "members" in active else (
@@ -2717,6 +2801,10 @@ def manage(action: str, gpu: str | None = None) -> None:
         return
     if action == "recreate":
         docker.recreate_containers()
+        return
+    if action == "remove-containers":
+        for gpu in settings.gpus:
+            docker.remove_container(gpu)
         return
     if action in {"start-container", "restart-container", "stop-container"}:
         if gpu is None or gpu not in settings.gpus:

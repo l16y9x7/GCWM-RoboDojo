@@ -94,6 +94,8 @@ class _Handler(BaseHTTPRequestHandler):
             parts = [part for part in parsed.path.split("/") if part]
             if parts == ["v1", "results"]:
                 self._json(201, self._result_store().create(body))
+            elif parts == ["v1", "workstation-pool", "profiles"]:
+                self._json(200, self.server.service.save_workstation_profile(body.get("name")))
             elif parts == ["v1", "workstation-pool"]:
                 if "resource_pool_id" in body and ("size" not in body or not isinstance(body["resource_pool_id"], str)):
                     raise SchedulerError("invalid_workstation_pool", "provide size and an optional GPU resource pool ID")

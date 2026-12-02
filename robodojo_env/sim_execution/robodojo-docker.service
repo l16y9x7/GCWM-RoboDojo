@@ -1,0 +1,19 @@
+[Unit]
+Description=RoboDojo simulation Docker on data2
+After=local-fs.target
+RequiresMountsFor=/data2/skylar/robodojo-docker
+ConditionPathIsMountPoint=/data2
+
+[Service]
+Type=notify
+RuntimeDirectory=robodojo-docker
+RuntimeDirectoryMode=0711
+ExecStart=/usr/bin/dockerd --config-file=/etc/docker/robodojo-sim.json
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+Delegate=yes
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

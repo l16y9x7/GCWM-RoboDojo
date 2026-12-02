@@ -27,7 +27,7 @@ does not advance physics.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 _DISPATCHER_PATH = "/Render/PostProcess/SDGPipeline/PostProcessDispatcher"
 
@@ -40,6 +40,10 @@ ZERO_DELAY_KIT_SETTINGS = {
 
 _warned_missing_settings = False
 _reported_active = False
+
+
+class CameraFrameUnavailable(RuntimeError):
+    """The configured annotator has not populated its buffer yet."""
 
 
 def zero_delay_kit_args() -> str:
@@ -129,6 +133,7 @@ def wait_for_latest_cameras(
     capture_manager=None,
     min_passes: int = 1,
     max_passes: int = 16,
+    frame_ready: Callable[[], bool] | None = None,
 ) -> int:
     """Render until the dispatcher has delivered ``min_passes`` new frames.
 
@@ -154,10 +159,14 @@ def wait_for_latest_cameras(
         stamp = dispatcher_time()
         if stamp is None or last_stamp is None:
             # No dispatcher clock to watch: fall back to counting renders.
-            delivered = passes
+            if frame_ready is None:
+                delivered = passes
         elif stamp != last_stamp:
             delivered += 1
+        fresh = stamp is not None and last_stamp is not None and stamp != last_stamp
         last_stamp = stamp
-        if delivered >= required:
-            break
+        if delivered >= required and (frame_ready is None or (fresh and frame_ready())):
+            return passes
+    if frame_ready is not None:
+        raise TimeoutError(f"No valid fresh camera observation after {passes} renders ({delivered} frame deliveries)")
     return passes

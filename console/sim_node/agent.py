@@ -229,7 +229,7 @@ class SimNodeAgent:
             overrides = config.get("pool_sizes", {})
             if (isinstance(capacity, bool) or not isinstance(capacity, int)
                     or not 1 <= capacity <= 30 or not isinstance(revision, str) or not isinstance(overrides, dict)
-                    or any(type(size) is not int or not 1 <= size <= 30 for size in overrides.values())):
+                    or any(type(size) is not int or not 0 <= size <= 30 for size in overrides.values())):
                 raise HttpApiError("scheduler workstation config is invalid")
             configured_pools = {f"{self.config.node_id}-gpu-{gpu}" for gpu in self.config.gpu_indices}
             pool_sizes = {key: size for key, size in overrides.items() if key in configured_pools}
@@ -273,10 +273,11 @@ class SimNodeAgent:
                 for item in self._runtime_status.get("processes", [])
                 if isinstance(item, dict) and item.get("state") in {ProcessState.READY.value, ProcessState.RUNNING.value}
             }
-            if not set(self.config.gpu_indices).issubset(process_indices):
-                return False
+            pool_sizes = self._runtime_status.get("pool_sizes", {})
             return self._runtime_status.get("ready") is True and all(
-                self._station_ids(gpu) for gpu in self.config.gpu_indices
+                pool_sizes.get(f"{self.config.node_id}-gpu-{gpu}") == 0
+                or (gpu in process_indices and self._station_ids(gpu))
+                for gpu in self.config.gpu_indices
             )
 
     def _runtime_snapshot_fresh(self) -> bool:

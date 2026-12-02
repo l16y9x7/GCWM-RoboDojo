@@ -364,6 +364,43 @@ class WebAPITests(unittest.TestCase):
         self.assertEqual(restored["pool_sizes"], dict(zip(pool_ids, [1, 3, 2, 3])))
         self.assertNotIn(pool_ids[1], restored["overridden_pools"])
 
+    def test_saved_gpu_profile_switches_globally_on_start_and_keeps_inflight_work(self):
+        pools = ["sim-test-gpu-0", "sim-test-gpu-1"]
+        self.scheduler_service.register_node({
+            "node_id": "sim-test",
+            "resource_pools": [{"resource_pool_id": pool, "gpu_id": pool, "memory_total_mib": 24576,
+                                "memory_free_mib": 20000} for pool in pools],
+            "workstations": [{"resource_pool_id": pool, "workstation_id": f"{pool}-ws-01"} for pool in pools],
+        })
+        self.scheduler_service.register_policy("test-policy")
+        drafts = []
+        for disabled, name in enumerate(("用卡1", "用卡0")):
+            if disabled:
+                self.request("POST", "/api/workstation-pool", {"resource_pool_id": pools[0], "size": None})
+            self.request("POST", "/api/workstation-pool", {"resource_pool_id": pools[disabled], "size": 0})
+            _, saved = self.request("POST", "/api/workstation-pool/profiles", {"name": name})
+            self.assertIn(name, saved["profiles"])
+            _, draft = self.request("POST", "/api/batches", {
+                "task_plan": [{"task_name": "stack_blocks"}], "workstation_profile_name": name,
+            })
+            self.assertEqual(draft["workstation_profile"]["overrides"], {pools[disabled]: 0})
+            drafts.append(draft["batch_id"])
+        # Overwriting a name later must not change a draft's saved selection.
+        self.request("POST", "/api/workstation-pool/profiles", {"name": "用卡1"})
+        _, before = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(before["pool_sizes"], {pools[0]: 1, pools[1]: 0})
+        self.scheduler_service.start_batch(drafts[0], "test-policy")
+        self.assertEqual(self.scheduler_service.workstation_pool()["pool_sizes"], {pools[0]: 0, pools[1]: 1})
+        self.scheduler_service.start_batch(drafts[1], "test-policy")
+        self.scheduler_service.start_batch(drafts[0])  # Replayed request after another batch changed the profile.
+        _, after = self.request("GET", "/api/workstation-pool")
+        self.assertEqual(after["active_profile"], "用卡0")
+        self.assertEqual(after["pool_sizes"], before["pool_sizes"])
+        self.assertEqual(after["occupied"], 2)
+        commands = self.scheduler_service.poll_commands("sim-test", 0)
+        self.assertEqual({cmd["payload"]["batch_id"]: cmd["payload"]["resource_pool_id"] for cmd in commands},
+                         {drafts[0]: pools[1], drafts[1]: pools[0]})
+
     def test_clear_records_requires_confirmation_and_removes_batch_and_result_records(self):
         self.scheduler_service.register_policy("cleanup-policy")
         batch = self.scheduler_service.create_batch({

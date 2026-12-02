@@ -65,7 +65,7 @@ usage() {
   cat <<'EOF'
 Usage: ./sim_execution/start.sh {start|stop|restart|status|check|build|logs|containers}
 
-  start      Build managed GPU containers if needed and start the local runtime API
+  start      Start the runtime API and apply GPU container limits from the scheduler
   stop       Stop the runtime API and only the containers carrying this layer's label
   restart    Restart the runtime API and managed containers
   status     Show the runtime API and workstation snapshot
@@ -81,6 +81,18 @@ EOF
 
 mkdir -p "${ROOT_DIR}/var"
 cd "${ROOT_DIR}"
+if [[ -n "${SIM_EXEC_SYSTEMD_UNIT:-}" ]]; then
+  case "${1:-}" in
+    start) exec systemctl start "$SIM_EXEC_SYSTEMD_UNIT" ;;
+    stop) systemctl stop "$SIM_EXEC_SYSTEMD_UNIT"; runtime stop; exit ;;
+    restart)
+      runtime check
+      systemctl stop "$SIM_EXEC_SYSTEMD_UNIT"
+      runtime remove-containers
+      exec systemctl start "$SIM_EXEC_SYSTEMD_UNIT"
+      ;;
+  esac
+fi
 case "${1:-}" in
   start)
     if is_running; then
@@ -88,7 +100,6 @@ case "${1:-}" in
       exit 0
     fi
     runtime check
-    runtime ensure
     # Detach the runtime from the caller's process group.  On the node host a
     # plain nohup can still be reaped when the launcher session exits, leaving
     # the managed containers alive but port 25600 unavailable to sim_node.
@@ -111,9 +122,8 @@ case "${1:-}" in
     ;;
   restart)
     stop_service
-    runtime recreate
     runtime check
-    runtime ensure
+    runtime remove-containers
     setsid nohup python3 -m sim_execution.runtime serve >>"${LOG_FILE}" 2>&1 &
     echo "$!" >"${PID_FILE}"
     for _ in {1..30}; do

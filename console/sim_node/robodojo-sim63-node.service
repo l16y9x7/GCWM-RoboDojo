@@ -1,0 +1,19 @@
+[Unit]
+Description=RoboDojo simulation node agent on node 63
+Wants=robodojo-sim63-runtime.service network-online.target
+After=robodojo-sim63-runtime.service network-online.target
+RequiresMountsFor=/data3/RoboDojoGo
+
+[Service]
+Type=exec
+User=skylar
+WorkingDirectory=/data3/RoboDojoGo
+ExecStart=/bin/bash -ec 'set -a; . sim_node/.env; exec /usr/bin/python3 -u -m sim_node.server'
+ExecStartPost=/bin/sh -c 'echo "$MAINPID" > var/ops/sim_node.pid'
+StandardOutput=append:/data3/RoboDojoGo/var/ops/sim_node.log
+StandardError=inherit
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

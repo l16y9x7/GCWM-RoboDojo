@@ -14,6 +14,8 @@ import omni.replicator.core as rep
 import torch
 import warp as wp
 
+from .render_sync import CameraFrameUnavailable
+
 ANNOTATOR_SPEC = {
     "rgb": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
     "rgba": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
@@ -303,11 +305,13 @@ class CameraView(XFormPrim):
         data = self._annotators[spec["name"]].get_data(device=output_device)
         # check whether returned data is a dict (used for segmentation)
         if isinstance(data, dict):
-            tiled_data: wp.array = data["data"]
-            info = data["info"]
+            tiled_data: wp.array = data.get("data")
+            info = data.get("info", {})
         else:
             tiled_data: wp.array = data
             info = {}
+        if not getattr(tiled_data, "size", 0):
+            raise CameraFrameUnavailable(f"Camera annotator {annotator_type} has not delivered a frame")
         # tiled image
         if tiled:
             shape = (*self.tiled_resolution, spec["channels"])

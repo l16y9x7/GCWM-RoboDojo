@@ -1,0 +1,10 @@
+{
+  "policy_name": "SlimRoboHarness",
+  "interface_name": "xpolicylab.robodojo",
+  "interface_version": "v1",
+  "entrypoint": "model:Model",
+  "protocol": "ws",
+  "eval_batch": false,
+  "agent_source_type": "package_local",
+  "description": "Code-as-agent-harness policy: Plan-Execute-Verify via executable workspace artifacts"
+}

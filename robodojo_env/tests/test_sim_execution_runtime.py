@@ -27,12 +27,17 @@ class FakeDocker:
         self.terminated_waves = []
         self.signaled_waves = []
         self.termination_confirmed = True
+        self.running_gpus = {"2", "3"}
 
-    def ensure_containers(self):
-        pass
+    def ensure_container(self, gpu):
+        self.running_gpus.add(gpu)
+
+    def stop_container(self, gpu):
+        self.running_gpus.discard(gpu)
 
     def container_status(self, gpu):
-        return {"container_id": f"container-{gpu}", "state": "running", "running": True}
+        running = gpu in self.running_gpus
+        return {"container_id": f"container-{gpu}", "state": "running" if running else "exited", "running": running}
 
     def signal_execution(self, gpu, simulation_run_id, sig="TERM"):
         self.signals.append((gpu, simulation_run_id, sig))
@@ -66,6 +71,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.settings.workstations_per_gpu = 1
         self.settings.pool_sizes = {}
         self.settings.image = "robodojo:test"
+        self.settings.gpu_device_mode = "gpus"
         self.settings.asset_path = root / "Assets"
         self.settings.asset_mount_path = self.settings.asset_path.resolve()
         self.settings.asset_compat_path = None
@@ -89,6 +95,13 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.journal = Journal(self.settings.state_path)
         self.service = RuntimeService(self.settings, docker=self.docker, journal=self.journal)
 
+        self.configure_initial_capacity()
+
+    def configure_initial_capacity(self):
+        self.service.command({"command_id": "capacity-initial", "command_type": "configure_workstations",
+                              "node_id": self.settings.node_id, "payload": {"workstations_per_gpu": 1, "revision": "initial"}})
+        self.service._sync_containers()
+
     def tearDown(self):
         self.service.close()
         self.temp.cleanup()
@@ -98,6 +111,20 @@ class SimExecutionRuntimeTests(unittest.TestCase):
             settings = Settings()
 
         self.assertEqual(settings.gpus, ("3",))
+
+    def test_cold_runtime_waits_for_capacity_before_starting_containers(self):
+        self.service.close()
+        self.docker.running_gpus.clear()
+        self.service = RuntimeService(self.settings, docker=self.docker)
+        self.service._sync_containers()
+        self.assertFalse(self.docker.running_gpus)
+        self.assertIsNone(self.service.status()["workstations_per_gpu"])
+        self.service.command({"command_id": "cold-one-card", "command_type": "configure_workstations",
+                              "node_id": self.settings.node_id, "payload": {"workstations_per_gpu": 1,
+                              "pool_sizes": {"test-node-gpu-3": 0}, "revision": "cold"}})
+        self.service._sync_containers()
+        self.assertEqual(self.docker.running_gpus, {"2"})
+        self.assertTrue(self.service.status()["ready"])
 
     def test_runtime_accepts_multiple_workstations_per_gpu(self):
         with patch.dict("os.environ", {
@@ -182,6 +209,28 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(self.service.command(configure)[1], 400)
         self.assertEqual(self.settings.workstation_capacity("2"), 1)
         self.assertEqual(self.settings.workstation_capacity("3"), 2)
+        configure["command_id"] = "capacity-disable"
+        configure["payload"].update(pool_sizes={pool: 0}, revision="r3")
+        response, status = self.service.command(configure)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["draining_workstations"], [f"{pool}-ws-{slot:02d}" for slot in range(1, 4)])
+        self.assertFalse(self.settings.workstation_ids("3"))
+        self.assertTrue(self.service.status()["ready"])
+        new_start = self.command()
+        new_start["payload"].update(resource_pool_id=pool, workstation_id=f"{pool}-ws-01")
+        self.assertEqual(self.service.command(new_start)[1], 400)
+        self.service._sync_containers()
+        self.assertIn("3", self.docker.running_gpus)  # The active wave is still draining.
+        self.service.active.clear()
+        self.service._sync_containers()
+        self.assertEqual(self.docker.running_gpus, {"2"})
+        self.assertTrue(self.service.status()["ready"])
+        self.assertEqual(self.service.status()["processes"][1]["state"], "stopped")
+        configure["command_id"] = "capacity-enable"
+        configure["payload"].update(pool_sizes={pool: 1}, revision="r4")
+        self.service.command(configure)
+        self.service._sync_containers()
+        self.assertIn("3", self.docker.running_gpus)
 
     def test_container_start_reuses_existing_managed_container(self):
         self.settings.asset_path.mkdir()
@@ -1076,6 +1125,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.journal = Journal(self.settings.state_path)
         self.service = RuntimeService(self.settings, docker=self.docker, journal=self.journal)
         self.service._wait_for_stable_gpu_free = lambda gpu, process=None, cancel=None: None
+        self.configure_initial_capacity()
         report = self.service.reconcile("reconcile-pending", {"executions": [{"execution_id": "exec-terminal"}]})
         self.assertEqual(report["executions"][0]["state"], "succeeded")
         self.assertFalse(report["executions"][0]["cleaned"])

@@ -577,12 +577,13 @@ class LayoutManager:
                         )
         return (result_list, radius)
 
-    def check_layout_stability(self, env, render=False):
+    def check_layout_stability(self, env, render=False, *, ready_window=0):
         first_pose = []
         stable = []
         unstable = []
         history_pose = []
-        window_success_actor = []
+        anchors = [{} for _ in range(self.num_envs)]
+        quiet_steps = [0] * self.num_envs
         for env_idx in range(self.num_envs):
             actors = []
             for object_type in ["Rigid", "Articulation"]:
@@ -604,7 +605,6 @@ class LayoutManager:
             unstable.append([])
             history_pose.append({})
             history_pose[env_idx] = {actor: [] for actor in set(actors)}
-            window_success_actor.append([])
 
         def rot_diff(r1, r2):
             return np.abs(cal_quat_dis(r1, r2) * 180 / np.pi)
@@ -640,8 +640,19 @@ class LayoutManager:
                     env.end_flag[env_idx] = True
                     unstable_envs.append(env_idx)
                     continue
+                quiet = True
                 for actor in list(stable[env_idx]):
                     pos, rot = get_pose(actor, env_idx)
+                    if ready_window:
+                        if not (np.isfinite(pos).all() and np.isfinite(rot).all()):
+                            stable[env_idx].remove(actor)
+                            unstable[env_idx].append(actor)
+                            continue
+                        anchor = anchors[env_idx].get(actor)
+                        if anchor is None:
+                            anchors[env_idx][actor] = (np.copy(pos), np.copy(rot))
+                        elif not is_stable(*anchor, pos, rot, angle=1, eps=0.002):
+                            quiet = False
                     if step == 0:
                         first_pose[env_idx][actor] = (pos, rot)
                         continue
@@ -649,6 +660,16 @@ class LayoutManager:
                         stable[env_idx].remove(actor)
                         unstable[env_idx].append(actor)
                     history_pose[env_idx][actor].append((pos, rot))
+                if ready_window:
+                    if quiet:
+                        quiet_steps[env_idx] += 1
+                    else:
+                        quiet_steps[env_idx] = 0
+                        anchors[env_idx].clear()
+            if ready_window and all(
+                not env.success[i] or unstable[i] or quiet_steps[i] >= ready_window for i in range(self.num_envs)
+            ):
+                break
             if step >= maxstep - window:
                 for env_idx in range(self.num_envs):
                     if env.success[env_idx] is False:
@@ -667,13 +688,15 @@ class LayoutManager:
             if env.success[env_idx] is False:
                 num_fail += 1
                 env.end_flag[env_idx] = True
-            elif len(unstable[env_idx]) > 0:
+            elif unstable[env_idx]:
                 num_fail += 1
                 env.success[env_idx] = False
                 env.end_flag[env_idx] = True
                 unstable_envs.append(env_idx)
         if len(unstable_envs) > 0:
             print(f"Unstable envs: {unstable_envs}")
+        if ready_window:
+            print(f"[scene_ready] stability steps={step + 1}/{maxstep} quiet_steps={quiet_steps}", flush=True)
         return (num_fail != self.num_envs, unstable_envs)
 
     @staticmethod
