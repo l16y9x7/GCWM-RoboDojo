@@ -238,14 +238,8 @@ class HistoryCatalog:
         tracing = [row for row in active if row["simulation_run_id"] and row["state"] in {"running", "scene_ready"}]
         if not tracing:
             return active
-        with self._lock:
-            if (any((batch_id, row["simulation_run_id"]) not in self._live_dirs for row in tracing)
-                    and time.monotonic() - self._live_index_at >= 2):
-                self._live_dirs = self._agent_run_index()
-                self._live_index_at = time.monotonic()
-            directories = self._live_dirs
         for row in tracing:
-            directory = directories.get((batch_id, row["simulation_run_id"]))
+            directory = self.live_directory(batch_id, row["simulation_run_id"])
             if not directory:
                 continue
             metadata = read_json(directory / "batch_runtime.json")
@@ -256,6 +250,28 @@ class HistoryCatalog:
             except OSError:
                 continue  # Artifacts can move while a run is being finalized.
         return active
+
+    def live_directory(self, batch_id, run_id):
+        key = (batch_id, run_id)
+        with self._lock:
+            if key not in self._live_dirs and time.monotonic() - self._live_index_at >= 2:
+                self._live_dirs = self._agent_run_index()
+                self._live_index_at = time.monotonic()
+            directory = self._live_dirs.get(key)
+        if directory and self.agent_results_root and contained(directory, self.agent_results_root):
+            metadata = read_json(directory / "batch_runtime.json")
+            if metadata.get("batch_id") == batch_id and metadata.get("simulation_run_id") == run_id:
+                return directory
+        return None
+
+    def live_artifacts(self, directory):
+        row, files = {"artifacts": []}, {}
+        self._attach_agent_run(row, files, directory)
+        path = directory / "calls.live.jsonl"
+        if path.is_file() and contained(path, directory):
+            files[path.name] = path
+            row["artifacts"].append(self._artifact(path, path.name, "log"))
+        return row["artifacts"], files
 
     def _attach_agent_run(self, row, files, directory):
         root = self.agent_results_root

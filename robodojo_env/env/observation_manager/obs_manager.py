@@ -98,18 +98,24 @@ class ObsManager:
         )
 
     def warmup_cameras(self, env_ids):
-        """Wait for a new delivered frame and valid buffers on each active station."""
+        """Let RTX settle at the initial pose before either the policy or the recorder sees it."""
         from env.camera_manager.capture.render_sync import CameraFrameUnavailable, wait_for_latest_cameras
 
         capture = self.capture_manager
         if capture is None or not capture.num_cams:
             return 0
 
+        valid_deliveries = 0
+        monochrome_limit = 8
+        monochrome = False
+
         def frames_ready():
+            nonlocal valid_deliveries, monochrome
             try:
                 data = capture.step(env_ids=env_ids)
             except CameraFrameUnavailable:
                 return False
+            monochrome = False
             for camera, annotators in enumerate(capture.annotator_type):
                 width, height = capture.tiled_cameras[camera].camera_resolution
                 for annotator in annotators:
@@ -122,12 +128,22 @@ class ObsManager:
                             return False
                         if annotator == "rgb" and (pixels.ndim != 3 or pixels.shape[2] < 3):
                             return False
-            return True
+                        if annotator == "rgb":
+                            # RTX can first deliver a gray image of the geometry before its materials arrive.
+                            rgb = pixels[::max(1, height // 24), ::max(1, width // 32), :3]
+                            if np.ptp(rgb, axis=2).mean() <= 3:
+                                monochrome = True
+            valid_deliveries += 1
+            # Naturally grayscale views are valid too. Bound their warmup without advancing physics.
+            return not monochrome or valid_deliveries >= monochrome_limit
 
-        return wait_for_latest_cameras(
+        passes = wait_for_latest_cameras(
             self.env, min_passes=self.capture_render_passes,
-            max_passes=self.capture_render_max_passes, frame_ready=frames_ready,
+            max_passes=self.capture_render_max_passes + monochrome_limit, frame_ready=frames_ready,
         )
+        print(f"[camera_warmup] render_passes={passes} valid_deliveries={valid_deliveries} "
+              f"monochrome={monochrome}", flush=True)
+        return passes
 
     def get_obs(self, env_idx_list=None):  # batch
         if env_idx_list is None:

@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 import urllib.request
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
 from core.models import PolicyDefinition
@@ -429,6 +430,44 @@ class WebAPITests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.request("POST", "/api/records/clear", {"confirm": True})
         self.assertEqual(error.exception.code, 409)
+
+    def test_live_episode_before_result_registration(self):
+        root = Path(self.temp.name)
+        directory = root / "agents" / "episode"
+        camera = directory / "steps" / "0000" / "cam_head.png"
+        camera.parent.mkdir(parents=True)
+        camera.write_bytes(b"first frame")
+        item = {"batch_id": "batch-live", "item_id": "item-live", "execution_id": "exec-live",
+                "simulation_run_id": "sim-live", "task_name": "stack_bowls", "layout_id": 2, "seed": 0, "state": "running"}
+        (directory / "batch_runtime.json").write_text(json.dumps(item))
+        (directory / "prompt.txt").write_text("stack bowls")
+        (directory / "openai_events.jsonl").write_text(json.dumps({"type": "assistant", "tool_calls": ["python"]}) + "\n")
+        steps = directory / "calls.live.jsonl"
+        call = {"index": 0, "cell": 1, "stateful": True, "tool": "move_pose"}
+        steps.write_text(json.dumps(dict(call, phase="start")) + "\n")
+        self.web.result_store = ResultStore(root / "published", agent_results_root=root / "agents")
+        url = "/api/batches/batch-live/live-progress/sim-live"
+        with patch.object(self.scheduler_service, "get_batch", return_value={"items": [item]}):
+            _, live = self.request("GET", url)
+            self.assertFalse(live["registered"])
+            self.assertEqual([e["type"] for e in live["replay"]["events"]], ["user", "function_call"])
+            self.assertEqual(live["frames"][0]["observation_step"], 0)
+            with urllib.request.urlopen(self.base + live["frames"][0]["images"]["cam_head"]) as frame:
+                self.assertEqual(frame.read(), b"first frame")
+            _, same = self.request("GET", url + "?since=" + live["revision"])
+            self.assertNotIn("replay", same)
+            final = directory / "steps/0001/final/cam_head.png"
+            final.parent.mkdir(parents=True)
+            final.write_bytes(b"next frame")
+            with steps.open("a") as stream:
+                stream.write(json.dumps(dict(call, phase="end", ok=True)) + "\n")
+            _, latest = self.request("GET", url + "?since=" + live["revision"])
+            self.assertEqual(len(latest["frames"]), 2)
+            primitive, = latest["replay"]["events"][1]["steps"]
+            self.assertEqual(primitive["phase"], "end")
+            self.assertEqual(primitive["observation_images"][0]["src"], latest["frames"][1]["images"]["cam_head"])
+            with self.assertRaises(urllib.error.HTTPError):
+                self.request("GET", url + "/images/steps/%2e%2e/batch_runtime.json")
 
     def test_episode_api_proxies_real_result_replay_and_video_ranges(self):
         status, directories = self.request("GET", "/api/agent-result-directories")
