@@ -1,6 +1,7 @@
 const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', settings: '节点状态'};
 const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsAt: 0, resultsLoading: false, taskCatalogLoaded: false, resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false, refreshAt: {}, apiHealth: null};
 const stationScrollPositions = new Map();
+let savingPoolSize = false;
 let activeEpisodeFramePlayer = null;
 let scrollInteractionAt = 0;
 let refreshAfterCurrent = false;
@@ -130,7 +131,7 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Simulation Operations</div><h1>运行总览</h1><p>节点资源、工位占用与当前批次状态。</p></div><button class="button secondary" data-refresh>刷新状态</button></div>
     <div class="metrics" data-slot="metrics"></div>
     <div class="overview-stack">
-      <section class="section"><div class="section-head"><div><h2>仿真资源</h2><p>211 与 63 GPU 显存、工位占用和并发配置</p></div><div class="form-actions"><div class="pool-stepper"><button class="icon-btn" data-pool-adjust="-1" title="减少并发工位" aria-label="减少并发工位">−</button><output data-slot="pool-size">1</output><button class="icon-btn" data-pool-adjust="1" title="增加并发工位" aria-label="增加并发工位">+</button></div><button class="text-link" data-go="settings">节点详情</button></div></div><div class="section-body"><div class="process-list" data-slot="processes"></div></div></section>
+      <section class="section"><div class="section-head"><div><h2>仿真资源</h2><p>211 与 63 GPU 显存、工位占用和并发配置</p></div><div class="form-actions"><span>每卡默认工位</span><div data-slot="default-pool-size"></div><button class="text-link" data-go="settings">节点详情</button></div></div><div class="section-body"><div class="process-list" data-slot="processes"></div></div></section>
       <section class="section current-items-section"><div class="section-head current-items-head"><div><h2>任务记录</h2><select class="batch-selector current-batch-selector" data-slot="current-batch-selector" aria-label="选择运行总览批次"></select><div class="current-batch-caption" data-slot="current-batch-caption"></div></div><div class="form-actions"><span class="current-batch-actions" data-slot="current-batch-actions"></span><button class="text-link" data-go="batches">批次详情</button></div></div><div class="table-scroll"><table class="current-items-table"><thead><tr><th>任务</th><th>进度</th><th>状态</th><th>平均仿真耗时</th><th>平均推理耗时</th><th>Token 输入量</th><th>Token 成本</th><th>操作</th></tr></thead><tbody data-slot="current-items"></tbody></table></div><div class="current-items-pagination" data-slot="current-items-pagination"></div></section>
     </div>`;
   document.getElementById('view-policies').innerHTML = `
@@ -338,19 +339,24 @@ function batchActionConfirmed(batch, action) {
   return false;
 }
 
+function poolStepper(size, poolId, label) {
+  const locked = savingPoolSize || (!poolId && state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state)));
+  const reset = state.workstationPool.overridden_pools?.includes(poolId)
+    ? `<button class="text-link" data-pool-adjust="default" aria-label="${escapeHtml(label)}恢复默认" ${locked ? 'disabled' : ''}>恢复默认</button>` : '';
+  return `<div class="pool-stepper" data-pool-id="${escapeHtml(poolId)}">
+    <button class="icon-btn" data-pool-adjust="-1" aria-label="减少${escapeHtml(label)}" ${locked || size <= 1 ? 'disabled' : ''}>−</button>
+    <output>${Number(size)}</output>
+    <button class="icon-btn" data-pool-adjust="1" aria-label="增加${escapeHtml(label)}" ${locked || size >= 30 ? 'disabled' : ''}>+</button>${reset}</div>`;
+}
+
 function renderMetrics() {
   const nodes = state.nodes;
-  const stations = nodes.flatMap(node => node.workstations || []);
   const onlineNodes = nodes.filter(node => ['online', 'degraded'].includes(node.state)).length;
   const current = selectedBatch();
   const summary = state.batchMetrics[current?.batch_id] || {};
   const itemCounts = current?.item_counts || {};
   const finishedItems = (itemCounts.succeeded || 0) + (itemCounts.failed || 0) + (itemCounts.exception || 0);
   const successRate = finishedItems ? `${Math.round((itemCounts.succeeded || 0) * 100 / finishedItems)}%` : '暂无数据';
-  const slots = state.workstationPool.slots || [];
-  const busyStations = slots.length ? slots.filter(slot => slot.status === 'busy').length : stations.filter(station => station.current_execution_id || ACTIVE_WORKSTATION_STATES.has(station.state)).length;
-  const errorStations = slots.length ? slots.filter(slot => slot.status === 'error').length : stations.filter(station => station.state === 'error').length;
-  const idleStations = slots.length ? slots.filter(slot => slot.status === 'idle').length : Math.max(0, stations.length - busyStations - errorStations);
   const activeItems = Object.entries(itemCounts).reduce((count, [status, value]) =>
     count + (['assigned', 'preparing', 'scene_ready', 'running', 'stopping'].includes(status) ? Number(value || 0) : 0), 0);
   const averageSimulation = summary.average_simulation_seconds != null
@@ -367,17 +373,14 @@ function renderMetrics() {
     ['总推理成本', fmtCost(summary.total_estimated_cost_usd), summary.cost_available ? '当前批次已有用量 episode 的累计推理成本 · OpenAI 官方定价' : '缺少用量或官方模型价格时不估算'],
   ];
   document.querySelector('[data-slot="metrics"]').innerHTML = metrics.map(([label, value, foot]) => `<div class="metric"><div class="metric-label">${label}</div><div class="metric-value">${value}</div><div class="metric-foot">${escapeHtml(foot)}</div></div>`).join('');
-  const stationCounts = {idle: idleStations, busy: busyStations, error: errorStations};
   const policyGpuSamples = state.policyGpuResources.filter(gpu => gpu.memory_total_mib != null);
   const policyUsed = policyGpuSamples.length
     ? policyGpuSamples.reduce((sum, gpu) => sum + Number(gpu.memory_used_mib || 0), 0) : null;
   const policyTotal = policyGpuSamples.length
     ? policyGpuSamples.reduce((sum, gpu) => sum + Number(gpu.memory_total_mib || 0), 0) : null;
-  const poolSize = document.querySelector('[data-slot="pool-size"]');
-  if (poolSize) { poolSize.value = String(state.workstationPool.configured); poolSize.textContent = String(state.workstationPool.configured); }
-  const runningBatches = state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state));
-  document.querySelectorAll('[data-pool-adjust]').forEach(button => { button.disabled = runningBatches; });
-  state.overviewResourceSummary = {stationCounts, policyUsed, policyTotal, policyGpuCount: policyGpuSamples.length};
+  const defaultControl = document.querySelector('[data-slot="default-pool-size"]');
+  if (defaultControl) defaultControl.innerHTML = poolStepper(state.workstationPool.configured, '', '默认工位');
+  state.overviewResourceSummary = {policyUsed, policyTotal, policyGpuCount: policyGpuSamples.length};
   const indicator = document.querySelector('.node-indicator');
   if (indicator) {
     indicator.innerHTML = `<span class="dot" style="background:${onlineNodes ? 'var(--green)' : 'var(--red)'}"></span> ${onlineNodes} 个节点在线`;
@@ -414,18 +417,10 @@ function renderProcesses() {
       const statusText = failed ? '异常' : occupied ? '忙碌' : '空闲';
       const runtimeProcess = poolProcesses[0];
       const currentTime = new Date();
-      const isConfiguredPool = String(gpuIndex) === '3';
-      const stationCapacity = isConfiguredPool ? state.workstationPool.configured : poolStations.length;
-      const configuredStations = isConfiguredPool
-        ? Array.from({length: stationCapacity}, (_, index) => {
-          const station = poolStations[index];
-          return station || {
-            workstation_id: `${node.node_id}-gpu-${gpuIndex}-ws-${String(index + 1).padStart(2, '0')}`,
-            state: 'unregistered',
-            configured_only: true,
-          };
-        })
-        : poolStations;
+      const stationCapacity = state.workstationPool.pool_sizes?.[pool.resource_pool_id];
+      const slots = (state.workstationPool.slots || []).filter(slot => slot.resource_pool_id === pool.resource_pool_id);
+      const configuredStations = slots.length ? slots : poolStations;
+      const stationCounts = {idle: 0, occupied: 0, error: 0, unregistered: 0};
       const stationHtml = configuredStations.map(station => {
         const stationExecutionId = station.current_execution_id || station.execution_id;
         const item = stationExecutionId
@@ -433,11 +428,12 @@ function renderProcesses() {
           : null;
         const elapsed = item?.started_at ? Math.max(0, Math.floor((currentTime - new Date(item.started_at)) / 1000)) : null;
         const elapsedText = elapsed == null ? '—' : `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
-        const stationNumber = station.workstation_id?.match(/-ws-(\d+)$/)?.[1] || '1';
+        const stationNumber = String(station.index ?? station.workstation_id?.match(/-ws-(\d+)$/)?.[1] ?? 1);
         const occupied = Boolean(stationExecutionId || ACTIVE_WORKSTATION_STATES.has(station.state));
-        const stationStatus = station.configured_only ? 'unregistered' : station.state === 'error' ? 'error' : occupied ? 'occupied' : 'idle';
-        const task = station.configured_only ? '待分配' : item?.task_name || '—';
-        const policy = station.configured_only ? '待分配' : item?.policy_id || '—';
+        const stationStatus = station.registered === false ? 'unregistered' : station.status === 'error' || station.state === 'error' ? 'error' : occupied ? 'occupied' : 'idle';
+        stationCounts[stationStatus]++;
+        const task = station.registered === false ? '待分配' : item?.task_name || '—';
+        const policy = station.registered === false ? '待分配' : item?.policy_id || '—';
         const stationHint = station.availability_reason || '';
         return `<article class="station"${stationHint ? ` title="${escapeHtml(stationHint)}"` : ''}><div class="station-top"><strong>工位 ${stationNumber.padStart(3, '0')}</strong>${tag(stationStatus)}</div>
           <div class="station-info"><div>任务<b>${escapeHtml(task)}</b></div><div>策略服务<b>${escapeHtml(policy)}</b></div>
@@ -445,19 +441,21 @@ function renderProcesses() {
       }).join('') || '<div class="empty">暂无登记工位</div>';
       const gpuLabel = gpuIndex == null ? 'GPU' : `GPU ${gpuIndex}`;
       const processState = runtimeProcess?.state ? stateText(runtimeProcess.state) : '未上报';
-      const resourceSummary = state.overviewResourceSummary || {stationCounts: {idle: 0, busy: 0, error: 0}};
+      const resourceSummary = state.overviewResourceSummary || {};
       const policyMemory = resourceSummary.policyUsed == null
         ? (state.policyGpuError ? '不可用' : '暂无占用')
         : `${fmtMib(resourceSummary.policyUsed)} / ${fmtMib(resourceSummary.policyTotal)}`;
       const simMemory = `${fmtMib(used)} / ${fmtMib(pool.memory_total_mib)}`;
       const policyPercent = resourceSummary.policyTotal ? Math.min(100, Number(resourceSummary.policyUsed || 0) * 100 / resourceSummary.policyTotal) : 0;
       const simPercent = pool.memory_total_mib ? Math.min(100, used * 100 / pool.memory_total_mib) : 0;
-      const title = isConfiguredPool ? `仿真工位池 · Isaac Sim ${processState}` : `${gpuLabel} · ${escapeHtml(pool.gpu_id || '资源池')} ${processState}`;
+      const title = `${node.node_id} · ${gpuLabel} · Isaac Sim ${processState}`;
+      const capacityControl = stationCapacity == null ? `${poolStations.length} 个工位`
+        : poolStepper(stationCapacity, pool.resource_pool_id, `${gpuLabel} 的并发工位`);
       return `<article class="process"><div class="process-head"><div class="process-title"><span class="dot" style="background:${failed ? 'var(--red)' : occupied ? 'var(--amber)' : 'var(--green)'}"></span><div class="process-identity"><strong>${escapeHtml(title)}</strong></div></div><span class="state ${status}">${statusText}</span></div>
         <div class="process-meta resource-meta"><div class="meta"><label>211 策略服务显存</label><strong title="${resourceSummary.policyGpuCount || 0} 张策略服务实际使用的 GPU">${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
         <div class="meta"><label>63 GPU 显存</label><strong>${escapeHtml(simMemory)}</strong><div class="memory"><i style="width:${simPercent.toFixed(1)}%"></i></div></div>
-        <div class="meta station-state-meta"><label>工位状态</label><strong><span class="station-count idle">${resourceSummary.stationCounts.idle} 空闲</span> · <span class="station-count busy">${resourceSummary.stationCounts.busy} 忙碌</span> · <span class="station-count error">${resourceSummary.stationCounts.error} 异常</span></strong></div>
-        <div class="meta"><label>最高并发</label><strong>${stationCapacity} 个工位</strong></div></div><div class="stations" data-pool-id="${escapeHtml(pool.resource_pool_id)}">${stationHtml}</div></article>`;
+        <div class="meta station-state-meta"><label>工位状态</label><strong><span class="station-count idle">${stationCounts.idle} 空闲</span> · <span class="station-count busy">${stationCounts.occupied} 忙碌</span> · <span class="station-count error">${stationCounts.error} 异常</span>${stationCounts.unregistered ? ` · ${stationCounts.unregistered} 待注册` : ''}</strong></div>
+        <div class="meta"><label>并发工位上限</label>${capacityControl}</div></div><div class="stations" data-pool-id="${escapeHtml(pool.resource_pool_id)}">${stationHtml}</div></article>`;
     });
   });
   const markup = cards.join('') || '<div class="empty">暂无仿真节点资源</div>';
@@ -1204,6 +1202,7 @@ function renderNodes() {
 async function refreshAll(showMessage = false) {
   if (state.busy) return;
   state.busy = true;
+  const previousPoolSnapshot = state.workstationPool;
   const scrollSnapshot = captureRefreshScroll();
   try {
     const activeView = document.querySelector('.view.active')?.id?.replace('view-', '') || 'overview';
@@ -1244,8 +1243,9 @@ async function refreshAll(showMessage = false) {
     } else if (policyResourcesResult.status === 'rejected') {
       state.policyGpuError = policyResourcesResult.reason.message;
     }
-    if (workstationPoolResult.status === 'fulfilled') state.workstationPool = workstationPoolResult.value;
-    else errors.push(`工位池: ${workstationPoolResult.reason.message}`);
+    if (workstationPoolResult.status === 'fulfilled') {
+      if (!savingPoolSize && state.workstationPool === previousPoolSnapshot) state.workstationPool = workstationPoolResult.value;
+    } else errors.push(`工位池: ${workstationPoolResult.reason.message}`);
     if (batchesResult.status === 'fulfilled') {
       state.batches = (batchesResult.value.batches || [])
         .filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id));
@@ -1456,29 +1456,30 @@ document.addEventListener('click', async event => {
   }
   const poolAdjust = event.target.closest('[data-pool-adjust]');
   if (poolAdjust) {
-    if (state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state))) {
+    if (savingPoolSize) return;
+    const poolId = poolAdjust.closest('.pool-stepper').dataset.poolId;
+    if (!poolId && state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state))) {
       toast('批次运行期间不能调整工位池数量', true);
       return;
     }
-    const previousPool = state.workstationPool;
-      const requestedSize = Math.max(1, Math.min(30, previousPool.configured + Number(poolAdjust.dataset.poolAdjust)));
-    if (requestedSize === previousPool.configured) return;
-    document.querySelectorAll('[data-pool-adjust]').forEach(button => { button.disabled = true; });
-    state.workstationPool = {...previousPool, configured: requestedSize};
+    const current = poolId ? state.workstationPool.pool_sizes?.[poolId] : state.workstationPool.configured;
+    if (current == null) return;
+    const adjustment = poolAdjust.dataset.poolAdjust;
+    const requestedSize = adjustment === 'default' ? null : Math.max(1, Math.min(30, current + Number(adjustment)));
+    if (requestedSize === current) return;
+    const body = {size: requestedSize};
+    if (poolId) body.resource_pool_id = poolId;
+    savingPoolSize = true;
     renderMetrics();
     renderProcesses();
     try {
-      state.workstationPool = await post('/workstation-pool', {size: requestedSize});
-      renderMetrics();
-      renderProcesses();
+      state.workstationPool = await post('/workstation-pool', body);
     } catch (error) {
-      state.workstationPool = previousPool;
-      renderMetrics();
-      renderProcesses();
       toast(`工位池配置更新失败：${error.message}`, true);
     } finally {
-      document.querySelectorAll('[data-pool-adjust]').forEach(button => { button.disabled = false; });
+      savingPoolSize = false;
       renderMetrics();
+      renderProcesses();
     }
     return;
   }

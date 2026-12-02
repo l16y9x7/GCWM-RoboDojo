@@ -171,6 +171,28 @@ class SchedulerRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(self.service.get_batch(self.batch_id)["state"], "running")
 
+    def test_gpu_override_survives_restart_and_is_scoped_to_its_node(self):
+        other_pool = "other-node-gpu-2"
+        self.service.register_node({
+            "node_id": "other-node", "resource_pools": [
+                {**self.node_payload["resource_pools"][0], "resource_pool_id": other_pool},
+            ],
+            "workstations": [{"workstation_id": f"{other_pool}-ws-01", "resource_pool_id": other_pool}],
+        })
+        self.service.workstation_pool(5)
+        self.service.workstation_pool(2, self.pool_id)
+        self.service.close()
+        self.service = SchedulerService(f"{self.temp.name}/scheduler.sqlite3", node_timeout_s=120)
+        self.assertEqual(self.service.workstation_pool()["pool_sizes"], {self.pool_id: 2, other_pool: 5})
+        self.assertEqual(self.service.workstation_pool_config(self.node_id)["pool_sizes"], {self.pool_id: 2})
+        self.assertEqual(self.service.workstation_pool_config("other-node")["pool_sizes"], {})
+        for size in (False, 0, 31):
+            with self.subTest(size=size), self.assertRaises(SchedulerError):
+                self.service.workstation_pool(size, other_pool)
+        with self.assertRaises(SchedulerError):
+            self.service.workstation_pool(4, "other-node-gpu-9")
+        self.assertEqual(self.service.workstation_pool(4)["pool_sizes"], {self.pool_id: 2, other_pool: 4})
+
     def test_accepted_execution_event_refreshes_node_liveness(self):
         with self.service._lock, self.service._db:
             self.service._db.execute(

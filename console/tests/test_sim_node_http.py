@@ -36,6 +36,12 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             return
         payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         RuntimeState.commands.append(payload)
+        if payload["command_type"] == "configure_workstations":
+            limits = payload["payload"]
+            RuntimeState.status.update(workstations_per_gpu=limits["workstations_per_gpu"],
+                                       pool_sizes=limits.get("pool_sizes", {}))
+            self._json(200, {"accepted": True, "pool_sizes": RuntimeState.status["pool_sizes"]})
+            return
         self._json(200, {"accepted": True})
 
     def _json(self, status: int, payload: dict):
@@ -152,6 +158,21 @@ class SimNodeHTTPIntegrationTests(unittest.TestCase):
         command = RuntimeState.commands[-1]
         self.assertEqual(command["command_type"], "configure_workstations")
         self.assertEqual(command["payload"]["workstations_per_gpu"], 3)
+
+        self.scheduler_service.workstation_pool(5, "http-node-gpu-2")
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(RuntimeState.commands[-1]["payload"]["pool_sizes"], {"http-node-gpu-2": 5})
+        self.assertEqual(RuntimeState.commands[-1]["payload"]["workstations_per_gpu"], 3)
+        self.agent._refresh_runtime(force=True)
+        count = len(RuntimeState.commands)
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(len(RuntimeState.commands), count)
+        # The same persisted configuration is applied again after a runtime restart.
+        RuntimeState.status["pool_sizes"] = {}
+        self.agent._refresh_runtime(force=True)
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(RuntimeState.commands[-1], RuntimeState.commands[-2])
+        self.assertEqual(RuntimeState.status["pool_sizes"], {"http-node-gpu-2": 5})
 
 if __name__ == "__main__":
     unittest.main()

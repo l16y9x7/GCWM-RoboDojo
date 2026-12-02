@@ -64,6 +64,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.settings.token = ""
         self.settings.gpus = ("2", "3")
         self.settings.workstations_per_gpu = 1
+        self.settings.pool_sizes = {}
         self.settings.image = "robodojo:test"
         self.settings.asset_path = root / "Assets"
         self.settings.asset_mount_path = self.settings.asset_path.resolve()
@@ -150,6 +151,37 @@ class SimExecutionRuntimeTests(unittest.TestCase):
                 "policy_id": "thin-agent", "policy_session_id": "session-1",
             },
         }
+
+    def test_per_gpu_capacity_controls_wave_size_and_slot_validation(self):
+        pool = "test-node-gpu-3"
+        configure = {"command_id": "capacity-per-card", "command_type": "configure_workstations",
+                     "node_id": self.settings.node_id,
+                     "payload": {"workstations_per_gpu": 1, "pool_sizes": {pool: 3}, "revision": "r1"}}
+        self.assertEqual(self.service.command(configure)[1], 200)
+        self.assertEqual(self.service.status()["pool_sizes"], {pool: 3})
+        self.assertEqual(len(self.service.status()["workstations"]), 4)
+        small = self.command()
+        small["payload"]["target_wave_size"] = 2
+        self.assertEqual(self.service.command(small)[1], 400)
+        small["payload"].update(workstation_id="test-node-gpu-2-ws-02", target_wave_size=1)
+        self.assertEqual(self.service.command(small)[1], 400)
+        with patch("sim_execution.runtime.Thread.start"):
+            for slot in range(1, 4):
+                start = self.command()
+                start["command_id"] = f"start-{slot}"
+                start["payload"].update(resource_pool_id=pool, workstation_id=f"{pool}-ws-{slot:02d}",
+                                        execution_id=f"exec-{slot}", simulation_run_id=f"run-{slot}",
+                                        target_wave_size=3)
+                self.assertTrue(self.service.command(start)[0]["accepted"])
+        self.assertEqual(self.service.active["3"]["state"], "launching")
+        configure["command_id"] = "capacity-shrink"
+        configure["payload"].update(pool_sizes={pool: 2}, revision="r2")
+        self.assertEqual(self.service.command(configure)[0]["draining_workstations"], [f"{pool}-ws-03"])
+        configure["command_id"] = "capacity-invalid"
+        configure["payload"]["pool_sizes"] = {"test-node-gpu-8": 1, pool: 4}
+        self.assertEqual(self.service.command(configure)[1], 400)
+        self.assertEqual(self.settings.workstation_capacity("2"), 1)
+        self.assertEqual(self.settings.workstation_capacity("3"), 2)
 
     def test_container_start_reuses_existing_managed_container(self):
         self.settings.asset_path.mkdir()
