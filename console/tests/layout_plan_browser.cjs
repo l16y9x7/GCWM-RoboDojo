@@ -47,6 +47,15 @@ async function main() {
     await page.locator('#evaluation-seed').selectOption('2');
     await count.fill('5');
     assert.match(await summary.innerText(), /共 5 次/);
+    await page.locator('[data-action="add-task"]').click();
+    const secondRow = page.locator('#batch-form .task-item').nth(1);
+    await secondRow.locator('select').selectOption('hang_mugs');
+    await secondRow.locator('[name=layout_count]').fill('2');
+    const multiTaskPlan = await submit();
+    assert.equal(multiTaskPlan.length, 7);
+    assert.deepEqual([...new Set(multiTaskPlan.map(item => item.task_name))], ['stack_blocks', 'hang_mugs']);
+    assert.equal(multiTaskPlan.filter(item => item.task_name === 'hang_mugs').length, 2);
+    await secondRow.locator('[data-action="remove-task"]').click();
     const expected = (seed, ids) => ids.map(layout_id => ({
       task_name: 'stack_blocks', seed, layout_id, repeat_count: 1
     }));
@@ -62,12 +71,25 @@ async function main() {
     await count.fill('56');
     assert.match(await summary.innerText(), /Seed 2 只有 55 个布局/);
     await page.getByRole('button', {name: '创建批次', exact: true}).click();
-    assert.equal(submitted.length, 3);
+    assert.equal(submitted.length, 4);
     await count.fill('5');
     const sparse = await page.evaluate(() => buildLayoutPlan({
       task: 'stack_blocks', seeds: [2], catalog: {2: [8, 3]}, text: '', count: 2
     }).map(x => x.layout_id));
     assert.deepEqual(sparse, [3, 8]);
+    assert.deepEqual(await page.evaluate(() => [
+      stateText(itemVerdict({state: 'succeeded'})),
+      stateText(itemVerdict({state: 'failed', result: {success: false, source: 'robodojo_result'}})),
+      stateText(itemVerdict({state: 'failed', result: {success: false, source: 'robodojo_runtime'}})),
+      stateText(itemVerdict({state: 'failed', result: {success: false, source: 'robodojo_result', error: {code: 'simulation_lifecycle_incomplete'}}})),
+      stateText(itemVerdict({state: 'exception'})),
+      stateText(itemVerdict({state: 'scene_ready'})),
+      stateClass('exception'),
+      completedCount({items: [{state: 'succeeded'}, {state: 'failed'}, {state: 'exception'}, {state: 'running'}]}),
+      canRetryItem({state: 'exception', attempt_number: 1}, {state: 'completed'}),
+      canRetryItem({state: 'failed', attempt_number: 4}, {state: 'completed'}),
+      canRetryItem({state: 'exception', attempt_number: 1}, {state: 'paused'}),
+    ]), ['成功', '失败', '异常', '异常', '异常', '环境准备中', 'error', 3, true, false, false]);
     for (const width of [1920, 1440, 960]) {
       await page.setViewportSize({width, height: 900});
       const gaps = await row.evaluate(el => {

@@ -1,9 +1,12 @@
 """Same-origin web API that keeps internal service credentials server-side."""
 from __future__ import annotations
 
+import hmac
+import http.client
 import json
 import os
 import re
+import http.client
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +54,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path)
+        if path.path.startswith("/_node/"):
+            self._proxy_node_scheduler(
+                "GET", path.path.removeprefix("/_node") + (f"?{path.query}" if path.query else ""),
+            )
+            return
         if path.path == "/api/command-snapshots/history":
             self._proxy("replay", "GET", "/history")
             return
@@ -169,6 +177,11 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._json(400, {"error": {"code": "invalid_json", "message": str(exc)}})
             return
+        if parsed.path.startswith("/_node/"):
+            self._proxy_node_scheduler(
+                "POST", parsed.path.removeprefix("/_node") + (f"?{parsed.query}" if parsed.query else ""), body,
+            )
+            return
         if parts == ["api", "command-snapshots", "jobs"]:
             if "result_id" in body:
                 try:
@@ -226,6 +239,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": {"code": "not_found", "message": "unknown endpoint"}})
 
     def do_PUT(self) -> None:  # noqa: N802
+        path = urlsplit(self.path)
+        if path.path.startswith("/_node/"):
+            self._proxy_node_upload(path.path.removeprefix("/_node") + (f"?{path.query}" if path.query else ""))
+            return
         self._json(405, {"error": {"code": "method_not_allowed", "message": "artifact uploads are not available from the browser API"}})
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -239,6 +256,92 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "DELETE", f"/v1/results/{parts[2]}/{parts[3]}")
             return
         self._json(404, {"error": {"code": "not_found", "message": "unknown endpoint"}})
+
+    def _node_authorized(self) -> bool:
+        expected = f"Bearer {self.server.scheduler_token}"
+        supplied = self.headers.get("Authorization", "")
+        if self.server.scheduler_token and hmac.compare_digest(supplied, expected):
+            return True
+        self._json(401, {"error": {"code": "unauthorized", "message": "invalid node API token"}})
+        return False
+
+    def _proxy_node_scheduler(self, method: str, path: str, body: dict[str, Any] | None = None) -> None:
+        parsed = urlsplit(path)
+        valid = (
+            parsed.path == "/health"
+            or parsed.path == "/v1/nodes"
+            or re.fullmatch(
+                r"/v1/nodes/[A-Za-z0-9_.-]+(?:/(?:commands|workstation-config|heartbeat|events))?",
+                parsed.path,
+            )
+            or parsed.path == "/v1/results"
+            or re.fullmatch(r"/v1/(?:results|videos)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/finalize", parsed.path)
+        )
+        if not valid:
+            self._json(404, {"error": {"code": "not_found", "message": "unknown node API endpoint"}})
+            return
+        if not self._node_authorized():
+            return
+        status, payload, error = self._upstream("scheduler", method, path, body)
+        if status:
+            self._json(status, payload or {})
+        else:
+            self._json(503, {"error": {"code": "upstream_unavailable", "message": error or "scheduler unavailable"}})
+
+    def _proxy_node_upload(self, path: str) -> None:
+        parsed = urlsplit(path)
+        valid = (
+            re.fullmatch(
+                r"/v1/results/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/artifacts/[A-Za-z0-9_.%~-]+",
+                parsed.path,
+            )
+            or re.fullmatch(
+                r"/v1/videos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:head|left_wrist|right_wrist)/[A-Za-z0-9_.%~-]+",
+                parsed.path,
+            )
+        )
+        if not valid:
+            self._json(404, {"error": {"code": "not_found", "message": "unknown artifact upload endpoint"}})
+            return
+        if not self._node_authorized():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+            if length < 0:
+                raise ValueError("Content-Length is required")
+            target = urlsplit(self.server.scheduler_url)
+            connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+            connection = connection_type(target.hostname, target.port, timeout=1800)
+            try:
+                headers = {
+                    "Authorization": f"Bearer {self.server.scheduler_token}",
+                    "Content-Length": str(length),
+                    "Content-Type": self.headers.get("Content-Type", "application/octet-stream"),
+                }
+                for name in ("X-Artifact-Kind", "X-Artifact-Source-Name", "X-Video-Camera", "X-Video-Filename"):
+                    value = self.headers.get(name)
+                    if value:
+                        headers[name] = value
+                upstream_path = target.path.rstrip("/") + path
+                connection.putrequest("PUT", upstream_path)
+                for name, value in headers.items():
+                    connection.putheader(name, value)
+                connection.endheaders()
+                remaining = length
+                while remaining:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ConnectionError("client closed upload before Content-Length bytes were received")
+                    connection.send(chunk)
+                    remaining -= len(chunk)
+                response = connection.getresponse()
+                raw = response.read()
+                self._json(response.status, json.loads(raw) if raw else {})
+            finally:
+                connection.close()
+        except (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException, ConnectionError) as exc:
+            self.close_connection = True
+            self._json(502, {"error": {"code": "artifact_proxy_failed", "message": str(exc)}})
 
     def _list_policies(self) -> None:
         scheduler_status, scheduler_payload, scheduler_error = self._upstream("scheduler", "GET", "/v1/policies")
@@ -589,7 +692,7 @@ def create_http_server(host: str, port: int, *, scheduler_url: str, scheduler_to
 
 def main() -> None:
     scheduler_port = os.getenv("SCHEDULER_PORT", "25560")
-    policy_port = os.getenv("POLICY_ACCESS_PORT", "25551")
+    policy_port = os.getenv("POLICY_ACCESS_PORT", "25542")
     server = create_http_server(
         os.getenv("WEB_HOST", "0.0.0.0"), int(os.getenv("WEB_PORT", "25541")),
         scheduler_url=os.getenv("SCHEDULER_URL", f"http://127.0.0.1:{scheduler_port}"),

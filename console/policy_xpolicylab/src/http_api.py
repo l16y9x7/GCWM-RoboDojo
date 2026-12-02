@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
 
 from core.codec import decode_identity, decode_observation, decode_policy_definition
 from .access_service import (
@@ -18,6 +20,23 @@ from .access_service import (
 from .catalog import load_launch_profile, policy_root, validate_package_in_runtime
 from .instance_manager import PolicyLaunchSpec
 from .validator import ValidationReport
+
+
+def _policy_gpu_process_ids(service: PolicyAccessService) -> set[int]:
+    manager = getattr(service, "instance_manager", None)
+    owned = getattr(manager, "owned_process_ids", None)
+    process_ids = set(owned()) if callable(owned) else set()
+
+    # SAM3 runs as a separate managed process and may be the policy's only GPU user.
+    pid_file = Path(__file__).resolve().parents[2] / "var" / "ops" / "sam3.pid"
+    try:
+        pid = int(pid_file.read_text(encoding="ascii").strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        pass
+    else:
+        process_ids.add(pid)
+    return process_ids
 
 
 class PolicyAccessHTTPServer(ThreadingHTTPServer):
@@ -53,16 +72,33 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
             observed_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             try:
                 output = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=index,memory.total,memory.used,memory.free,utilization.gpu",
+                    ["nvidia-smi", "--query-gpu=index,uuid,memory.total,memory.used,memory.free,utilization.gpu",
                      "--format=csv,noheader,nounits"],
                     text=True, timeout=3,
                 )
+                process_ids = _policy_gpu_process_ids(self.server.service)
+                active_gpu_uuids: set[str] = set()
+                if process_ids:
+                    applications = subprocess.check_output(
+                        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+                        text=True, timeout=3,
+                    )
+                    for line in applications.splitlines():
+                        fields = [part.strip() for part in line.split(",")]
+                        if len(fields) != 2:
+                            continue
+                        try:
+                            pid = int(fields[1])
+                        except ValueError:
+                            continue
+                        if pid in process_ids:
+                            active_gpu_uuids.add(fields[0])
                 gpus = []
                 for line in output.splitlines():
                     fields = [part.strip() for part in line.split(",")]
-                    if len(fields) != 5:
+                    if len(fields) != 6 or fields[1] not in active_gpu_uuids:
                         continue
-                    index, total, used, free, utilization = fields
+                    index, _uuid, total, used, free, utilization = fields
 
                     def number(value: str) -> float | None:
                         try:

@@ -22,7 +22,7 @@ class SimNodeAgent:
     OUTBOX_MAX_BACKOFF_S = 30.0
     SCHEDULER_EVENTS = {
         "command_accepted", "execution_preparing", "scene_ready", "execution_started", "resource_stable",
-        "execution_finished", "execution_stopped", "execution_released", "policy_session_bound",
+        "execution_finished", "execution_failed", "execution_stopped", "execution_released", "policy_session_bound",
         "node_reconciled",
         "result_registered", "result_artifact_retry", "artifacts_published", "videos_published",
         "result_artifact_publish_exhausted",

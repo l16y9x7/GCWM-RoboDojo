@@ -43,6 +43,33 @@ def make_eval_env():
 
 
 class EpisodeEndTests(unittest.TestCase):
+    def test_episode_started_notification_is_idempotent_per_station(self):
+        env = make_eval_env()
+        env.runtime_started_envs = set()
+        env._write_runtime_lifecycle = Mock()
+
+        env._notify_runtime_episode_started(0)
+        env._notify_runtime_episode_started(0)
+        env._notify_runtime_episode_started(1)
+
+        self.assertEqual(env._write_runtime_lifecycle.call_args_list, [
+            call("episode_started", env_idx=0), call("episode_started", env_idx=1),
+        ])
+
+    def test_each_wave_physics_advance_refreshes_progress_for_active_stations(self):
+        env = make_eval_env()
+        env.robot_manager.control_manager.is_empty.side_effect = [False, False, True, True]
+        env.step = Mock()
+        env._notify_runtime_progress = Mock()
+        env._finish_action_batch = Mock()
+        env.physx_monitor_enabled = False
+
+        completed = env.advance_action_batch([0, 1])
+
+        self.assertEqual(completed, [0, 1])
+        env.step.assert_called_once_with(env_idx_list=[0, 1], preserve_pending=True)
+        self.assertEqual(env._notify_runtime_progress.call_args_list, [call(0), call(1)])
+
     def test_only_the_station_at_its_limit_gets_its_final_check(self):
         # Station 1 satisfies a terminal-only condition. Station 0 times out.
         def rewards(final_check, env_idx_list=None):

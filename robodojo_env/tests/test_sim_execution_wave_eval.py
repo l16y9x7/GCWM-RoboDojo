@@ -22,6 +22,8 @@ class FakeEnv:
         self.env_seeds = list(range(count))
         self.obs_calls = []
         self.action_calls = []
+        self.control_remaining = {}
+        self.progress_order = []
         self.finalized = []
         self.incomplete = {}
 
@@ -29,11 +31,25 @@ class FakeEnv:
         self.obs_calls.extend(env_idx_list)
         return [{"env_idx": i, "additional_info": {}} for i in env_idx_list]
 
-    def take_action_batch(self, actions, env_idx_list):
+    def _queue_action_batch(self, actions, env_idx_list):
         self.action_calls.extend(env_idx_list)
         for env_idx in env_idx_list:
             self.take_action_cnt[env_idx] += 1
-            self.end_flag[env_idx] = True
+            self.control_remaining[env_idx] = 1
+        return list(env_idx_list)
+
+    def advance_action_batch(self, env_idx_list):
+        completed = []
+        for env_idx in env_idx_list:
+            self.progress_order.append(env_idx)
+            self.control_remaining[env_idx] -= 1
+            if self.control_remaining[env_idx] == 0:
+                completed.append(env_idx)
+                self.end_flag[env_idx] = True
+        return completed
+
+    def clear_pending_control(self, env_idx):
+        self.control_remaining.pop(env_idx, None)
 
     def finish_env_from_policy(self, env_idx):
         self.finalized.append(env_idx)
@@ -141,6 +157,25 @@ class WaveEvalTests(unittest.TestCase):
 
         self.assertEqual(env.action_calls[0], 1)
 
+    def test_long_control_sequence_does_not_block_short_station(self):
+        env = FakeEnv(2)
+        original_queue = env._queue_action_batch
+
+        def queue_with_different_lengths(actions, env_idx_list):
+            queued = original_queue(actions, env_idx_list)
+            for env_idx in queued:
+                env.control_remaining[env_idx] = 5 if env_idx == 0 else 1
+            return queued
+
+        env._queue_action_batch = queue_with_different_lengths
+
+        eval_wave(env, FakeClient())
+
+        self.assertLess(
+            len(env.progress_order) - 1 - env.progress_order[::-1].index(1),
+            len(env.progress_order) - 1 - env.progress_order[::-1].index(0),
+        )
+
     def test_robodojo_wait_marker_is_not_sent_to_simulator_as_an_action(self):
         env = FakeEnv(1)
         client = FakeClient(wait_first={0}, wait_key="robodojo")
@@ -150,7 +185,7 @@ class WaveEvalTests(unittest.TestCase):
         self.assertEqual(client.polls, {0: 2})
         self.assertEqual(env.action_calls, [0])
 
-    def test_policy_done_uses_simulator_verdict_and_marks_unsuccessful_slot_incomplete(self):
+    def test_policy_done_uses_simulator_verdict_without_marking_failure_incomplete(self):
         env = FakeEnv(2)
         client = PolicyDoneClient()
 
@@ -159,7 +194,7 @@ class WaveEvalTests(unittest.TestCase):
         self.assertCountEqual(env.finalized, [0, 1])
         self.assertTrue(env.success[0])
         self.assertFalse(env.success[1])
-        self.assertEqual(env.incomplete, {1: "policy_ended_before_task_success"})
+        self.assertEqual(env.incomplete, {})
         self.assertCountEqual([idx for name, idx in client.calls if name == "trial_end"], [0, 1])
         self.assertTrue(client.closed)
 

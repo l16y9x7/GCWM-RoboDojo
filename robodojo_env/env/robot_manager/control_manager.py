@@ -106,6 +106,12 @@ class ControlManager:  # Control sequences for all environments
                     result.append(i)
         return result
 
+    def is_empty(self, env_idx):
+        return self.control_queue[env_idx].is_empty()
+
+    def clear(self, env_idx):
+        self.control_queue[env_idx] = ControlSeq()
+
     def push(self, env_idx_list, control_queue_list):
         assert len(env_idx_list) == len(control_queue_list), (
             f"[ERROR] Mismatching Input List Len: {len(env_idx_list)} != {len(control_queue_list)}"
@@ -127,6 +133,22 @@ class ControlManager:  # Control sequences for all environments
                 meta_ctrl = self.control_queue[env_idx].pop()
                 meta_ctrl = self.update_current_missing_ctrl_info(env_idx, meta_ctrl)
                 self.update_prev_control(env_idx, meta_ctrl)
+            res.append(meta_ctrl)
+        return res
+
+    def pop_selected(self, env_idx_list):
+        """Pop selected stations while preserving queued controls on others."""
+        empty_queue_list = [i for i in env_idx_list if self.control_queue[i].is_empty()]
+        assert len(empty_queue_list) == 0, f"[ERROR] Empty Control Queue: {empty_queue_list}"
+        selected = set(env_idx_list)
+        res = []
+        for env_idx in range(self.num_envs):
+            if env_idx not in selected:
+                res.append([])
+                continue
+            meta_ctrl = self.control_queue[env_idx].pop()
+            meta_ctrl = self.update_current_missing_ctrl_info(env_idx, meta_ctrl)
+            self.update_prev_control(env_idx, meta_ctrl)
             res.append(meta_ctrl)
         return res
 

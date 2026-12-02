@@ -13,6 +13,9 @@ from .logging import log_event
 
 
 class TunnelSupervisor:
+    _ssh_connect_timeout_s = 10
+    _forward_listener_grace_s = 5
+
     def __init__(self, config: SimNodeConfig, logger: logging.Logger):
         self.config = config
         self.logger = logger
@@ -46,18 +49,19 @@ class TunnelSupervisor:
                     self._probe_failures += 1
                     if self._probe_failures >= self._probe_failure_threshold:
                         failures = self._probe_failures
-                        self._stop_process()
-                        self._schedule_retry(
-                            f"scheduler forward failed {failures} consecutive health probes"
+                        log_event(
+                            self.logger, logging.ERROR, "scheduler_forward_unreachable_tunnel_kept_alive",
+                            failures=failures,
+                            scheduler_url=self.config.scheduler_url,
                         )
                         self._probe_failures = 0
-                        return False
-                    log_event(
-                        self.logger, logging.WARNING, "tunnel_forward_probe_failed",
-                        failures=self._probe_failures,
-                        threshold=self._probe_failure_threshold,
-                        scheduler_url=self.config.scheduler_url,
-                    )
+                    else:
+                        log_event(
+                            self.logger, logging.WARNING, "tunnel_forward_probe_failed",
+                            failures=self._probe_failures,
+                            threshold=self._probe_failure_threshold,
+                            scheduler_url=self.config.scheduler_url,
+                        )
             return True
         if self.process is not None:
             return_code = self.process.returncode
@@ -70,7 +74,7 @@ class TunnelSupervisor:
             "ssh", "-NT", "-p", str(self.config.tunnel_port),
             "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-            "-o", "ConnectTimeout=10",
+            "-o", f"ConnectTimeout={self._ssh_connect_timeout_s}",
         ]
         if self.config.tunnel_key:
             command.extend(["-i", os.path.expanduser(self.config.tunnel_key)])
@@ -85,17 +89,21 @@ class TunnelSupervisor:
         except OSError as exc:
             self._schedule_retry(str(exc))
             return False
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + self._ssh_connect_timeout_s + self._forward_listener_grace_s
+        missing = self._missing_forward_ports()
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 self._schedule_retry(f"ssh exited with status {self.process.returncode}")
                 return False
-            if not self._missing_forward_ports():
+            if not missing:
                 break
             time.sleep(0.1)
+            missing = self._missing_forward_ports()
         else:
             self._stop_process()
-            self._schedule_retry("ssh started but not all local forward listeners became ready")
+            self._schedule_retry(
+                f"ssh started but local forward listeners did not become ready: {missing}"
+            )
             return False
         self._backoff_s = 1.0
         self._probe_failures = 0

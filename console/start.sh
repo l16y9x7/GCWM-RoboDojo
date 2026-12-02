@@ -23,7 +23,7 @@ matches() {
   [[ -r "/proc/$1/cmdline" ]] && tr '\0' ' ' <"/proc/$1/cmdline" | grep -Fq -- "$2"
 }
 
-ready_policy() { bash -c "</dev/tcp/127.0.0.1/${POLICY_ACCESS_PORT:-25551}" >/dev/null 2>&1; }
+ready_policy() { bash -c "</dev/tcp/127.0.0.1/${POLICY_ACCESS_PORT:-25542}" >/dev/null 2>&1; }
 ready_scheduler() {
   curl -fsS --max-time 2 -H "Authorization: Bearer ${SCHEDULER_TOKEN:-}" \
     "http://127.0.0.1:${SCHEDULER_PORT:-25560}/health" >/dev/null 2>&1

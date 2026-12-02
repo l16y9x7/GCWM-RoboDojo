@@ -63,13 +63,15 @@ class WebAPITests(unittest.TestCase):
         self.scheduler_service.close()
         self.temp.cleanup()
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, headers=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
+        request_headers = {"Content-Type": "application/json"} if body is not None else {}
+        request_headers.update(headers or {})
         request = urllib.request.Request(
             self.base + path,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json"} if body is not None else {},
+            headers=request_headers,
         )
         with urllib.request.urlopen(request, timeout=3) as response:
             raw = response.read()
@@ -174,6 +176,47 @@ class WebAPITests(unittest.TestCase):
                  if item["task_name"] == "cover_blocks" and item["seed"] == 0),
             50,
         )
+
+    def test_node_gateway_requires_scheduler_token_and_proxies_node_api(self):
+        with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+            self.request("GET", "/_node/health")
+        self.assertEqual(unauthorized.exception.code, 401)
+
+        auth = {"Authorization": "Bearer scheduler-secret"}
+        status, health = self.request("GET", "/_node/health", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(health["status"], "ok")
+
+        status, registered = self.request("POST", "/_node/v1/nodes", {
+            "node_id": "node-via-public-web",
+            "state": "degraded",
+            "resource_pools": [],
+            "workstations": [],
+            "metadata": {},
+        }, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(registered["node_id"], "node-via-public-web")
+        status, node = self.request("GET", "/_node/v1/nodes/node-via-public-web", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(node["node_id"], "node-via-public-web")
+
+        self.result_store.create({
+            "result_id": "run-via-web",
+            "identity": {
+                "batch_id": "batch-via-web", "item_id": "item-1",
+                "execution_id": "exec-1", "simulation_run_id": "run-via-web",
+            },
+            "task_name": "stack_blocks", "policy_id": "robodojo", "seed": 0,
+            "result": {"success": True},
+        })
+        upload = urllib.request.Request(
+            self.base + "/_node/v1/results/batch-via-web/run-via-web/artifacts/report.json",
+            data=b'{"ok": true}', method="PUT",
+            headers={**auth, "Content-Type": "application/json", "X-Artifact-Kind": "result"},
+        )
+        with urllib.request.urlopen(upload, timeout=3) as response:
+            artifact = json.loads(response.read())
+        self.assertEqual(artifact["source_filename"], "report.json")
 
     def test_policy_catalog_api_returns_discovery_results(self):
         packages = [{"policy_id": "candidate", "available": True, "max_instances": 1}]

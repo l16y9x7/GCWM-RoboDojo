@@ -13,7 +13,7 @@ from .http_api import create_http_server
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default=os.getenv("POLICY_ACCESS_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("POLICY_ACCESS_PORT", "25551")))
+    parser.add_argument("--port", type=int, default=int(os.getenv("POLICY_ACCESS_PORT", "25542")))
     parser.add_argument("--token", default=os.getenv("POLICY_ACCESS_TOKEN"))
     args = parser.parse_args()
     if args.host not in {"127.0.0.1", "localhost", "::1"} and not args.token:

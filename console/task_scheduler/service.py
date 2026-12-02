@@ -35,10 +35,8 @@ MAX_ITEM_RETRIES = 3
 RESOURCE_HEALTH_SAMPLES_TO_RECOVER = 3
 RECONCILIATION_RETRY_INTERVAL_S = 30
 MAX_COMMANDS_PER_POLL = 30
-
-
-def _wave_task(item: dict[str, Any]) -> tuple[str, bool]:
-    return item["task_name"], "layout_id" in item
+# Reserve one measured Isaac worker startup footprint until memory sampling sees it.
+GPU_STARTUP_BUDGET_MIB = 4096
 
 
 def _resource_failure(result: dict[str, Any]) -> tuple[str, str] | None:
@@ -98,7 +96,7 @@ class SchedulerService:
             self._sweep_stale_nodes()
 
     def _sweep_stale_nodes(self) -> None:
-        """Pause affected batches and quarantine occupied stations after node loss."""
+        """Mark nodes offline and reconcile their provisional executions on reconnect."""
         with self._lock, self._db:
             nodes = self._db.execute("SELECT node_id,observed_at,state FROM nodes WHERE state!='offline'").fetchall()
             for node in nodes:
@@ -120,16 +118,7 @@ class SchedulerService:
                     # whether it is still running, finished, or was cleaned up.
                     self._db.execute("UPDATE assignments SET state='expired' WHERE execution_id=?", (assignment["execution_id"],))
                     self._db.execute("UPDATE workstations SET state='error' WHERE workstation_id=?", (assignment["workstation_id"],))
-                    batch = self._batch_row(assignment["batch_id"])
-                    if batch["state"] in {BatchState.QUEUED.value, BatchState.RUNNING.value}:
-                        config = json.loads(batch["config_json"])
-                        config["pause_reason"] = {
-                            "code": "node_heartbeat_timeout",
-                            "message": f"仿真节点 {node_id} 心跳超时，批次已暂停并等待执行状态核对",
-                        }
-                        self._db.execute("UPDATE batches SET config_json=? WHERE batch_id=?",
-                                         (json.dumps(config), assignment["batch_id"]))
-                        self._set_batch_state(assignment["batch_id"], BatchState.PAUSED.value)
+                self._dispatch_locked()
                 self._notify_commands()
 
     def _init_db(self) -> None:
@@ -151,7 +140,8 @@ class SchedulerService:
           memory_stable INTEGER NOT NULL, active_json TEXT NOT NULL,
           stabilizing_execution_id TEXT, gpu_available INTEGER NOT NULL DEFAULT 1,
           degraded_slots INTEGER NOT NULL DEFAULT 0, degraded_reason TEXT,
-          healthy_samples INTEGER NOT NULL DEFAULT 0
+          healthy_samples INTEGER NOT NULL DEFAULT 0,
+          recovery_reserve_mib REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS workstations (
           workstation_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, resource_pool_id TEXT NOT NULL,
@@ -220,6 +210,7 @@ class SchedulerService:
             ("degraded_slots", "INTEGER NOT NULL DEFAULT 0"),
             ("degraded_reason", "TEXT"),
             ("healthy_samples", "INTEGER NOT NULL DEFAULT 0"),
+            ("recovery_reserve_mib", "REAL NOT NULL DEFAULT 0"),
         ):
             if column not in pool_columns:
                 self._db.execute(f"ALTER TABLE pools ADD COLUMN {column} {declaration}")
@@ -573,19 +564,45 @@ class SchedulerService:
                         "WHEN current_execution_id IS NULL THEN 'error' ELSE state END "
                         "WHERE resource_pool_id=?", (reason, pool_id),
                     )
+                recovery_reserve = max(
+                    self.default_safety_reserve_mib, float(row["recovery_reserve_mib"] or 0),
+                )
                 healthy_samples = row["healthy_samples"] + 1 if (
-                    stable and gpu_available and free >= self.default_safety_reserve_mib
+                    stable and gpu_available and free >= recovery_reserve
                 ) else 0
                 if row["degraded_reason"] and healthy_samples >= RESOURCE_HEALTH_SAMPLES_TO_RECOVER:
-                    self._db.execute(
-                        "UPDATE pools SET degraded_slots=0,degraded_reason=NULL,healthy_samples=0 "
-                        "WHERE resource_pool_id=?", (pool_id,),
-                    )
-                    self._db.execute(
-                        "UPDATE workstations SET availability_reason=NULL,state=CASE "
-                        "WHEN current_execution_id IS NULL AND state='error' THEN 'idle' ELSE state END "
-                        "WHERE resource_pool_id=?", (pool_id,),
-                    )
+                    if row["degraded_reason"].startswith("显存不足：") and row["degraded_slots"] > 0:
+                        recovering = self._db.execute(
+                            "SELECT workstation_id FROM workstations WHERE resource_pool_id=? "
+                            "AND availability_reason='显存不足，暂时停用该工位' "
+                            "ORDER BY workstation_id DESC LIMIT 1", (pool_id,),
+                        ).fetchone()
+                        if recovering:
+                            remaining = row["degraded_slots"] - 1
+                            self._db.execute(
+                                "UPDATE workstations SET availability_reason=NULL,state=CASE "
+                                "WHEN current_execution_id IS NULL AND state='error' THEN 'idle' ELSE state END "
+                                "WHERE workstation_id=?", (recovering["workstation_id"],),
+                            )
+                            self._db.execute(
+                                "UPDATE pools SET degraded_slots=?,degraded_reason=?,healthy_samples=0,"
+                                "recovery_reserve_mib=CASE WHEN ?=0 THEN 0 ELSE recovery_reserve_mib END "
+                                "WHERE resource_pool_id=?",
+                                (remaining, row["degraded_reason"] if remaining else None, remaining, pool_id),
+                            )
+                        else:
+                            self._db.execute("UPDATE pools SET healthy_samples=0 WHERE resource_pool_id=?",
+                                             (pool_id,))
+                    else:
+                        self._db.execute(
+                            "UPDATE pools SET degraded_slots=0,degraded_reason=NULL,healthy_samples=0,"
+                            "recovery_reserve_mib=0 WHERE resource_pool_id=?", (pool_id,),
+                        )
+                        self._db.execute(
+                            "UPDATE workstations SET availability_reason=NULL,state=CASE "
+                            "WHEN current_execution_id IS NULL AND state='error' THEN 'idle' ELSE state END "
+                            "WHERE resource_pool_id=?", (pool_id,),
+                        )
                 else:
                     self._db.execute("UPDATE pools SET healthy_samples=? WHERE resource_pool_id=?",
                                      (healthy_samples, pool_id))
@@ -670,7 +687,7 @@ class SchedulerService:
             ).fetchone()
             if execution and execution["state"] in {
                 ItemState.INTERRUPTED.value, ItemState.STOPPED.value,
-                ItemState.SUCCEEDED.value, ItemState.FAILED.value,
+                ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value,
             }:
                 self._db.execute(
                     "UPDATE assignments SET state='released' WHERE execution_id=? AND state!='released'",
@@ -924,7 +941,7 @@ class SchedulerService:
             for item_row in item_rows:
                 item = json.loads(item_row["item_json"])
                 should_retry_failure = (
-                    item["state"] == ItemState.FAILED.value
+                    item["state"] in {ItemState.FAILED.value, ItemState.EXCEPTION.value}
                     and int(item.get("attempt_number", 0)) < MAX_ITEM_RETRIES + 1
                 )
                 if item["state"] in {ItemState.STOPPED.value, ItemState.INTERRUPTED.value} or should_retry_failure:
@@ -1007,7 +1024,8 @@ class SchedulerService:
                 "SELECT COUNT(*) FROM assignments WHERE batch_id=? AND state!='released'", (batch_id,),
             ).fetchone()[0]
         counts = batch["item_counts"]
-        finished = counts.get(ItemState.SUCCEEDED.value, 0) + counts.get(ItemState.FAILED.value, 0)
+        finished = (counts.get(ItemState.SUCCEEDED.value, 0) + counts.get(ItemState.FAILED.value, 0)
+                    + counts.get(ItemState.EXCEPTION.value, 0))
         total = len(batch["items"])
         if batch["state"] in {BatchState.QUEUED.value, BatchState.RUNNING.value, BatchState.STOPPING.value}:
             status = "running"
@@ -1146,15 +1164,15 @@ class SchedulerService:
                 raise SchedulerError("invalid_state", f"cannot retry item in batch state {batch['state']}", 409)
             row = self._item_row(batch_id, item_id)
             item = json.loads(row["item_json"])
-            if item["state"] != ItemState.FAILED.value:
-                raise SchedulerError("item_not_retryable", "only a failed item can be explicitly retried", 409)
+            if item["state"] not in {ItemState.FAILED.value, ItemState.EXCEPTION.value}:
+                raise SchedulerError("item_not_retryable", "only a failed or exceptional item can be explicitly retried", 409)
             if int(item.get("attempt_number", 0)) >= MAX_ITEM_RETRIES + 1:
                 raise SchedulerError("retry_limit_reached", "task has used all 3 retries", 409)
             active_attempt = self._db.execute(
                 "SELECT 1 FROM assignments WHERE item_id=? AND state!='released' LIMIT 1", (item_id,),
             ).fetchone()
             if active_attempt:
-                raise SchedulerError("execution_not_released", "failed execution must release its workstation before retry", 409)
+                raise SchedulerError("execution_not_released", "execution must release its workstation before retry", 409)
             if batch["state"] == BatchState.STOPPED.value:
                 available = self._db.execute(
                     "SELECT 1 FROM workstations w JOIN pools p USING(resource_pool_id) "
@@ -1280,7 +1298,7 @@ class SchedulerService:
                 self._update_execution(node_id, command_payload, "accepted")
             elif event_type == "node_reconciled":
                 self._apply_node_reconciliation(node_id, payload)
-            elif event_type in {"execution_preparing", "scene_ready", "execution_started", "resource_stable", "execution_finished", "execution_stopped", "execution_released", "policy_session_bound", "result_registered", "result_artifact_retry", "artifacts_published", "videos_published", "result_artifact_publish_exhausted"}:
+            elif event_type in {"execution_preparing", "scene_ready", "execution_started", "resource_stable", "execution_finished", "execution_failed", "execution_stopped", "execution_released", "policy_session_bound", "result_registered", "result_artifact_retry", "artifacts_published", "videos_published", "result_artifact_publish_exhausted"}:
                 self._apply_execution_event(node_id, event_type, payload, received_at)
             else:
                 raise SchedulerError("unknown_event", f"unsupported event_type: {event_type}")
@@ -1380,19 +1398,21 @@ class SchedulerService:
                 continue
             state = report.get("state")
             cleaned = report.get("cleaned", False)
-            if state not in {"preparing", "running", "succeeded", "failed", "absent", "unknown"}:
+            if state not in {"preparing", "scene_ready", "running", "succeeded", "failed", "exception", "absent", "unknown"}:
                 raise SchedulerError("invalid_reconciliation", f"unsupported execution state: {state}")
             if not isinstance(cleaned, bool):
                 raise SchedulerError("invalid_reconciliation", "cleaned must be boolean")
             item_row = self._item_row(assignment["batch_id"], assignment["item_id"])
             item = json.loads(item_row["item_json"])
-            item_terminal = item["state"] in {ItemState.SUCCEEDED.value, ItemState.FAILED.value}
-            if state in {"preparing", "running"}:
+            item_terminal = item["state"] in {
+                ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value,
+            }
+            if state in {"preparing", "scene_ready", "running"}:
                 if item_terminal:
                     self._db.execute("UPDATE workstations SET state='error' WHERE workstation_id=?",
                                      (assignment["workstation_id"],))
                     continue
-                item["state"] = ItemState.PREPARING.value if state == "preparing" else ItemState.RUNNING.value
+                item["state"] = state
                 if report.get("started_at"):
                     item["started_at"] = report["started_at"]
                 self._db.execute("UPDATE assignments SET state='accepted' WHERE execution_id=?", (execution_id,))
@@ -1400,9 +1420,14 @@ class SchedulerService:
                                  (state, item.get("started_at"), execution_id))
                 self._db.execute("UPDATE workstations SET state=?,current_execution_id=? WHERE workstation_id=?",
                                  (state, execution_id, assignment["workstation_id"]))
-            elif state in {"succeeded", "failed"}:
+            elif state in {"succeeded", "failed", "exception"}:
                 result = report.get("result")
-                if not isinstance(result, dict) or result.get("success") is not (state == "succeeded"):
+                if not isinstance(result, dict):
+                    raise SchedulerError("invalid_reconciliation", "terminal report requires a result")
+                if state == "exception":
+                    if not isinstance(result.get("error"), dict):
+                        raise SchedulerError("invalid_reconciliation", "exception report requires result.error")
+                elif result.get("success") is not (state == "succeeded"):
                     raise SchedulerError("invalid_reconciliation", "terminal report requires a matching result.success")
                 if item_terminal and item["state"] != state:
                     raise SchedulerError("terminal_conflict", "node result conflicts with persisted terminal result", 409)
@@ -1410,6 +1435,7 @@ class SchedulerService:
                     item.update({"state": state, "result": result,
                                  "finished_at": report.get("finished_at") or utc_now(),
                                  "duration_seconds": report.get("duration_seconds")})
+                    item["last_error"] = result.get("error") if state in {"failed", "exception"} else None
                     self._db.execute("UPDATE executions SET state=?,finished_at=?,duration_seconds=?,result_json=? WHERE execution_id=?",
                                      (state, item["finished_at"], item["duration_seconds"], json.dumps(result), execution_id))
                 if cleaned:
@@ -1419,16 +1445,29 @@ class SchedulerService:
             elif state == "absent" and cleaned:
                 batch_state = self._batch_row(assignment["batch_id"])["state"]
                 if not item_terminal:
+                    finished_at = utc_now()
                     item["state"] = (ItemState.STOPPED.value if batch_state == BatchState.STOPPING.value
-                                     else ItemState.INTERRUPTED.value)
-                    self._db.execute("UPDATE executions SET state=?,finished_at=COALESCE(finished_at,?) WHERE execution_id=?",
-                                     (item["state"], utc_now(), execution_id))
+                                     else ItemState.EXCEPTION.value)
+                    item["finished_at"] = finished_at
+                    item["duration_seconds"] = None
+                    if item["state"] == ItemState.EXCEPTION.value:
+                        error = {
+                            "code": "execution_lost_after_node_disconnect",
+                            "message": "节点恢复后确认仿真 execution 已不存在，需人工重试该任务",
+                        }
+                        item["last_error"] = error
+                        item["result"] = {"success": False, "error": error}
+                    self._db.execute(
+                        "UPDATE executions SET state=?,finished_at=?,duration_seconds=NULL,result_json=? WHERE execution_id=?",
+                        (item["state"], finished_at, json.dumps(item.get("result")) if item.get("result") else None,
+                         execution_id),
+                    )
                 self._release_reconciled_assignment(assignment)
             else:
                 # An unknown or not-yet-cleaned execution stays provisional;
                 # a later heartbeat queues another authoritative reconciliation.
                 self._db.execute("UPDATE workstations SET state='error' WHERE workstation_id=?", (assignment["workstation_id"],))
-            if not (state in {"preparing", "running"} and item_terminal):
+            if not (state in {"preparing", "scene_ready", "running"} and item_terminal):
                 self._save_item(item["item_id"], item)
 
         if received != expected_ids:
@@ -1495,7 +1534,7 @@ class SchedulerService:
         late_terminal_event = (
             item.get("execution_id") == execution_id
             and event_type in {
-                "execution_finished", "execution_stopped", "execution_released",
+                "execution_finished", "execution_failed", "execution_stopped", "execution_released",
                 "result_registered", "result_artifact_retry", "artifacts_published",
                 "videos_published", "result_artifact_publish_exhausted",
             }
@@ -1612,8 +1651,9 @@ class SchedulerService:
             resource_failure = None if result["success"] else _resource_failure(result)
             if resource_failure:
                 category, message = resource_failure
-                self._quarantine_resource_failure(pool, category, message)
-                self._pause_for_resource_failure(assignment["batch_id"], category, message)
+                self._quarantine_resource_failure(pool, category, message, assignment["batch_id"])
+                if category != "gpu_memory_exhausted":
+                    self._pause_for_resource_failure(assignment["batch_id"], category, message)
                 retry_pending = int(item.get("attempt_number", 0)) <= MAX_ITEM_RETRIES
                 item["state"] = ItemState.QUEUED.value if retry_pending else ItemState.FAILED.value
                 item["retry_pending"] = retry_pending
@@ -1641,8 +1681,39 @@ class SchedulerService:
             execution_state = ItemState.SUCCEEDED.value if result["success"] else ItemState.FAILED.value
             self._db.execute("UPDATE executions SET state=?,finished_at=?,duration_seconds=?,result_json=? WHERE execution_id=?",
                              (execution_state, item["finished_at"], item["duration_seconds"], json.dumps(result), execution_id))
+        elif event_type == "execution_failed":
+            if item["state"] not in {
+                ItemState.ASSIGNED.value, ItemState.PREPARING.value, ItemState.SCENE_READY.value,
+                ItemState.RUNNING.value, ItemState.INTERRUPTED.value,
+            }:
+                raise SchedulerError("invalid_transition", f"cannot fail item in {item['state']}", 409)
+            result = payload.get("result")
+            error = payload.get("error") or (result.get("error") if isinstance(result, dict) else None)
+            if not isinstance(error, dict) or not error.get("code") or not error.get("message"):
+                raise SchedulerError("invalid_result", "execution_failed requires an error code and message")
+            if not isinstance(result, dict):
+                result = {"success": False, "error": error}
+            else:
+                result["success"] = False
+                result["error"] = error
+            resource_failure = _resource_failure(result)
+            if resource_failure:
+                category, message = resource_failure
+                self._quarantine_resource_failure(pool, category, message, assignment["batch_id"])
+            item["state"] = ItemState.EXCEPTION.value
+            item["retry_pending"] = False
+            item["last_error"] = error
+            item["finished_at"] = payload.get("finished_at") or now
+            item["duration_seconds"] = payload.get("duration_seconds")
+            item["result"] = result
+            self._db.execute(
+                "UPDATE executions SET state='exception',finished_at=?,duration_seconds=?,result_json=? WHERE execution_id=?",
+                (item["finished_at"], item["duration_seconds"], json.dumps(result), execution_id),
+            )
         elif event_type == "execution_stopped":
-            if item["state"] not in {ItemState.SUCCEEDED.value, ItemState.FAILED.value}:
+            if item["state"] not in {
+                ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value,
+            }:
                 item["state"] = ItemState.STOPPED.value
                 item["finished_at"] = payload.get("finished_at") or now
                 duration = payload.get("duration_seconds")
@@ -1681,7 +1752,7 @@ class SchedulerService:
                 self._db.execute("UPDATE manual_requests SET state='completed' WHERE request_id=?", (request["request_id"],))
             batch_state = self._batch_row(assignment["batch_id"])["state"]
             if batch_state == BatchState.STOPPING.value and item["state"] not in {
-                ItemState.SUCCEEDED.value, ItemState.FAILED.value,
+                ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value,
             }:
                 item["state"] = ItemState.STOPPED.value
                 item["finished_at"] = item.get("finished_at") or now
@@ -1706,11 +1777,12 @@ class SchedulerService:
         self._db.execute("UPDATE executions SET state='accepted' WHERE execution_id=? AND state='reserved'", (execution_id,))
 
     def _quarantine_resource_failure(
-        self, pool: sqlite3.Row, category: str, message: str,
+        self, pool: sqlite3.Row, category: str, message: str, batch_id: str | None = None,
     ) -> None:
         pool_id = pool["resource_pool_id"]
         stations = self._db.execute(
-            "SELECT workstation_id FROM workstations WHERE resource_pool_id=? ORDER BY workstation_id",
+            "SELECT workstation_id,availability_reason FROM workstations "
+            "WHERE resource_pool_id=? ORDER BY workstation_id",
             (pool_id,),
         ).fetchall()
         setting = self._db.execute(
@@ -1718,14 +1790,20 @@ class SchedulerService:
         ).fetchone()
         configured = min(30, max(1, int(setting[0]) if setting else 1))
         eligible = [row["workstation_id"] for row in stations
-                    if self._workstation_index(row["workstation_id"]) <= configured]
+                    if self._workstation_index(row["workstation_id"]) <= configured
+                    and row["availability_reason"] is None]
         if category == "gpu_memory_exhausted":
-            blocked_count = min(2, max(0, len(eligible) - 1))
+            blocked_count = min(1, max(0, len(eligible) - 1))
             blocked_ids = eligible[-blocked_count:] if blocked_count else []
             reason = "显存不足，暂时停用该工位"
+            reserve = self.default_safety_reserve_mib
+            if batch_id:
+                batch_config = json.loads(self._batch_row(batch_id)["config_json"])
+                reserve = max(reserve, float(batch_config.get("gpu_safety_reserve_mib", 0)))
             self._db.execute(
-                "UPDATE pools SET degraded_slots=?,degraded_reason=?,healthy_samples=0 "
-                "WHERE resource_pool_id=?", (blocked_count, f"显存不足：{message}", pool_id),
+                "UPDATE pools SET degraded_slots=?,degraded_reason=?,healthy_samples=0,"
+                "recovery_reserve_mib=MAX(recovery_reserve_mib,?) WHERE resource_pool_id=?",
+                (int(pool["degraded_slots"]) + len(blocked_ids), f"显存不足：{message}", reserve, pool_id),
             )
         else:
             blocked_ids = eligible
@@ -1757,7 +1835,7 @@ class SchedulerService:
 
     def _dispatch_locked(self) -> None:
         batches = self._db.execute("SELECT * FROM batches WHERE state='queued' OR state='running' ORDER BY created_at").fetchall()
-        wave_commands: dict[tuple[str, str, str, str, str, bool], list[str]] = {}
+        wave_commands: dict[tuple[str, str, str, str], list[str]] = {}
         for batch in batches:
             config = json.loads(batch["config_json"])
             batch_id = batch["batch_id"]
@@ -1834,7 +1912,7 @@ class SchedulerService:
                 self._db.execute("INSERT INTO commands VALUES(?,?,?,'pending',?,NULL,?)", (
                     command_id, node_id, "start_execution", now, json.dumps(command_payload),
                 ))
-                wave_key = (batch_id, node_id, pool["resource_pool_id"], config["policy_id"], *_wave_task(item))
+                wave_key = (batch_id, node_id, pool["resource_pool_id"], config["policy_id"])
                 wave_commands.setdefault(wave_key, []).append(command_id)
                 self._set_batch_state(batch_id, BatchState.RUNNING.value)
         for command_ids in wave_commands.values():
@@ -1855,7 +1933,7 @@ class SchedulerService:
 
     def _next_candidate(self, batch_id: str, mode: str):
         if mode == AllocationMode.AUTO.value:
-            items = self._db.execute("SELECT * FROM items WHERE batch_id=? AND state='queued' ORDER BY ordinal LIMIT 1", (batch_id,)).fetchall()
+            items = self._db.execute("SELECT * FROM items WHERE batch_id=? AND state='queued' ORDER BY ordinal", (batch_id,)).fetchall()
             requests = None
         else:
             requests = self._db.execute("SELECT * FROM manual_requests WHERE batch_id=? AND state='pending' ORDER BY requested_at LIMIT 1", (batch_id,)).fetchall()
@@ -1863,6 +1941,23 @@ class SchedulerService:
         if not items:
             return None
         item = items[0]
+        if mode == AllocationMode.AUTO.value and len(items) > 1:
+            active_rows = self._db.execute(
+                "SELECT i.item_json FROM assignments a JOIN items i ON i.item_id=a.item_id "
+                "WHERE a.batch_id=? AND a.state!='released'",
+                (batch_id,),
+            ).fetchall()
+            active_by_task: dict[str, int] = {}
+            for active_row in active_rows:
+                active_task = json.loads(active_row["item_json"])["task_name"]
+                active_by_task[active_task] = active_by_task.get(active_task, 0) + 1
+            item = min(
+                items,
+                key=lambda row: (
+                    active_by_task.get(json.loads(row["item_json"])["task_name"], 0),
+                    row["ordinal"],
+                ),
+            )
         request = requests[0] if requests else None
         requested_station = request["workstation_id"] if request else None
         config = json.loads(self._batch_row(batch_id)["config_json"])
@@ -1920,11 +2015,23 @@ class SchedulerService:
                 "WHERE a.resource_pool_id=? AND a.state!='released' ORDER BY a.rowid",
                 (station["resource_pool_id"],),
             ).fetchall()
+            active_execution_ids = set(json.loads(station["active_json"] or "[]"))
+            pending_groups = set()
+            for assignment in active_assignments:
+                assignment_data = json.loads(assignment["data_json"])
+                if assignment_data.get("execution_id") in active_execution_ids:
+                    continue
+                active_item = json.loads(assignment["item_json"])
+                pending_groups.add((active_item.get("task_name"), int(active_item.get("seed", 0))))
+            candidate_value = json.loads(item["item_json"])
+            candidate_group = (candidate_value.get("task_name"), int(candidate_value.get("seed", 0)))
+            startup_budget = 0 if candidate_group in pending_groups else GPU_STARTUP_BUDGET_MIB
+            reserved_budget = GPU_STARTUP_BUDGET_MIB * len(pending_groups)
+            if station["memory_free_mib"] - reserved_budget - startup_budget < config["gpu_safety_reserve_mib"]:
+                blocker = "gpu_safety_reserve"
+                continue
             pending_wave = False
             if active_assignments:
-                active_items = [json.loads(assignment["item_json"]) for assignment in active_assignments]
-                candidate = json.loads(item["item_json"])
-                task_key = _wave_task(candidate)
                 station_capacity = self._db.execute(
                     "SELECT COUNT(*) FROM workstations WHERE resource_pool_id=? AND availability_reason IS NULL",
                     (station["resource_pool_id"],),
@@ -1939,7 +2046,6 @@ class SchedulerService:
                         and assignment["batch_id"] == batch_id
                         and json.loads(assignment["data_json"]).get("policy_id") == config["policy_id"]
                         for assignment in active_assignments)
-                    and all(_wave_task(row) == task_key for row in active_items)
                     and len(active_assignments) < effective_capacity
                 )
                 if not pending_wave:
@@ -1982,7 +2088,16 @@ class SchedulerService:
             items = [json.loads(item["item_json"]) for item in self._db.execute(
                 "SELECT item_json FROM items WHERE batch_id=? ORDER BY ordinal", (batch_id,),
             ).fetchall()]
+            now = datetime.now(timezone.utc)
             for item in items:
+                if item.get("state") == ItemState.RUNNING.value and item.get("started_at"):
+                    try:
+                        started = datetime.fromisoformat(item["started_at"].replace("Z", "+00:00"))
+                        item["duration_seconds"] = max(
+                            0.0, (now - started.astimezone(timezone.utc)).total_seconds(),
+                        )
+                    except (AttributeError, TypeError, ValueError):
+                        pass
                 item["attempts"] = [dict(attempt) for attempt in self._db.execute(
                     "SELECT execution_id,attempt_number,simulation_run_id,node_id,resource_pool_id,workstation_id,"
                     "process_id,gpu_id,policy_id,policy_instance_id,policy_session_id,config_version,state,"
@@ -2050,7 +2165,8 @@ class SchedulerService:
         active = self._db.execute(
             "SELECT COUNT(*) FROM assignments WHERE batch_id=? AND state!='released'", (batch_id,),
         ).fetchone()[0]
-        if rows and active == 0 and all(row["state"] in {ItemState.SUCCEEDED.value, ItemState.FAILED.value} for row in rows):
+        terminal = {ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value}
+        if rows and active == 0 and all(row["state"] in terminal for row in rows):
             self._set_batch_state(batch_id, BatchState.COMPLETED.value)
         elif active == 0 and any(row["state"] in {ItemState.QUEUED.value, ItemState.INTERRUPTED.value,
                                                    ItemState.STOPPED.value} for row in rows):

@@ -87,7 +87,8 @@ class BatchMetricsTest(unittest.TestCase):
                 "type": "assistant", "usage": {"prompt": 100 * index, "completion": 20},
             }), encoding="utf-8")
         batch = {"items": [{
-            "item_id": item_id, "state": "succeeded", "attempts": [{"execution_id": f"exec_{index}"}],
+            "item_id": item_id, "state": "succeeded", "duration_seconds": 30,
+            "attempts": [{"execution_id": f"exec_{index}"}],
         } for index, item_id in enumerate(item_ids, start=1)]}
         store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
         with patch.object(analytics, "_pricing", return_value={"input": 2.0, "output": 10.0}):
@@ -129,6 +130,41 @@ class BatchMetricsTest(unittest.TestCase):
         self.assertEqual(result["average_inference_seconds"], 2.5)
         self.assertEqual(result["input_tokens"], 200)
         self.assertAlmostEqual(result["estimated_cost_usd"], 0.0007)
+
+    def test_batch_averages_only_completed_items_and_successful_requests(self):
+        batch_id = "batch_live"
+        for item_id, execution_id, state, duration, prompt, events in (
+            ("item_done", "exec_done", "succeeded", 40, 100, [
+                {"type": "request", "latency_s": 9.0, "ok": False, "status_code": 503},
+                {"type": "request", "latency_s": 2.0, "ok": True, "status_code": 200},
+                {"type": "assistant", "usage": {"prompt": 100, "completion": 20}},
+            ]),
+            ("item_live", "exec_live", "running", None, 900, [
+                {"type": "request", "latency_s": 7.0, "ok": True, "status_code": 200},
+                {"type": "assistant", "usage": {"prompt": 900, "completion": 20}},
+            ]),
+        ):
+            run_dir = self.agent_root / execution_id
+            _write(run_dir / "batch_runtime.json", {
+                "batch_id": batch_id, "item_id": item_id, "execution_id": execution_id,
+                "simulation_run_id": execution_id, "model": "gpt-test",
+            })
+            (run_dir / "openai_events.jsonl").write_text(
+                "\n".join(json.dumps(event) for event in events), encoding="utf-8",
+            )
+        batch = {"items": [
+            {"item_id": "item_done", "state": "succeeded", "duration_seconds": 40,
+             "attempts": [{"execution_id": "exec_done"}]},
+            {"item_id": "item_live", "state": "running", "duration_seconds": None,
+             "attempts": [{"execution_id": "exec_live"}]},
+        ]}
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        with patch.object(analytics, "_pricing", return_value={"input": 2.0, "output": 10.0}):
+            result = store.batch_metrics(batch_id, batch)
+
+        self.assertEqual(result["average_simulation_seconds"], 40)
+        self.assertEqual(result["average_inference_seconds"], 2.0)
+        self.assertEqual(result["input_tokens"], 100)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
@@ -71,7 +72,6 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.settings.cache_path = root / "cache"
         self.settings.state_path = root / "runtime.sqlite3"
         self.settings.log_path = root / "runtime.log"
-        self.settings.policy_ws_url = "ws://127.0.0.1:25053"
         self.settings.policy_access_url = ""
         self.settings.policy_access_token = ""
         self.settings.policy_start_timeout_s = 1250
@@ -257,8 +257,9 @@ class SimExecutionRuntimeTests(unittest.TestCase):
             "task_name": "stack_blocks",
             "policy_id": "roboskylar",
             "simulation_run_id": "sim-1",
-            "policy_ws_url": "ws://127.0.0.1:25053",
+            "policy_session_id": "session-1",
         }
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
 
         with patch("sim_execution.runtime.subprocess.Popen", return_value=object()) as popen:
             docker.start_eval("2", payload, log_path)
@@ -271,8 +272,8 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertLess(shell_command.index("conda activate RoboDojo"), shell_command.index("exec env"))
         self.assertIn("bash scripts/robodojo.sh client", shell_command)
 
-    def test_eval_uses_configured_local_tunnel_for_policy_session(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+    def test_eval_uses_public_policy_access_and_inert_cli_websocket_placeholder(self):
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         docker = DockerRuntime(self.settings)
         payload = {
             "task_name": "stack_blocks",
@@ -286,16 +287,16 @@ class SimExecutionRuntimeTests(unittest.TestCase):
             docker.start_eval("2", payload, Path(self.temp.name) / "sim.log")
 
         shell_command = popen.call_args.args[0][-1]
-        self.assertIn("--policy-host 127.0.0.1 --policy-port 25053", shell_command)
+        self.assertIn("--policy-host policy-session.invalid --policy-port 1", shell_command)
+        self.assertIn("ROBODOJO_POLICY_ACCESS_URL=http://211.137.21.33:25542", shell_command)
 
     def test_eval_wave_limits_eval_count_to_wave_size_and_preserves_cancel_marker(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         docker = DockerRuntime(self.settings)
         members = []
         for index in range(2):
             payload = {
                 "task_name": "stack_blocks", "policy_id": "robodojo",
-                "policy_name": "robodojo", "policy_ws_url": "ws://127.0.0.1:25053",
                 "policy_session_id": f"session-{index}", "simulation_run_id": f"sim-{index}",
                 "execution_id": f"exec-{index}", "workstation_id": f"test-node-gpu-2-ws-0{index + 1}",
                 "seed": index,
@@ -312,6 +313,8 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         shell_command = popen.call_args.args[0][-1]
         self.assertIn("EVAL_NUM=2", shell_command)
         self.assertIn("-u ROBODOJO_POLICY_SESSION_ID", shell_command)
+        self.assertIn("--policy-host policy-session.invalid --policy-port 1", shell_command)
+        self.assertIn("ROBODOJO_POLICY_ACCESS_URL=http://211.137.21.33:25542", shell_command)
         self.assertTrue(cancel_marker.exists())
         manifest = json.loads(
             (self.settings.results_path / "_runtime" / "waves" / "wave-test.json").read_text()
@@ -323,13 +326,13 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         )
 
     def test_eval_wave_rejects_duplicate_policy_sessions(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         docker = DockerRuntime(self.settings)
         members = []
         for index in range(2):
             payload = {
                 "task_name": "stack_blocks", "policy_id": "robodojo",
-                "policy_name": "robodojo", "policy_ws_url": "ws://127.0.0.1:25053",
+                "policy_name": "robodojo",
                 "policy_session_id": "same-session", "simulation_run_id": f"sim-{index}",
                 "execution_id": f"exec-{index}", "workstation_id": f"ws-{index}",
             }
@@ -367,13 +370,28 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         }
         process_by_task = {}
         started_groups = []
+        slow_group_exit = threading.Event()
 
         def start_eval_wave(_gpu, group_wave_id, group_members, _log_path):
             task = group_members[0]["payload"]["task_name"]
             started_groups.append((task, group_wave_id, group_members))
-            process = MagicMock()
-            process.pid = 100 + len(started_groups)
-            process.wait.return_value = 0
+            if task == "stack_blocks":
+                class SlowProcess:
+                    pid = 101
+
+                    def poll(self):
+                        return 0 if slow_group_exit.is_set() else None
+
+                    def wait(self, timeout=None):
+                        if not slow_group_exit.wait(timeout):
+                            raise subprocess.TimeoutExpired("slow-group", timeout)
+                        return 0
+
+                process = SlowProcess()
+            else:
+                process = MagicMock()
+                process.pid = 100 + len(started_groups)
+                process.wait.return_value = 0
             process_by_task[task] = process
             return process
 
@@ -383,18 +401,26 @@ class SimExecutionRuntimeTests(unittest.TestCase):
                                 for index in range(count)}}
 
         published = []
+
+        def publish(payload, result, _log):
+            published.append(result)
+            if payload["task_name"] == "hang_mugs":
+                self.assertFalse(slow_group_exit.is_set())
+                slow_group_exit.set()
+
         self.service.active["2"] = wave
         with (
             patch.object(self.service, "_create_policy_session"),
             patch.object(self.service, "_wait_episode_started", return_value="2026-12-01T00:00:00Z"),
             patch.object(self.service, "_emit_wave_resource_stable"),
             patch.object(self.service, "_episode_terminal_event", side_effect=lambda run_id: {
-                "event_type": "episode_finished", "occurred_at": "2026-12-01T00:01:00Z",
+                "event_type": "episode_finished",
+                "occurred_at": "2026-12-01T00:01:00Z" if run_id == "sim-0" else "2026-12-01T00:01:30Z",
             }),
             patch.object(self.service, "_read_wave_report", side_effect=read_report),
             patch.object(self.service, "_split_wave_report", return_value=None),
             patch.object(self.service, "_publish_result",
-                         side_effect=lambda _payload, result, _log: published.append(result)),
+                         side_effect=publish),
             patch.object(self.service, "_wait_for_stable_gpu_free", return_value=8192),
             patch.object(self.service, "_end_policy_session"),
             patch.object(self.service, "_complete_release"),
@@ -410,6 +436,8 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual([member["payload"]["seed"] for member in stack_group], [1, 1])
         self.assertEqual(len(published), 3)
         self.assertTrue(all(result["success"] for result in published))
+        durations = {result["simulation_run_id"]: result["duration_seconds"] for result in published}
+        self.assertEqual(durations, {"sim-0": 60.0, "sim-1": 90.0, "sim-2": 90.0})
         self.assertNotIn("2", self.service.active)
 
     def test_wave_without_episode_finished_marker_cannot_report_success(self):
@@ -448,20 +476,67 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(published[0]["source"], "robodojo_runtime")
         self.assertEqual(published[0]["error"]["code"], "simulation_lifecycle_incomplete")
 
-    def test_episode_incomplete_marker_is_a_failed_terminal_with_reason(self):
+    def test_runtime_failure_marker_is_a_terminal_with_reason(self):
         marker = self.settings.results_path / "_runtime" / "sim-1.json"
         marker.parent.mkdir(parents=True)
         marker.write_text(json.dumps({
-            "event_type": "episode_incomplete",
+            "event_type": "execution_failed",
             "occurred_at": "2026-11-26T00:00:01Z",
             "reason": "policy_ended_before_task_success",
         }), encoding="utf-8")
 
         event = self.service._episode_terminal_event("sim-1")
 
-        self.assertEqual(event["event_type"], "episode_incomplete")
+        self.assertEqual(event["event_type"], "execution_failed")
         self.assertEqual(event["reason"], "policy_ended_before_task_success")
         self.assertIsNone(self.service._episode_finished_at("sim-1"))
+
+    def test_episode_start_time_survives_a_fast_terminal_marker(self):
+        marker = self.settings.results_path / "_runtime" / "sim-fast.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({
+            "event_type": "episode_finished",
+            "occurred_at": "2026-11-26T00:00:02Z",
+            "episode_started_at": "2026-11-26T00:00:01Z",
+        }), encoding="utf-8")
+        process = MagicMock()
+        process.poll.return_value = 0
+
+        started_at = self.service._wait_episode_started(process, "sim-fast", threading.Event())
+
+        self.assertEqual(started_at, "2026-11-26T00:00:01Z")
+
+    def test_scene_ready_is_emitted_while_waiting_for_first_policy_observation(self):
+        runtime_dir = self.settings.results_path / "_runtime"
+        runtime_dir.mkdir(parents=True)
+        (runtime_dir / "sim-scene.scene_ready.json").write_text(json.dumps({
+            "event_type": "scene_ready", "occurred_at": "2026-11-26T00:00:01Z",
+        }), encoding="utf-8")
+        (runtime_dir / "sim-scene.json").write_text(json.dumps({
+            "event_type": "episode_started", "occurred_at": "2026-11-26T00:00:02Z",
+        }), encoding="utf-8")
+        process = MagicMock()
+        process.poll.return_value = None
+        scene_events = []
+
+        started_at = self.service._wait_episode_started(
+            process, "sim-scene", threading.Event(), on_scene_ready=scene_events.append,
+        )
+
+        self.assertEqual(scene_events, ["2026-11-26T00:00:01Z"])
+        self.assertEqual(started_at, "2026-11-26T00:00:02Z")
+
+    def test_stalled_task_group_is_not_failed_by_progress_timeout(self):
+        member = {
+            "identity": {"simulation_run_id": "sim-stalled"},
+            "cancel": threading.Event(),
+        }
+        process = MagicMock()
+        process.poll.side_effect = [None, None, 0]
+        process.wait.return_value = 0
+        group = {"process": process, "members": [member]}
+
+        self.assertEqual(self.service._wait_for_group_progress(group, threading.Event()), 0)
 
     def test_split_wave_report_copies_all_camera_videos_for_episode(self):
         source_dir = self.settings.results_path / "native-wave"
@@ -610,7 +685,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         )
 
     def test_stopped_policy_session_end_has_short_single_attempt_timeout(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         request = MagicMock(side_effect=TimeoutError("policy service unavailable"))
         self.service._policy_request = request
 
@@ -851,7 +926,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertIn("workstation_id does not belong", response["error"]["message"])
 
     def test_batch_execution_binds_and_ends_policy_session(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         self.settings.policy_access_token = "node-token"
         calls = []
 
@@ -865,7 +940,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
                 })
                 return {
                     "identity": identity,
-                    "policy_instance": {"policy_instance_id": "policy_instance_1", "host": "127.0.0.1", "port": 25053},
+                    "policy_instance": {"policy_instance_id": "policy_instance_1", "host": "127.0.0.1", "port": 50100},
                 }
             return {"state": "finished"}
 
@@ -887,10 +962,10 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(calls[-1][0:2], ("POST", "/v1/policy-sessions/policy_session_1/end"))
 
     def test_policy_request_includes_http_error_body(self):
-        self.settings.policy_access_url = "http://127.0.0.1:25551"
+        self.settings.policy_access_url = "http://211.137.21.33:25542"
         body = b'{"error":{"code":"session_create_failed","message":"no ready policy instance"}}'
         error = urllib.error.HTTPError(
-            "http://127.0.0.1:25551/v1/policy-sessions", 409, "Conflict", {}, io.BytesIO(body),
+            "http://211.137.21.33:25542/v1/policy-sessions", 409, "Conflict", {}, io.BytesIO(body),
         )
 
         with patch("sim_execution.runtime.urllib.request.urlopen", side_effect=error):

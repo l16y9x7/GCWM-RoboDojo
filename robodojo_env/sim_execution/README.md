@@ -7,10 +7,10 @@ unmanaged containers/processes.
 
 ## Host Setup
 
-Copy `.env.example` to `.env`, then set the actual existing asset directory,
-result/cache paths, GPU indices, and the policy WebSocket URL forwarded through
-the node tunnel. `SIM_EXEC_RESULT_API_URL` points at the 211 scheduler/result
-API through the existing `sim_node` SSH forward (default `127.0.0.1:25542`);
+Copy `.env.example` to `.env`, then set the actual asset directory,
+result/cache paths, GPU indices, and public Policy Access URL.
+`SIM_EXEC_RESULT_API_URL` points at the authenticated result gateway on the
+211 public Web port `25541` (path `/_node`);
 `SIM_EXEC_RESULT_API_TOKEN` must match the scheduler bearer token. Build the
 image from this RoboDojo checkout once:
 
@@ -34,7 +34,10 @@ runtime groups members by task and seed, then starts one vectorized RoboDojo eva
 worker per group. Same-task members share one Isaac process; different task groups
 run as separate processes concurrently on that GPU. `SIM_EXEC_WAVE_COLLECT_TIMEOUT_S`
 defaults to 120 seconds and bounds collection of the wave's explicitly scheduled
-members. Each workstation keeps its own policy session and layout identity.
+members. Scene preparation and policy waits do not use elapsed-time timeouts to
+declare an episode failed; operators can inspect the elapsed runtime and stop a
+stalled execution explicitly. Each workstation keeps its own policy session and
+layout identity.
 A canceled slot is stopped on its own; stopping every slot terminates every worker
 in the mixed wave. Workstations are released only after all group workers exit and
 GPU memory is stable, so the next wave waits for complete cleanup. Isaac Sim is
@@ -113,12 +116,13 @@ the eval loop polling, an action is returned to the existing `take_action`
 path, and an explicit episode-finished response ends policy generation before
 RoboDojo judges the scene.
 
-Keep `SIM_EXEC_POLICY_WS_URL` at the 63-side tunnel URL
-`ws://127.0.0.1:25053` because the RoboDojo launch command still requires a
-policy host and port. The policy service itself listens on 211 at
-`127.0.0.1:50053`; its server-side port must not replace the local forwarded
-port. `SIM_EXEC_POLICY_NAME` can map a scheduler `policy_id` to the
-corresponding `XPolicyLab/policy/<name>` directory when the IDs differ.
+Policy session creation, observation uploads, action polling, and session end
+all use `SIM_EXEC_POLICY_ACCESS_URL` directly. They do not use the scheduler
+gateway or a policy WebSocket. RoboDojo's CLI still requires a syntactically valid
+policy host and port; the runtime supplies an inert placeholder for those CLI
+arguments, while the session adapter sends all policy traffic to Policy Access.
+`SIM_EXEC_POLICY_NAME` can map a scheduler `policy_id` to the corresponding
+`XPolicyLab/policy/<name>` directory when the IDs differ.
 
 ## Capacity Boundary
 

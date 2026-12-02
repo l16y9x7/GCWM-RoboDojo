@@ -1,10 +1,10 @@
 # sim_node
 
-`sim_node` is the 63-side node agent. It owns node registration, one node-level SSH tunnel, GPU/host sampling, command forwarding, status aggregation, and reconnect reconciliation. It does not control Docker or launch Isaac Sim directly.
+`sim_node` is the 63-side node agent. It owns node registration, GPU/host sampling, command forwarding, status aggregation, and reconnect reconciliation. It does not control Docker or launch Isaac Sim directly.
 
 ## Run
 
-Copy `.env.example` to `.env`, set a stable `SIM_NODE_ID`, scheduler credentials, GPU indices, runtime URL, and the SSH forwarding target. Start the RoboDojo execution runtime first, then manage the node agent with:
+Copy `.env.example` to `.env`, set a stable `SIM_NODE_ID`, scheduler credentials, GPU indices, and runtime URL. Start the RoboDojo execution runtime first, then manage the node agent with:
 
 ```bash
 ./sim_node/start.sh check
@@ -17,27 +17,26 @@ Copy `.env.example` to `.env`, set a stable `SIM_NODE_ID`, scheduler credentials
 
 To remove one permanently rejected event from the local outbox, stop `sim_node` and run `./sim_node/start.sh clear-event <event_id>`. The command refuses to modify the journal while a matching agent process is running and removes only that pending event; use the event ID from the 63-side `sim_node` log. This is a recovery operation for a known stale event, not a general journal reset.
 
-For a direct local development connection, keep `SIM_NODE_TUNNEL_ENABLED=false`. On 63, enable the tunnel and configure its target and forwards. A single SSH process carries all listed forwards.
+The current 63 deployment uses direct outbound HTTP to the 211 public gateway. Keep `SIM_NODE_TUNNEL_ENABLED=false`; no SSH endpoint is required.
 
 ## Deployment port layout
 
-Only the RoboDojoGo web console uses a public 211-side port (`25541`). The
-scheduler stays on `127.0.0.1:25560`, and policy access stays on
-`127.0.0.1:25551`; both are reached from 63 through the node SSH tunnel. The
-policy WebSocket listener is also internal on 211 (`50053`) and is exposed to
-the simulation only through the 63-side local forward `25053`.
+The RoboDojoGo web console and an authenticated node-to-scheduler HTTP gateway
+use public 211-side port `25541`; Policy Access HTTP uses public port `25542`.
+The scheduler stays on `127.0.0.1:25560`; 63 reaches it through the Web gateway
+at `/_node`, using the scheduler bearer token. Policy observations and actions
+continue directly through public `25542`. No SSH port or tunnel is required.
 
 The standard 63 mapping is therefore:
 
 ```text
-63:25542  -> 211:127.0.0.1:25560   scheduler
-63:25551  -> 211:127.0.0.1:25551   policy access HTTP
-63:25053  -> 211:127.0.0.1:50053   policy WebSocket
+63 -> 211:25541/_node -> 211:127.0.0.1:25560   authenticated control/results
+63 -> 211:25542                         policy observations/actions
 ```
 
-The left-hand ports bind to 63 loopback only. They must not be replaced with
-211 public web ports, and an old SSH tunnel using the same local port must be
-stopped before starting a new one.
+The gateway accepts only node control and result endpoints and checks the
+scheduler bearer token before forwarding requests. Artifact and video bodies
+are streamed through the gateway without buffering the full upload in memory.
 
 The agent expects the RoboDojo execution runtime to be available before a node becomes schedulable. If it cannot reach a ready runtime or any configured GPU, it registers as `degraded` and reports runtime-reported workstations as unavailable. The scheduler must not assign work until the node reports `online` and the runtime reports all workstations ready. Host snapshots include GPU memory/utilization samples, compute-process rows, and their sample timestamps. If the manager reports that 211 registration is unavailable, confirm the 211 scheduler is listening and that the local port in `SIM_NODE_SCHEDULER_URL` is included as a local port in `SIM_NODE_TUNNEL_FORWARDS`.
 
@@ -75,7 +74,7 @@ Each configured workstation must appear in the status response, for example:
 }
 ```
 
-Runtime events are forwarded without generating replacement task identities. Supported scheduler events are `execution_preparing`, `scene_ready`, `execution_started`, `resource_stable`, `execution_finished`, `execution_stopped`, and `execution_released`. `scene_ready` means the simulator scene is initialized; `execution_started` means the policy episode has emitted its start signal, and that timestamp starts the task runtime counter. Other runtime events remain in local logs for diagnosis.
+Runtime events are forwarded without generating replacement task identities. Supported scheduler events are `execution_preparing`, `scene_ready`, `execution_started`, `resource_stable`, `execution_finished`, `execution_failed`, `execution_stopped`, and `execution_released`. `scene_ready` means the simulator scene is initialized; `execution_started` means the policy episode has emitted its start signal, and that timestamp starts the task runtime counter. An `execution_finished` event carries the simulator's success/failure verdict; `execution_failed` means the simulator or policy exchange ended with a runtime error. Other runtime events remain in local logs for diagnosis.
 
 ## Recovery behavior
 
@@ -83,7 +82,7 @@ Runtime events are forwarded without generating replacement task identities. Sup
 - Only `start_execution`, `stop_execution`, and `reconcile_node` commands addressed to this node are forwarded. Start/stop commands must name a configured workstation; a start command's GPU resource pool must match that workstation.
 - The runtime receives the original `command_id`; repeated delivery is safe only when the runtime honors command idempotency.
 - Runtime events are acknowledged only after being written to the local SQLite outbox. Outgoing events remain there until the scheduler confirms acceptance. Stable event IDs allow duplicate suppression on both sides.
-- A tunnel/API interruption does not cause the agent to invent a new execution or retry a task under a new ID.
+- An API interruption does not cause the agent to invent a new execution or retry a task under a new ID.
 - `reconcile_node` is passed to the runtime; its execution reports are returned to the scheduler as-is, alongside current GPU snapshots.
 
-Logs are JSON lines. Important boundary events include node registration/heartbeat, runtime commands, outbox delivery, tunnel reconnects, and reconciliation results.
+Logs are JSON lines. Important boundary events include node registration/heartbeat, runtime commands, outbox delivery, and reconciliation results.

@@ -77,11 +77,19 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
             for item in manifest.get("items", [])
         ]
     trial_ended: set[int] = set()
+    control_pending: set[int] = set()
+    control_cursor = 0
 
     def fail_env(env_idx: int, error: Exception) -> None:
         print(f"[wave_eval] env{env_idx} policy exchange failed: {type(error).__name__}: {error}", flush=True)
         task_env.success[env_idx] = False
         task_env.end_flag[env_idx] = True
+        mark_incomplete = getattr(task_env, "mark_runtime_episode_incomplete", None)
+        if callable(mark_incomplete):
+            mark_incomplete(env_idx, f"policy_exchange_failed: {type(error).__name__}: {error}")
+        if hasattr(task_env, "clear_pending_control"):
+            task_env.clear_pending_control(env_idx)
+        control_pending.discard(env_idx)
         try:
             task_env.get_obs_batch(env_idx_list=[env_idx], last_frame=True)
         except Exception as frame_error:
@@ -108,6 +116,9 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
     def cancel_env(env_idx: int) -> None:
         task_env.success[env_idx] = False
         task_env.end_flag[env_idx] = True
+        if hasattr(task_env, "clear_pending_control"):
+            task_env.clear_pending_control(env_idx)
+        control_pending.discard(env_idx)
         try:
             task_env.get_obs_batch(env_idx_list=[env_idx], last_frame=True)
         except Exception as error:
@@ -129,6 +140,7 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                     if env_idx in ended or not cancel_path or not Path(cancel_path).exists():
                         continue
                     cancel_env(env_idx)
+                    control_pending.discard(env_idx)
                 active = [i for i in range(task_env.num_envs) if i not in ended]
                 if not active and not in_flight and len(ended) == task_env.num_envs:
                     break
@@ -163,7 +175,10 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                     poll_started[future] = time.perf_counter()
                 waiting = set(in_flight) | set(submit_in_flight)
                 if waiting:
-                    completed, _ = wait(waiting, timeout=0.2, return_when=FIRST_COMPLETED)
+                    completed, _ = wait(
+                        waiting, timeout=0.001 if control_pending else 0.2,
+                        return_when=FIRST_COMPLETED,
+                    )
                 else:
                     completed = set()
                 for future in completed:
@@ -172,6 +187,11 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                         submitting.discard(env_idx)
                         try:
                             future.result()
+                            if hasattr(task_env, "_notify_runtime_progress"):
+                                task_env._notify_runtime_progress(env_idx)
+                            if (task_env.take_action_cnt[env_idx] == 0
+                                    and hasattr(task_env, "_notify_runtime_episode_started")):
+                                task_env._notify_runtime_episode_started(env_idx)
                         except Exception as error:
                             _timing_event(
                                 "sim_observation_submit_timing", **trace_identities[env_idx],
@@ -220,6 +240,8 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                         continue
                     if _waiting(actions):
                         continue
+                    if hasattr(task_env, "_notify_runtime_progress"):
+                        task_env._notify_runtime_progress(env_idx)
                     awaiting[env_idx] = False
                     if _policy_done(actions):
                         # Only the simulator can decide whether the current
@@ -230,9 +252,6 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                             fail_env(env_idx, error)
                             continue
                         if not task_env.success[env_idx]:
-                            mark_incomplete = getattr(task_env, "mark_runtime_episode_incomplete", None)
-                            if callable(mark_incomplete):
-                                mark_incomplete(env_idx, "policy_ended_before_task_success")
                             print(
                                 f"[wave_eval] env{env_idx} policy ended before task success "
                                 f"at step {task_env.take_action_cnt[env_idx]}/{task_env.step_lim}",
@@ -245,22 +264,41 @@ def eval_wave(task_env: Any, model_client: Any) -> None:
                         continue
                     queues[env_idx].extend(actions)
 
-                ready = [i for i in active if i not in ended and queues[i]]
+                ready = [i for i in active if i not in ended and i not in control_pending and queues[i]]
                 if ready:
                     actions = [queues[env_idx].popleft() for env_idx in ready]
-                    step_started = time.perf_counter()
-                    step_before = {i: int(task_env.take_action_cnt[i]) for i in ready}
-                    task_env.take_action_batch(actions, env_idx_list=ready)
+                    queue_started = time.perf_counter()
+                    queued = task_env._queue_action_batch(actions, env_idx_list=ready)
+                    control_pending.update(queued)
                     _timing_event(
-                        "sim_action_batch_timing",
-                        slots=[trace_identities[i] for i in ready], env_indices=ready,
+                        "sim_action_queue_timing",
+                        slots=[trace_identities[i] for i in queued], env_indices=queued,
+                        duration_ms=round((time.perf_counter() - queue_started) * 1000, 3),
+                    )
+
+                if control_pending:
+                    progressing = sorted(control_pending)
+                    offset = control_cursor % len(progressing)
+                    progressing = progressing[offset:] + progressing[:offset]
+                    control_cursor = (control_cursor + 1) % len(progressing)
+                    step_before = {i: int(task_env.take_action_cnt[i]) for i in progressing}
+                    step_started = time.perf_counter()
+                    completed_controls = task_env.advance_action_batch(progressing)
+                    control_pending.difference_update(completed_controls)
+                    _timing_event(
+                        "sim_control_progress_timing",
+                        slots=[trace_identities[i] for i in progressing], env_indices=progressing,
+                        completed_env_indices=completed_controls,
                         step_before=step_before,
-                        step_after={i: int(task_env.take_action_cnt[i]) for i in ready},
+                        step_after={i: int(task_env.take_action_cnt[i]) for i in progressing},
                         duration_ms=round((time.perf_counter() - step_started) * 1000, 3),
                     )
 
                 for env_idx in list(active):
                     if env_idx not in ended and task_env.end_flag[env_idx]:
+                        if hasattr(task_env, "clear_pending_control"):
+                            task_env.clear_pending_control(env_idx)
+                        control_pending.discard(env_idx)
                         ended.add(env_idx)
 
                 pending = set(in_flight.values()) | {

@@ -1,6 +1,12 @@
-# Mingyu review-motion
+# Mingyu review-motion for the Jasper pilot
 
-`mingyu_review_motion` is an API-driven RoboDojo policy adapter for the dual ARX X5 in joint mode. It bundles the GCWM runtime source used by this snapshot under `src/robodojo`.
+`mingyu_review_motion` is the team-facing XPolicyLab adapter for the dual ARX X5 in joint mode. The shared snapshot bundles its GCWM runtime under `src/robodojo`.
+
+## Jasper pilot and Rose ablation
+
+The Jasper batch `mingyu - test 1` (`batch_8e20f1e02e724b77`) ran `stack_blocks` with seed 0 on layouts 0 through 4. All five scored 100. Its policy receipts record `on-motion` images, `uniform6` after an action error, and no separate reader model. All five also called motion preview and remaining-step budget tools. The adapter exposes additional tools and retains its bundled defaults. The batch records identify the policy and behaviour but do not record a complete source hash.
+
+The Rose full-feature ablation anchor is a separate private experiment runtime, with a pinned experiment plan, explicit feature settings and the Rose OpenAI Responses route. Use this adapter for Jasper pilots. Use the private Rose harness for the ablation results.
 
 ## Installation
 
@@ -21,4 +27,4 @@ This adapter uses a model API to write action programs. It has no policy checkpo
 - Adapter model SHA-256: `8b4c99e38d16777980974f2624726589d24f0aa136e5e8152a8e8423758f449e`.
 - Environment loop SHA-256: `22f62c74fcb64d70f653ce8abd501589845c2965662665156722eb59382ad167`.
 
-The Jasper trial exercised the existing registry entry for this policy ID. This snapshot has been validated offline against the team XPolicyLab checkout. Full matched ablations are in progress.
+The shared snapshot passed offline import, ARX X5 action checks and Jasper launch validation. A matched comparison over all five layouts is pending.

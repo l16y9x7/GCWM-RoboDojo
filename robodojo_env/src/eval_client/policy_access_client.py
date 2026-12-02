@@ -99,6 +99,7 @@ class PolicyAccessModelClient:
         self.token = token
         self.timeout_s = timeout_s
         self.identity: dict[str, Any] | None = None
+        self.on_observation_submitted = None
         self.sequence = 0
         self.closed = False
         session = self._request("GET", f"/v1/policy-sessions/{self.session_id}")
@@ -137,9 +138,13 @@ class PolicyAccessModelClient:
                 observation_sequence=self.sequence,
                 conversion_ms=conversion_ms,
             )
-            return self._request(
+            response = self._request(
                 "POST", f"/v1/policy-sessions/{self.session_id}/observations", body,
             )
+            callback = getattr(self, "on_observation_submitted", None)
+            if callback:
+                callback()
+            return response
         if func_name == "get_action":
             timeout = min(self.timeout_s, 300.0)
             path = f"/v1/policy-sessions/{self.session_id}/actions?timeout_s={timeout:g}"

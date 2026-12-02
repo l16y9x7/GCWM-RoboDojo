@@ -212,6 +212,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     access_session_id,
                     os.environ.get("ROBODOJO_POLICY_ACCESS_TOKEN", ""),
                 )
+                self.model_client.on_observation_submitted = self._notify_runtime_observation_submitted
             else:
                 access_session_id = os.environ.get("ROBODOJO_POLICY_SESSION_ID", "")
                 if access_session_id:
@@ -264,6 +265,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
             self.runtime_incomplete_episodes.clear()
+            self.runtime_started_envs = set()
             # Discard any writers left open by a previous (e.g. crashed or
             # unstable) batch before starting a fresh one.
             self._abort_video_writers()
@@ -289,6 +291,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.reward_manager.init_state()
 
             self.model_client.call(func_name="reset")
+            self._notify_runtime_scene_ready()
 
         def setup_scene(self):
             self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
@@ -353,7 +356,6 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 )
                 raise AttributeError("Missing eval_one_episode in policy module")
 
-            self._notify_runtime_episode_started()
             eval_module.eval_one_episode(TASK_ENV=self, model_client=self.model_client)
 
         def eval_one_episode_batch(self):
@@ -379,7 +381,6 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 )
                 raise AttributeError("Missing eval_one_episode_batch in policy module")
 
-            self._notify_runtime_episode_started()
             if isinstance(self.model_client, WaveModelClient):
                 from src.eval_client.wave_eval import eval_wave
 
@@ -387,12 +388,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             else:
                 eval_module.eval_one_episode_batch(TASK_ENV=self, model_client=self.model_client)
 
-        def _write_runtime_lifecycle(self, event_type):
+        def _write_runtime_lifecycle(self, event_type, env_idx=None):
             marker_path = os.environ.get("ROBODOJO_LIFECYCLE_PATH")
             payload = {
                 "event_type": event_type,
                 "occurred_at": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             }
+            scene_marker_path = os.environ.get("ROBODOJO_SCENE_READY_PATH")
+            if event_type == "scene_ready" and scene_marker_path:
+                marker_path = scene_marker_path
             paths = [(marker_path, payload)] if marker_path else []
             wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
             if wave_manifest:
@@ -400,18 +404,32 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     with open(wave_manifest, encoding="utf-8") as stream:
                         manifest = json.load(stream)
                     paths = []
-                    for env_idx, item in enumerate(manifest.get("items", [])):
+                    items = manifest.get("items", [])
+                    selected = enumerate(items) if env_idx is None else [(env_idx, items[env_idx])]
+                    for item_idx, item in selected:
                         item_payload = dict(payload)
-                        reason = self.runtime_incomplete_episodes.get(env_idx)
-                        if event_type == "episode_finished" and reason:
-                            item_payload["event_type"] = "episode_incomplete"
-                            item_payload["reason"] = reason
-                        paths.append((item["marker_path"], item_payload))
+                        reason = self.runtime_incomplete_episodes.get(item_idx)
+                        if event_type == "episode_finished":
+                            if reason:
+                                item_payload["event_type"] = "execution_failed"
+                                item_payload["reason"] = reason
+                            else:
+                                item_payload["success"] = bool(self.success[item_idx])
+                        path_key = "scene_ready_path" if event_type == "scene_ready" else "marker_path"
+                        paths.append((item[path_key], item_payload))
                 except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
                     print(f"[EvalEnv] wave lifecycle manifest could not be read: {exc}", flush=True)
             for path, event_payload in paths:
                 try:
                     os.makedirs(os.path.dirname(path), exist_ok=True)
+                    if event_payload["event_type"] in {"episode_finished", "execution_failed"}:
+                        try:
+                            with open(path, encoding="utf-8") as stream:
+                                previous = json.load(stream)
+                            if previous.get("event_type") == "episode_started":
+                                event_payload["episode_started_at"] = previous.get("occurred_at")
+                        except (OSError, json.JSONDecodeError, AttributeError):
+                            pass
                     temporary_path = path + ".tmp"
                     with open(temporary_path, "w", encoding="utf-8") as stream:
                         json.dump(event_payload, stream)
@@ -424,8 +442,43 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
         def mark_runtime_episode_incomplete(self, env_idx, reason):
             self.runtime_incomplete_episodes[int(env_idx)] = str(reason)
 
-        def _notify_runtime_episode_started(self):
-            self._write_runtime_lifecycle("episode_started")
+        def _notify_runtime_episode_started(self, env_idx=None):
+            if env_idx is not None:
+                env_idx = int(env_idx)
+                started_envs = getattr(self, "runtime_started_envs", None)
+                if started_envs is None:
+                    started_envs = self.runtime_started_envs = set()
+                if env_idx in started_envs:
+                    return
+                started_envs.add(env_idx)
+            self._write_runtime_lifecycle("episode_started", env_idx=env_idx)
+
+        def _notify_runtime_scene_ready(self):
+            self._write_runtime_lifecycle("scene_ready")
+
+        def _notify_runtime_observation_submitted(self):
+            self._notify_runtime_episode_started(0)
+            self._notify_runtime_progress(0)
+
+        def _notify_runtime_progress(self, env_idx=None):
+            progress_path = os.environ.get("ROBODOJO_PROGRESS_PATH")
+            wave_manifest = os.environ.get("ROBODOJO_WAVE_MANIFEST_PATH")
+            paths = [progress_path] if progress_path else []
+            if wave_manifest:
+                try:
+                    with open(wave_manifest, encoding="utf-8") as stream:
+                        items = json.load(stream).get("items", [])
+                    selected = enumerate(items) if env_idx is None else [(env_idx, items[env_idx])]
+                    paths = [item["progress_path"] for _, item in selected]
+                except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+                    print(f"[EvalEnv] runtime progress manifest could not be read: {exc}", flush=True)
+            for path in paths:
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as stream:
+                        stream.write(datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+                except OSError as exc:
+                    print(f"[EvalEnv] runtime progress marker could not be written: {exc}", flush=True)
 
         def notify_runtime_episode_finished(self):
             self._write_runtime_lifecycle("episode_finished")
@@ -451,10 +504,11 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.validate_action_dict(action)
             self.take_action_batch([action], env_idx_list=[0])
 
-        def take_action_batch(self, actions_list, env_idx_list=None):
+        def _queue_action_batch(self, actions_list, env_idx_list=None):
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
             control_info_list = []
+            queued_env_idx_list = []
             if env_idx_list is None:
                 env_idx_list = list(range(self.num_envs))
             for idx, env_idx in enumerate(env_idx_list):
@@ -541,15 +595,17 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                             pass
                 control_seq = self.process_control_info(control_info, env_idx)
                 control_info_list.append(control_seq)
+                queued_env_idx_list.append(env_idx)
 
             if len(control_info_list) > 0:
-                self.robot_manager.control_manager.push(env_idx_list, control_info_list)
-                while not self.have_empty(env_idx_list):
-                    self.step(env_idx_list=env_idx_list)
-                    if self.physx_monitor_enabled:
-                        self._check_physx_broken_envs()
-                        self._check_endpose_finite(env_idx_list)
+                self.robot_manager.control_manager.push(queued_env_idx_list, control_info_list)
+                for env_idx in queued_env_idx_list:
+                    self._notify_runtime_progress(env_idx)
+            return queued_env_idx_list
 
+        def _finish_action_batch(self, env_idx_list):
+            for env_idx in env_idx_list:
+                self._notify_runtime_progress(env_idx)
             self.reward_manager.step(env_idx_list=env_idx_list)
             if getattr(self, "interact", False):
                 if hasattr(self, "query_support_arm_traj"):
@@ -564,6 +620,41 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self.is_episode_end([env_idx])
             else:
                 self.is_episode_end()
+
+        def has_pending_control(self, env_idx):
+            return not self.robot_manager.control_manager.is_empty(env_idx)
+
+        def clear_pending_control(self, env_idx):
+            self.robot_manager.control_manager.clear(env_idx)
+
+        def advance_action_batch(self, env_idx_list):
+            """Advance one interpolation frame, preserving other station queues."""
+            control_manager = self.robot_manager.control_manager
+            pending = [idx for idx in env_idx_list if not control_manager.is_empty(idx)]
+            if not pending:
+                return []
+            self.step(env_idx_list=pending, preserve_pending=True)
+            for env_idx in pending:
+                self._notify_runtime_progress(env_idx)
+            if self.physx_monitor_enabled:
+                self._check_physx_broken_envs()
+                self._check_endpose_finite(pending)
+            completed = [idx for idx in pending if control_manager.is_empty(idx)]
+            if completed:
+                self._finish_action_batch(completed)
+            return completed
+
+        def take_action_batch(self, actions_list, env_idx_list=None):
+            if env_idx_list is None:
+                env_idx_list = list(range(self.num_envs))
+            queued = self._queue_action_batch(actions_list, env_idx_list=env_idx_list)
+            while any(self.has_pending_control(idx) for idx in queued):
+                pending = [idx for idx in queued if self.has_pending_control(idx)]
+                self.step(env_idx_list=pending)
+                if self.physx_monitor_enabled:
+                    self._check_physx_broken_envs()
+                    self._check_endpose_finite(pending)
+            self._finish_action_batch(env_idx_list)
 
         def mark_env_unstable(self, env_idx):
             """Flag an env as unstable so run_eval drops it from the eval set.
@@ -736,8 +827,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                         f"action_dict['{key}'] dim mismatch: expected {expected_dim}, got shape {arr.shape}"
                     )
 
-        def step(self, env_idx_list, decimation=1):
-            meta_control_list = self.robot_manager.control_manager.pop(env_idx_list)
+        def step(self, env_idx_list, decimation=1, preserve_pending=False):
+            control_manager = self.robot_manager.control_manager
+            if preserve_pending:
+                meta_control_list = control_manager.pop_selected(env_idx_list)
+            else:
+                meta_control_list = control_manager.pop(env_idx_list)
             for _ in range(decimation):
                 super().step(meta_control_list=meta_control_list)
                 self.sim_step(render=False)

@@ -1,5 +1,5 @@
 const labels = {overview: '运行总览', policies: '策略服务', batches: '创建任务', results: '结果记录', episodes: '任务记录', settings: '节点状态'};
-const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsAt: 0, resultsLoading: false, taskCatalogLoaded: false, resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false};
+const state = {nodes: [], policies: [], policyCatalog: [], policyGpuResources: [], policyGpuError: '', workstationPool: {configured: 1, registered: 0, occupied: 0}, taskGroups: {}, batches: [], batchDataFresh: true, batchDataError: '', batchStatuses: {}, batchMetrics: {}, results: [], resultsAt: 0, resultsLoading: false, taskCatalogLoaded: false, resultsPage: 1, currentItemsPage: 1, episodePage: 1, selectedEpisodeTask: '', optimisticDeletedBatches: new Set(), optimisticDeletedRecords: new Set(), selectedBatchId: null, selectedPolicyId: null, selectedEpisodeBatchId: null, selectedEpisodeKey: null, selectedEpisodeData: null, selectedEpisodeReplay: null, episodeCache: new Map(), episodeRequest: null, episodeLoading: false, episodeReplayLoading: false, episodeError: '', episodeReplayView: 'messages', episodeFramePlayers: new Map(), episodeFramePlayerIndex: 0, busy: false, catalogAt: 0, catalogLoading: false, refreshAt: {}, apiHealth: null};
 const stationScrollPositions = new Map();
 let activeEpisodeFramePlayer = null;
 let scrollInteractionAt = 0;
@@ -7,6 +7,11 @@ let refreshAfterCurrent = false;
 let episodeAssetsPromise = null;
 const MAX_ITEM_ATTEMPT_COUNT = 4;
 const ACTIVE_WORKSTATION_STATES = new Set(['reserved', 'preparing', 'scene_ready', 'running', 'cleaning']);
+const REFRESH_TTL = {policies: 15000, policyResources: 15000, health: 30000, results: 20000};
+
+function refreshDue(key, now = Date.now()) {
+  return now - (state.refreshAt[key] || 0) >= (REFRESH_TTL[key] || 0);
+}
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const fmtMib = value => value == null ? '—' : value >= 1024 ? `${(value / 1024).toFixed(1)} GiB` : `${Math.round(value)} MiB`;
@@ -19,18 +24,18 @@ const fmtTime = value => {
   return Number.isNaN(date.valueOf()) ? value : date.toLocaleString('zh-CN', {hour12: false});
 };
 const stateLabels = {
-  online: '在线', offline: '离线', degraded: '降级', idle: '空闲', assigned: '已分配', reserved: '已预留', preparing: '准备中',
+  online: '在线', offline: '离线', degraded: '降级', idle: '空闲', assigned: '已分配', reserved: '已预留', preparing: '环境准备中',
   unregistered: '待接入',
-  scene_ready: '场景准备完毕', running: '策略服务运行中', occupied: '已占用', cleaning: '清理中', error: '异常', draft: '草稿', queued: '待分配', stopping: '停止中',
-  stopped: '已中断', paused: '已停止', completed: '已完成', cancelled: '已停止', not_started: '未启动', succeeded: '已完成', failed: '异常',
-  interrupted: '已中断', absent: '未运行', unavailable: '不可用', ready: '就绪', registered: '已登记',
+  scene_ready: '场景准备完毕', running: '策略服务运行中', occupied: '已占用', cleaning: '清理中', error: '异常', exception: '异常', draft: '草稿', queued: '待分配', stopping: '停止中',
+  stopped: '已停止', paused: '已停止', completed: '已完成', cancelled: '已停止', not_started: '未启动', succeeded: '成功', failed: '失败',
+  interrupted: '异常', absent: '未运行', unavailable: '不可用', ready: '就绪', registered: '已登记',
   reconciling: '对账中',
   complete: '已完成', partial: '部分完成', pending: '待上传', uploading: '上传中', uploaded: '已上传',
   none: '无视频', unknown: '未知',
 };
 const stateClass = value => ({online: 'online', idle: 'idle', ready: 'ready', assigned: 'assigned', succeeded: 'completed', completed: 'completed',
   running: 'running', occupied: 'running', reserved: 'running', preparing: 'running', scene_ready: 'running', stopping: 'running', queued: 'queued', draft: 'queued',
-  paused: 'paused', stopped: 'paused', partial: 'paused', failed: 'failed', interrupted: 'failed', error: 'failed', offline: 'failed',
+  paused: 'paused', stopped: 'paused', partial: 'paused', failed: 'failed', interrupted: 'error', error: 'error', exception: 'error', offline: 'failed',
   degraded: 'paused', cancelled: 'paused'})[value] || 'queued';
 const stateText = value => stateLabels[value] || value || '未知';
 const tag = value => `<span class="status-text ${stateClass(value)}">${escapeHtml(stateText(value))}</span>`;
@@ -137,15 +142,15 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>单任务联调</option><option value="non-open">34 个非 Open 任务</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open">34 个非 Open 任务</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div></div>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint"></span></div>
-      <div data-slot="task-rows"></div></div>
+      <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
     </div></section><div class="stack batch-control-stack"><section class="section batch-control"><div class="section-head"><div class="batch-control-title"><h2>批次详情与控制</h2><select class="batch-selector" data-slot="batch-selector" aria-label="选择已创建批次"></select></div></div><div class="section-body" data-slot="selected-batch"></div></section></div></div>`;
   document.getElementById('view-results').innerHTML = `
-    <div class="page-head"><div><div class="eyebrow">Result Registry</div><h1>结果记录</h1><p>读取 RoboDojoGo 结果及 batch_results 历史记录，按运行 ID 关联视频。</p></div><div class="result-filter"><select data-filter="batch"><option value="">所有批次</option></select><select data-filter="result"><option value="">所有状态</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="pending">待完成</option></select><button class="button danger" data-action="clear-records">清理记录</button></div></div>
+    <div class="page-head"><div><div class="eyebrow">Result Registry</div><h1>结果记录</h1><p>读取 RoboDojoGo 结果及 batch_results 历史记录，按运行 ID 关联视频。</p></div><div class="result-filter"><select data-filter="batch"><option value="">所有批次</option></select><select data-filter="result"><option value="">所有状态</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="error">异常</option><option value="pending">待完成</option></select><button class="button danger" data-action="clear-records">清理记录</button></div></div>
     <section class="section results-list-view" data-slot="results-list-view"><div class="section-head"><div><h2>仿真结果</h2><p data-slot="result-count">加载中</p></div></div><div class="table-scroll"><table><thead><tr><th>运行 ID</th><th>任务</th><th>批次</th><th>策略</th><th>工位</th><th>结论</th><th>报告</th><th>视频</th><th>完成时间</th><th></th></tr></thead><tbody data-slot="results"></tbody></table></div><nav class="result-pagination" data-slot="result-pagination" aria-label="结果记录分页"></nav></section>
     `;
   document.getElementById('view-episodes').innerHTML = episodeShell();
@@ -163,6 +168,7 @@ function syncTaskPlanMode() {
   const scope = form.querySelector('[name="task-scope"]').value;
   const selected = scope === 'selected';
   form.querySelector('[data-slot="task-rows"]').classList.toggle('hidden', !selected);
+  form.querySelector('[data-action="add-task"]')?.classList.toggle('hidden', !selected);
   form.querySelectorAll('[data-slot="task-rows"] input, [data-slot="task-rows"] select').forEach(input => {
     input.disabled = !selected;
   });
@@ -179,7 +185,7 @@ function taskRow(task = {}) {
     <select name="task_name" required aria-label="任务组与任务">${taskOptions || '<option value="">加载任务目录…</option>'}</select>
     <label class="task-layout-field"><span>布局（可选）</span><input name="layout_ids" placeholder="如 0–4 或 0,2,4" aria-label="布局编号" value="${escapeHtml(String(task.layout_id ?? ''))}"></label>
     <label class="task-count-field"><span>布局数</span><input name="layout_count" type="number" min="1" max="10000" value="1" required aria-label="布局数"></label>
-    </div><div class="layout-summary" aria-live="polite"></div></div>`;
+    </div><div class="task-row-actions"><div class="layout-summary" aria-live="polite"></div><button class="button quiet" type="button" data-action="remove-task" aria-label="移除此任务">移除</button></div></div>`;
 }
 
 function taskLayoutSelection(row) {
@@ -255,8 +261,13 @@ function updateTaskLayouts(row) {
 
 function batchesOfState(...states) { return state.batches.filter(batch => states.includes(batch.state)); }
 function allItems() { return state.batches.flatMap(batch => (batch.items || []).map(item => ({...item, batch_name: batch.name, batch_state: batch.state}))); }
-function completedCount(batch) { return (batch.items || []).filter(item => ['succeeded', 'failed'].includes(item.state)).length; }
-function canRetryItem(item, batch) { return item.state === 'failed' && ['completed', 'failed', 'queued', 'running', 'stopped'].includes(batch.state); }
+function itemTerminal(item) { return ['succeeded', 'failed', 'exception', 'interrupted'].includes(item.state); }
+function completedCount(batch) { return (batch.items || []).filter(itemTerminal).length; }
+function canRetryItem(item, batch) {
+  return ['failed', 'exception'].includes(item.state) &&
+    ['completed', 'failed', 'queued', 'running', 'stopped'].includes(batch.state) &&
+    Number(item.attempt_number || 0) < MAX_ITEM_ATTEMPT_COUNT;
+}
 function itemFailureHint(item) {
   const error = item.last_error || item.result?.error;
   const detail = typeof error === 'string' ? error : error?.message || error?.code;
@@ -264,14 +275,27 @@ function itemFailureHint(item) {
   if (!detail) return '';
   return `${detail}${item.retry_pending ? '；等待人工恢复后重试' : ''}`;
 }
+function itemVerdict(item) {
+  if (item.state === 'exception') return 'error';
+  if (item.state === 'interrupted') return 'error';
+  if (item.state === 'failed' && isRuntimeException(item.result)) return 'error';
+  return item.state === 'scene_ready' ? 'preparing' : item.state;
+}
+function isRuntimeException(result) {
+  if (result?.state === 'exception') return true;
+  if (!result || result.success !== false) return false;
+  if (result.source === 'robodojo_runtime') return true;
+  return Boolean(result.error?.code && result.error.code !== 'policy_ended_before_task_success');
+}
 function itemStatus(item, batch) {
-  if (batch?.state === 'stopping' && !['queued', 'succeeded', 'failed', 'stopped', 'interrupted', 'cancelled'].includes(item.state)) {
+  if (batch?.state === 'stopping' && !['queued', 'succeeded', 'failed', 'exception', 'stopped', 'interrupted', 'cancelled'].includes(item.state)) {
     return '<span class="status-text running">停止中</span>';
   }
-  if (item.state === 'stopped') return '<span class="status-text paused">已中断</span>';
+  if (item.state === 'stopped') return '<span class="status-text paused">已停止</span>';
   const hint = itemFailureHint(item);
-  if (hint) return `<span class="status-text ${stateClass(item.state)}" title="${escapeHtml(hint)}" aria-label="${escapeHtml(stateText(item.state))}：${escapeHtml(hint)}">${escapeHtml(stateText(item.state))}</span>`;
-  return tag(item.state);
+  const verdict = itemVerdict(item);
+  if (hint) return `<span class="status-text ${stateClass(verdict)}" title="${escapeHtml(hint)}" aria-label="${escapeHtml(stateText(verdict))}：${escapeHtml(hint)}">${escapeHtml(stateText(verdict))}</span>`;
+  return tag(verdict);
 }
 function workstationLabel(item) {
   if (!item.workstation_id) return '待分配';
@@ -321,7 +345,7 @@ function renderMetrics() {
   const current = selectedBatch();
   const summary = state.batchMetrics[current?.batch_id] || {};
   const itemCounts = current?.item_counts || {};
-  const finishedItems = (itemCounts.succeeded || 0) + (itemCounts.failed || 0);
+  const finishedItems = (itemCounts.succeeded || 0) + (itemCounts.failed || 0) + (itemCounts.exception || 0);
   const successRate = finishedItems ? `${Math.round((itemCounts.succeeded || 0) * 100 / finishedItems)}%` : '暂无数据';
   const slots = state.workstationPool.slots || [];
   const busyStations = slots.length ? slots.filter(slot => slot.status === 'busy').length : stations.filter(station => station.current_execution_id || ACTIVE_WORKSTATION_STATES.has(station.state)).length;
@@ -353,7 +377,7 @@ function renderMetrics() {
   if (poolSize) { poolSize.value = String(state.workstationPool.configured); poolSize.textContent = String(state.workstationPool.configured); }
   const runningBatches = state.batches.some(batch => ['queued', 'running', 'stopping'].includes(batch.state));
   document.querySelectorAll('[data-pool-adjust]').forEach(button => { button.disabled = runningBatches; });
-  state.overviewResourceSummary = {stationCounts, policyUsed, policyTotal};
+  state.overviewResourceSummary = {stationCounts, policyUsed, policyTotal, policyGpuCount: policyGpuSamples.length};
   const indicator = document.querySelector('.node-indicator');
   if (indicator) {
     indicator.innerHTML = `<span class="dot" style="background:${onlineNodes ? 'var(--green)' : 'var(--red)'}"></span> ${onlineNodes} 个节点在线`;
@@ -422,19 +446,23 @@ function renderProcesses() {
       const gpuLabel = gpuIndex == null ? 'GPU' : `GPU ${gpuIndex}`;
       const processState = runtimeProcess?.state ? stateText(runtimeProcess.state) : '未上报';
       const resourceSummary = state.overviewResourceSummary || {stationCounts: {idle: 0, busy: 0, error: 0}};
-      const policyMemory = resourceSummary.policyUsed == null ? '读取中' : `${fmtMib(resourceSummary.policyUsed)} / ${fmtMib(resourceSummary.policyTotal)}`;
+      const policyMemory = resourceSummary.policyUsed == null
+        ? (state.policyGpuError ? '不可用' : '暂无占用')
+        : `${fmtMib(resourceSummary.policyUsed)} / ${fmtMib(resourceSummary.policyTotal)}`;
       const simMemory = `${fmtMib(used)} / ${fmtMib(pool.memory_total_mib)}`;
       const policyPercent = resourceSummary.policyTotal ? Math.min(100, Number(resourceSummary.policyUsed || 0) * 100 / resourceSummary.policyTotal) : 0;
       const simPercent = pool.memory_total_mib ? Math.min(100, used * 100 / pool.memory_total_mib) : 0;
       const title = isConfiguredPool ? `仿真工位池 · Isaac Sim ${processState}` : `${gpuLabel} · ${escapeHtml(pool.gpu_id || '资源池')} ${processState}`;
       return `<article class="process"><div class="process-head"><div class="process-title"><span class="dot" style="background:${failed ? 'var(--red)' : occupied ? 'var(--amber)' : 'var(--green)'}"></span><div class="process-identity"><strong>${escapeHtml(title)}</strong></div></div><span class="state ${status}">${statusText}</span></div>
-        <div class="process-meta resource-meta"><div class="meta"><label>211 GPU 显存合计</label><strong title="${policyGpuSamples.length} 张 GPU 的整卡物理显存用量">${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
+        <div class="process-meta resource-meta"><div class="meta"><label>211 策略服务显存</label><strong title="${resourceSummary.policyGpuCount || 0} 张策略服务实际使用的 GPU">${escapeHtml(policyMemory)}</strong><div class="memory"><i style="width:${policyPercent.toFixed(1)}%"></i></div></div>
         <div class="meta"><label>63 GPU 显存</label><strong>${escapeHtml(simMemory)}</strong><div class="memory"><i style="width:${simPercent.toFixed(1)}%"></i></div></div>
         <div class="meta station-state-meta"><label>工位状态</label><strong><span class="station-count idle">${resourceSummary.stationCounts.idle} 空闲</span> · <span class="station-count busy">${resourceSummary.stationCounts.busy} 忙碌</span> · <span class="station-count error">${resourceSummary.stationCounts.error} 异常</span></strong></div>
         <div class="meta"><label>最高并发</label><strong>${stationCapacity} 个工位</strong></div></div><div class="stations" data-pool-id="${escapeHtml(pool.resource_pool_id)}">${stationHtml}</div></article>`;
     });
   });
-  processList.innerHTML = cards.join('') || '<div class="empty">暂无仿真节点资源</div>';
+  const markup = cards.join('') || '<div class="empty">暂无仿真节点资源</div>';
+  if (processList.innerHTML === markup) return;
+  processList.innerHTML = markup;
   processList.querySelectorAll('.stations').forEach(container => {
     container.scrollLeft = stationScrollPositions.get(container.dataset.poolId) || 0;
     let startX = 0;
@@ -621,17 +649,24 @@ function renderBatches() {
     else if (runStatus === 'completed') controls.push(`<button class="button secondary" data-batch-action="restart" data-batch-id="${escapeHtml(selected.batch_id)}">重新运行全部</button>`);
     if (state.batchDataFresh && ['running', 'queued', 'stopping'].includes(selected.state)) controls.push(`<button class="button danger" data-batch-action="stop" data-batch-id="${escapeHtml(selected.batch_id)}">停止批次</button>`);
     const done = completedCount(selected);
-    const successRate = done ? `${Math.round((counts.succeeded || 0) * 100 / done)}%` : '—';
+    const errorCount = items.filter(item => itemVerdict(item) === 'error').length;
+    const failureCount = items.filter(item => itemVerdict(item) === 'failed').length;
+    const successCount = items.filter(item => itemVerdict(item) === 'succeeded').length;
+    const successRate = done ? `${Math.round(successCount * 100 / done)}%` : '—';
     const itemRows = !state.batchDataFresh ? '' : items.map(item => {
       const status = itemStatus(item, selected);
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td></tr>`;
+      const retry = canRetryItem(item, selected)
+        ? `<button class="text-link" data-retry="${escapeHtml(item.item_id)}" data-batch-id="${escapeHtml(selected.batch_id)}">重试</button>`
+        : ['failed', 'exception'].includes(item.state) && Number(item.attempt_number || 0) >= MAX_ITEM_ATTEMPT_COUNT
+          ? '<span class="status-text" title="已达到 3 次重试上限">重试耗尽</span>' : '—';
+      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td><td>${retry}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
     const taskRows = !state.batchDataFresh
-      ? '<tr><td colspan="5" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
-      : itemRows || '<tr><td colspan="5" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${counts.succeeded || 0}</strong></div><div><span>失败</span><strong>${counts.failed || 0}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+      ? '<tr><td colspan="6" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
+      : itemRows || '<tr><td colspan="6" class="empty">该批次暂无任务</td></tr>';
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -645,27 +680,32 @@ function renderBatches() {
   }
   const taskMetrics = state.batchMetrics[current?.batch_id]?.items || {};
   const groupedRows = [...groups.entries()].map(([taskName, items]) => {
-    const terminalItems = items.filter(item => ['succeeded', 'failed'].includes(item.state));
+    const terminalItems = items.filter(itemTerminal);
     const completedItems = items.filter(item => item.state === 'succeeded');
     const active = items.some(item => ACTIVE_WORKSTATION_STATES.has(item.state));
-    const failed = items.some(item => item.state === 'failed');
+    const failed = items.some(item => itemVerdict(item) === 'failed');
+    const errors = items.filter(item => itemVerdict(item) === 'error').length;
+    const failures = items.filter(item => itemVerdict(item) === 'failed').length;
     const allSucceeded = items.length > 0 && items.every(item => item.state === 'succeeded');
-    const status = active ? 'running' : failed ? 'failed' : allSucceeded ? 'completed' : completedItems.length ? 'partial' : 'queued';
-    const durations = terminalItems.map(item => item.duration_seconds).filter(value => value != null).map(Number);
+    const status = active ? 'running' : errors ? 'error' : failed ? 'failed' : allSucceeded ? 'completed' : 'queued';
+    const measuredItems = terminalItems.filter(item => item.duration_seconds != null &&
+      taskMetrics[item.item_id]?.inference_seconds != null);
+    const durations = measuredItems.map(item => Number(item.duration_seconds)).filter(Number.isFinite);
     const durationText = durations.length
       ? fmtDuration(durations.reduce((sum, value) => sum + value, 0) / durations.length)
       : active ? '运行中' : '暂无数据';
     const taskSuccessRate = terminalItems.length
       ? `${Math.round(completedItems.length * 100 / terminalItems.length)}%` : '暂无数据';
-    const inference = items.map(item => taskMetrics[item.item_id]?.inference_seconds).filter(value => value != null).map(Number);
-    const tokenRows = items.map(item => taskMetrics[item.item_id]).filter(row => row?.input_tokens != null);
+    const inference = measuredItems.map(item => Number(taskMetrics[item.item_id].inference_seconds));
+    const terminalMetrics = terminalItems.map(item => taskMetrics[item.item_id]).filter(Boolean);
+    const tokenRows = terminalMetrics.filter(row => row.input_tokens != null);
     const tokens = tokenRows.length
       ? tokenRows.reduce((sum, row) => sum + Number(row.input_tokens || 0), 0) / tokenRows.length : null;
-    const costs = items.map(item => taskMetrics[item.item_id]?.cost_usd).filter(value => value != null).map(Number);
+    const costs = terminalMetrics.map(row => row.cost_usd).filter(value => value != null).map(Number);
     const cost = tokenRows.length && costs.length === tokenRows.length
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
     const hasRecords = state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
-    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已完成 ${completedItems.length}/${items.length}<span class="sub">${completedItems.length} 成功 · ${items.filter(item => item.state === 'failed').length} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
+    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
   });
   const itemPageSize = 10;
   const itemPageCount = Math.max(1, Math.ceil(groups.size / itemPageSize));
@@ -766,8 +806,10 @@ function renderResults() {
     const identity = result.identity || {};
     if (batchFilter && identity.batch_id !== batchFilter) return false;
     const success = result.result?.success;
+    const exception = isRuntimeException(result.result);
     if (resultFilter === 'succeeded' && success !== true) return false;
-    if (resultFilter === 'failed' && success !== false) return false;
+    if (resultFilter === 'failed' && (success !== false || exception)) return false;
+    if (resultFilter === 'error' && !exception) return false;
     if (resultFilter === 'pending' && result.simulation_status === 'finished') return false;
     return true;
   });
@@ -784,7 +826,8 @@ function renderResults() {
   document.querySelector('[data-slot="results"]').innerHTML = pageRows.map(result => {
     const identity = result.identity || {};
     const success = result.result?.success;
-    const verdict = success === true ? tag('succeeded') : success === false ? tag('failed') : tag('queued');
+    const verdict = success === true ? tag('succeeded') : success === false
+      ? tag(isRuntimeException(result.result) ? 'error' : 'failed') : tag('queued');
     const artifacts = result.artifacts || [];
     const report = artifacts.some(item => item.kind === 'result' || ['_result.json', 'result.json'].includes(item.filename)) ? '已登记' : '未收集';
     const video = result.video_status || (artifacts.some(item => item.kind === 'video') ? 'uploaded' : 'unknown');
@@ -820,6 +863,7 @@ async function refreshResultIndex() {
     const response = await api('/results?limit=500');
     state.results = (response.results || []).filter(result => !isOptimisticallyDeleted(result));
     state.resultsAt = Date.now();
+    state.refreshAt.results = state.resultsAt;
     const view = document.querySelector('.view.active')?.id;
     if (view === 'view-overview') renderBatches();
     if (view === 'view-results') renderResults();
@@ -1164,10 +1208,17 @@ async function refreshAll(showMessage = false) {
   try {
     const activeView = document.querySelector('.view.active')?.id?.replace('view-', '') || 'overview';
     const needsResults = activeView === 'results' || activeView === 'episodes';
+    const now = Date.now();
+    const loadPolicies = refreshDue('policies', now);
+    const loadPolicyResources = refreshDue('policyResources', now);
+    const loadHealth = refreshDue('health', now);
+    const loadResults = needsResults && refreshDue('results', now);
     const [nodesResult, policiesResult, policyResourcesResult, workstationPoolResult, batchesResult, resultsResult, healthResult] = await Promise.allSettled([
-      api('/nodes'), api('/policies'), api('/policy-resources'), api('/workstation-pool'), api('/batches?limit=50'),
-      needsResults ? api('/results?limit=500') : Promise.resolve(null),
-      api('/health'),
+      api('/nodes'), loadPolicies ? api('/policies') : Promise.resolve(null),
+      loadPolicyResources ? api('/policy-resources') : Promise.resolve(null),
+      api('/workstation-pool'), api('/batches?limit=50'),
+      loadResults ? api('/results?limit=500') : Promise.resolve(null),
+      loadHealth ? api('/health') : Promise.resolve(null),
     ]);
     if (!state.selectedBatchId && batchesResult.status === 'fulfilled') {
       const batches = (batchesResult.value.batches || []).filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id));
@@ -1181,14 +1232,16 @@ async function refreshAll(showMessage = false) {
     const errors = [];
     if (nodesResult.status === 'fulfilled') state.nodes = nodesResult.value.nodes || [];
     else errors.push(`节点: ${nodesResult.reason.message}`);
-    if (policiesResult.status === 'fulfilled') state.policies = policiesResult.value.policies || [];
-    else errors.push(`策略: ${policiesResult.reason.message}`);
-    if (policyResourcesResult.status === 'fulfilled') {
+    if (policiesResult.status === 'fulfilled' && policiesResult.value) {
+      state.policies = policiesResult.value.policies || [];
+      state.refreshAt.policies = Date.now();
+    } else if (policiesResult.status === 'rejected') errors.push(`策略: ${policiesResult.reason.message}`);
+    if (policyResourcesResult.status === 'fulfilled' && policyResourcesResult.value) {
       state.policyGpuResources = policyResourcesResult.value.gpus || [];
       state.policyGpuError = policyResourcesResult.value.error || '';
       if (!policyResourcesResult.value.available && !state.policyGpuError) state.policyGpuError = '策略节点未返回 GPU 资源样本';
-    } else {
-      state.policyGpuResources = [];
+      state.refreshAt.policyResources = Date.now();
+    } else if (policyResourcesResult.status === 'rejected') {
       state.policyGpuError = policyResourcesResult.reason.message;
     }
     if (workstationPoolResult.status === 'fulfilled') state.workstationPool = workstationPoolResult.value;
@@ -1203,10 +1256,13 @@ async function refreshAll(showMessage = false) {
       state.batchDataError = `批次列表暂不可用：${batchesResult.reason.message}`;
       errors.push(`批次: ${batchesResult.reason.message}`);
     }
-    if (needsResults && resultsResult.status === 'fulfilled') {
+    if (needsResults && resultsResult.status === 'fulfilled' && resultsResult.value) {
       state.results = (resultsResult.value.results || []).filter(result => !isOptimisticallyDeleted(result));
       state.resultsAt = Date.now();
-    } else if (needsResults) errors.push(`结果: ${resultsResult.reason.message}`);
+      state.refreshAt.results = state.resultsAt;
+    } else if (needsResults && resultsResult.status === 'rejected') {
+      errors.push(`结果: ${resultsResult.reason.message}`);
+    }
     else if (Date.now() - state.resultsAt > 30000) refreshResultIndex();
     state.batches.sort(latestFirst);
     if (!state.batches.some(batch => batch.batch_id === state.selectedBatchId)) {
@@ -1240,7 +1296,11 @@ async function refreshAll(showMessage = false) {
     if (activeView === 'settings') renderNodes();
     if (activeView === 'results') renderResults();
     if (activeView === 'episodes') renderEpisodePage();
-    const health = healthResult[0]?.status === 'fulfilled' ? healthResult[0].value : null;
+    if (healthResult.status === 'fulfilled' && healthResult.value) {
+      state.apiHealth = healthResult.value;
+      state.refreshAt.health = Date.now();
+    }
+    const health = state.apiHealth;
     const footer = document.querySelector('.rail-footer');
     if (footer) footer.innerHTML = `<span class="dot" style="background:${health?.status === 'ok' ? 'var(--green)' : 'var(--red)'}"></span> ${health?.status === 'ok' ? 'API 服务正常' : 'API 服务异常'}`;
     if (errors.length) toast(errors.join('；'), true);
@@ -1314,7 +1374,7 @@ async function submitBatch(button) {
       return;
     }
   } else {
-    if (rows.length !== 1) { toast('单任务联调只能选择一项任务', true); return; }
+    if (!rows.length) { toast('请至少添加一个任务', true); return; }
     taskPlan = [];
     try {
       for (const row of rows) {
@@ -1371,6 +1431,22 @@ function parseLayoutIds(value) {
 }
 
 document.addEventListener('click', async event => {
+  if (event.target.closest('[data-action="add-task"]')) {
+    const slot = document.querySelector('#batch-form [data-slot="task-rows"]');
+    if (slot) {
+      slot.insertAdjacentHTML('beforeend', taskRow());
+      const row = slot.lastElementChild;
+      updateTaskLayouts(row);
+      row.querySelector('[name="task_name"]')?.focus();
+    }
+    return;
+  }
+  if (event.target.closest('[data-action="remove-task"]')) {
+    const rows = document.querySelectorAll('#batch-form [data-slot="task-rows"] .task-item');
+    if (rows.length > 1) event.target.closest('.task-item')?.remove();
+    else toast('至少保留一个任务');
+    return;
+  }
   const framePlay = event.target.closest('[data-frame-play]');
   if (framePlay) {
     const player = framePlay.closest('[data-frame-player]');
@@ -1606,7 +1682,7 @@ document.addEventListener('click', async event => {
   const retry = event.target.closest('[data-retry]');
   if (retry) {
     retry.disabled = true;
-    try { await post(`/batches/${encodeURIComponent(retry.dataset.batchId)}/items/${encodeURIComponent(retry.dataset.retry)}/retry`); toast('失败任务已提交重试'); await refreshAll(); }
+    try { await post(`/batches/${encodeURIComponent(retry.dataset.batchId)}/items/${encodeURIComponent(retry.dataset.retry)}/retry`); toast('任务已提交重试'); await syncBatchDetail(retry.dataset.batchId).catch(() => null); await refreshAll(); }
     catch (error) { toast(`重试失败：${error.message}`, true); }
   }
 });

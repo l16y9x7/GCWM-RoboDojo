@@ -434,16 +434,22 @@ class PolicyAccessHTTPTests(unittest.TestCase):
 
     def test_policy_resource_api_keeps_gpu_when_some_metrics_are_unavailable(self):
         with patch(
+            "policy_xpolicylab.src.http_api._policy_gpu_process_ids", return_value={123},
+        ), patch(
             "policy_xpolicylab.src.http_api.subprocess.check_output",
-            return_value="0, 24576, 8192, 16384, N/A\n1, 24576, N/A, N/A, 42\n",
+            side_effect=[
+                "0, GPU-0, 24576, 8192, 16384, N/A\n1, GPU-1, 24576, N/A, N/A, 42\n",
+                "GPU-0, 456\nGPU-1, 123\n",
+            ],
         ):
             with self._request("GET", "/v1/resources") as response:
                 payload = json.loads(response.read())
         self.assertTrue(payload["available"])
+        self.assertEqual(len(payload["gpus"]), 1)
+        self.assertEqual(payload["gpus"][0]["gpu_index"], "1")
         self.assertEqual(payload["gpus"][0]["memory_total_mib"], 24576)
-        self.assertIsNone(payload["gpus"][0]["utilization_percent"])
-        self.assertIsNone(payload["gpus"][1]["memory_used_mib"])
-        self.assertEqual(payload["gpus"][1]["utilization_percent"], 42)
+        self.assertIsNone(payload["gpus"][0]["memory_used_mib"])
+        self.assertEqual(payload["gpus"][0]["utilization_percent"], 42)
 
     def test_observation_action_poll_and_end(self):
         self.fake.action_responses = [

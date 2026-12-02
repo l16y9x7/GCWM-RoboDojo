@@ -17,7 +17,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Thread
 
 from .result_publisher import ResultPublisher, result_files
@@ -25,6 +25,7 @@ from .result_publisher import ResultPublisher, result_files
 ROOT = Path(__file__).resolve().parents[1]
 LOG = logging.getLogger("robodojo_sim_execution")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+SESSION_POLICY_CLI_PLACEHOLDER = "ws://policy-session.invalid:1"
 
 
 def utc_now() -> str:
@@ -151,7 +152,6 @@ class Settings:
         self.cache_path = _env_path("SIM_EXEC_CACHE_PATH", str(Path.home() / ".cache" / "robodojo-sim"))
         self.state_path = _env_path("SIM_EXEC_STATE_PATH", str(ROOT / "var" / "sim_execution.sqlite3"))
         self.log_path = _env_path("SIM_EXEC_LOG_PATH", str(ROOT / "var" / "sim_execution.log"))
-        self.policy_ws_url = os.environ.get("SIM_EXEC_POLICY_WS_URL", "")
         self.policy_access_url = os.environ.get("SIM_EXEC_POLICY_ACCESS_URL", "").rstrip("/")
         self.policy_access_token = os.environ.get("SIM_EXEC_POLICY_ACCESS_TOKEN", "")
         self.policy_start_timeout_s = float(os.environ.get("SIM_EXEC_POLICY_START_TIMEOUT_S", "1250"))
@@ -436,20 +436,11 @@ class DockerRuntime:
 
     def start_eval(self, gpu: str, payload: dict[str, Any], log_path: Path) -> subprocess.Popen:
         access_url = self.settings.policy_access_url
-        # Batch policy instances bind on 211's server port (50053). The
-        # simulator reaches them through the 63-side SSH forward (25053), so
-        # the configured local endpoint is authoritative when present.
-        policy_url = self.settings.policy_ws_url or payload.get("policy_ws_url")
-        if not policy_url and payload.get("policy_session_id") and access_url:
-            instance = payload.get("policy_instance") or {}
-            host = instance.get("host") or "127.0.0.1"
-            port = instance.get("port") or 1
-            if host in {"0.0.0.0", "::"}:
-                host = "127.0.0.1"
-            policy_url = f"ws://{host}:{port}"
-        parsed = urllib.parse.urlparse(policy_url)
+        if not access_url or not payload.get("policy_session_id"):
+            raise RuntimeError("Policy Access URL and session ID are required for execution")
+        parsed = urllib.parse.urlparse(SESSION_POLICY_CLI_PLACEHOLDER)
         if parsed.scheme != "ws" or not parsed.hostname or not parsed.port:
-            raise ValueError("policy_ws_url must be a ws://host:port URL")
+            raise ValueError("invalid internal policy CLI placeholder")
         task = _safe(payload["task_name"], "task_name")
         policy = _safe(
             payload.get("policy_name") or self.settings.policy_name or payload["policy_id"],
@@ -460,6 +451,8 @@ class DockerRuntime:
         additional_info = _additional_info(payload)
         pid_file = f"/tmp/robodojo-exec-{simulation_run_id}.pid"
         lifecycle_file = f"/workspace/RoboDojo/eval_result/_runtime/{simulation_run_id}.json"
+        scene_ready_file = f"/workspace/RoboDojo/eval_result/_runtime/{simulation_run_id}.scene_ready.json"
+        progress_file = f"/workspace/RoboDojo/eval_result/_runtime/{simulation_run_id}.progress"
         session_env = ""
         if payload.get("policy_session_id"):
             session_id = _safe(payload["policy_session_id"], "policy_session_id")
@@ -473,6 +466,8 @@ class DockerRuntime:
         host_lifecycle = self.settings.results_path / "_runtime" / f"{simulation_run_id}.json"
         host_lifecycle.parent.mkdir(parents=True, exist_ok=True)
         host_lifecycle.unlink(missing_ok=True)
+        (host_lifecycle.parent / f"{simulation_run_id}.scene_ready.json").unlink(missing_ok=True)
+        (host_lifecycle.parent / f"{simulation_run_id}.progress").unlink(missing_ok=True)
         command_line = " ".join(shlex.quote(value) for value in (
             "bash", "scripts/robodojo.sh", "client", "--task", task, "--policy-name", policy,
             "--policy-host", parsed.hostname, "--policy-port", str(parsed.port), "--env-cfg", self.settings.env_cfg,
@@ -485,7 +480,9 @@ class DockerRuntime:
             "source /root/miniconda3/etc/profile.d/conda.sh && conda activate RoboDojo && "
             f"echo $$ > {shlex.quote(pid_file)} && exec env "
             f"ROBODOJO_RUN_ID={shlex.quote(simulation_run_id)} "
-            f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} {session_env}{command_line}",
+            f"ROBODOJO_LIFECYCLE_PATH={shlex.quote(lifecycle_file)} "
+            f"ROBODOJO_SCENE_READY_PATH={shlex.quote(scene_ready_file)} "
+            f"ROBODOJO_PROGRESS_PATH={shlex.quote(progress_file)} {session_env}{command_line}",
         ]
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = log_path.open("ab", buffering=0)
@@ -508,11 +505,12 @@ class DockerRuntime:
             raise ValueError("every execution in a wave must have a policy session")
         if len(set(session_ids)) != len(session_ids):
             raise ValueError("policy sessions in a wave must be unique")
+        if not self.settings.policy_access_url:
+            raise RuntimeError("SIM_EXEC_POLICY_ACCESS_URL is required for wave execution")
         base = members[0]["payload"]
-        policy_url = self.settings.policy_ws_url or base.get("policy_ws_url")
-        parsed = urllib.parse.urlparse(policy_url)
+        parsed = urllib.parse.urlparse(SESSION_POLICY_CLI_PLACEHOLDER)
         if parsed.scheme != "ws" or not parsed.hostname or not parsed.port:
-            raise ValueError("policy_ws_url must be a ws://host:port URL")
+            raise ValueError("invalid internal policy CLI placeholder")
         wave_id = _safe(wave_id, "wave_id")
         manifest_host = self.settings.results_path / "_runtime" / "waves" / f"{wave_id}.json"
         manifest_host.parent.mkdir(parents=True, exist_ok=True)
@@ -535,6 +533,14 @@ class DockerRuntime:
                     "marker_path": (
                         f"/workspace/RoboDojo/eval_result/_runtime/"
                         f"{member['payload']['simulation_run_id']}.json"
+                    ),
+                    "scene_ready_path": (
+                        f"/workspace/RoboDojo/eval_result/_runtime/"
+                        f"{member['payload']['simulation_run_id']}.scene_ready.json"
+                    ),
+                    "progress_path": (
+                        f"/workspace/RoboDojo/eval_result/_runtime/"
+                        f"{member['payload']['simulation_run_id']}.progress"
                     ),
                 }
                 for member in members
@@ -809,7 +815,7 @@ class RuntimeService:
                 return
 
     def _retry_unreleased_executions(self) -> None:
-        unreleased_states = {"succeeded_unreleased", "failed_unreleased", "stopped_unreleased"}
+        unreleased_states = {"succeeded_unreleased", "failed_unreleased", "exception_unreleased", "stopped_unreleased"}
         for row in self.journal.executions():
             if self._release_recovery_stop.is_set():
                 return
@@ -1169,6 +1175,8 @@ class RuntimeService:
             runtime_dir = self.settings.results_path / "_runtime"
             (runtime_dir / "cancel" / f"{payload['simulation_run_id']}.json").unlink(missing_ok=True)
             (runtime_dir / f"{payload['simulation_run_id']}.json").unlink(missing_ok=True)
+            (runtime_dir / f"{payload['simulation_run_id']}.scene_ready.json").unlink(missing_ok=True)
+            (runtime_dir / f"{payload['simulation_run_id']}.progress").unlink(missing_ok=True)
             member = {"gpu_index": gpu, "command_id": command["command_id"], "identity": identity,
                       "payload": payload, "started_at": None, "cancel": threading.Event(),
                       "log_path": str(log_path), "workstation_state": "preparing",
@@ -1249,17 +1257,7 @@ class RuntimeService:
                     member["process"] = process
                     self.journal.db.execute("UPDATE executions SET state='preparing',pid=? WHERE execution_id=?",
                                             (process.pid, member["identity"]["execution_id"]))
-            started_at = self._wait_episode_started(process, members[0]["identity"]["simulation_run_id"],
-                                                    wave["cancel"])
-            if started_at:
-                for member in members:
-                    member["started_at"] = started_at
-                    member["workstation_state"] = "running"
-                    self.emit("execution_started", member["payload"], command_id=member["command_id"],
-                              started_at=started_at, wave_id=wave_id)
-                    with self.journal.lock, self.journal.db:
-                        self.journal.db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
-                                                (started_at, member["identity"]["execution_id"]))
+            self._wait_and_emit_started(process, members, wave["cancel"], wave_id)
             self._emit_wave_resource_stable(gpu, members, process, wave["cancel"])
             return_code = process.wait()
             lifecycle_events = [
@@ -1267,7 +1265,6 @@ class RuntimeService:
                 for member in members
             ]
             finished_at = next((event["occurred_at"] for event in lifecycle_events if event), None) or utc_now()
-            wave_completed = return_code == 0 and all(lifecycle_events)
             native = self._read_wave_report(members[0]["payload"], wave_id)
             details = (native or {}).get("details") or {}
             if log_path.is_file():
@@ -1281,8 +1278,17 @@ class RuntimeService:
                 execution_id = member["identity"]["execution_id"]
                 cancelled = member["cancel"].is_set()
                 detail = details.get(str(index), {})
-                reported_success = bool(detail.get("success")) if isinstance(detail, dict) else False
-                success = wave_completed and reported_success
+                marker_success = (lifecycle_events[index] or {}).get("success")
+                reported_success = (
+                    marker_success if isinstance(marker_success, bool) else
+                    detail["success"] if isinstance(detail, dict) and isinstance(detail.get("success"), bool)
+                    else False
+                )
+                member_completed = (
+                    return_code == 0 and lifecycle_events[index]
+                    and lifecycle_events[index].get("event_type") == "episode_finished"
+                )
+                success = bool(member_completed and reported_success)
                 report_path = self._split_wave_report(payload, wave_id, native, index)
                 split_native = None
                 if report_path is not None:
@@ -1290,7 +1296,7 @@ class RuntimeService:
                 result = {
                     "success": success and not cancelled,
                     "score": detail.get("score") if isinstance(detail, dict) else None,
-                    "source": "robodojo_result" if wave_completed else "robodojo_runtime",
+                    "source": "robodojo_result" if member_completed else "robodojo_runtime",
                     "return_code": return_code,
                     "simulation_run_id": payload["simulation_run_id"],
                     "started_at": member.get("started_at"), "finished_at": finished_at,
@@ -1299,19 +1305,15 @@ class RuntimeService:
                     "result_dir": str(report_path.parent) if report_path else None,
                     "native_result": split_native,
                 }
-                if not cancelled and not wave_completed:
+                if not cancelled and not member_completed:
                     fallback_message = (
                         "wave process exited unsuccessfully"
                         if return_code != 0 else "episode_finished marker missing for one or more wave members"
                     )
-                    result["error"] = _simulator_failure(
-                        member["log_path"], "simulation_lifecycle_incomplete", fallback_message,
-                    )
-                elif not cancelled and lifecycle_events[index].get("event_type") == "episode_incomplete":
+                    lifecycle_error = lifecycle_events[index] or {}
                     result["error"] = {
-                        "code": "policy_ended_before_task_success",
-                        "message": lifecycle_events[index].get("reason")
-                        or "policy ended before the simulator confirmed task success",
+                        "code": "simulation_lifecycle_incomplete",
+                        "message": str(lifecycle_error.get("reason") or fallback_message),
                     }
                 if cancelled:
                     self.emit("execution_stopped", payload, command_id=member["command_id"],
@@ -1323,10 +1325,12 @@ class RuntimeService:
                     result.pop("native_result", None)
                     result.pop("result_dir", None)
                     result.pop("report_path", None)
-                    self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
-                              finished_at=finished_at, duration_seconds=result["duration_seconds"], wave_id=wave_id)
+                    event_type = "execution_finished" if member_completed else "execution_failed"
+                    self.emit(event_type, payload, command_id=member["command_id"], result=result,
+                              error=result.get("error"), finished_at=finished_at,
+                              duration_seconds=result["duration_seconds"], wave_id=wave_id)
                     self.journal.command_state(member["command_id"], "completed")
-                    final_state = "succeeded" if success else "failed"
+                    final_state = "succeeded" if success else ("failed" if member_completed else "exception")
                 final_states[execution_id] = final_state
                 member["workstation_state"] = "cleaning"
                 with self.journal.lock, self.journal.db:
@@ -1334,6 +1338,8 @@ class RuntimeService:
                         "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
                         (f"{final_state}_unreleased", finished_at, json.dumps(result), execution_id),
                     )
+            if process.poll() is None:
+                raise RuntimeError("wave process has not exited")
             memory_free = (
                 self._gpu_free_memory(gpu)
                 if all(state == "stopped" for state in final_states.values())
@@ -1346,7 +1352,8 @@ class RuntimeService:
                 self._end_policy_session(
                     payload,
                     status="execution_stopped" if final_states[payload["execution_id"]] == "stopped"
-                    else "execution_finished",
+                    else ("execution_failed" if final_states[payload["execution_id"]] == "exception"
+                          else "execution_finished"),
                 )
                 clear_marker = getattr(self.docker, "clear_execution_marker", None)
                 if clear_marker:
@@ -1355,12 +1362,22 @@ class RuntimeService:
                                        allow_active=True)
         except Exception as exc:
             LOG.exception("execution_wave_failed wave_id=%s gpu_index=%s", wave_id, gpu)
+            if process is not None and process.poll() is None:
+                try:
+                    self.docker.signal_wave(gpu, wave_id, "TERM")
+                    process.wait(timeout=10)
+                except Exception:
+                    try:
+                        self.docker.signal_wave(gpu, wave_id, "KILL")
+                        process.wait(timeout=10)
+                    except Exception:
+                        LOG.error("execution_wave_exit_unconfirmed wave_id=%s", wave_id, exc_info=True)
             finished_at = utc_now()
             for member in members:
                 payload = member["payload"]
                 execution_id = member["identity"]["execution_id"]
                 self._end_policy_session(payload, status="execution_stopped" if member["cancel"].is_set()
-                                         else "execution_finished")
+                                         else "execution_failed")
                 if execution_id in final_states:
                     continue
                 result = {"success": False, "source": "robodojo_runtime",
@@ -1374,11 +1391,11 @@ class RuntimeService:
                     self.journal.command_state(member["command_id"], "completed")
                     final_states[execution_id] = "stopped"
                 else:
-                    self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
-                              finished_at=finished_at, wave_id=wave_id)
+                    self.emit("execution_failed", payload, command_id=member["command_id"], result=result,
+                              error=result["error"], finished_at=finished_at, wave_id=wave_id)
                     self.journal.command_state(member["command_id"], "failed",
                                                {"accepted": True, "error": str(exc)})
-                    final_states[execution_id] = "failed"
+                    final_states[execution_id] = "exception"
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
                         "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
@@ -1389,7 +1406,8 @@ class RuntimeService:
                 memory_free = self._wait_for_stable_gpu_free(gpu)
             except Exception:
                 memory_free = None
-            if memory_free is not None:
+            process_exited = process is None or process.poll() is not None
+            if memory_free is not None and process_exited:
                 for member in members:
                     execution_id = member["identity"]["execution_id"]
                     if final_states.get(execution_id):
@@ -1481,105 +1499,113 @@ class RuntimeService:
 
             started_groups = [group for group in groups.values() if group["process"] is not None]
             with ThreadPoolExecutor(max_workers=max(1, len(started_groups))) as pool:
-                started_at_values = list(pool.map(
-                    lambda group: self._wait_episode_started(
-                        group["process"], group["members"][0]["identity"]["simulation_run_id"], wave["cancel"],
-                    ),
-                    started_groups,
-                ))
-            for group, started_at in zip(started_groups, started_at_values):
-                if not started_at:
-                    continue
-                for member in group["members"]:
-                    if member["cancel"].is_set():
-                        continue
-                    member["started_at"] = started_at
-                    member["workstation_state"] = "running"
-                    self.emit("execution_started", member["payload"], command_id=member["command_id"],
-                              started_at=started_at, wave_id=wave_id)
-                    with self.journal.lock, self.journal.db:
-                        self.journal.db.execute(
-                            "UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
-                            (started_at, member["identity"]["execution_id"]),
+                def wait_group(group):
+                    try:
+                        self._wait_and_emit_started(
+                            group["process"], group["members"], wave["cancel"], group["wave_id"],
                         )
+                        return self._wait_for_group_progress(group, wave["cancel"]), None
+                    except Exception as exc:
+                        try:
+                            self.docker.signal_wave(gpu, group["wave_id"], "TERM")
+                            group["process"].wait(timeout=10)
+                        except Exception:
+                            try:
+                                self.docker.signal_wave(gpu, group["wave_id"], "KILL")
+                                group["process"].wait(timeout=10)
+                            except Exception:
+                                LOG.warning("stalled_group_kill_failed wave_id=%s", group["wave_id"], exc_info=True)
+                        return group["process"].poll(), str(exc)
+
+                group_futures = {pool.submit(wait_group, group): group for group in started_groups}
+                for future in as_completed(group_futures):
+                    group = group_futures[future]
+                    return_code, group_error = future.result()
+                    group_members = group["members"]
+                    lifecycle = [
+                        self._episode_terminal_event(member["identity"]["simulation_run_id"])
+                        for member in group_members
+                    ]
+                    finished_at = next((event["occurred_at"] for event in lifecycle if event), None) or utc_now()
+                    native = self._read_wave_report(group_members[0]["payload"], group["wave_id"])
+                    details = (native or {}).get("details") or {}
+                    if group["log_path"].is_file():
+                        import shutil
+                        for member in group_members:
+                            destination = Path(member["log_path"])
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(group["log_path"], destination)
+                    for index, member in enumerate(group_members):
+                        payload = member["payload"]
+                        execution_id = member["identity"]["execution_id"]
+                        member_finished_at = (
+                            lifecycle[index].get("occurred_at") if lifecycle[index] else None
+                        ) or finished_at
+                        cancelled = member["cancel"].is_set()
+                        detail = details.get(str(index), {})
+                        marker_success = (lifecycle[index] or {}).get("success")
+                        reported_success = (
+                            marker_success if isinstance(marker_success, bool) else
+                            detail["success"] if isinstance(detail, dict) and isinstance(detail.get("success"), bool)
+                            else False
+                        )
+                        member_completed = (
+                            return_code == 0 and group_error is None and lifecycle[index]
+                            and lifecycle[index].get("event_type") == "episode_finished"
+                        )
+                        success = bool(member_completed and reported_success)
+                        report_path = self._split_wave_report(payload, group["wave_id"], native, index)
+                        split_native = json.loads(report_path.read_text(encoding="utf-8")) if report_path else None
+                        result = {
+                            "success": success and not cancelled,
+                            "score": detail.get("score") if isinstance(detail, dict) else None,
+                            "source": "robodojo_result" if member_completed else "robodojo_runtime",
+                            "return_code": return_code,
+                            "simulation_run_id": payload["simulation_run_id"],
+                            "started_at": member.get("started_at"), "finished_at": member_finished_at,
+                            "duration_seconds": self._duration(member.get("started_at"), member_finished_at),
+                            "report_path": str(report_path) if report_path else None,
+                            "result_dir": str(report_path.parent) if report_path else None,
+                            "native_result": split_native,
+                        }
+                        if not cancelled and not member_completed:
+                            reason = group_error or (
+                                "task-group process exited unsuccessfully" if return_code != 0 else
+                                "episode_finished marker missing for one or more task-group members"
+                            )
+                            result["error"] = {
+                                "code": "simulation_lifecycle_incomplete",
+                                "message": str((lifecycle[index] or {}).get("reason") or reason),
+                            }
+                        if cancelled:
+                            self.emit("execution_stopped", payload, command_id=member["command_id"],
+                                      finished_at=member_finished_at, duration_seconds=result["duration_seconds"],
+                                      wave_id=wave_id)
+                            self.journal.command_state(member["command_id"], "completed")
+                            final_state = "stopped"
+                        else:
+                            self._publish_result(payload, result, member["log_path"])
+                            result.pop("native_result", None)
+                            result.pop("result_dir", None)
+                            result.pop("report_path", None)
+                            event_type = "execution_finished" if member_completed else "execution_failed"
+                            self.emit(event_type, payload, command_id=member["command_id"],
+                                      result=result, error=result.get("error"), finished_at=member_finished_at,
+                                      duration_seconds=result["duration_seconds"], wave_id=wave_id)
+                            self.journal.command_state(member["command_id"], "completed")
+                            final_state = "succeeded" if success else ("failed" if member_completed else "exception")
+                        final_states[execution_id] = final_state
+                        member["workstation_state"] = "cleaning"
+                        with self.journal.lock, self.journal.db:
+                            self.journal.db.execute(
+                                "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
+                                (f"{final_state}_unreleased", member_finished_at, json.dumps(result), execution_id),
+                            )
+
+            if any(group["process"].poll() is None for group in started_groups):
+                raise RuntimeError("one or more task-group processes have not exited")
             wave["workstation_state"] = "running"
             self._emit_wave_resource_stable(gpu, members, processes, wave["cancel"])
-            with ThreadPoolExecutor(max_workers=max(1, len(started_groups))) as pool:
-                return_codes = list(pool.map(lambda group: group["process"].wait(), started_groups))
-
-            for group, return_code in zip(started_groups, return_codes):
-                group_members = group["members"]
-                lifecycle = [
-                    self._episode_terminal_event(member["identity"]["simulation_run_id"])
-                    for member in group_members
-                ]
-                finished_at = next((event["occurred_at"] for event in lifecycle if event), None) or utc_now()
-                group_completed = return_code == 0 and all(lifecycle)
-                native = self._read_wave_report(group_members[0]["payload"], group["wave_id"])
-                details = (native or {}).get("details") or {}
-                if group["log_path"].is_file():
-                    import shutil
-                    for member in group_members:
-                        destination = Path(member["log_path"])
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(group["log_path"], destination)
-                for index, member in enumerate(group_members):
-                    payload = member["payload"]
-                    execution_id = member["identity"]["execution_id"]
-                    cancelled = member["cancel"].is_set()
-                    detail = details.get(str(index), {})
-                    reported_success = bool(detail.get("success")) if isinstance(detail, dict) else False
-                    success = group_completed and reported_success
-                    report_path = self._split_wave_report(payload, group["wave_id"], native, index)
-                    split_native = json.loads(report_path.read_text(encoding="utf-8")) if report_path else None
-                    result = {
-                        "success": success and not cancelled,
-                        "score": detail.get("score") if isinstance(detail, dict) else None,
-                        "source": "robodojo_result" if group_completed else "robodojo_runtime",
-                        "return_code": return_code,
-                        "simulation_run_id": payload["simulation_run_id"],
-                        "started_at": member.get("started_at"), "finished_at": finished_at,
-                        "duration_seconds": self._duration(member.get("started_at"), finished_at),
-                        "report_path": str(report_path) if report_path else None,
-                        "result_dir": str(report_path.parent) if report_path else None,
-                        "native_result": split_native,
-                    }
-                    if not cancelled and not group_completed:
-                        reason = ("task-group process exited unsuccessfully" if return_code != 0
-                                  else "episode_finished marker missing for one or more task-group members")
-                        result["error"] = _simulator_failure(
-                            member["log_path"], "simulation_lifecycle_incomplete", reason,
-                        )
-                    elif not cancelled and lifecycle[index]["event_type"] == "episode_incomplete":
-                        result["error"] = {
-                            "code": "policy_ended_before_task_success",
-                            "message": lifecycle[index].get("reason")
-                            or "policy ended before the simulator confirmed task success",
-                        }
-                    if cancelled:
-                        self.emit("execution_stopped", payload, command_id=member["command_id"],
-                                  finished_at=finished_at, duration_seconds=result["duration_seconds"],
-                                  wave_id=wave_id)
-                        self.journal.command_state(member["command_id"], "completed")
-                        final_state = "stopped"
-                    else:
-                        self._publish_result(payload, result, member["log_path"])
-                        result.pop("native_result", None)
-                        result.pop("result_dir", None)
-                        result.pop("report_path", None)
-                        self.emit("execution_finished", payload, command_id=member["command_id"],
-                                  result=result, finished_at=finished_at,
-                                  duration_seconds=result["duration_seconds"], wave_id=wave_id)
-                        self.journal.command_state(member["command_id"], "completed")
-                        final_state = "succeeded" if success else "failed"
-                    final_states[execution_id] = final_state
-                    member["workstation_state"] = "cleaning"
-                    with self.journal.lock, self.journal.db:
-                        self.journal.db.execute(
-                            "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
-                            (f"{final_state}_unreleased", finished_at, json.dumps(result), execution_id),
-                        )
-
             memory_free = (
                 self._gpu_free_memory(gpu)
                 if all(state == "stopped" for state in final_states.values())
@@ -1591,7 +1617,8 @@ class RuntimeService:
                 payload = member["payload"]
                 final_state = final_states.get(payload["execution_id"], "stopped")
                 self._end_policy_session(
-                    payload, status="execution_stopped" if final_state == "stopped" else "execution_finished",
+                    payload, status=("execution_stopped" if final_state == "stopped" else
+                                     "execution_failed" if final_state == "exception" else "execution_finished"),
                 )
                 self._complete_release(payload, final_state, memory_free, allow_active=True)
         except Exception as exc:
@@ -1606,13 +1633,22 @@ class RuntimeService:
                 processes.seal()
                 processes.wait(timeout=10)
             except Exception:
-                pass
+                for group in groups.values():
+                    if group["process"] is not None:
+                        try:
+                            self.docker.signal_wave(gpu, group["wave_id"], "KILL")
+                        except Exception:
+                            LOG.warning("mixed_wave_kill_failed wave_id=%s", group["wave_id"], exc_info=True)
+                try:
+                    processes.wait(timeout=10)
+                except Exception:
+                    LOG.error("mixed_wave_exit_unconfirmed wave_id=%s", wave_id, exc_info=True)
             finished_at = utc_now()
             for member in members:
                 payload = member["payload"]
                 execution_id = member["identity"]["execution_id"]
                 self._end_policy_session(payload, status="execution_stopped" if member["cancel"].is_set()
-                                         else "execution_finished")
+                                         else "execution_failed")
                 if execution_id in final_states:
                     continue
                 result = {"success": False, "source": "robodojo_runtime",
@@ -1624,11 +1660,11 @@ class RuntimeService:
                     self.journal.command_state(member["command_id"], "completed")
                     final_states[execution_id] = "stopped"
                 else:
-                    self.emit("execution_finished", payload, command_id=member["command_id"], result=result,
-                              finished_at=finished_at, wave_id=wave_id)
+                    self.emit("execution_failed", payload, command_id=member["command_id"], result=result,
+                              error=result["error"], finished_at=finished_at, wave_id=wave_id)
                     self.journal.command_state(member["command_id"], "failed",
                                                {"accepted": True, "error": str(exc)})
-                    final_states[execution_id] = "failed"
+                    final_states[execution_id] = "exception"
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
                         "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
@@ -1639,7 +1675,11 @@ class RuntimeService:
                 memory_free = self._wait_for_stable_gpu_free(gpu)
             except Exception:
                 memory_free = None
-            if memory_free is not None:
+            processes_exited = all(
+                group["process"] is None or group["process"].poll() is not None
+                for group in groups.values()
+            )
+            if memory_free is not None and processes_exited:
                 for member in members:
                     state = final_states.get(member["identity"]["execution_id"])
                     if state:
@@ -1748,16 +1788,32 @@ class RuntimeService:
                 self.journal.db.execute("UPDATE executions SET state='preparing',pid=? WHERE execution_id=?",
                                         (process.pid, identity["execution_id"]))
             self.journal.command_state(execution["command_id"], "running")
-            episode_start = self._wait_episode_started(process, payload["simulation_run_id"], execution["cancel"])
+            def emit_scene_ready(occurred_at):
+                self.emit("scene_ready", payload, command_id=execution["command_id"],
+                          occurred_at=occurred_at)
+                execution["workstation_state"] = "scene_ready"
+                with self.journal.lock, self.journal.db:
+                    self.journal.db.execute(
+                        "UPDATE executions SET state='scene_ready' WHERE execution_id=?",
+                        (identity["execution_id"],),
+                    )
+
+            episode_start = self._wait_episode_started(
+                process, payload["simulation_run_id"], execution["cancel"],
+                on_scene_ready=emit_scene_ready,
+            )
             if episode_start:
                 started_at = episode_start
+                execution["started_wall_time"] = time.time()
                 execution["workstation_state"] = "running"
                 self.emit("execution_started", payload, command_id=execution["command_id"], started_at=started_at)
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
                                             (started_at, identity["execution_id"]))
             self._emit_resource_stable(gpu, payload, execution["cancel"])
-            return_code = process.wait()
+            return_code = self._wait_for_group_progress(
+                {"process": process, "members": [execution]}, execution["cancel"],
+            )
             with self.lock:
                 execution["process_finished"] = True
                 was_cancelled = execution["cancel"].is_set()
@@ -1779,19 +1835,36 @@ class RuntimeService:
                     )
             else:
                 result = self._read_result(payload)
+                terminal_event = self._episode_terminal_event(payload["simulation_run_id"])
+                runtime_error = (
+                    return_code != 0
+                    or not terminal_event
+                    or terminal_event.get("event_type") != "episode_finished"
+                )
                 if result is None:
                     result = {
-                        "success": False,
-                        "source": "robodojo_result",
-                        "error": {
-                            "code": "result_missing",
-                            "message": f"eval exited with code {return_code} without _result.json",
-                        },
+                        "success": bool(terminal_event.get("success")) if terminal_event else False,
+                        "source": "robodojo_runtime" if runtime_error else "robodojo_result",
                     }
-                result["source"] = "robodojo_result"
+                    if runtime_error:
+                        result["error"] = {
+                            "code": "result_missing",
+                            "message": f"eval exited with code {return_code} without a terminal result",
+                        }
+                elif terminal_event and terminal_event.get("event_type") in {"execution_failed", "episode_incomplete"}:
+                    result["error"] = {
+                        "code": "execution_failed",
+                        "message": str(terminal_event.get("reason") or "episode reported a runtime failure"),
+                    }
+                    result["success"] = False
+                elif terminal_event and terminal_event.get("event_type") == "episode_finished":
+                    marker_success = terminal_event.get("success")
+                    if isinstance(marker_success, bool):
+                        result["success"] = marker_success
+                result["source"] = "robodojo_runtime" if runtime_error else "robodojo_result"
                 result["return_code"] = return_code
                 result["simulation_run_id"] = identity["simulation_run_id"]
-                if not result.get("success"):
+                if not result.get("success") and result.get("error"):
                     failure = _simulator_failure(
                         execution["log_path"],
                         str((result.get("error") or {}).get("code") or "simulation_failed"),
@@ -1799,7 +1872,10 @@ class RuntimeService:
                     )
                     if failure["code"] in {"gpu_memory_exhausted", "gpu_unavailable"}:
                         result["error"] = failure
-                finished_at = self._episode_finished_at(payload["simulation_run_id"]) or utc_now()
+                        runtime_error = True
+                finished_at = (
+                    terminal_event.get("occurred_at") if terminal_event else None
+                ) or utc_now()
                 duration = None
                 if episode_start:
                     duration = max(0.0, (datetime.fromisoformat(finished_at.replace("Z", "+00:00")) -
@@ -1811,10 +1887,13 @@ class RuntimeService:
                 result.pop("native_result", None)
                 result.pop("result_dir", None)
                 result.pop("report_path", None)
-                self.emit("execution_finished", payload, command_id=execution["command_id"], result=result,
-                          finished_at=finished_at, duration_seconds=duration)
+                event_type = "execution_failed" if runtime_error else "execution_finished"
+                self.emit(event_type, payload, command_id=execution["command_id"], result=result,
+                          error=result.get("error"), finished_at=finished_at, duration_seconds=duration)
                 self.journal.command_state(execution["command_id"], "completed")
-                final_state = "succeeded" if result["success"] else "failed"
+                final_state = ("exception" if runtime_error or (result.get("error") or {}).get("code")
+                               in {"gpu_memory_exhausted", "gpu_unavailable"}
+                               else "succeeded" if result["success"] else "failed")
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
                         "UPDATE executions SET state=?,finished_at=?,result_json=? WHERE execution_id=?",
@@ -1822,27 +1901,53 @@ class RuntimeService:
                     )
         except Exception as exc:
             LOG.exception("execution_failed execution_id=%s", identity["execution_id"])
+            if process is not None and process.poll() is None:
+                try:
+                    self.docker.signal_execution(gpu, identity["simulation_run_id"], "TERM")
+                    process.wait(timeout=10)
+                except Exception:
+                    try:
+                        self.docker.signal_execution(gpu, identity["simulation_run_id"], "KILL")
+                        process.wait(timeout=10)
+                    except Exception:
+                        LOG.warning("execution_timeout_kill_failed execution_id=%s",
+                                    identity["execution_id"], exc_info=True)
             finished_at = utc_now()
             duration = None
             if episode_start:
                 duration = max(0.0, (datetime.fromisoformat(finished_at.replace("Z", "+00:00")) -
                                       datetime.fromisoformat(episode_start.replace("Z", "+00:00"))).total_seconds())
-            result = {
-                "success": False,
-                "source": "robodojo_runtime",
-                "error": _simulator_failure(execution["log_path"], "execution_error", str(exc)),
-            }
-            self.emit("execution_finished", payload, command_id=execution["command_id"], result=result,
-                      finished_at=finished_at, duration_seconds=duration)
-            self.journal.command_state(execution["command_id"], "failed", {"accepted": True, "error": str(exc)})
-            with self.journal.lock, self.journal.db:
-                self.journal.db.execute(
-                    "UPDATE executions SET state='failed_unreleased',finished_at=?,result_json=? WHERE execution_id=?",
-                    (finished_at, json.dumps(result), identity["execution_id"]),
-                )
+            if execution["cancel"].is_set():
+                result = {"success": False, "source": "robodojo_runtime",
+                          "error": {"code": "execution_stopped", "message": "execution stopped by request"}}
+                self.emit("execution_stopped", payload, command_id=execution["command_id"],
+                          finished_at=finished_at, duration_seconds=duration)
+                self.journal.command_state(execution["command_id"], "completed")
+                final_state = "stopped"
+                with self.journal.lock, self.journal.db:
+                    self.journal.db.execute(
+                        "UPDATE executions SET state='stopped_unreleased',finished_at=?,result_json=? "
+                        "WHERE execution_id=?", (finished_at, json.dumps(result), identity["execution_id"]),
+                    )
+            else:
+                result = {
+                    "success": False,
+                    "source": "robodojo_runtime",
+                    "error": _simulator_failure(execution["log_path"], "execution_error", str(exc)),
+                }
+                self.emit("execution_failed", payload, command_id=execution["command_id"], result=result,
+                          error=result["error"], finished_at=finished_at, duration_seconds=duration)
+                self.journal.command_state(execution["command_id"], "failed", {"accepted": True, "error": str(exc)})
+                with self.journal.lock, self.journal.db:
+                    self.journal.db.execute(
+                        "UPDATE executions SET state='exception_unreleased',finished_at=?,result_json=? WHERE execution_id=?",
+                        (finished_at, json.dumps(result), identity["execution_id"]),
+                    )
+                final_state = "exception"
         finally:
             self._end_policy_session(
-                payload, status="execution_stopped" if final_state == "stopped" else "execution_finished",
+                payload, status=("execution_stopped" if final_state == "stopped" else
+                                 "execution_failed" if final_state == "exception" else "execution_finished"),
             )
             if process is not None and process.poll() is not None:
                 clear_marker = getattr(self.docker, "clear_execution_marker", None)
@@ -1852,8 +1957,9 @@ class RuntimeService:
                     except Exception:
                         LOG.warning("execution_marker_cleanup_failed execution_id=%s",
                                     identity["execution_id"], exc_info=True)
+            process_exited = process is None or process.poll() is not None
             try:
-                released = self._emit_release(payload, final_state)
+                released = self._emit_release(payload, final_state) if process_exited else False
             except Exception:
                 LOG.exception("execution_release_sample_failed execution_id=%s", identity["execution_id"])
                 released = False
@@ -2000,9 +2106,12 @@ class RuntimeService:
         })
         result_document.update({
             "success": bool(result.get("success")),
-            "status": "complete" if result.get("success") else "failed",
+            "status": ("complete" if result.get("success") else
+                       "exception" if result.get("error") else "failed"),
             "environment_success": bool(result.get("success")),
-            "reason": "" if result.get("success") else "RoboDojo reported task failure",
+            "reason": ("" if result.get("success") else
+                       str((result.get("error") or {}).get("message") or "")
+                       if result.get("error") else "RoboDojo reported task failure"),
         })
         files = result_files(report_path, log_path)
         video_files = [(path, kind) for path, kind in files if kind == "video"]
@@ -2082,19 +2191,90 @@ class RuntimeService:
                 retry_delay = min(retry_delay * 2, 60.0)
 
     def _wait_episode_started(self, process: subprocess.Popen, simulation_run_id: str,
-                              cancel: threading.Event) -> str | None:
+                              cancel: threading.Event, on_scene_ready=None) -> str | None:
         marker = self.settings.results_path / "_runtime" / f"{simulation_run_id}.json"
-        while process.poll() is None and not cancel.is_set():
+        scene_marker = self.settings.results_path / "_runtime" / f"{simulation_run_id}.scene_ready.json"
+        scene_reported = False
+        while not cancel.is_set():
+            if not scene_reported:
+                try:
+                    event = json.loads(scene_marker.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    event = {}
+                if event.get("event_type") == "scene_ready":
+                    scene_reported = True
+                    if on_scene_ready:
+                        on_scene_ready(event.get("occurred_at") or utc_now())
             try:
                 event = json.loads(marker.read_text(encoding="utf-8"))
-                if event.get("event_type") == "episode_started" and isinstance(event.get("occurred_at"), str):
-                    LOG.info("episode_started simulation_run_id=%s occurred_at=%s", simulation_run_id,
-                             event["occurred_at"])
-                    return event["occurred_at"]
+                started_at = event.get("occurred_at") if event.get("event_type") == "episode_started" else None
+                if started_at is None and event.get("event_type") in {
+                    "episode_finished", "execution_failed", "episode_incomplete",
+                }:
+                    started_at = event.get("episode_started_at")
+                if isinstance(started_at, str):
+                    LOG.info("episode_started simulation_run_id=%s occurred_at=%s", simulation_run_id, started_at)
+                    return started_at
             except (OSError, json.JSONDecodeError):
                 pass
+            if process.poll() is not None:
+                return None
             time.sleep(0.25)
         return None
+
+    def _wait_and_emit_started(self, process: subprocess.Popen, members: list[dict[str, Any]],
+                               cancel: threading.Event, wave_id: str) -> None:
+        with ThreadPoolExecutor(max_workers=max(1, len(members))) as pool:
+            def wait_for_member(member):
+                def emit_scene_ready(occurred_at):
+                    self.emit("scene_ready", member["payload"], command_id=member["command_id"],
+                              occurred_at=occurred_at, wave_id=wave_id)
+                    member["workstation_state"] = "scene_ready"
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute(
+                            "UPDATE executions SET state='scene_ready' WHERE execution_id=?",
+                            (member["identity"]["execution_id"],),
+                        )
+                return self._wait_episode_started(
+                    process, member["identity"]["simulation_run_id"], cancel,
+                    on_scene_ready=emit_scene_ready,
+                )
+
+            futures = {pool.submit(wait_for_member, member): member for member in members}
+            for future in as_completed(futures):
+                member = futures[future]
+                started_at = future.result()
+                if not started_at or member["cancel"].is_set():
+                    continue
+                member["started_at"] = started_at
+                member["started_monotonic"] = time.monotonic()
+                member["started_wall_time"] = time.time()
+                member["workstation_state"] = "running"
+                self.emit("execution_started", member["payload"], command_id=member["command_id"],
+                          started_at=started_at, wave_id=wave_id)
+                with self.journal.lock, self.journal.db:
+                    self.journal.db.execute(
+                        "UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
+                        (started_at, member["identity"]["execution_id"]),
+                    )
+
+    def _wait_for_group_progress(self, group: dict[str, Any], cancel: threading.Event) -> int:
+        process = group["process"]
+        cancel_deadline = None
+        while process.poll() is None:
+            now = time.time()
+            all_cancelled = True
+            for member in group["members"]:
+                if not member["cancel"].is_set():
+                    all_cancelled = False
+            if all_cancelled:
+                cancel_deadline = cancel_deadline or now + 10
+                if now >= cancel_deadline:
+                    raise TimeoutError("stopped task group did not exit within 10s")
+                time.sleep(0.25)
+                continue
+            time.sleep(0.5)
+        return process.wait()
 
     def _episode_finished_at(self, simulation_run_id: str) -> str | None:
         event = self._episode_terminal_event(simulation_run_id)
@@ -2109,7 +2289,7 @@ class RuntimeService:
         except (OSError, json.JSONDecodeError):
             return None
         occurred_at = event.get("occurred_at")
-        if event.get("event_type") in {"episode_finished", "episode_incomplete"} and isinstance(occurred_at, str):
+        if event.get("event_type") in {"episode_finished", "execution_failed", "episode_incomplete"} and isinstance(occurred_at, str):
             LOG.info("%s simulation_run_id=%s occurred_at=%s",
                      event["event_type"], simulation_run_id, occurred_at)
             return event
@@ -2292,7 +2472,7 @@ class RuntimeService:
                 if recovered.get("workstation_id") != payload.get("workstation_id"):
                     raise ValueError("stop workstation_id does not match execution")
                 state = row_dict.get("state") if row_dict else None
-                if state in {"succeeded_unreleased", "failed_unreleased"}:
+                if state in {"succeeded_unreleased", "failed_unreleased", "exception_unreleased"}:
                     # The execution already reached a terminal state before a
                     # restart; the recovery loop finishes resource release.
                     pass
@@ -2303,7 +2483,7 @@ class RuntimeService:
                         duration_seconds=None,
                         event_id=f"evt_execution_stopped_{execution_id}",
                     )
-                elif state in {"succeeded", "failed", "stopped"}:
+                elif state in {"succeeded", "failed", "exception", "stopped"}:
                     # Idempotent retry: the execution is already terminal.  A
                     # stale unreleased row is still allowed to finish cleanup.
                     if state == "stopped":
@@ -2324,7 +2504,7 @@ class RuntimeService:
                     with self.journal.lock, self.journal.db:
                         self.journal.db.execute(
                             "UPDATE executions SET state='stopped_unreleased',finished_at=?,result_json=? "
-                            "WHERE execution_id=? AND state NOT IN ('succeeded','failed','stopped')",
+                            "WHERE execution_id=? AND state NOT IN ('succeeded','failed','exception','stopped')",
                             (finished_at, json.dumps(result), execution_id),
                         )
                     self._end_policy_session(recovered, status="execution_stopped")
@@ -2385,16 +2565,17 @@ class RuntimeService:
                                   if member["identity"].get("execution_id") == execution_id)
                     state = member.get("workstation_state", "preparing")
                     reports.append({"execution_id": execution_id,
-                                    "state": state if state in {"preparing", "running"} else "unknown",
+                                    "state": state if state in {"preparing", "scene_ready", "running"} else "unknown",
                                     "cleaned": False, "started_at": member.get("started_at")})
                     continue
                 row = rows.get(execution_id)
                 if row and row["state"] in {
-                    "succeeded", "failed", "succeeded_unreleased", "failed_unreleased",
+                    "succeeded", "failed", "exception", "succeeded_unreleased", "failed_unreleased",
+                    "exception_unreleased",
                 } and row["result_json"]:
                     state = row["state"].removesuffix("_unreleased")
                     reports.append({"execution_id": execution_id, "state": state,
-                                    "cleaned": row["state"] in {"succeeded", "failed"},
+                                    "cleaned": row["state"] in {"succeeded", "failed", "exception"},
                                     "result": json.loads(row["result_json"]), "started_at": row["started_at"],
                                     "finished_at": row["finished_at"]})
                 elif row and row["state"] in {"stopped", "stopped_unreleased"}:

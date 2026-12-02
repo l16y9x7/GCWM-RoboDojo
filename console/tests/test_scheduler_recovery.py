@@ -108,6 +108,35 @@ class SchedulerRecoveryTests(unittest.TestCase):
         self.assertEqual(item["state"], "running")
         self.assertEqual(item["started_at"], episode_started_at)
 
+    def test_execution_failed_is_an_exception_and_can_be_retried_after_release(self):
+        error = {"code": "policy_exchange_failed", "message": "policy request disconnected"}
+        self._event("execution_failed", error=error, result={"success": False, "error": error},
+                    finished_at=utc_now(), duration_seconds=2.5)
+
+        item = self.service.get_batch(self.batch_id)["items"][0]
+        self.assertEqual(item["state"], "exception")
+        self.assertEqual(item["last_error"], error)
+        self.assertEqual(self.service.get_batch(self.batch_id)["state"], "running")
+
+        self._event("execution_released", memory_free_mib=24000, observed_at=utc_now(),
+                    final_state="exception")
+        self.assertEqual(self.service.get_batch(self.batch_id)["state"], "completed")
+        retried = self.service.retry_item(self.batch_id, item["item_id"])
+        self.assertIn(retried["items"][0]["state"], {"assigned", "queued"})
+
+    def test_running_item_reports_live_duration_from_episode_start(self):
+        started_at = "2026-12-02T00:00:00.000Z"
+        with self.service._lock, self.service._db:
+            row = self.service._item_row(self.batch_id, self.context["item_id"])
+            item = json.loads(row["item_json"])
+            item["state"] = "running"
+            item["started_at"] = started_at
+            item["duration_seconds"] = None
+            self.service._save_item(item["item_id"], item)
+
+        item = self.service.get_batch(self.batch_id)["items"][0]
+        self.assertGreater(item["duration_seconds"], 0)
+
     def test_wave_collection_failure_retries_only_after_old_execution_is_released(self):
         self._event("execution_finished", result={
             "success": False,
@@ -176,26 +205,26 @@ class SchedulerRecoveryTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(node["observed_at"], old_timestamp)
 
-    def test_disconnect_quarantines_then_clean_absence_can_resume_as_new_attempt(self):
+    def test_disconnect_keeps_batch_running_then_lost_execution_can_be_retried(self):
         self._expire_node()
         batch = self.service.get_batch(self.batch_id)
-        self.assertEqual(batch["state"], "paused")
-        self.assertEqual(batch["pause_reason"]["code"], "node_heartbeat_timeout")
+        self.assertEqual(batch["state"], "running")
+        self.assertNotIn("pause_reason", batch)
         self.assertEqual(batch["items"][0]["state"], "running")
         node = self.service.get_node(self.node_id)
         self.assertEqual(node["workstations"][0]["state"], "error")
 
         self._reconcile("absent", True)
         batch = self.service.get_batch(self.batch_id)
-        self.assertEqual(batch["items"][0]["state"], "interrupted")
+        self.assertEqual(batch["items"][0]["state"], "exception")
         self.assertEqual(self.service.get_node(self.node_id)["workstations"][0]["state"], "idle")
 
-        resumed = self.service.resume_batch(self.batch_id)
-        item = resumed["items"][0]
+        retried = self.service.retry_item(self.batch_id, batch["items"][0]["item_id"])
+        item = retried["items"][0]
         self.assertEqual(item["item_id"], self.context["item_id"])
         self.assertEqual(item["attempt_number"], 2)
         self.assertEqual(len(item["attempts"]), 2)
-        self.assertEqual(item["attempts"][0]["state"], "interrupted")
+        self.assertEqual(item["attempts"][0]["state"], "exception")
         self.assertNotEqual(item["attempts"][0]["execution_id"], item["attempts"][1]["execution_id"])
         self.assertEqual(item["state"], "assigned")
 
@@ -308,9 +337,7 @@ class SchedulerRecoveryTests(unittest.TestCase):
         node = self.service.get_node(self.node_id)
         self.assertEqual(node["workstations"][0]["state"], "error")
         self.assertFalse(node["resource_pools"][0]["memory_stable"])
-        with self.assertRaises(SchedulerError) as error:
-            self.service.resume_batch(self.batch_id)
-        self.assertEqual(error.exception.code, "reconciliation_pending")
+        self.assertEqual(self.service.get_batch(self.batch_id)["state"], "running")
 
         self.service.heartbeat(self.node_id, {"resource_pools": [{
             "resource_pool_id": self.pool_id, "memory_free_mib": 24000,
@@ -722,7 +749,7 @@ class SchedulerRecoveryTests(unittest.TestCase):
             service.close()
             temp.cleanup()
 
-    def test_gpu_memory_failure_pauses_and_degrades_two_slots_then_retries_after_release(self):
+    def test_gpu_memory_failure_degrades_one_slot_and_retries_without_manual_resume(self):
         with self.service._lock, self.service._db:
             self.service._db.execute(
                 "INSERT INTO settings(setting_key,setting_value,updated_at) VALUES('workstation_pool_size','4',?)",
@@ -740,21 +767,93 @@ class SchedulerRecoveryTests(unittest.TestCase):
         }, duration_seconds=1.0)
 
         batch = self.service.get_batch(self.batch_id)
-        self.assertEqual(batch["state"], "paused")
+        self.assertEqual(batch["state"], "running")
         self.assertEqual(batch["items"][0]["state"], "queued")
         self.assertTrue(batch["items"][0]["retry_pending"])
-        self.assertEqual(batch["pause_reason"]["code"], "gpu_memory_exhausted")
         pool = self.service.get_node(self.node_id)["resource_pools"][0]
-        self.assertEqual(pool["degraded_slots"], 2)
+        self.assertEqual(pool["degraded_slots"], 1)
         blocked = [station for station in self.service.get_node(self.node_id)["workstations"]
                    if station.get("availability_reason")]
-        self.assertEqual(len(blocked), 2)
+        self.assertEqual(len(blocked), 1)
 
         self._event("execution_released", memory_free_mib=24000, observed_at=utc_now())
-        resumed = self.service.resume_batch(self.batch_id)
-        self.assertEqual(resumed["items"][0]["attempt_number"], 2)
+        retried = self.service.get_batch(self.batch_id)
+        self.assertEqual(retried["items"][0]["attempt_number"], 2)
+        self.assertEqual(retried["items"][0]["state"], "assigned")
         next_commands = self.service.poll_commands(self.node_id, 0)
         self.assertEqual(next_commands[0]["command_type"], "start_execution")
+
+    def test_gpu_capacity_recovers_after_three_stable_samples_above_failure_reserve(self):
+        with self.service._lock, self.service._db:
+            self.service._db.execute(
+                "INSERT INTO settings(setting_key,setting_value,updated_at) VALUES('workstation_pool_size','4',?)",
+                (utc_now(),),
+            )
+        stations = [
+            {"workstation_id": f"{self.node_id}-gpu-2-ws-{index:02d}",
+             "resource_pool_id": self.pool_id, "state": "idle"}
+            for index in range(1, 5)
+        ]
+        self.service.register_node({**self.node_payload, "workstations": stations})
+        self._event("execution_finished", result={
+            "success": False,
+            "error": {"code": "gpu_memory_exhausted", "message": "ERROR_OUT_OF_DEVICE_MEMORY"},
+        }, duration_seconds=1.0)
+        pool_row = self.service._db.execute(
+            "SELECT * FROM pools WHERE resource_pool_id=?", (self.pool_id,),
+        ).fetchone()
+        self.service._quarantine_resource_failure(pool_row, "gpu_memory_exhausted", "repeat OOM", self.batch_id)
+        for _ in range(3):
+            self.service.heartbeat(self.node_id, self.node_payload | {"workstations": stations})
+
+        pool = self.service.get_node(self.node_id)["resource_pools"][0]
+        self.assertEqual(pool["degraded_slots"], 1)
+        for _ in range(3):
+            self.service.heartbeat(self.node_id, self.node_payload | {"workstations": stations})
+        pool = self.service.get_node(self.node_id)["resource_pools"][0]
+        self.assertEqual(pool["degraded_slots"], 0)
+        self.assertTrue(all(station.get("availability_reason") is None
+                            for station in self.service.get_node(self.node_id)["workstations"]))
+
+    def test_startup_memory_budget_limits_admitted_distinct_task_groups(self):
+        temp = tempfile.TemporaryDirectory()
+        service = SchedulerService(f"{temp.name}/scheduler.sqlite3", default_safety_reserve_mib=8192)
+        try:
+            service.register_policy("policy-budget")
+            node_id = "node-budget"
+            pool_id = f"{node_id}-gpu-0"
+            stations = [
+                {"workstation_id": f"{node_id}-gpu-0-ws-{index:02d}",
+                 "resource_pool_id": pool_id}
+                for index in range(1, 6)
+            ]
+            service.register_node({
+                "node_id": node_id,
+                "resource_pools": [{
+                    "resource_pool_id": pool_id, "gpu_id": "0", "memory_total_mib": 32768,
+                    "memory_free_mib": 24000, "memory_stable": True, "active_execution_ids": [],
+                }],
+                "workstations": stations,
+            })
+            service.workstation_pool(5)
+            batch = service.create_batch({
+                "policy_id": "policy-budget", "gpu_safety_reserve_mib": 8192,
+                "task_plan": [
+                    {"task_name": task, "seed": 1}
+                    for task in ("stack_blocks", "hang_mugs", "cover_blocks", "align_blocks", "build_tower")
+                ],
+            })
+            service.start_batch(batch["batch_id"])
+
+            assigned = [item for item in service.get_batch(batch["batch_id"])["items"]
+                        if item["state"] == "assigned"]
+            queued = [item for item in service.get_batch(batch["batch_id"])["items"]
+                      if item["state"] == "queued"]
+            self.assertEqual(len(assigned), 3)
+            self.assertEqual(len(queued), 2)
+        finally:
+            service.close()
+            temp.cleanup()
 
     def test_nvml_failure_does_not_reduce_capacity_and_requires_healthy_manual_resume(self):
         with self.service._lock, self.service._db:

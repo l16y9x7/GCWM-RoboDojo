@@ -9,11 +9,35 @@ from sim_node.tunnel import TunnelSupervisor
 
 
 class TunnelSupervisorTests(unittest.TestCase):
+    def test_waits_for_forward_listeners_after_ssh_process_starts(self):
+        tunnel = TunnelSupervisor.__new__(TunnelSupervisor)
+        tunnel.config = SimpleNamespace(
+            tunnel_enabled=True,
+            tunnel_port=22,
+            tunnel_key=None,
+            tunnel_forwards=((25542, "127.0.0.1", 25560),),
+            tunnel_target="skylar@211-host",
+        )
+        tunnel.logger = MagicMock()
+        tunnel.process = None
+        tunnel._backoff_s = 1.0
+        tunnel._retry_at = 0.0
+        tunnel._probe_failures = 0
+        tunnel._last_probe_at = 0.0
+        process = MagicMock()
+        process.poll.return_value = None
+        with (patch("sim_node.tunnel.subprocess.Popen", return_value=process) as popen,
+              patch.object(tunnel, "_missing_forward_ports", side_effect=[[25542], []]),
+              patch("sim_node.tunnel.time.sleep"),
+              patch("sim_node.tunnel.time.monotonic", return_value=0.0)):
+            self.assertTrue(tunnel.ensure_running())
+
+        self.assertIn("ConnectTimeout=10", popen.call_args.args[0])
+
     def test_checks_each_local_forward_listener(self):
         tunnel = TunnelSupervisor.__new__(TunnelSupervisor)
         tunnel.config = SimpleNamespace(tunnel_forwards=(
             (25542, "127.0.0.1", 25560),
-            (25551, "127.0.0.1", 25551),
             (25053, "127.0.0.1", 50053),
         ))
 
@@ -25,14 +49,14 @@ class TunnelSupervisorTests(unittest.TestCase):
                 return False
 
         def connect(address, timeout):
-            if address[1] == 25551:
+            if address[1] == 25053:
                 raise OSError("local listener missing")
             return Connection()
 
         with patch("sim_node.tunnel.socket.create_connection", side_effect=connect):
-            self.assertEqual(tunnel._missing_forward_ports(), [25551])
+            self.assertEqual(tunnel._missing_forward_ports(), [25053])
 
-    def test_remote_failures_must_repeat_before_restarting_ssh(self):
+    def test_scheduler_health_failures_do_not_restart_ssh(self):
         tunnel = TunnelSupervisor.__new__(TunnelSupervisor)
         tunnel.config = SimpleNamespace(
             tunnel_enabled=True,
@@ -55,12 +79,12 @@ class TunnelSupervisorTests(unittest.TestCase):
               patch.object(tunnel, "_stop_process") as stop,
               patch.object(tunnel, "_schedule_retry") as retry,
               patch("sim_node.tunnel.time.monotonic", return_value=10.0)):
-            for expected in (True, True, False):
+            for _ in range(4):
                 tunnel._last_probe_at = 0.0
-                self.assertEqual(tunnel.ensure_running(), expected)
-            stop.assert_called_once()
-            retry.assert_called_once()
-            self.assertEqual(tunnel._probe_failures, 0)
+                self.assertTrue(tunnel.ensure_running())
+            stop.assert_not_called()
+            retry.assert_not_called()
+            self.assertEqual(tunnel._probe_failures, 1)
 
     def test_http_error_still_proves_scheduler_forward_is_reachable(self):
         tunnel = TunnelSupervisor.__new__(TunnelSupervisor)

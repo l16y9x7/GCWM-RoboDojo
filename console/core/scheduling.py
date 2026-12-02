@@ -33,6 +33,7 @@ class ItemState(str, Enum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    EXCEPTION = "exception"
     STOPPED = "stopped"
     INTERRUPTED = "interrupted"
     CANCELLED = "cancelled"
