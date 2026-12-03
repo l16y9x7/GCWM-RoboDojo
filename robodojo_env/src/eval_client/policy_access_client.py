@@ -13,48 +13,54 @@ import urllib.request
 
 
 def _policy_observation(observation: Any) -> Any:
-    """Keep only a smaller head-camera image on the policy transport path."""
+    """Compress camera RGB images without changing their geometry or availability."""
     if not isinstance(observation, dict):
         return observation
     vision = observation.get("vision")
     if not isinstance(vision, dict):
         return observation
 
-    head_camera = vision.get("cam_head")
-    if not isinstance(head_camera, dict):
-        return {**observation, "vision": {}}
+    encoded_vision = {}
+    for name, camera in vision.items():
+        if isinstance(camera, dict):
+            encoded_camera = dict(camera)
+            if camera.get("color") is not None:
+                encoded_camera["color"] = _policy_image(camera["color"], name, "color")
+            encoded_vision[name] = encoded_camera
+        else:
+            encoded_vision[name] = camera
+    return {**observation, "vision": encoded_vision}
 
-    head_camera = dict(head_camera)
-    color = head_camera.get("color")
-    if color is not None:
-        try:
-            import cv2
-            import numpy as np
 
-            detach = getattr(color, "detach", None)
-            if callable(detach):
-                color = detach().cpu().numpy()
-            image = np.asarray(color)
-            if image.ndim == 3 and image.shape[2] in (3, 4):
-                height, width = image.shape[:2]
-                if height > 1 and width > 1:
-                    image = cv2.resize(
-                        image,
-                        (max(1, width // 2), max(1, height // 2)),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                if image.dtype == np.uint8:
-                    encoded, buffer = cv2.imencode(
-                        ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85],
-                    )
-                    if encoded:
-                        head_camera["color"] = buffer.reshape(-1).tolist()
-                    else:
-                        head_camera["color"] = image
-        except Exception:
-            pass
+def _policy_image(value: Any, camera: str, field: str) -> list[int]:
+    """Use XPolicyLab's RGB codec for raw frames and existing encoded buffers."""
+    import numpy as np
+    from XPolicyLab.utils.process_data import decode_image_bit, encode_image_bit
 
-    return {**observation, "vision": {"cam_head": head_camera}}
+    try:
+        detach = getattr(value, "detach", None)
+        if callable(detach):
+            value = detach().cpu().numpy()
+        if isinstance(value, (list, tuple)):
+            value = np.asarray(value)
+            if np.issubdtype(value.dtype, np.integer):
+                if value.size and (value.min() < 0 or value.max() > 255):
+                    raise ValueError("image values must be in [0, 255]")
+                value = value.astype(np.uint8)
+        if isinstance(value, np.ndarray) and value.ndim == 2 and 1 in value.shape:
+            value = value.reshape(-1)
+        if isinstance(value, (bytes, bytearray, memoryview, str)) and not value:
+            raise ValueError("camera image must not be empty")
+        if isinstance(value, np.ndarray) and not value.size:
+            raise ValueError("camera image must not be empty")
+        # The official decoder handles both legacy and marked RGB JPEGs, and
+        # leaves decoded arrays alone. Re-encoding also normalizes legacy buffers.
+        image = decode_image_bit(value)
+        if not isinstance(image, np.ndarray) or image.ndim != 3:
+            raise ValueError("camera image must contain one (H, W, 3) RGB frame")
+        return list(encode_image_bit(image, quality=85))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Cannot encode vision[{camera!r}][{field!r}]: {exc}") from exc
 
 
 def _timing_event(event: str, **fields: Any) -> None:

@@ -392,6 +392,7 @@ def move_pose(
     yaw: float | None = None,
     roll: float | None = None,
     path: str = "auto",
+    max_controls: int | None = None,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
 
@@ -403,12 +404,23 @@ def move_pose(
     last), ``"joint"`` swings the joints straight to the solution, ``"auto"`` takes the line and
     falls back to the swing when the line cannot be followed.  Nothing moves when the target is
     out of reach or the motion would take the arm into the table: the result says why.
+
+    ``max_controls`` caps how many native actions this call may spend (waypoints and settle).
+    When the cap cuts the motion short, ``partial`` is true and the remaining planned controls
+    are discarded so the agent can re-observe before continuing.
     """
 
     if arm not in ARMS:
         return {"error": "arm must be 'left' or 'right'"}
     if path not in ("auto", "line", "joint"):
         return {"error": "path must be 'auto', 'line' or 'joint'"}
+    if max_controls is not None:
+        try:
+            max_controls = int(max_controls)
+        except (TypeError, ValueError):
+            return {"error": "max_controls must be a positive integer or None"}
+        if max_controls < 1:
+            return {"error": "max_controls must be a positive integer or None"}
     try:
         xyz = [float(v) for v in xyz]
     except (TypeError, ValueError):
@@ -446,6 +458,9 @@ def move_pose(
         "start_xyz": start,
         "steps_used": 0,
         "path": None,
+        "partial": False,
+        "controls_planned": 0,
+        "controls_cap": max_controls,
     }
     if not options:
         if first_why and first_why.startswith("out of reach"):
@@ -477,24 +492,45 @@ def move_pose(
         note = f"{note}; {half}" if note else half
     if note:
         result["note"] = note
+    controls_planned = len(ways)
+    result["controls_planned"] = controls_planned
     steps = 0
     status: dict[str, Any] = {}
-    for way in ways:
+    partial = False
+    for index, way in enumerate(ways):
+        if max_controls is not None and steps >= max_controls:
+            partial = True
+            left = controls_planned - index
+            cap_note = (
+                f"executed the first {steps} of {controls_planned} planned controls "
+                f"(max_controls={max_controls}); {left} remaining controls were discarded"
+            )
+            result["note"] = f"{result['note']}; {cap_note}" if result.get("note") else cap_note
+            break
         primitives._check_cancelled()
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
         steps += 1
         if _spent(status):
             break
     final_q = ways[-1]
-    for _ in range(SETTLE_ACTIONS):
-        if _spent(status):
-            break
-        err = max(abs(a - b) for a, b in zip(_joints(state, arm), final_q, strict=True))
-        if err < 0.01:
-            break
-        primitives._check_cancelled()
-        state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
-        steps += 1
+    if not partial:
+        for _ in range(SETTLE_ACTIONS):
+            if max_controls is not None and steps >= max_controls:
+                partial = True
+                cap_note = (
+                    f"executed {steps} controls then hit max_controls={max_controls} "
+                    "during settle; re-observe before continuing"
+                )
+                result["note"] = f"{result['note']}; {cap_note}" if result.get("note") else cap_note
+                break
+            if _spent(status):
+                break
+            err = max(abs(a - b) for a, b in zip(_joints(state, arm), final_q, strict=True))
+            if err < 0.01:
+                break
+            primitives._check_cancelled()
+            state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
+            steps += 1
     q_now = _joints(state, arm)
     now = _pose_summary(arm, q_now)
     dist = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - np.asarray(xyz)))
@@ -504,15 +540,16 @@ def move_pose(
         final_angles={k: now[k] for k in ("pitch", "yaw", "roll")},
         dist_to_target_m=round(dist, 4),
         orientation_error_deg=round(turn, 1),
-        reached=bool(dist <= ARRIVE_M and turn <= ARRIVE_DEG),
+        reached=bool(dist <= ARRIVE_M and turn <= ARRIVE_DEG) and not partial,
         steps_used=steps,
         ik_error=None,
+        partial=partial,
     )
     # behind the planned pose by more than a few mm: a joint lag of 0.03 rad is already ~1 cm
     # at the grasp point (a press stalled 1.5 cm short read as no lag at all)
     planned = kin.tcp(kin.fk(arm, final_q))
     lag_m = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - planned))
-    if lag_m > 0.005 and not _spent(status):
+    if lag_m > 0.005 and not _spent(status) and not partial:
         result["blocked"] = "the arm stopped short of the planned pose: something is in the way"
     return result
 

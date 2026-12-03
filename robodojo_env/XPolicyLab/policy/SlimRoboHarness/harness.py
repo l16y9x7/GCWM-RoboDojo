@@ -8,7 +8,9 @@ across episodes.
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -410,6 +412,42 @@ def seed_workspace(workspace: Path) -> list[str]:
     )
     written.append("primitives/meta.json")
     return written
+
+
+#: Packages ``seed_workspace`` writes into the episode workspace.
+SEEDED_PACKAGES = ("harness", "primitives")
+
+
+def _drop_seeded_modules() -> None:
+    for name in SEEDED_PACKAGES:
+        for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+            del sys.modules[key]
+
+
+def expose_seeded_packages(workspace: Path) -> None:
+    """Make the seeded packages importable from inside the policy sandbox.
+
+    The sandbox's import guard accepts workspace modules, but the interpreter
+    only finds them when the workspace is on ``sys.path``.  The workspace is
+    appended, not prepended, so installed and standard-library modules keep
+    priority.  Modules left over from an earlier episode are dropped so each
+    episode imports its own copy.
+    """
+
+    _drop_seeded_modules()
+    root = str(Path(workspace).resolve())
+    if root not in sys.path:
+        sys.path.append(root)
+    importlib.invalidate_caches()
+
+
+def release_seeded_packages(workspace: Path) -> None:
+    """Undo ``expose_seeded_packages`` once the episode has finished."""
+
+    root = str(Path(workspace).resolve())
+    while root in sys.path:
+        sys.path.remove(root)
+    _drop_seeded_modules()
 
 
 def build_slimroboharness_prompt(base_prompt: str) -> str:

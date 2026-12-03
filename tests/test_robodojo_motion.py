@@ -294,6 +294,34 @@ def test_move_pose_reports_an_arm_that_was_stopped(sim):
     assert r["reached"] is False and "something is in the way" in r["blocked"]
 
 
+def test_move_pose_stops_after_max_controls_and_marks_partial(sim):
+    env, prims, start = sim
+    full = tools.move_pose(
+        prims, start, [0.25, -0.15, 0.90], arm="right", pitch=90, yaw=0, gripper=-1
+    )
+    assert full["reached"] and full["controls_planned"] > 3
+    planned = int(full["controls_planned"])
+    env2 = _SimArms()
+    prims2 = _Primitives(env2)
+    capped = tools.move_pose(
+        prims2,
+        start,
+        [0.25, -0.15, 0.90],
+        arm="right",
+        pitch=90,
+        yaw=0,
+        gripper=-1,
+        max_controls=3,
+    )
+    assert capped["partial"] is True
+    assert capped["reached"] is False
+    assert capped["steps_used"] == 3 == len(env2.actions)
+    assert capped["controls_planned"] == planned
+    assert capped["controls_cap"] == 3
+    assert "max_controls=3" in capped["note"]
+    assert capped["dist_to_target_m"] > full["dist_to_target_m"]
+
+
 def test_keep_squeezes_what_the_last_command_closed_on(sim):
     env, prims, start = sim
     env.block["right"] = 0.40

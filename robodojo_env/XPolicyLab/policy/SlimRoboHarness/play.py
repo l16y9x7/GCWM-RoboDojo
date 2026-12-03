@@ -24,7 +24,13 @@ from robodojo.play import build_prompt
 from robodojo.robots import get_adapter
 from robodojo.sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 
-from .harness import build_slimroboharness_prompt, harness_result_fields, seed_workspace
+from .harness import (
+    build_slimroboharness_prompt,
+    expose_seeded_packages,
+    harness_result_fields,
+    release_seeded_packages,
+    seed_workspace,
+)
 
 
 def _recordable(options: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +154,7 @@ def play_episode(
         seeded = seed_workspace(workspace)
         result.update(harness_result_fields(seeded))
         result["notes"].append(f"seeded code harness: {', '.join(seeded)}")
+        expose_seeded_packages(workspace)
 
         os.chdir(workspace)
         arm_toolkit = ArmToolkit(
@@ -272,6 +279,7 @@ def play_episode(
         else:
             result["status"] = "error"
     finally:
+        release_seeded_packages(workspace)
         result["calls"] = len(ledger)
         result["stateful_calls"] = ledger.stateful_calls()
         result["env_steps"] = ledger.env_steps()

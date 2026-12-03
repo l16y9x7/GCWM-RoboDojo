@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from src.eval_client.policy_access_client import PolicyAccessModelClient
+from XPolicyLab.utils.process_data import decode_image_bit, encode_image_bit
 
 
 class PolicyAccessModelClientTests(unittest.TestCase):
@@ -89,26 +90,120 @@ class PolicyAccessModelClientTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/v1/policy-sessions/session-1/observations"))
         self.assertEqual(body["identity"], client.identity)
 
-    def test_update_observation_sends_compressed_half_size_head_image_only(self):
+    def test_update_observation_preserves_all_camera_geometry_and_rgb(self):
         client = self.client()
-        head = np.full((480, 640, 3), 127, dtype=np.uint8)
+        colors = {
+            "cam_head": (230, 20, 35),
+            "cam_left_wrist": (15, 210, 45),
+            "cam_right_wrist": (25, 40, 220),
+        }
+        intrinsic = [[288.1325, 0.0, 320.0], [0.0, 288.1325, 240.0], [0.0, 0.0, 1.0]]
         observation = {
             "vision": {
-                "cam_head": {"color": head},
-                "cam_left_wrist": {"color": np.zeros((480, 640, 3), dtype=np.uint8)},
-                "cam_right_wrist": {"color": np.zeros((480, 640, 3), dtype=np.uint8)},
+                name: {
+                    "color": np.full((480, 640, 3), rgb, dtype=np.uint8),
+                    "shape": [480, 640, 3],
+                    "intrinsic_matrix": intrinsic,
+                    "extrinsic_matrix": np.eye(4),
+                    "depth": np.full((480, 640), 1.25, dtype=np.float32),
+                }
+                for name, rgb in colors.items()
             },
         }
         with patch.object(client, "_request", return_value={}) as request:
             client.call("update_obs", obs=observation)
 
         sent_observation = request.call_args.args[2]["observation"]
-        self.assertEqual(set(sent_observation["vision"]), {"cam_head"})
-        encoded = bytes(sent_observation["vision"]["cam_head"]["color"])
-        self.assertTrue(encoded.startswith(b"\xff\xd8"))
-        self.assertLess(len(encoded), 240 * 320 * 3 // 10)
-        self.assertEqual(observation["vision"]["cam_head"]["color"].shape, (480, 640, 3))
-        self.assertIn("cam_left_wrist", observation["vision"])
+        self.assertEqual(set(sent_observation["vision"]), set(colors))
+        for name, rgb in colors.items():
+            camera = sent_observation["vision"][name]
+            encoded = bytes(camera["color"])
+            self.assertTrue(encoded.startswith(b"\xff\xd8"))
+            self.assertIn(b"XPL-RGB1", encoded)
+            self.assertLess(len(encoded), 480 * 640 * 3 // 10)
+            decoded = decode_image_bit(encoded)
+            self.assertEqual(decoded.shape, (480, 640, 3))
+            np.testing.assert_allclose(decoded[240, 320], rgb, atol=3)
+            self.assertEqual(camera["shape"], [480, 640, 3])
+            self.assertEqual(camera["intrinsic_matrix"], intrinsic)
+            np.testing.assert_array_equal(camera["extrinsic_matrix"], np.eye(4))
+            np.testing.assert_array_equal(camera["depth"], observation["vision"][name]["depth"])
+            original = observation["vision"][name]["color"]
+            self.assertIsInstance(original, np.ndarray)
+            self.assertEqual(original.shape, (480, 640, 3))
+            np.testing.assert_array_equal(original[240, 320], rgb)
+
+    def test_missing_head_camera_does_not_remove_other_cameras(self):
+        client = self.client()
+        observation = {"vision": {
+            "cam_left_wrist": {"color": np.zeros((96, 128, 3), dtype=np.uint8)},
+            "cam_right_wrist": {"color": None, "shape": [96, 128, 3]},
+        }}
+        with patch.object(client, "_request", return_value={}) as request:
+            client.call("update_obs", obs=observation)
+
+        vision = request.call_args.args[2]["observation"]["vision"]
+        self.assertEqual(set(vision), {"cam_left_wrist", "cam_right_wrist"})
+        self.assertEqual(decode_image_bit(bytes(vision["cam_left_wrist"]["color"])).shape, (96, 128, 3))
+        self.assertEqual(vision["cam_right_wrist"], {"color": None, "shape": [96, 128, 3]})
+
+    def test_update_observation_accepts_tensor_and_encoded_buffer_inputs(self):
+        image = np.full((48, 64, 3), (235, 25, 40), dtype=np.uint8)
+        encoded = encode_image_bit(image, quality=85)
+        # Recreate the old unmarked, channel-reversed JPEG format without
+        # introducing a second encoder in this transport test.
+        legacy = encode_image_bit(image[..., ::-1], quality=85).replace(
+            b"\xff\xfe\x00\x0aXPL-RGB1", b"", 1,
+        )
+        tensor = MagicMock()
+        tensor.detach.return_value.cpu.return_value.numpy.return_value = image
+        inputs = {
+            "tensor": tensor,
+            "bytes": encoded,
+            "legacy_bytes": legacy,
+            "bytearray": bytearray(encoded),
+            "memoryview": memoryview(encoded),
+            "byte_list": list(encoded),
+            "byte_array": np.frombuffer(encoded, dtype=np.uint8),
+            "column_buffer": np.frombuffer(encoded, dtype=np.uint8).reshape(-1, 1),
+        }
+        for name, value in inputs.items():
+            with self.subTest(input=name):
+                client = self.client()
+                observation = {"vision": {"cam_head": {"color": value}}}
+                with patch.object(client, "_request", return_value={}) as request:
+                    client.call("update_obs", obs=observation)
+                sent = bytes(request.call_args.args[2]["observation"]["vision"]["cam_head"]["color"])
+                decoded = decode_image_bit(sent)
+                self.assertEqual(decoded.shape, image.shape)
+                np.testing.assert_allclose(decoded[24, 32], image[24, 32], atol=4)
+                self.assertIs(observation["vision"]["cam_head"]["color"], value)
+
+    def test_empty_or_absent_camera_observations_are_preserved(self):
+        for vision in ({}, {"cam_left_wrist": None, "cam_right_wrist": {}}):
+            with self.subTest(vision=vision):
+                client = self.client()
+                with patch.object(client, "_request", return_value={}) as request:
+                    client.call("update_obs", obs={"vision": vision})
+                self.assertEqual(request.call_args.args[2]["observation"]["vision"], vision)
+
+    def test_image_encoding_failure_is_reported_before_submission(self):
+        invalid_inputs = {
+            "float_rgb": np.zeros((48, 64, 3), dtype=np.float32),
+            "broken_jpeg": b"not an image",
+            "invalid_byte_list": [0, 256, 20],
+            "empty_buffer": b"",
+            "empty_list": [],
+            "empty_frame": np.empty((0, 64, 3), dtype=np.uint8),
+        }
+        for name, value in invalid_inputs.items():
+            with self.subTest(input=name):
+                client = self.client()
+                with patch.object(client, "_request") as request:
+                    with self.assertRaisesRegex(ValueError, "cam_left_wrist.*color"):
+                        client.call("update_obs", obs={"vision": {"cam_left_wrist": {"color": value}}})
+                request.assert_not_called()
+                self.assertEqual(client.sequence, 0)
 
     def test_http_conflict_preserves_policy_access_error_body(self):
         client = self.client()
