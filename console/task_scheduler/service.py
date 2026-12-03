@@ -1937,6 +1937,10 @@ class SchedulerService:
             while True:
                 selection = self._next_candidate(batch_id, config["allocation_mode"])
                 if selection is None:
+                    # Also reconcile batches persisted by older schedulers with
+                    # stopped items but a queued batch state. No new execution
+                    # event will arrive to make those batches resumable.
+                    self._refresh_batch_state(batch_id)
                     break
                 item_row, station, pool = selection
                 item = json.loads(item_row["item_json"])
@@ -2264,11 +2268,22 @@ class SchedulerService:
         terminal = {ItemState.SUCCEEDED.value, ItemState.FAILED.value, ItemState.EXCEPTION.value}
         if rows and active == 0 and all(row["state"] in terminal for row in rows):
             self._set_batch_state(batch_id, BatchState.COMPLETED.value)
-        elif active == 0 and any(row["state"] in {ItemState.QUEUED.value, ItemState.INTERRUPTED.value,
-                                                   ItemState.STOPPED.value} for row in rows):
+        elif rows and active == 0:
             current = self._batch_row(batch_id)["state"]
             if current in {BatchState.RUNNING.value, BatchState.QUEUED.value}:
-                self._set_batch_state(batch_id, BatchState.QUEUED.value)
+                states = {row["state"] for row in rows}
+                resumable = {ItemState.STOPPED.value, ItemState.INTERRUPTED.value}
+                if ItemState.QUEUED.value in states:
+                    if current != BatchState.QUEUED.value:
+                        self._set_batch_state(batch_id, BatchState.QUEUED.value)
+                elif states <= terminal | resumable and states & resumable:
+                    # Stopped/interrupted attempts require an explicit resume;
+                    # the dispatcher cannot select them as queued work. Keep
+                    # active assignments (including cleanup) and explicit
+                    # stopping/paused states under their existing lifecycle.
+                    state = (BatchState.PAUSED.value if ItemState.INTERRUPTED.value in states
+                             else BatchState.STOPPED.value)
+                    self._set_batch_state(batch_id, state)
 
     def _finish_stopping_batch(self, batch_id: str) -> None:
         row = self._batch_row(batch_id)

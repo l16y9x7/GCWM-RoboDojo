@@ -549,6 +549,96 @@ class SchedulerRecoveryTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(assignment["state"], "released")
 
+    def test_node_stopped_execution_becomes_resumable_only_after_release(self):
+        self._event("execution_stopped", finished_at=utc_now(), duration_seconds=110.0)
+
+        # A stopped item can still own a worker while the node cleans it up.
+        status = self.service.batch_status(self.batch_id)
+        self.assertEqual(status["batch_state"], "running")
+        self.assertEqual(status["active_execution_count"], 1)
+        self.assertEqual(self.service.poll_commands(self.node_id, 0), [])
+
+        self._event("execution_released", memory_free_mib=24000, observed_at=utc_now(),
+                    final_state="stopped")
+        status = self.service.batch_status(self.batch_id)
+        self.assertEqual(status["batch_state"], "stopped")
+        self.assertEqual(status["status"], "stopped")
+        self.assertFalse(status["is_running"])
+        self.assertEqual(status["active_execution_count"], 0)
+        self.assertEqual(self.service.poll_commands(self.node_id, 0), [])
+
+        self.service.heartbeat(self.node_id, {
+            "state": "online",
+            "resource_pools": [{
+                "resource_pool_id": self.pool_id, "memory_free_mib": 24000,
+                "memory_stable": True, "active_execution_ids": [],
+            }],
+        })
+        resumed = self.service.resume_batch(self.batch_id)
+        self.assertEqual(resumed["items"][0]["state"], "assigned")
+        self.assertEqual(resumed["items"][0]["attempt_number"], 2)
+        self.assertNotEqual(resumed["items"][0]["execution_id"], self.context["execution_id"])
+        self.assertEqual(resumed["items"][0]["attempts"][0]["state"], "stopped")
+
+    def test_poll_repairs_legacy_queued_batch_with_only_resumable_work(self):
+        self._event("execution_stopped", finished_at=utc_now())
+        self._event("execution_released", memory_free_mib=24000, observed_at=utc_now(),
+                    final_state="stopped")
+        for item_state, expected_batch_state in (("stopped", "stopped"), ("interrupted", "paused")):
+            with self.subTest(item_state=item_state):
+                with self.service._lock, self.service._db:
+                    item = json.loads(self.service._item_row(self.batch_id, self.context["item_id"])["item_json"])
+                    item["state"] = item_state
+                    self.service._save_item(item["item_id"], item)
+                    # Simulate the state persisted before the scheduler fix.
+                    self.service._db.execute(
+                        "UPDATE batches SET state='queued' WHERE batch_id=?", (self.batch_id,),
+                    )
+                self.assertEqual(self.service.poll_commands(self.node_id, 0), [])
+                status = self.service.batch_status(self.batch_id)
+                self.assertEqual(status["batch_state"], expected_batch_state)
+                self.assertFalse(status["is_running"])
+                self.assertEqual(self.service.get_batch(self.batch_id)["items"][0]["attempt_number"], 1)
+
+    def test_stopped_item_does_not_block_queued_sibling(self):
+        with self.service._lock, self.service._db:
+            sibling = json.loads(self.service._item_row(self.batch_id, self.context["item_id"])["item_json"])
+            sibling.update({
+                "item_id": f"{self.batch_id}_item_0002", "state": "queued",
+                "attempt_number": 0, "execution_id": None, "simulation_run_id": None,
+                "workstation_id": None, "started_at": None,
+            })
+            self.service._db.execute(
+                "INSERT INTO items(item_id,batch_id,ordinal,state,item_json) VALUES(?,?,?,?,?)",
+                (sibling["item_id"], self.batch_id, 1, "queued", json.dumps(sibling)),
+            )
+        self._event("execution_stopped", finished_at=utc_now())
+        self._event("execution_released", memory_free_mib=24000, observed_at=utc_now(),
+                    final_state="stopped")
+
+        batch = self.service.get_batch(self.batch_id)
+        self.assertEqual(batch["state"], "queued")
+        self.assertEqual([item["state"] for item in batch["items"]], ["stopped", "queued"])
+        self.service.heartbeat(self.node_id, {
+            "state": "online",
+            "resource_pools": [{
+                "resource_pool_id": self.pool_id, "memory_free_mib": 24000,
+                "memory_stable": True, "active_execution_ids": [],
+            }],
+        })
+        command = self.service.poll_commands(self.node_id, 0)[0]
+        self.assertEqual(command["payload"]["item_id"], sibling["item_id"])
+        self.assertEqual(self.service.get_batch(self.batch_id)["items"][0]["state"], "stopped")
+
+    def test_stopped_execution_release_preserves_explicit_pause(self):
+        with self.service._lock, self.service._db:
+            self.service._set_batch_state(self.batch_id, "paused")
+        self._event("execution_stopped", finished_at=utc_now())
+        self._event("execution_released", memory_free_mib=24000, observed_at=utc_now(),
+                    final_state="stopped")
+        self.assertEqual(self.service.get_batch(self.batch_id)["state"], "paused")
+        self.assertEqual(self.service.poll_commands(self.node_id, 0), [])
+
     def test_idle_heartbeat_finishes_stopping_batch_after_release_event_loss(self):
         self.service.stop_batch(self.batch_id)
         self._event("execution_stopped", finished_at=utc_now())

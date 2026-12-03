@@ -31,9 +31,16 @@ class FakeEnv:
         self.obs_calls.extend(env_idx_list)
         return [{"env_idx": i, "additional_info": {}} for i in env_idx_list]
 
+    def validate_action_dict(self, action):
+        if not isinstance(action, dict):
+            raise TypeError("action must be a dict")
+        if set(action) != {"left_arm", "right_arm"}:
+            raise ValueError(f"Unexpected state keys: {list(action)}")
+
     def _queue_action_batch(self, actions, env_idx_list):
-        self.action_calls.extend(env_idx_list)
-        for env_idx in env_idx_list:
+        for action, env_idx in zip(actions, env_idx_list):
+            self.validate_action_dict(action)
+            self.action_calls.append(env_idx)
             self.take_action_cnt[env_idx] += 1
             self.control_remaining[env_idx] = 1
         return list(env_idx_list)
@@ -89,6 +96,19 @@ class PolicyDoneClient(FakeClient):
         if func_name == "get_action":
             return [{"__robodojo_control__": "policy_done"}]
         return None
+
+
+class ActionChunkClient(FakeClient):
+    def __init__(self, chunks):
+        super().__init__()
+        self.chunks = chunks
+
+    def call(self, func_name, *args, **kwargs):
+        env_idx = kwargs.get("env_idx")
+        if func_name == "get_action" and env_idx in self.chunks:
+            self.calls.append((func_name, env_idx))
+            return self.chunks[env_idx]
+        return super().call(func_name, *args, **kwargs)
 
 
 class DelayedClient(FakeClient):
@@ -229,6 +249,113 @@ class WaveEvalTests(unittest.TestCase):
         self.assertEqual(client.calls.count(("trial_end", 0)), 1)
         self.assertFalse(env.success[0])
         self.assertEqual(env.action_calls, [1])
+
+    def test_raw_gcwm_wait_fails_only_its_slot_and_clears_pending_control(self):
+        env = FakeEnv(2)
+        env.control_remaining[0] = 4
+        client = ActionChunkClient({0: [{"GCWM": "wait"}]})
+
+        eval_wave(env, client)
+
+        self.assertEqual(env.success, [False, True])
+        self.assertEqual(env.action_calls, [1])
+        self.assertEqual(env.take_action_cnt, [0, 1])
+        self.assertNotIn(0, env.control_remaining)
+        self.assertIn("invalid_policy_action", env.incomplete[0])
+        self.assertIn("GCWM", env.incomplete[0])
+        self.assertEqual(client.calls.count(("trial_end", 0)), 1)
+        self.assertEqual(client.calls.count(("trial_end", 1)), 1)
+
+    def test_later_invalid_action_rejects_entire_chunk_before_any_execution(self):
+        env = FakeEnv(2)
+        client = ActionChunkClient({0: [
+            {"left_arm": [0.0], "right_arm": [0.0]},
+            {"__robodojo_control__": "wait"},
+        ]})
+
+        eval_wave(env, client)
+
+        self.assertEqual(env.action_calls, [1])
+        self.assertEqual(env.take_action_cnt, [0, 1])
+        self.assertIn("action[1]", env.incomplete[0])
+        self.assertEqual(env.success, [False, True])
+
+    def test_invalid_chunk_container_fails_only_its_slot(self):
+        import numpy as np
+
+        for chunk in (
+            {"GCWM": "wait"}, [], [None], "wait",
+            [{"__robodojo_control__": ["wait"]}],
+            [{"__robodojo_control__": np.array(["wait", "wait"])}],
+        ):
+            with self.subTest(chunk=chunk):
+                env = FakeEnv(2)
+
+                eval_wave(env, ActionChunkClient({0: chunk}))
+
+                self.assertEqual(env.action_calls, [1])
+                self.assertEqual(env.take_action_cnt, [0, 1])
+                self.assertIn("invalid_policy_action", env.incomplete[0])
+
+    def test_invalid_slot_does_not_wait_for_other_long_poll_before_healthy_progress(self):
+        env = FakeEnv(3)
+        slow_started, release_slow, healthy_finished, bad_failed = (Event() for _ in range(4))
+
+        class MixedClient(ActionChunkClient):
+            def call(self, func_name, *args, **kwargs):
+                if func_name == "get_action":
+                    if kwargs["env_idx"] == 2:
+                        slow_started.set()
+                        release_slow.wait(timeout=3)
+                    else:
+                        slow_started.wait(timeout=3)
+                return super().call(func_name, *args, **kwargs)
+
+        advance = env.advance_action_batch
+        mark_incomplete = env.mark_runtime_episode_incomplete
+
+        def advance_and_signal(slots):
+            completed = advance(slots)
+            if 1 in completed:
+                healthy_finished.set()
+            return completed
+
+        def fail_and_signal(slot, reason):
+            mark_incomplete(slot, reason)
+            if slot == 0:
+                bad_failed.set()
+
+        env.advance_action_batch = advance_and_signal
+        env.mark_runtime_episode_incomplete = fail_and_signal
+        progressed_before_release = []
+
+        def release_after_progress():
+            progressed_before_release.append(healthy_finished.wait(timeout=2) and bad_failed.wait(timeout=2))
+            release_slow.set()
+
+        releaser = Thread(target=release_after_progress)
+        releaser.start()
+        try:
+            eval_wave(env, MixedClient({0: [{"GCWM": "wait"}]}))
+        finally:
+            release_slow.set()
+            releaser.join(timeout=3)
+
+        self.assertEqual(progressed_before_release, [True])
+        self.assertEqual(env.action_calls, [1, 2])
+        self.assertEqual(env.take_action_cnt, [0, 1, 1])
+
+    def test_shared_simulation_failures_still_escape_the_wave(self):
+        for method in ("_queue_action_batch", "advance_action_batch"):
+            for error_type in (RuntimeError, ValueError):
+                with self.subTest(method=method, error_type=error_type):
+                    env = FakeEnv(1)
+                    client = FakeClient()
+                    with patch.object(env, method, side_effect=error_type("shared PhysX world failed")):
+                        with self.assertRaisesRegex(error_type, "shared PhysX world failed"):
+                            eval_wave(env, client)
+                    self.assertTrue(client.closed)
+                    self.assertEqual(env.incomplete, {})
 
 
 if __name__ == "__main__":

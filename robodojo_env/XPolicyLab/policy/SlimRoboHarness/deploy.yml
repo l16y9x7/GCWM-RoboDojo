@@ -25,6 +25,8 @@ feedback: pure
 openai_options:
   max_tokens: 8192
   max_context_images: 40
+  history_image_cameras: [cam_head]
+  history_milestones_only: true
   nudges: 20
   extra_body:
     reasoning_effort: high

@@ -29,6 +29,7 @@ import io
 import json
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -271,6 +272,8 @@ class NativeToolkit:
         self._capture_lock = threading.Lock()
         self._capture_step: int | None = None
         self._capture_tool: str | None = None
+        self._perception_evidence = None
+        self._perception_context_provider = None
         self._primitives._last_obs = obs
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
@@ -287,6 +290,40 @@ class NativeToolkit:
         if bridge is not None and callable(getattr(bridge, "subscribe_frames", None)):
             bridge.subscribe_frames(self._record_bridge_frame)
             self._frame_unsubscribe = bridge.unsubscribe_frames
+
+    def enable_perception_evidence(self, context_provider=None) -> None:
+        """Audit actual SAM calls for this episode; ordinary episodes stay unchanged."""
+        from .perception_evidence import PerceptionEvidence
+
+        self._perception_context_provider = context_provider
+        if self._perception_evidence is not None or self._primitives.sam3_client is None:
+            return
+        self._perception_evidence = PerceptionEvidence(
+            self._primitives.sam3_client,
+            self.state.root.parent / "perception",
+            lambda: self._primitives._last_obs,
+        )
+        self._primitives.sam3_client = self._perception_evidence
+
+    def _perception_scope(self, tool: str, arguments: dict[str, Any]):
+        if self._perception_evidence is None:
+            return nullcontext()
+        context = None
+        context_error = None
+        if self._perception_context_provider is not None:
+            try:
+                context = self._perception_context_provider()
+            except Exception as error:
+                context_error = f"{type(error).__name__}: {error}"
+        return self._perception_evidence.scope(
+            tool=tool,
+            arguments=arguments,
+            native_step=len(self.state.records) - 1,
+            observation_step=self._status().get("step"),
+            milestone_hint=context.get("milestone_hint") if isinstance(context, dict) else context,
+            context=context,
+            context_error=context_error,
+        )
 
     def _record_bridge_frame(self, event: dict[str, Any]) -> None:
         with self._capture_lock:
@@ -335,7 +372,8 @@ class NativeToolkit:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None
             try:
-                payload = handler(**kwargs)
+                with self._perception_scope(name, kwargs):
+                    payload = handler(**kwargs)
             except Cancelled:
                 payload = {"interrupted": True, "code": "tool_cancelled"}
             except TypeError as exc:
@@ -409,6 +447,10 @@ class NativeBackend:
 
     def sim_frames(self, step: int = -1) -> list[dict[str, Any]]:
         return self._toolkit.state.sim_frames(step=step)
+
+    def perception_records(self) -> list[dict[str, Any]]:
+        evidence = self._toolkit._perception_evidence
+        return evidence.records() if evidence is not None else []
 
     def env_steps(self) -> int | None:
         step = self._toolkit._status().get("step")

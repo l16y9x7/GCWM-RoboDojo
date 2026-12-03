@@ -18,6 +18,41 @@ from typing import Any
 #: Files seeded into the agent's sandbox workspace before the first model turn.
 HARNESS_PACKAGE = "harness"
 HARNESS_FILES: dict[str, str] = {
+    f"{HARNESS_PACKAGE}/events.py": textwrap.dedent(
+        '''\
+        """Synchronous milestone events bound to the episode's host recorder."""
+
+        from __future__ import annotations
+
+        import json
+        from pathlib import Path
+
+        _sink = None
+
+
+        def bind(callback) -> None:
+            global _sink
+            _sink = callback
+
+
+        def plan_snapshot() -> dict:
+            try:
+                value = json.loads((Path("harness") / "plan.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return value if isinstance(value, dict) else {}
+
+
+        def emit(kind: str, payload: dict):
+            if _sink is None:
+                return None
+            try:
+                return _sink(kind, payload)
+            except Exception as exc:
+                # Evidence capture must not undo an already recorded verification.
+                return {"capture_error": f"{type(exc).__name__}: {exc}"}
+        '''
+    ),
     f"{HARNESS_PACKAGE}/__init__.py": textwrap.dedent(
         '''\
         """Episode-local code harness: plan, memory, verify.
@@ -27,11 +62,12 @@ HARNESS_FILES: dict[str, str] = {
         verify progress through executable artifacts rather than latent text.
         """
 
+        from .ledger import Ledger
         from .memory import Memory
         from .plan import Plan
         from .verify import Verify
 
-        __all__ = ["Plan", "Memory", "Verify"]
+        __all__ = ["Plan", "Memory", "Verify", "Ledger"]
         '''
     ),
     f"{HARNESS_PACKAGE}/plan.py": textwrap.dedent(
@@ -42,6 +78,8 @@ HARNESS_FILES: dict[str, str] = {
 
         import json
         from pathlib import Path
+
+        from .events import emit
 
         _PATH = Path("harness") / "plan.json"
 
@@ -103,6 +141,19 @@ HARNESS_FILES: dict[str, str] = {
                 else:
                     raise KeyError(f"unknown milestone: {name!r}")
                 self._write(data)
+                if str(status).lower() in {"confirmed", "failed", "blocked"}:
+                    checkpoint = emit("plan.mark", {
+                        "plan": data,
+                        "milestone": dict(item),
+                        "goal": data.get("goal", ""),
+                        "name": str(name),
+                        "status": str(status),
+                        "target": item.get("target", ""),
+                        "evidence": item.get("evidence", ""),
+                        "note": str(note),
+                    })
+                    if checkpoint is not None:
+                        data["checkpoint"] = checkpoint
                 return data
 
             def set_next(self, name: str | None) -> dict:
@@ -182,6 +233,8 @@ HARNESS_FILES: dict[str, str] = {
         import json
         from pathlib import Path
 
+        from .events import emit, plan_snapshot
+
         _PATH = Path("harness") / "verify.jsonl"
 
 
@@ -210,6 +263,11 @@ HARNESS_FILES: dict[str, str] = {
                 }
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
+                checkpoint = emit("verify.check", {
+                    "record": dict(record), "plan": plan_snapshot(),
+                })
+                if checkpoint is not None:
+                    record["checkpoint"] = checkpoint
                 return record
 
             def recent(self, n: int = 5) -> list:
@@ -219,6 +277,138 @@ HARNESS_FILES: dict[str, str] = {
                     if line.strip()
                 ]
                 return [json.loads(line) for line in lines[-max(0, int(n)) :]]
+        '''
+    ),
+    f"{HARNESS_PACKAGE}/ledger.py": textwrap.dedent(
+        '''\
+        """Episode-local scene ledger: coordinates and checkpoints kept as text.
+
+        Images leave the model's context as a run grows; lines printed into a cell
+        stay.  Record measured object positions and arm poses here, print
+        ``summary()`` after each milestone, and check stacking with ``aligned()``.
+        """
+
+        from __future__ import annotations
+
+        import json
+        import math
+        from pathlib import Path
+        from typing import Any
+
+        _PATH = Path("harness") / "ledger.json"
+        ALIGN_XY_M = 0.015  # the benchmark's stacking tolerance
+
+
+        def _arm_fields(state: Any, arm: str) -> dict:
+            handle = state.arm(arm)
+            tcp = [round(float(v), 4) for v in handle.tcp_pos]
+            return {"tcp": tcp, "gripper": round(float(handle.gripper), 3)}
+
+
+        class Ledger:
+            """Object estimates and arm checkpoints for *this episode only*."""
+
+            def __init__(self, path: Path | None = None) -> None:
+                self.path = Path(path) if path is not None else _PATH
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if not self.path.exists():
+                    self._write({"objects": {}, "checkpoints": []})
+
+            def _read(self) -> dict:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+
+            def _write(self, data: dict) -> None:
+                self.path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\\n",
+                    encoding="utf-8",
+                )
+
+            def set_object(
+                self,
+                name: str,
+                xyz: Any,
+                *,
+                source: str = "",
+                step: Any = None,
+                note: str = "",
+            ) -> dict:
+                """Record a world-frame estimate (metres) for a named object."""
+                point = [round(float(v), 4) for v in xyz]
+                if len(point) != 3:
+                    raise ValueError("xyz needs exactly three values")
+                data = self._read()
+                data["objects"][str(name)] = {
+                    "xyz": point,
+                    "source": str(source),
+                    "step": step,
+                    "note": str(note),
+                }
+                self._write(data)
+                return data["objects"][str(name)]
+
+            def forget_object(self, name: str) -> None:
+                data = self._read()
+                data["objects"].pop(str(name), None)
+                self._write(data)
+
+            def checkpoint(
+                self,
+                name: str,
+                state: Any,
+                *,
+                arms: tuple = ("left", "right"),
+                note: str = "",
+            ) -> dict:
+                """Record arm poses and gripper openings, plus current object estimates."""
+                data = self._read()
+                record = {
+                    "name": str(name),
+                    "step": getattr(state, "step", None),
+                    "arms": {arm: _arm_fields(state, arm) for arm in arms},
+                    "objects": {key: value["xyz"] for key, value in data["objects"].items()},
+                    "note": str(note),
+                }
+                data["checkpoints"].append(record)
+                self._write(data)
+                return record
+
+            def aligned(self, upper: str, lower: str, *, xy_threshold: float = ALIGN_XY_M) -> dict:
+                """Is ``upper`` stacked over ``lower`` within ``xy_threshold`` metres?"""
+                data = self._read()
+                for name in (upper, lower):
+                    if name not in data["objects"]:
+                        raise KeyError(f"no estimate recorded for {name!r}")
+                top = data["objects"][upper]["xyz"]
+                base = data["objects"][lower]["xyz"]
+                dxy = math.hypot(top[0] - base[0], top[1] - base[1])
+                return {
+                    "upper": str(upper),
+                    "lower": str(lower),
+                    "dxy_m": round(dxy, 4),
+                    "dz_m": round(top[2] - base[2], 4),
+                    "threshold_m": float(xy_threshold),
+                    "ok": dxy <= xy_threshold,
+                }
+
+            def summary(self) -> str:
+                """Short text to print after a milestone; printed text stays in context."""
+                data = self._read()
+                lines = ["LEDGER objects:"]
+                for name, item in sorted(data["objects"].items()):
+                    x, y, z = item["xyz"]
+                    lines.append(
+                        f"  {name}: x={x:.3f} y={y:.3f} z={z:.3f} "
+                        f"({item['source'] or 'unknown source'}, step {item['step']})"
+                    )
+                if data["checkpoints"]:
+                    last = data["checkpoints"][-1]
+                    lines.append(f"LEDGER last checkpoint: {last['name']} at step {last['step']}")
+                    for arm, fields in sorted(last["arms"].items()):
+                        lines.append(f"  {arm}: tcp={fields['tcp']} gripper={fields['gripper']}")
+                return "\\n".join(lines)
+
+            def show(self) -> dict:
+                return self._read()
         '''
     ),
 }
@@ -295,6 +485,7 @@ HARNESS_CONTRACT = textwrap.dedent(
     plan = harness.Plan()
     memory = harness.Memory()
     verify = harness.Verify()
+    ledger = harness.Ledger()
     sk = primitives.bind(robo)
     ```
 
@@ -310,6 +501,8 @@ HARNESS_CONTRACT = textwrap.dedent(
 
     2. **Execute (bounded action phase).**
        - Advance only the plan's current `next` milestone.
+       - Call `plan.set_next(name)` before working on a different milestone so
+         perception recorded before a move stays associated with the right goal.
        - Prefer `primitives` staged skills (find / approach_top / descend_grasp /
          close / lift / place_on / open / home).
        - Keep observe → approach → confirm → irreversible-action in separate cells.
@@ -318,6 +511,20 @@ HARNESS_CONTRACT = textwrap.dedent(
        - Inspect returned images and state.
        - `verify.check(milestone, ok=result.ok, evidence=result.evidence, observation=...)`.
        - `plan.mark(milestone, "confirmed"|"blocked"|"in_progress", note=...)`.
+       - `verify.check(...)` and confirmed/failed/blocked `plan.mark(...)` capture
+         the current head-camera image immediately, even if the same cell later moves.
+         The return value's `checkpoint` identifies that evidence. These are your
+         self-checks, not the simulator's final success verdict.
+       - Historical images retain only the latest checkpoint for each milestone.
+         Ordinary latest views remain available for the next decision. Record checks
+         when a phase is confirmed or fails; `in_progress` does not create a checkpoint.
+       - Checkpoints include actual SAM3 evidence when it exists. `same_image` is
+         a head detection on that exact step/image; `same_native_step_other_camera`
+         means another camera within the same native primitive stage, not proof of the
+         same observation. Earlier evidence is labelled separately. `not_run` means
+         no SAM3 call was recorded, not success.
+         Capture does not trigger an extra SAM3 call. Read `harness/checkpoints.jsonl`
+         to recover the structured evidence and its source references.
        - On failure: `memory.remember_failure(...)`, recover, then continue.
        - On useful reusable procedure: `memory.remember_skill(name, how=...)`.
 
@@ -325,10 +532,18 @@ HARNESS_CONTRACT = textwrap.dedent(
        - Call `finish` only after the final milestone is confirmed by evidence, or
          when stuck after recovery attempts. Summarize remaining uncertainty.
 
+    5. **Ledger (coordinates, not only pictures).**
+       - Images leave your context as the run grows; numbers printed into a cell stay.
+       - After each confirmed milestone, record object positions with
+         `ledger.set_object(name, xyz, source=..., step=...)` and the arm state with
+         `ledger.checkpoint(milestone, robo.state(), note=...)`, then print `ledger.summary()`.
+       - Before stacking, check alignment numerically with `ledger.aligned(upper, lower)`.
+       - Ledger values are estimates with error, not ground truth; confirm them with images.
+
     Harness rules:
     - Treat `harness/plan.json`, `harness/memory.json`, and `harness/verify.jsonl`
       as the source of truth across cells — reload with `Plan().show()` /
-      `Memory().show()` / `Verify().recent()` when needed.
+      `Memory().show()` / `Verify().recent()` / `Ledger().show()` when needed.
     - Do not invent task-specific recipes prepared before this episode. Build the
       plan from the current official description and live observations only.
     - Do not reuse notes from other episodes; this workspace is episode-local.

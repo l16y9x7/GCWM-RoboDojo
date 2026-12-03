@@ -94,6 +94,50 @@ Episode outputs under `result_dir` include `harness_final/` and `harness_snapsho
 
 Same keys as `policy/robodojo/deploy.yml` (`robot`, `model`, `max_turns`, `budget_s`, `images`, `feedback`, `openai_options`, `poll_s`, `wrap_up_s`, `result_dir`). Environment variables: `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `ROBODOJO_MODEL` (or `ROBODOJO_*` aliases used by the server script).
 
+The default image history options are:
+
+```yaml
+openai_options:
+  max_context_images: 40
+  history_image_cameras: [cam_head]
+  history_milestones_only: true
+```
+
+Historical imagery keeps only the latest head-camera checkpoint for each confirmed,
+failed or blocked milestone. `verify.check(...)` captures a checkpoint synchronously;
+`plan.mark(...)` also captures one for `confirmed`, `failed` or `blocked`. Capture occurs
+at that call's exact recorded primitive step, even when a cell checks multiple milestones
+and then moves again. `in_progress` marks do not replace completed or failed evidence.
+These statuses are the policy's self-checks, not the simulator's success verdict.
+Set `plan.set_next(name)` before switching goals so SAM3 calls made before motion
+can remain associated with that milestone as earlier evidence.
+
+The latest image batch still includes all available views and explicit displays. When
+new images arrive, ordinary intermediate head images, initial scene images without a
+milestone, and old wrist/display images leave context. A text-only turn or retried
+request does not age the current batch. Each retained checkpoint carries adjacent JSON
+with its milestone target, status, evidence, original image source and related SAM3
+records. Rechecking a milestone replaces its old image and adjacent metadata together.
+The 40-image total includes the latest batch; oldest images are removed above that cap.
+
+SAM3 tracing records actual calls without adding detections. Records include the prompt
+or point, source camera/primitive step/RGB fingerprint, found/score/box/centroid/area,
+input-image and mask references, and errors or misses. A matching camera, step and image
+is labelled `same_image`; other cameras at the same primitive step are labelled
+`same_native_step_other_camera` (the primitive step is not a unique observation ID);
+older results attributed to the milestone are labelled `earlier_evidence`.
+No recorded call is reported as `not_run`; unrelated calls as `no_matching_evidence`.
+Cached geometric estimates and policy-written coordinates are not relabelled as fresh
+SAM3 detections. Source fingerprints refer to original RGB pixels, before any optional
+`image_max_side` resizing for model requests.
+
+All images and evidence remain on disk after context eviction: `milestones/checks.jsonl`
+and per-checkpoint JSON/PNG, `perception/records.jsonl` and SAM input/mask PNGs,
+`image_manifest.jsonl` linking each model image to its checkpoint, and each actual request
+under `model_io/`. The policy can reread `harness/checkpoints.jsonl` in its workspace.
+Set `history_milestones_only: false` to retain all historical head views; omit both
+history options to keep the shared runtime's original all-camera history behavior.
+
 ## Tests
 
 Offline (no simulator / no LLM):

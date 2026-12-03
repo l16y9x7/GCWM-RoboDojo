@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
@@ -127,7 +128,7 @@ class PolicySessionRuntime:
                    error_type=type(exc).__name__)
             raise
         duration_ms = round((perf_counter() - started) * 1000)
-        if result is None or result == []:
+        if result is None or (isinstance(result, list) and not result):
             self._policy_done = True
             _event("policy_done", observation.identity,
                    observation_sequence=observation.sequence, return_kind="empty",
@@ -135,16 +136,19 @@ class PolicySessionRuntime:
             self.queue.close()
             return ActionPollResult("policy_done")
         if not isinstance(result, list):
-            raise TypeError("XPolicyLab get_action must return a list")
+            raise InvalidPolicyActionError("XPolicyLab get_action must return a list of action objects")
         if _is_wait(result, self._control_protocol):
             _event("policy_wait", observation.identity,
                    observation_sequence=observation.sequence, return_kind="wait",
                    duration_ms=duration_ms)
             return ActionPollResult("wait")
-        if not all(isinstance(action, dict) for action in result):
-            raise TypeError("XPolicyLab action chunk must contain objects")
-
-        normalized = [_json_compatible(action) for action in result]
+        try:
+            normalized = _validate_action_chunk(result, self._control_protocol)
+        except InvalidPolicyActionError as exc:
+            _event("policy_action_rejected", observation.identity,
+                   observation_sequence=observation.sequence,
+                   duration_ms=duration_ms, error=str(exc))
+            raise
 
         if len(normalized) == 1:
             action = normalized[0]
@@ -194,17 +198,78 @@ class PolicySessionStateError(RuntimeError):
     """A request that conflicts with the current policy-session lifecycle."""
 
 
+class InvalidPolicyActionError(ValueError):
+    """The policy returned neither a declared control reply nor robot actions."""
+
+
 def _is_wait(result: list[Any], control_protocol: Mapping[str, Any] | None = None) -> bool:
     if len(result) != 1 or not isinstance(result[0], dict):
         return False
-    if result[0] == {"robodojo": "wait"}:
-        return True
     marker = (control_protocol or {}).get("wait")
     if not isinstance(marker, Mapping):
         return False
     key = marker.get("key")
     value = marker.get("value")
-    return isinstance(key, str) and isinstance(value, str) and result[0] == {key: value}
+    return (
+        isinstance(key, str) and isinstance(value, str)
+        and set(result[0]) == {key}
+        and isinstance(result[0][key], str) and result[0][key] == value
+    )
+
+
+_ACTION_FIELDS = {
+    prefix + field
+    for prefix in ("", "left_", "right_")
+    for field in ("arm_joint_state", "ee_joint_state", "ee_pose", "tcp_pose", "delta_ee_pose")
+}
+
+
+def _validate_action_chunk(
+    result: list[Any], control_protocol: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Validate every item before the chunk can acquire a sequence or be queued.
+
+    Robot-specific joint dimensions and required arms belong to the simulator.
+    Here we enforce the shared action vocabulary and numeric wire format, so a
+    missing/mismatched control declaration cannot become a robot command.
+    """
+    normalized = []
+    for index, action in enumerate(result):
+        location = f"XPolicyLab action chunk[{index}]"
+        if not isinstance(action, dict) or not action:
+            raise InvalidPolicyActionError(f"{location} must be a non-empty action object")
+        if _is_wait([action], control_protocol):
+            raise InvalidPolicyActionError(
+                f"{location}: control_protocol.wait must be the only item in the reply"
+            )
+        unknown = [key for key in action if key not in _ACTION_FIELDS]
+        if unknown:
+            raise InvalidPolicyActionError(
+                f"{location} has unknown action fields {unknown!r}; a wait/control reply "
+                "must exactly match the registered control_protocol.wait and be the only item"
+            )
+        converted = _json_compatible(action)
+        for key, values in converted.items():
+            field_location = f"{location}.{key}"
+            if not isinstance(values, list) or not values:
+                raise InvalidPolicyActionError(
+                    f"{field_location} must be a non-empty 1D numeric array"
+                )
+            for value in values:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise InvalidPolicyActionError(
+                        f"{field_location} must contain only finite numbers in a 1D array"
+                    )
+                try:
+                    finite = math.isfinite(value)
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise InvalidPolicyActionError(f"{field_location} must contain only finite numbers")
+            if key.endswith("_pose") and len(values) != 7:
+                raise InvalidPolicyActionError(f"{field_location} must contain 7 pose values")
+        normalized.append(converted)
+    return normalized
 
 
 def _event(name: str, identity: Any, **fields: Any) -> None:

@@ -577,16 +577,23 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             return self.station_step_limit(slot) if self.inbox is not None else self.step_lim
 
         def _queue_action_batch(self, actions_list, env_idx_list=None):
+            if env_idx_list is None:
+                env_idx_list = list(range(self.num_envs))
+            if len(actions_list) != len(env_idx_list):
+                raise ValueError("action batch length must match env_idx_list")
+            # Preflight the complete batch before incrementing a station's
+            # action counter or consuming its support-arm control sequence.
+            action_types = []
+            for action in actions_list:
+                self.validate_action_dict(action)
+                action_types.append(self.get_action_type(action))
             if self.physx_monitor_enabled:
                 self._check_physx_broken_envs()
             control_info_list = []
             queued_env_idx_list = []
-            if env_idx_list is None:
-                env_idx_list = list(range(self.num_envs))
             for idx, env_idx in enumerate(env_idx_list):
                 action = actions_list[idx]
-                self.validate_action_dict(action)
-                action_type = self.get_action_type(action)
+                action_type = action_types[idx]
                 if self.take_action_cnt[env_idx] >= self.step_limit_for(env_idx) or self.end_flag[env_idx]:
                     continue
 
@@ -824,8 +831,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             return control_info_list
 
         def validate_action_dict(self, action_dict: dict) -> None:
-            """Validate that a policy action dict uses the expected per-arm keys
-            and per-key dimensions for this robot.
+            """Validate a complete executable policy action without side effects.
 
             Args:
                 action_dict: action mapping returned by the policy. Single-arm
@@ -833,9 +839,13 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     ``ee_pose``); bi-manual robots use ``left_``/``right_`` prefixes.
 
             Raises:
-                ValueError: unexpected keys, forbidden prefixes, or wrong dimensions.
-                TypeError: a value is not array-like.
+                ValueError: unexpected/missing keys, invalid dimensions or values.
+                TypeError: the action is not a dict or a value is not array-like.
             """
+            if not isinstance(action_dict, dict):
+                raise TypeError(f"policy action must be a dict, got {type(action_dict).__name__}")
+            if any(not isinstance(key, str) for key in action_dict):
+                raise TypeError("policy action keys must be strings")
             arm_dims = deepcopy(self.robot_action_dim_info["arm_dim"])
             ee_dims = deepcopy(self.robot_action_dim_info["ee_dim"])
 
@@ -898,6 +908,23 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     raise ValueError(
                         f"action_dict['{key}'] dim mismatch: expected {expected_dim}, got shape {arr.shape}"
                     )
+                if arr.dtype.kind not in "iuf" or not np.isfinite(arr).all():
+                    raise ValueError(f"action_dict['{key}'] must contain finite real numbers")
+
+            action_type = self.get_action_type(action_dict)
+            required = []
+            for robot in self.robot_manager.robot_list:
+                if robot.type != "target":
+                    continue
+                arm_key = self.robot_manager.process_name(robot.arm_name)
+                if action_type == "ee":
+                    arm_key = f"{robot.arm_name.split('_')[0]}_ee_pose"
+                required.append(arm_key)
+                if robot.ee_type in {"gripper", "hand"}:
+                    required.append(self.robot_manager.process_name(robot.gripper_name))
+            missing = [key for key in required if key not in action_dict]
+            if missing:
+                raise ValueError(f"Missing action keys: {missing}")
 
         def step(self, env_idx_list, decimation=1, preserve_pending=False):
             control_manager = self.robot_manager.control_manager
