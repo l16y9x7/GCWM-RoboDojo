@@ -9,6 +9,8 @@ import time
 import traceback
 from uuid import uuid4
 
+from .scene_reuse import layout_key, resident_layout_key
+
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -41,6 +43,8 @@ class WorkerInbox:
         self.pending_dir.mkdir(parents=True, exist_ok=True)
         self.next_poll = 0.0
         self.pending = []
+        self.scene_state = {}
+        self.drain_run = None
 
     def config(self, item):
         common = self.profiles.get("common", {})
@@ -48,7 +52,12 @@ class WorkerInbox:
 
     def profile(self, item):
         cfg = self.config(item)
-        return tuple(cfg.get(key) for key in ("robot_config", "camera_config", "scene_config"))
+        return tuple(cfg.get(key) for key in ("robot_config", "camera_config", "scene_config", "render_interval"))
+
+    def station_profile(self, item):
+        # These two PhysX settings are authored per scene/articulation at world creation.
+        cfg = self.config(item)
+        return self.profile(item), cfg.get("data_source") == "teleop", cfg.get("robot_self_collision", True)
 
     def compatible(self, first):
         """Serve FIFO until the next hardware or capacity change."""
@@ -77,6 +86,80 @@ class WorkerInbox:
         (self.pending_dir / f"{item['simulation_run_id']}.json").unlink()
         self.pending.remove(item)
         return item
+
+    def publish_scenes(self, phase, **fields):
+        state = {**self.scene_state, **fields, "phase": phase}
+        if state != self.scene_state:
+            self.scene_state = state
+            write_json(self.root / "scenes.json", state)
+
+    def world_ready(self, env):
+        permissions = {}
+        slots = []
+        for slot, item in enumerate(env.station_items):
+            key = resident_layout_key(env.scene_manager, slot) if item and not env.end_flag[slot] else None
+            if not key:
+                slots.append(None)
+                continue
+            profile = self.station_profile(item)
+            if profile not in permissions:
+                default = self.station_profile({"task_name": ""}) == profile
+                exceptions = sorted(name for name in self.profiles.get("tasks", {})
+                                    if (self.station_profile({"task_name": name}) == profile) != default)
+                permissions[profile] = {"default_matches": default, "exceptions": exceptions}
+            slots.append({"key": key, "layout": f"{item['task_name']}:{item['seed']}:{item['layout_id']}",
+                          **permissions[profile]})
+        self.drain_run = None
+        self.publish_scenes("ready", slots=slots)
+
+    def replacements(self, first, available, load):
+        """Keep incompatible tickets queued until eval_wave has drained the entire world."""
+        if self.drain_run and any(i["simulation_run_id"] == self.drain_run for i in self.pending):
+            return []
+        self.drain_run = None
+        replacements = []
+        available = set(available)
+        slots = self.scene_state["slots"]
+        for item in list(self.pending):
+            slot = item["slot_index"]
+            compatible = (item["capacity"] == first["capacity"] and self.profile(item) == self.profile(first)
+                          and 0 <= slot < len(slots) and slots[slot] is not None)
+            if compatible:
+                current = slots[slot]
+                compatible = current["default_matches"] != (item["task_name"] in current["exceptions"])
+            if compatible:
+                if slot not in available:
+                    continue
+                try:
+                    layout = load(item=item)
+                    compatible = layout_key(layout) == slots[slot]["key"]
+                except (OSError, ValueError) as error:
+                    self.fail(self.take(item), str(error))
+                    continue
+            if not compatible:
+                self.drain_run = item["simulation_run_id"]
+                self.publish_scenes("draining")
+                return replacements
+            replacements.append((item, layout))
+            available.discard(slot)
+        self.publish_scenes("ready")
+        return replacements
+
+    def initial_group(self):
+        first = self.pending[0]
+        target = min(first.get("target_wave_size", 1), first["capacity"])
+        remaining = first.get("collect_timeout_s", 0)
+        if target > 1 and remaining:
+            queued = datetime.fromisoformat(first["queued_at"].replace("Z", "+00:00"))
+            remaining -= max(0, (datetime.now(timezone.utc) - queued).total_seconds())
+        deadline = time.monotonic() + max(0, remaining)
+        while True:
+            group = list(self.compatible(first))
+            if (len({i["slot_index"] for i in group}) >= target or len(group) < len(self.pending)
+                    or time.monotonic() >= deadline or first not in self.pending):
+                return group if first in self.pending else []
+            time.sleep(0.1)
+            self.refresh()
 
     def cancelled(self, item):
         return (self.runtime / "cancel" / f"{item['simulation_run_id']}.json").is_file()
@@ -112,6 +195,10 @@ class WorkerInbox:
         reason = env.runtime_incomplete_episodes.get(slot)
         if slot in env.unstable_envs:
             reason = reason or "unstable simulation layout"
+            slots = list(self.scene_state.get("slots", ()))
+            if slot < len(slots) and slots[slot]:
+                slots[slot] = None
+                self.publish_scenes(self.scene_state["phase"], slots=slots)
         if reason or self.cancelled(item):
             env.success[slot] = False
             self.marker(item, "execution_failed", reason=reason or "execution cancelled")
@@ -134,15 +221,19 @@ class WorkerInbox:
 
 
 def serve(inbox, build_env):
-    """One SimulationApp per GPU. Rebuild the stage only at a hardware boundary."""
+    """One SimulationApp per GPU. Only rebuild stages between drained groups."""
     while True:
         inbox.refresh()
         if not inbox.pending:
             time.sleep(0.2)
             continue
-        first = inbox.pending[0]
+        inbox.publish_scenes("building", slots=[])
+        group = inbox.initial_group()
+        if not group:
+            continue
+        first = group[0]
         active = [None] * first["capacity"]
-        for item in list(inbox.compatible(first)):
+        for item in group:
             slot = item["slot_index"]
             if active[slot] is None:
                 active[slot] = inbox.take(item)
@@ -154,6 +245,7 @@ def serve(inbox, build_env):
             for slot, item in enumerate(env.station_items):
                 if item and not env.end_flag[slot]:
                     env.register_task_checks(slot)
+            inbox.world_ready(env)
             print(json.dumps({"event": "resident_world_ready", "seconds": round(time.monotonic() - started, 3),
                               "runs": [item["simulation_run_id"] for item in active if item]}), flush=True)
             from .wave_eval import eval_wave
@@ -169,6 +261,7 @@ def serve(inbox, build_env):
                     inbox.fail(item, reason)
             raise
         # Kit and its tensors are safe to tear down only after a normal drain.
+        inbox.publish_scenes("building", slots=[])
         try:
             env.model_client.close()
         finally:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -10,6 +11,7 @@ import time
 from uuid import uuid4
 
 from src.eval_client.resident import now, read_json, write_json
+from src.eval_client.scene_reuse import layout_key
 
 
 class StationTicket:
@@ -59,6 +61,8 @@ class StationWorkers:
         self.settings = docker.settings
         self.workers = {}
         self.lock = threading.Lock()
+        self.layout_index = {}
+        self.index_started = False
 
     def gpu_dir(self, gpu):
         return self.settings.results_path / "_runtime" / "workers" / gpu
@@ -68,6 +72,51 @@ class StationWorkers:
             workers = list(self.workers.items())
         return [f"{self.settings.node_id}-gpu-{gpu}" for gpu, (process, root) in workers
                 if process.poll() is None and (root / "ready.json").is_file()]
+
+    def _index_layouts(self):
+        directory = self.settings.asset_mount_path / "Eval_Layout" / "RoboDojo" / self.settings.env_cfg
+        index = {}
+        for path in directory.glob("*/*.json"):
+            task, _, layout_id = path.stem.rpartition("_")
+            if not task or not layout_id.isdecimal() or not path.parent.name.isdecimal():
+                continue
+            try:
+                key = layout_key(json.loads(path.read_bytes()))
+            except (OSError, ValueError):
+                continue
+            if key:
+                index.setdefault(key, []).append((task, f"{task}:{path.parent.name}:{layout_id}"))
+        self.layout_index = index
+
+    def scene_routing(self):
+        with self.lock:
+            workers = list(self.workers.items())
+            if workers and not self.index_started:
+                self.index_started = True
+                threading.Thread(target=self._index_layouts, daemon=True).start()
+        pools = {}
+        for gpu, (process, root) in workers:
+            if process.poll() is not None:
+                continue
+            world = read_json(root / "scenes.json") or {}
+            slots, matches = {}, {}
+            for index, slot in enumerate(world.get("slots", ()), 1):
+                if not slot:
+                    continue
+                key = slot["key"]
+                # Equal props can have different per-slot stabilization or robot self-collision settings.
+                route = key + ":" + slot["layout"].partition(":")[0]
+                slots[self.settings.workstation_id(gpu, index)] = route
+                if route not in matches:
+                    exceptions = set(slot["exceptions"])
+                    matches[route] = {name for task, name in self.layout_index.get(key, ())
+                                      if slot["default_matches"] != (task in exceptions)}
+                matches[route].add(slot["layout"])
+            pools[f"{self.settings.node_id}-gpu-{gpu}"] = {
+                "phase": world.get("phase", "building"), "capacity": len(world.get("slots", ())),
+                "slots": slots, "layouts": {key: sorted(names) for key, names in matches.items()},
+            }
+        return pools
 
     def stop_previous(self, gpu):
         state = read_json(self.gpu_dir(gpu) / "current.json")
@@ -124,7 +173,8 @@ class StationWorkers:
                 raise ValueError(f"workstation {item['workstation_id']} is outside GPU {gpu} capacity {capacity}")
             item.update(slot_index=slot, seed=seed, layout_id=seed if layout is None else int(layout), env_cfg=self.settings.env_cfg,
                         policy_name=payload.get("policy_name") or self.settings.policy_name or payload["policy_id"],
-                        queued_at=now(), capacity=capacity)
+                        queued_at=now(), capacity=capacity, target_wave_size=payload.get("target_wave_size", 1),
+                        collect_timeout_s=self.settings.wave_collect_timeout_s)
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text(f"GPU {gpu} worker log: {log_path.parent / (root.name + '.log')}\n", encoding="utf-8")
             record_generation(root.name)

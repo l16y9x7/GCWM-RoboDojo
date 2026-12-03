@@ -1099,5 +1099,63 @@ class SchedulerRecoveryTests(unittest.TestCase):
         self.assertEqual(resumed["items"][1]["state"], "queued")
 
 
+class SceneRoutingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.service = SchedulerService(f"{tmp.name}/scheduler.sqlite3")
+        self.addCleanup(self.service.close)
+        self.service.register_policy("policy")
+        self.service.workstation_pool(2)
+
+    def snapshot(self, active):
+        pools, stations, worlds = [], [], {}
+        for gpu, busy in enumerate(active):
+            pool = f"node-gpu-{gpu}"
+            pools.append({"resource_pool_id": pool, "gpu_id": str(gpu), "memory_total_mib": 32768,
+                          "memory_free_mib": 24000, "memory_stable": True,
+                          "active_execution_ids": [f"peer-{gpu}"] if busy else []})
+            for slot in ("01", "02"):
+                stations.append({"resource_pool_id": pool, "workstation_id": f"{pool}-ws-{slot}",
+                                 "state": "running" if busy and slot == "01" else "idle"})
+            key = f"scene-{gpu}"
+            worlds[pool] = {"phase": "ready", "capacity": 2, "slots": {f"{pool}-ws-02": key},
+                            "layouts": {key: [f"stack_bowls:0:{gpu}"]}}
+        return {"node_id": "node", "resource_pools": pools, "workstations": stations,
+                "metadata": {"runtime": {"resident_stations": True, "warm_worker_pools": list(worlds),
+                                         "scene_routing": worlds}}}
+
+    def start(self, *layouts):
+        batch = self.service.create_batch({"policy_id": "policy", "task_plan": [
+            {"task_name": "stack_bowls", "seed": 0, "layout_id": lid} for lid in layouts]})
+        return self.service.start_batch(batch["batch_id"])
+
+    def test_compatible_station_preferred_over_rebuilding_idle_gpu(self):
+        self.service.register_node(self.snapshot([False, True]))
+        item = self.start(1)["items"][0]
+        self.assertEqual(item["workstation_id"], "node-gpu-1-ws-02")
+
+    def test_incompatible_task_uses_idle_gpu_and_coalesces_cold_slots(self):
+        self.service.register_node(self.snapshot([True, False]))
+        items = self.start(7, 8)["items"]
+        self.assertEqual([i["resource_pool_id"] for i in items], ["node-gpu-1", "node-gpu-1"])
+        self.assertEqual([cmd["payload"]["target_wave_size"] for cmd in self.service.poll_commands("node", 0)], [2, 2])
+
+    def test_drain_has_no_reservation_and_another_compatible_slot_keeps_working(self):
+        self.service.register_node(self.snapshot([True, True]))
+        batch = self.start(7, 1)
+        waiting, hot = batch["items"]
+        self.assertEqual((waiting["state"], waiting["blocked_reason"]), ("queued", "waiting_for_scene_drain"))
+        self.assertIsNone(waiting["execution_id"])
+        self.assertEqual(hot["workstation_id"], "node-gpu-1-ws-02")
+        self.service.heartbeat("node", {"resource_pools": self.snapshot([False, True])["resource_pools"],
+                                        "workstations": [{"workstation_id": "node-gpu-0-ws-01", "state": "idle"},
+                                                         {"workstation_id": "node-gpu-0-ws-02", "state": "idle"},
+                                                         {"workstation_id": "node-gpu-1-ws-01", "state": "running"},
+                                                         {"workstation_id": "node-gpu-1-ws-02", "state": "reserved"}]})
+        resumed = self.service.get_batch(batch["batch_id"])["items"][0]
+        self.assertEqual((resumed["state"], resumed["resource_pool_id"]), ("assigned", "node-gpu-0"))
+
+
 if __name__ == "__main__":
     unittest.main()
