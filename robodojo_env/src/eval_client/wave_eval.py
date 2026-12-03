@@ -12,6 +12,8 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from src.eval_client.policy_access_client import CONTROL_KEY
+
 
 def _timing_event(event: str, **fields: Any) -> None:
     payload = {"event": event, "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"), **fields}
@@ -23,7 +25,7 @@ def _waiting(actions: Any) -> bool:
         isinstance(actions, (list, tuple))
         and len(actions) == 1
         and isinstance(actions[0], dict)
-        and any(actions[0].get(key) == "wait" for key in ("roboskylar", "robodojo"))
+        and actions[0] == {CONTROL_KEY: "wait"}
     )
 
 
@@ -32,7 +34,7 @@ def _policy_done(actions: Any) -> bool:
         isinstance(actions, (list, tuple))
         and len(actions) == 1
         and isinstance(actions[0], dict)
-        and actions[0].get("robodojo") == "policy_done"
+        and actions[0] == {CONTROL_KEY: "policy_done"}
     )
 
 

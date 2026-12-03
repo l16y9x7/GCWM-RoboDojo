@@ -61,7 +61,7 @@ class FakeEnv:
 
 
 class FakeClient:
-    def __init__(self, wait_first=(), wait_key="roboskylar"):
+    def __init__(self, wait_first=(), wait_key="__robodojo_control__"):
         self.wait_first = set(wait_first)
         self.wait_key = wait_key
         self.polls = {}
@@ -87,7 +87,7 @@ class PolicyDoneClient(FakeClient):
         env_idx = kwargs.get("env_idx")
         self.calls.append((func_name, env_idx))
         if func_name == "get_action":
-            return [{"robodojo": "policy_done"}]
+            return [{"__robodojo_control__": "policy_done"}]
         return None
 
 
@@ -178,7 +178,7 @@ class WaveEvalTests(unittest.TestCase):
 
     def test_robodojo_wait_marker_is_not_sent_to_simulator_as_an_action(self):
         env = FakeEnv(1)
-        client = FakeClient(wait_first={0}, wait_key="robodojo")
+        client = FakeClient(wait_first={0})
 
         eval_wave(env, client)
 

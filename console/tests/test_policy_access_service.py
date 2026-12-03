@@ -72,7 +72,10 @@ class PolicyAccessServiceTests(unittest.TestCase):
             entrypoint="model:Model",
             config_ref="thin_smoke/deploy.yml",
         )
-        self.service.register_policy(self.policy)
+        self.service.register_policy(
+            self.policy,
+            control_protocol={"wait": {"key": "GCWM", "value": "wait"}},
+        )
 
     def tearDown(self):
         self.service.close()
@@ -229,7 +232,7 @@ class PolicyAccessServiceTests(unittest.TestCase):
         self._start_instance()
         client = FakeClient()
         client.action_responses = [
-            [{"roboskylar": "wait"}],
+            [{"GCWM": "wait"}],
             [{"arm_joint_state": [0.25]}],
         ]
         session = self.service.create_session(
@@ -254,11 +257,11 @@ class PolicyAccessServiceTests(unittest.TestCase):
             2,
         )
 
-    def test_robodojo_wait_marker_is_consumed_instead_of_queued_as_action(self):
+    def test_registered_policy_wait_marker_is_consumed_instead_of_queued_as_action(self):
         self._start_instance()
         client = FakeClient()
         client.action_responses = [
-            [{"robodojo": "wait"}],
+            [{"GCWM": "wait"}],
             [{"arm_joint_state": [0.25]}],
         ]
         session = self.service.create_session(
@@ -377,7 +380,10 @@ class PolicyAccessHTTPTests(unittest.TestCase):
             client_builder=lambda identity, instance: FakeClient(),
         )
         policy = PolicyDefinition("policy_http", "thin_smoke", entrypoint="model:Model")
-        self.service.register_policy(policy)
+        self.service.register_policy(
+            policy,
+            control_protocol={"wait": {"key": "GCWM", "value": "wait"}},
+        )
         self.service.start_instance(
             policy.policy_id,
             PolicyLaunchSpec(
@@ -453,7 +459,7 @@ class PolicyAccessHTTPTests(unittest.TestCase):
 
     def test_observation_action_poll_and_end(self):
         self.fake.action_responses = [
-            [{"roboskylar": "wait"}],
+            [{"GCWM": "wait"}],
             [{"arm_joint_state": [0.5]}],
         ]
         observation = ObservationMessage(
@@ -527,6 +533,14 @@ class PolicyAccessHTTPTests(unittest.TestCase):
         self.assertEqual(session["identity"]["policy_id"], "policy_http")
         self.assertEqual(session["identity"]["policy_instance_id"], session["policy_instance_id"])
         self.assertEqual(session["identity"]["policy_session_id"], session["policy_session_id"])
+        session_response = self._request(
+            "GET", f"/v1/policy-sessions/{session['policy_session_id']}"
+        )
+        session_details = json.loads(session_response.read())
+        self.assertEqual(
+            session_details["control_protocol"],
+            {"wait": {"key": "GCWM", "value": "wait"}},
+        )
         instances = self._request("GET", "/v1/policies/policy_http/instances")
         listed = json.loads(instances.read())
         self.assertEqual(listed["instances"][0]["policy_instance_id"], session["policy_instance_id"])

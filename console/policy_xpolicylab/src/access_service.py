@@ -86,6 +86,7 @@ class PolicyAccessService:
         self.environment_manager = environment_manager or EnvironmentManager()
         self._policies: dict[str, PolicyDefinition] = {}
         self._launch_specs: dict[str, PolicyLaunchSpec] = {}
+        self._control_protocols: dict[str, dict[str, Any]] = {}
         self._launch_locks: dict[str, RLock] = {}
         self._sessions: dict[str, _SessionHandle] = {}
         self._active_instances: set[str] = set()
@@ -101,6 +102,7 @@ class PolicyAccessService:
         prepare_environment: bool = False,
         launch_spec: PolicyLaunchSpec | None = None,
         validation_report: ValidationReport | None = None,
+        control_protocol: dict[str, Any] | None = None,
     ) -> ValidationReport | None:
         report = validation_report or (validate_policy_package(package_dir) if package_dir is not None else None)
         if report is not None and report.package != definition.policy_name:
@@ -122,6 +124,8 @@ class PolicyAccessService:
             self._launch_locks[definition.policy_id] = RLock()
             if launch_spec is not None:
                 self._launch_specs[definition.policy_id] = launch_spec
+            if control_protocol is not None:
+                self._control_protocols[definition.policy_id] = dict(control_protocol)
         return report
 
     def list_policies(self) -> tuple[PolicyDefinition, ...]:
@@ -291,7 +295,11 @@ class PolicyAccessService:
                                 url=f"ws://{instance.host}:{instance.port}"
                             ),
                         )
-                runtime = PolicySessionRuntime(session, client)
+                runtime = PolicySessionRuntime(
+                    session,
+                    client,
+                    self._control_protocols.get(policy_id),
+                )
                 handle = _SessionHandle(session, runtime, client, instance.policy_instance_id)
                 self._sessions[session_id] = handle
                 self._active_instances.add(instance.policy_instance_id)
@@ -361,6 +369,11 @@ class PolicyAccessService:
     def get_session(self, policy_session_id: str) -> PolicySession:
         with self._lock:
             return self._require_session(policy_session_id).session
+
+    def get_session_control_protocol(self, policy_session_id: str) -> dict[str, Any]:
+        with self._lock:
+            session = self._require_session(policy_session_id).session
+            return dict(self._control_protocols.get(session.identity.policy_id or "", {}))
 
     def end_session(self, policy_session_id: str, result: dict[str, Any] | None = None) -> PolicySession:
         handle = self._require_session(policy_session_id)
