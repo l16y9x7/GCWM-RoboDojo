@@ -5,23 +5,26 @@ import os
 import threading
 import urllib.request
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import time
 import unittest
 
 from core.models import (
     ExecutionIdentity,
     ObservationMessage,
+    PolicySession,
     PolicySessionState,
     PolicyDefinition,
+    PolicyInstance,
     PolicyInstanceState,
     utc_now,
 )
 from policy_xpolicylab.src.access_service import (
-    PolicyAccessError, PolicyAccessService, PolicySessionConflict,
+    PolicyAccessError, PolicyAccessService, PolicyExecutionError, PolicySessionConflict,
 )
 from policy_xpolicylab.src.instance_manager import PolicyInstanceManager, PolicyLaunchSpec
 from policy_xpolicylab.src.http_api import create_http_server
+from policy_xpolicylab.src.session_runtime import InvalidPolicyActionError, PolicySessionRuntime
 from policy_xpolicylab.src.xpolicylab_client import XPolicyLabClient, XPolicyLabClientConfig
 
 
@@ -57,6 +60,163 @@ class FakeClient:
 
     def close(self):
         self.closed = True
+
+
+class PolicyActionValidationTests(unittest.TestCase):
+    def _runtime(self, responses, control_protocol=None):
+        identity = ExecutionIdentity(
+            policy_id="test_policy", policy_instance_id="test_instance",
+            simulation_run_id="test_run", workstation_id="test_station",
+            policy_session_id="test_session",
+        )
+        session = PolicySession(
+            "test_session", "test_instance", PolicySessionState.READY, identity, utc_now(),
+        )
+        client = FakeClient()
+        client.action_responses = responses
+        runtime = PolicySessionRuntime(session, client, control_protocol)
+        runtime.handle_observation(ObservationMessage(identity, 1, utc_now(), {"state": {}}))
+        return runtime
+
+    def test_only_explicitly_registered_wait_is_consumed(self):
+        for key in ("GCWM", "robodojo", "custom_policy"):
+            with self.subTest(key=key):
+                runtime = self._runtime(
+                    [[{key: "wait"}], [{"arm_joint_state": [0.25]}]],
+                    {"wait": {"key": key, "value": "wait"}},
+                )
+                with patch.object(runtime.queue, "put", wraps=runtime.queue.put) as enqueue:
+                    self.assertEqual(runtime.get_action().kind, "wait")
+                    enqueue.assert_not_called()
+                self.assertEqual(runtime.get_action().action.sequence, 1)
+
+    def test_missing_or_mismatched_control_protocol_never_produces_an_action(self):
+        cases = [
+            ([{"GCWM": "wait"}], None),
+            ([{"robodojo": "wait"}], None),
+            ([{"GCWM": "wait"}], {"wait": {"key": "robodojo", "value": "wait"}}),
+            ([{"robodojo": "wait"}], {"wait": {"key": "GCWM", "value": "wait"}}),
+            ([{"GCWM": "busy"}], {"wait": {"key": "GCWM", "value": "wait"}}),
+            ([{"GCWM": "wait"}], {"wait": {"key": "GCWM"}}),
+        ]
+        for reply, protocol in cases:
+            with self.subTest(reply=reply, protocol=protocol):
+                runtime = self._runtime([reply, [{"arm_joint_state": [0.25]}]], protocol)
+                with patch.object(runtime.queue, "put", wraps=runtime.queue.put) as enqueue:
+                    with self.assertRaisesRegex(InvalidPolicyActionError, "control_protocol.wait"):
+                        runtime.get_action()
+                    enqueue.assert_not_called()
+                self.assertEqual(len(runtime.queue), 0)
+                self.assertEqual(runtime.get_action().action.sequence, 1)
+
+    def test_wait_cannot_be_mixed_into_an_action_chunk(self):
+        action = {"arm_joint_state": [0.25]}
+        for reply in (
+            [action, {"GCWM": "wait"}],
+            [{"GCWM": "wait"}, action],
+            [{**action, "GCWM": "wait"}],
+            [{"GCWM": "wait"}, {"GCWM": "wait"}],
+        ):
+            with self.subTest(reply=reply):
+                runtime = self._runtime(
+                    [reply, [action]], {"wait": {"key": "GCWM", "value": "wait"}},
+                )
+                with patch.object(runtime.queue, "put", wraps=runtime.queue.put) as enqueue:
+                    with self.assertRaisesRegex(InvalidPolicyActionError, "control_protocol.wait"):
+                        runtime.get_action()
+                    enqueue.assert_not_called()
+                self.assertEqual(runtime.get_action().action.sequence, 1)
+
+    def test_valid_joint_and_pose_actions_preserve_numpy_conversion(self):
+        import numpy as np
+
+        actions = [
+            {"arm_joint_state": np.array([0.1], dtype=np.float32)},
+            {"arm_joint_state": tuple(range(7)), "ee_joint_state": [0.0, 0.1]},
+            {"left_arm_joint_state": [0.0] * 6, "left_ee_joint_state": [0.0],
+             "right_arm_joint_state": [0.0] * 7, "right_ee_joint_state": [0.0] * 3},
+            {"ee_pose": [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], "ee_joint_state": [0.0]},
+            {"left_ee_pose": np.zeros(7), "right_ee_pose": np.zeros(7),
+             "left_tcp_pose": np.zeros(7), "right_delta_ee_pose": np.zeros(7)},
+        ]
+        for action in actions:
+            with self.subTest(fields=list(action)):
+                delivered = self._runtime([[action]]).get_action().action
+                self.assertEqual(delivered.action_type, "joint")
+                self.assertEqual(set(delivered.action), set(action))
+                json.dumps(delivered.action, allow_nan=False)
+                self.assertTrue(all(isinstance(value, list) for value in delivered.action.values()))
+        chunk = self._runtime([actions]).get_action().action
+        self.assertEqual(chunk.action_type, "joint_chunk")
+        self.assertEqual(len(chunk.action["actions"]), len(actions))
+
+    def test_bad_data_rejects_entire_chunk_without_consuming_sequence(self):
+        bad_actions = [
+            {}, "not an object", {"unknown": [0.0]},
+            {"arm_joint_state": "wait"}, {"arm_joint_state": 0.0},
+            {"arm_joint_state": []}, {"arm_joint_state": [[0.0]]},
+            {"arm_joint_state": [True]}, {"arm_joint_state": ["0.0"]},
+            {"arm_joint_state": [float("nan")]},
+            {"arm_joint_state": [float("inf")]},
+            {"ee_pose": [0.0] * 6},
+        ]
+        good = {"arm_joint_state": [0.25]}
+        for bad in bad_actions:
+            with self.subTest(bad=bad):
+                runtime = self._runtime([[good, bad], [good]])
+                with patch.object(runtime.queue, "put", wraps=runtime.queue.put) as enqueue:
+                    with self.assertRaisesRegex(InvalidPolicyActionError, r"chunk\[1\]"):
+                        runtime.get_action()
+                    enqueue.assert_not_called()
+                self.assertEqual(runtime.get_action().action.sequence, 1)
+
+    def test_non_list_reply_is_a_protocol_error_and_empty_list_is_done(self):
+        for reply in ({"arm_joint_state": [0.0]}, "wait", ({"arm_joint_state": [0.0]},)):
+            with self.subTest(reply=reply):
+                with self.assertRaises(InvalidPolicyActionError):
+                    self._runtime([reply]).get_action()
+        for reply in (None, []):
+            with self.subTest(reply=reply):
+                self.assertEqual(self._runtime([reply]).get_action().kind, "policy_done")
+
+    def test_bad_control_reply_fails_only_its_session(self):
+        # Exercise real Access sessions without depending on OS process management.
+        manager = Mock(spec=PolicyInstanceManager)
+        manager.list.return_value = [
+            PolicyInstance(f"instance_{index}", "test_policy", PolicyInstanceState.READY)
+            for index in range(2)
+        ]
+        service = PolicyAccessService(instance_manager=manager)
+        self.addCleanup(service.close)
+        service.register_policy(
+            PolicyDefinition("test_policy", "test_policy", "model:Model", "package:test_policy"),
+            control_protocol={"wait": {"key": "GCWM", "value": "wait"}},
+        )
+        clients = [FakeClient(), FakeClient()]
+        clients[0].action_responses = [[{"robodojo": "wait"}]]
+        sessions = []
+        for index, client in enumerate(clients):
+            session = service.create_session(
+                "test_policy",
+                ExecutionIdentity(simulation_run_id=f"sim_{index}", workstation_id=f"ws_{index}"),
+                client=client,
+            )
+            sessions.append(session)
+            service.handle_observation(ObservationMessage(
+                session.identity, 1, utc_now(), {"state": {}},
+            ))
+
+        with self.assertRaisesRegex(PolicyExecutionError, "control_protocol.wait") as raised:
+            service.poll_action(sessions[0].policy_session_id, timeout_s=0)
+        self.assertIsInstance(raised.exception.__cause__, InvalidPolicyActionError)
+        self.assertEqual(service.get_session(sessions[0].policy_session_id).state, PolicySessionState.ERROR)
+        self.assertTrue(clients[0].closed)
+        self.assertFalse(clients[1].closed)
+        self.assertEqual(service.get_session(sessions[1].policy_session_id).state, PolicySessionState.WAITING)
+        healthy = service.poll_action(sessions[1].policy_session_id, timeout_s=0)
+        self.assertEqual(healthy.kind, "action")
+        self.assertEqual(healthy.action.sequence, 1)
+        self.assertEqual(service.get_session(sessions[1].policy_session_id).state, PolicySessionState.RUNNING)
 
 
 class PolicyAccessServiceTests(unittest.TestCase):

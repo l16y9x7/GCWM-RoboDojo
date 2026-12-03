@@ -265,6 +265,7 @@ def play_episode(
                 # a backend whose environment somebody else owns says when that owner has
                 # ended the episode
                 should_stop=getattr(backend, "episode_over", None),
+                initial_image_cameras=list(card.images),
                 **(openai_options or {}),
             )
             status, returncode = generation["status"], generation["returncode"]

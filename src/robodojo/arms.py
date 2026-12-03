@@ -54,6 +54,10 @@ class ArmResult:
 
     result: dict[str, Any]
     images: list[bytes] = field(default_factory=list)
+    #: Trusted camera source for each image; None identifies displays/unknown sources.
+    image_cameras: list[str | None] = field(default_factory=list)
+    #: Host-captured checkpoint metadata aligned with images (not model-generated labels).
+    image_contexts: list[dict[str, Any] | None] = field(default_factory=list)
 
     @property
     def content_blocks(self) -> list[dict[str, Any]]:
@@ -154,6 +158,7 @@ class ArmToolkit:
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._displayed: list[Any] = []
+        self.image_context_provider = None
         #: Audit flags of every cell that raised any (host-side only).
         self.sandbox_flags: list[dict[str, Any]] = []
         self._last_flags: list[str] = []
@@ -248,6 +253,25 @@ class ArmToolkit:
                     result = ArmResult({"error": f"unknown tool: {name}"})
             except Exception as exc:  # noqa: BLE001 - never crash the server
                 result = ArmResult({"error": f"{type(exc).__name__}: {exc}"})
+            provider = getattr(self, "image_context_provider", None)
+            if provider is not None:
+                try:
+                    checkpoints = provider()
+                    if checkpoints:
+                        if not result.image_cameras:
+                            result.image_cameras = [None] * len(result.images)
+                        if not result.image_contexts:
+                            result.image_contexts = [None] * len(result.images)
+                        labels = list(result.result.get("images") or [])
+                        labels.extend(f"image_{index}" for index in range(len(labels), len(result.images)))
+                        for label, png, camera, context in checkpoints:
+                            labels.append(label)
+                            result.images.append(png)
+                            result.image_cameras.append(camera)
+                            result.image_contexts.append(context)
+                        result.result["images"] = labels
+                except Exception as exc:  # noqa: BLE001 - report evidence failure to the policy
+                    result.result["milestone_capture_error"] = f"{type(exc).__name__}: {exc}"
             moved_flag = any(r.stateful for r in self.robo._ledger.records[calls_before:])
             steps_after = self.robo._backend.env_steps()
             steps_delta = (
@@ -322,6 +346,13 @@ class ArmToolkit:
         records: list[Any],
     ) -> ArmResult:
         images: list[bytes] = []
+        image_cameras: list[str | None] = []
+        artifact_cameras: dict[str, str | None] = {}
+        for (camera, _resolution), name in getattr(type(self.robo), "IMAGE_ARTIFACTS", {}).items():
+            if name in artifact_cameras and artifact_cameras[name] != camera:
+                artifact_cameras[name] = None
+            else:
+                artifact_cameras[name] = camera
         requested = self.robo._take_show_requests()
         attached: list[str] = []
         policy = self.images
@@ -344,6 +375,7 @@ class ArmToolkit:
                 for frame in selected_frames:
                     for camera, data in frame["images"].items():
                         images.append(_to_png(data))
+                        image_cameras.append(camera)
                         attached.append(
                             f"step_{frame['step']:04d}_sim_{frame['sim_step']:03d}_{camera}"
                         )
@@ -354,6 +386,7 @@ class ArmToolkit:
                 for name in type(self.robo).ON_MOTION_IMAGES:
                     try:
                         images.append(self.robo.artifact(name, step=int(record.summary["step"])))
+                        image_cameras.append(artifact_cameras.get(name))
                         attached.append(name)
                     except Exception:  # noqa: BLE001 - image is optional
                         continue
@@ -362,6 +395,7 @@ class ArmToolkit:
             for name in wanted:
                 try:
                     images.append(self.robo.artifact(name))
+                    image_cameras.append(artifact_cameras.get(name))
                     attached.append(name)
                 except Exception:  # noqa: BLE001 - image is optional
                     continue
@@ -370,6 +404,7 @@ class ArmToolkit:
             for name in wanted:
                 try:
                     images.append(self.robo.artifact(name))
+                    image_cameras.append(artifact_cameras.get(name))
                     attached.append(name)
                 except Exception:  # noqa: BLE001 - image is optional
                     continue
@@ -379,12 +414,13 @@ class ArmToolkit:
         for index, item in enumerate(displayed):
             try:
                 images.append(_to_png(item))
+                image_cameras.append(None)
                 attached.append(f"display_{index}")
             except Exception as exc:  # noqa: BLE001 - reported, not fatal
                 result.setdefault("display_errors", []).append(f"{type(exc).__name__}: {exc}")
         if attached:
             result["images"] = attached
-        return ArmResult(result, images)
+        return ArmResult(result, images, image_cameras)
 
     def _budget_left(self, used: int) -> bool:
         """False once the decision budget is spent; ends the episode on the robot."""

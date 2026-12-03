@@ -9,7 +9,7 @@ with three differences, each because of that:
 * an empty answer means the program has finished: the episode ends there and RoboDojo judges
   the scene as it stands;
 * every observation carries the executed action count, which the program uses to
-  track its motions (``additional_info["GCWM"]``); the benchmark's verdict is reported
+  track its motions (``additional_info["robodojo"]``); the benchmark's verdict is reported
   to the policy server once the episode is over (the protocol's ``trial_end``).
 
 Nothing else is read from the environment: the observation is the one RoboDojo's client
@@ -42,7 +42,7 @@ def _waiting(actions: Any) -> bool:
         isinstance(actions, (list, tuple))
         and len(actions) == 1
         and isinstance(actions[0], dict)
-        and actions[0].get("GCWM") == "wait"
+        and actions[0].get("robodojo") == "wait"
     )
 
 
@@ -72,7 +72,7 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
         while not TASK_ENV.is_episode_end():
             obs = TASK_ENV.get_obs()
             info = dict(obs.get("additional_info") or {})
-            info["GCWM"] = _status(TASK_ENV)
+            info["robodojo"] = _status(TASK_ENV)
             obs["additional_info"] = info
             model_client.call(func_name="update_obs", obs=obs)
             actions = model_client.call(func_name="get_action")

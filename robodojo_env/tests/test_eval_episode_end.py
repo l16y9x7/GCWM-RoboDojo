@@ -21,13 +21,19 @@ class TwoStationTask:
         self.reward_manager = Mock()
 
 
-def make_eval_env():
+def make_eval_env(*, validate_actions=False):
     # Load the real EvalEnv action/termination path without Isaac, assets or a policy server.
+    if validate_actions:
+        # Import before patch.dict snapshots sys.modules; NumPy's native module
+        # cannot be unloaded by that context and reimported on Python 3.14.
+        import numpy  # noqa: F401
     modules = {name: Mock() for name in (
         "client_server.ws.model_client", "env.observation_manager.obs_manager",
         "env.seed_manager.seed_manager", "numpy", "transforms3d", "utils.cluttered_generator",
         "utils.pipeline_utils", "utils.save_file", "websockets",
     )}
+    if validate_actions:
+        del modules["numpy"]
     modules["task.RoboDojo.task_registry"] = SimpleNamespace(load_task_class=lambda name: (name, TwoStationTask))
     config = SimpleNamespace(
         eval_cfg={"task_name": "test", "policy_name": "test", "config_name": "test"},
@@ -39,10 +45,101 @@ def make_eval_env():
         env = factory(config, app=None)
     env.obs_manager.collect_interval = 0
     env.robot_manager.control_manager.get_empty.return_value = [0]
-    env.validate_action_dict = Mock()
-    env.get_action_type = Mock(return_value="joint")
+    if not validate_actions:
+        env.validate_action_dict = Mock()
+        env.get_action_type = Mock(return_value="joint")
     env.get_obs_batch = Mock()
     return env
+
+
+def make_action_env():
+    env = make_eval_env(validate_actions=True)
+    env.robot_action_dim_info = {"arm_dim": [2, 2], "ee_dim": [1, 1]}
+    env.robot_manager.robot_list = [
+        SimpleNamespace(type="target", arm_name=f"{side}_arm", gripper_name=f"{side}_ee", ee_type="hand")
+        for side in ("left", "right")
+    ]
+    env.robot_manager.process_name.side_effect = lambda name: name + "_joint_state"
+    env._notify_runtime_progress = Mock()
+    return env
+
+
+def joint_action():
+    return {
+        "left_arm_joint_state": [0.0, 0.1], "left_ee_joint_state": [0.0],
+        "right_arm_joint_state": [0.0, 0.1], "right_ee_joint_state": [0.0],
+    }
+
+
+class ActionValidationTests(unittest.TestCase):
+    def test_single_arm_robot_accepts_unprefixed_joint_actions(self):
+        env = make_action_env()
+        env.robot_action_dim_info = {"arm_dim": [2], "ee_dim": [1]}
+        env.robot_manager.robot_list = [
+            SimpleNamespace(type="target", arm_name="arm", gripper_name="ee", ee_type="hand"),
+        ]
+
+        queued = env._queue_action_batch([
+            {"arm_joint_state": [0.0, 0.1], "ee_joint_state": [0.0]},
+        ], env_idx_list=[0])
+
+        self.assertEqual(queued, [0])
+        self.assertEqual(env.take_action_cnt, [1, 0])
+
+    def test_real_validator_accepts_joint_and_ee_without_solving_or_consuming_support(self):
+        env = make_action_env()
+        env.support_arm_action = [[{"support": "pending"}], []]
+        actions = [joint_action(), {
+            "left_ee_pose": [0.0] * 7, "left_ee_joint_state": [0.0],
+            "right_ee_pose": [0.0] * 7, "right_ee_joint_state": [0.0],
+        }]
+
+        for action in actions:
+            env.validate_action_dict(action)
+
+        self.assertEqual(env.take_action_cnt, [0, 0])
+        self.assertEqual(env.support_arm_action, [[{"support": "pending"}], []])
+        env.robot_manager.solve_ik.assert_not_called()
+        env.robot_manager.control_manager.push.assert_not_called()
+
+    def test_support_arm_is_not_required_in_policy_action(self):
+        env = make_action_env()
+        env.robot_manager.robot_list[1].type = "support"
+        env.support_arm_action = [[{"right_arm_joint_state": [0.5, 0.6]}], []]
+        action = {key: value for key, value in joint_action().items() if key.startswith("left_")}
+
+        env.validate_action_dict(action)
+        queued = env._queue_action_batch([action], env_idx_list=[0])
+
+        self.assertEqual(queued, [0])
+        self.assertEqual(env.take_action_cnt, [1, 0])
+        self.assertEqual(env.support_arm_action, [[{"right_arm_joint_state": [0.5, 0.6]}], []])
+
+    def test_malformed_actions_are_rejected_before_control_work(self):
+        env = make_action_env()
+        missing = joint_action()
+        del missing["right_ee_joint_state"]
+        wrong_dimension = {**joint_action(), "left_arm_joint_state": [0.0]}
+        for action in (
+            None, {"GCWM": "wait"}, {}, missing, wrong_dimension,
+            {**joint_action(), "left_arm_joint_state": ["bad", "data"]},
+            {**joint_action(), "left_arm_joint_state": [float("nan"), 0.0]},
+            {**joint_action(), "left_arm_joint_state": [float("inf"), 0.0]},
+            {**joint_action(), "left_ee_pose": [0.0] * 7},
+        ):
+            with self.subTest(action=action), self.assertRaises((TypeError, ValueError)):
+                env.validate_action_dict(action)
+        self.assertEqual(env.take_action_cnt, [0, 0])
+        env.robot_manager.control_manager.push.assert_not_called()
+
+    def test_real_batch_preflight_prevents_partial_counters_or_control(self):
+        env = make_action_env()
+
+        with self.assertRaisesRegex(ValueError, "GCWM"):
+            env._queue_action_batch([joint_action(), {"GCWM": "wait"}], env_idx_list=[0, 1])
+
+        self.assertEqual(env.take_action_cnt, [0, 0])
+        env.robot_manager.control_manager.push.assert_not_called()
 
 
 class EpisodeEndTests(unittest.TestCase):

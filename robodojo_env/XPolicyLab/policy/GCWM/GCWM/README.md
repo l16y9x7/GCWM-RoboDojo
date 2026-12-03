@@ -48,4 +48,4 @@ python -m GCWM prompt
 
 ## 协议名
 
-观察和动作的协议键是 `GCWM`（`additional_info["GCWM"]`，以及 `get_action` 的 `wait`）。通用操作知识在 `src/GCWM/knowledge/robodojo_xpl_rgb.md`。
+观察状态使用 `additional_info["robodojo"]`；`get_action` 等待时返回 `[{"robodojo": "wait"}]`，接入层通过策略 manifest 的 `control_protocol.wait` 识别该控制消息。更新协议后需重新登记策略并创建新实例和会话。通用操作知识在 `src/GCWM/knowledge/robodojo_xpl_rgb.md`。

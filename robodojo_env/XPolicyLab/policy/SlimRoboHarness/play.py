@@ -8,6 +8,7 @@ materializing Plan-Execute-Verify as episode-local executable workspace artifact
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from robodojo.play import build_prompt
 from robodojo.robots import get_adapter
 from robodojo.sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 
+from .evidence import MilestoneRecorder
 from .harness import (
     build_slimroboharness_prompt,
     expose_seeded_packages,
@@ -137,6 +139,7 @@ def play_episode(
 
     ledger = Ledger(live_hook=live_call_hook)
     arm_toolkit: ArmToolkit | None = None
+    harness_events = None
     try:
         toolkit, daemons = host.boot(cell, out_dir, **boot_options)
         result["host"]["boot_options"] = _recordable(boot_options)
@@ -157,6 +160,12 @@ def play_episode(
         expose_seeded_packages(workspace)
 
         os.chdir(workspace)
+        milestone_recorder = MilestoneRecorder(robo, workspace, out_dir)
+        enable_perception = getattr(toolkit, "enable_perception_evidence", None)
+        if callable(enable_perception):
+            enable_perception(context_provider=milestone_recorder.context)
+        harness_events = importlib.import_module("harness.events")
+        harness_events.bind(milestone_recorder)
         arm_toolkit = ArmToolkit(
             robo,
             workspace=workspace,
@@ -164,6 +173,11 @@ def play_episode(
             feedback=feedback,
             max_turns=max_turns,
         )
+        arm_toolkit.image_context_provider = milestone_recorder.drain
+        result["milestone_evidence"] = {
+            "index": str(milestone_recorder.archive / "checks.jsonl"),
+            "workspace_index": str(workspace / "harness/checkpoints.jsonl"),
+        }
         base_prompt = build_prompt(
             card,
             budget_s=int(budget_s),
@@ -215,6 +229,7 @@ def play_episode(
                 out_dir=out_dir,
                 on_timeout=lambda: robo._stop_episode("timeout"),
                 should_stop=getattr(backend, "episode_over", None),
+                initial_image_cameras=list(card.images),
                 **(openai_options or {}),
             )
             status, returncode = generation["status"], generation["returncode"]
@@ -279,6 +294,8 @@ def play_episode(
         else:
             result["status"] = "error"
     finally:
+        if harness_events is not None:
+            harness_events.bind(None)
         release_seeded_packages(workspace)
         result["calls"] = len(ledger)
         result["stateful_calls"] = ledger.stateful_calls()

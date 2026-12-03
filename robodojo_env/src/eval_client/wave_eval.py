@@ -25,6 +25,7 @@ def _waiting(actions: Any) -> bool:
         isinstance(actions, (list, tuple))
         and len(actions) == 1
         and isinstance(actions[0], dict)
+        and isinstance(actions[0].get(CONTROL_KEY), str)
         and actions[0] == {CONTROL_KEY: "wait"}
     )
 
@@ -34,6 +35,7 @@ def _policy_done(actions: Any) -> bool:
         isinstance(actions, (list, tuple))
         and len(actions) == 1
         and isinstance(actions[0], dict)
+        and isinstance(actions[0].get(CONTROL_KEY), str)
         and actions[0] == {CONTROL_KEY: "policy_done"}
     )
 
@@ -87,13 +89,15 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
     control_pending: set[int] = set()
     control_cursor = 0
 
-    def fail_env(env_idx: int, error: Exception) -> None:
-        print(f"[wave_eval] env{env_idx} policy exchange failed: {type(error).__name__}: {error}", flush=True)
+    def fail_env(env_idx: int, error: Exception, *, reason: str = "policy_exchange_failed") -> None:
+        print(f"[wave_eval] env{env_idx} {reason}: {type(error).__name__}: {error}", flush=True)
         task_env.success[env_idx] = False
         task_env.end_flag[env_idx] = True
+        queues[env_idx].clear()
+        awaiting[env_idx] = False
         mark_incomplete = getattr(task_env, "mark_runtime_episode_incomplete", None)
         if callable(mark_incomplete):
-            mark_incomplete(env_idx, f"policy_exchange_failed: {type(error).__name__}: {error}")
+            mark_incomplete(env_idx, f"{reason}: {type(error).__name__}: {error}")
         if hasattr(task_env, "clear_pending_control"):
             task_env.clear_pending_control(env_idx)
         control_pending.discard(env_idx)
@@ -329,8 +333,19 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
                             )
                         ended.add(env_idx)
                         continue
-                    if not actions:
-                        fail_env(env_idx, RuntimeError("policy returned an invalid empty action response"))
+                    try:
+                        if not isinstance(actions, (list, tuple)) or not actions:
+                            raise ValueError("policy must return a non-empty action list")
+                        # Admit a chunk atomically: validation must not advance
+                        # physics, consume support-arm trajectories or update
+                        # counters, even when a later action is malformed.
+                        for action_index, action in enumerate(actions):
+                            try:
+                                task_env.validate_action_dict(action)
+                            except (TypeError, ValueError) as error:
+                                raise ValueError(f"action[{action_index}]: {error}") from error
+                    except (TypeError, ValueError) as error:
+                        fail_env(env_idx, error, reason="invalid_policy_action")
                         continue
                     queues[env_idx].extend(actions)
 
