@@ -272,11 +272,9 @@ def install(env, emit):
 
     @contextmanager
     def reset_station(slot):
-        # All prim changes and steps happen on the Isaac thread. Do not call the
-        # global Gym reset or reinitialize the other stations' camera products.
+        # The world is already built. Advance only this scene while its
+        # existing actors settle; all native handles stay valid for peers.
         nonlocal active
-        from .view_rebind import prepare, rebind
-
         old_active = active
         active = (slot,)
         clocks[slot] = 0
@@ -284,23 +282,7 @@ def install(env, emit):
         original_step = sim.sim_step
         sim.sim_step = simulate
         try:
-            with spawning():
-                surviving = prepare(env)
-                env.scene_manager.clear_station(slot)
-                configure_station(env.stage, slot)
-                # Deleting even one rigid body invalidates the native global
-                # tensor view. New SingleRigidPrim wrappers read velocities in
-                # their constructors, before their explicit initialize() call.
-                rebind(env, surviving, emit)
-                pending = env.scene_manager.populate_station(slot)
-                rows = prepare(env)
-                if bind_owners(env.stage, [slot]):
-                    rebind(env, rows, emit)
-                for obj in pending:
-                    obj.initialize()
-                if bind_owners(env.stage, [slot]):
-                    rebind(env, prepare(env), emit)
-                yield
+            yield
         finally:
             sim.sim_step = original_step
             active = old_active

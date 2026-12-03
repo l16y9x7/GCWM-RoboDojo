@@ -1118,6 +1118,7 @@ class RuntimeService:
                 "processes": processes, "resource_pools": pools,
                 "workstations": stations, "runtime_version": "0.1.0",
                 "resident_stations": self.station_workers is not None,
+                **({"scene_routing": self.station_workers.scene_routing()} if self.station_workers is not None else {}),
                 "warm_worker_pools": self.station_workers.ready_pools() if self.station_workers is not None else []}
 
     def command(self, command: dict[str, Any]) -> tuple[dict[str, Any], int]:

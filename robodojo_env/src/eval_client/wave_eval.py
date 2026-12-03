@@ -177,26 +177,23 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
                     finish_policy_session(slot)
                 if inbox is not None:
                     inbox.refresh()
-                    for candidate in list(inbox.compatible(first)):
+                    for candidate, layout in inbox.replacements(first, ended - pending, task_env.station_layout):
                         slot = candidate["slot_index"]
-                        if slot not in ended or slot in pending:
-                            continue
                         item = inbox.take(candidate)
                         try:
                             model_client.bind(slot, item)
                             model_client.clients[slot].call("reset")
-                            layout = task_env.station_layout(item=item)
                         except Exception as error:
                             inbox.fail(item, f"{type(error).__name__}: {error}")
                             model_client.unbind(slot)
                             continue
-                        # Structural failures propagate to the owner of the shared world.
                         started = time.perf_counter()
-                        task_env.assign_station(slot, item, layout)
+                        task_env.reuse_station(slot, item, layout)
                         _timing_event("resident_station_prepared", simulation_run_id=item["simulation_run_id"],
                                       task_name=item["task_name"], slot=slot, ready=not task_env.end_flag[slot],
                                       duration_ms=round((time.perf_counter() - started) * 1000, 3))
                         queues[slot].clear()
+                        control_pending.discard(slot)
                         awaiting[slot] = False
                         cancel_paths[slot] = str(inbox.runtime / "cancel" / (item["simulation_run_id"] + ".json"))
                         trace_identities[slot] = {key: item[key] for key in ("execution_id", "simulation_run_id", "workstation_id", "policy_session_id")}

@@ -9,6 +9,7 @@ from env.environment.task_env import TaskEnv
 from env.global_configs import ASSETS_PATH, BENCHMARK
 from env.seeding import seed_everywhere
 from task.RoboDojo.task_registry import load_task_class
+from .scene_reuse import reset_layout
 
 
 class StationLayout:
@@ -210,7 +211,7 @@ class StationWorld(TaskEnv):
             return {k: v for k, v in layout.items() if k in {"Light", "Ground", "Room", "Table", "Background"}}
         return layout
 
-    def assign_station(self, slot, item, layout):
+    def reuse_station(self, slot, item, layout):
         self.station_items[slot] = item
         task = self.station_tasks[slot] = make_station_task(self, slot, item)
         self.end_flag[slot], self.success[slot], self.take_action_cnt[slot] = False, True, 0
@@ -221,12 +222,12 @@ class StationWorld(TaskEnv):
         self.scene_manager.update_env_seeds(self.env_seeds)
         self.camera_manager.update_env_seeds(self.env_seeds)
         self.robot_manager.update_env_seeds(self.env_seeds)
-        self.scene_manager.layout_manager.set_saved_layout(slot, layout)
-        with self._preparation_phase("replace_station"), self._reset_station_physics(slot):
-            self.prepare_task(slot)
+        with self._preparation_phase("reuse_station"), self._reset_station_physics(slot):
+            restore_poses = reset_layout(self.scene_manager, slot, layout)
             self.robot_manager.reset_station(slot)
+            self.prepare_task(slot)
             self.settle_robot(self.sim_step, [slot])
-            self.scene_manager.apply_saved_poses([slot])
+            restore_poses()
             stable, _ = self.scene_manager.layout_manager.check_layout_stability(
                 self, ready_window=20 if self.preparation_mode == "fast" else 0, env_ids=[slot],
             )
