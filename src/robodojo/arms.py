@@ -791,6 +791,18 @@ DEFAULT_ROBOT = {
 }
 
 
+MOTION_CAP_NOTE = """\
+## Short-motion cap
+
+Each `robo.move_to` executes at most {max_controls} native controls from its
+planned path (including settle). Any remaining controls are discarded. When
+the returned `Move.partial` is true, the arm stopped mid-path: inspect images
+and state (and `dist_to_target_m` / `note`) before issuing another `move_to`
+toward the same goal. Do not assume the gripper or pose finished the full
+request. Longer motions cost more environment steps across multiple calls.
+"""
+
+
 def arm_contract(
     *,
     budget_s: int,
@@ -798,6 +810,7 @@ def arm_contract(
     feedback: str = "rich",
     budget_mode: str = "wall",
     robot: dict[str, str] | None = None,
+    max_controls: int | None = None,
 ) -> str:
     """Render the contract: how the agent controls the robot and how the episode is scored.
 
@@ -805,6 +818,7 @@ def arm_contract(
     that the number of tool calls is limited (without the number, which the
     agent is not told).  ``robot`` names
     the robot for the contract (keys of :data:`DEFAULT_ROBOT`; default RoboDojo).
+    ``max_controls`` documents a per-``move_to`` native-action cap when set.
     """
 
     if budget_mode not in BUDGET_MODES:
@@ -815,6 +829,7 @@ def arm_contract(
         feedback=feedback,
         budget_mode=budget_mode,
         robot=robot,
+        max_controls=max_controls,
     )
 
 
@@ -840,6 +855,7 @@ def _arm_contract(
     feedback: str = "rich",
     budget_mode: str = "wall",
     robot: dict[str, str] | None = None,
+    max_controls: int | None = None,
 ) -> str:
     words = dict(DEFAULT_ROBOT, **(robot or {}))
     image_note = (
@@ -853,6 +869,11 @@ def _arm_contract(
         tool="python",
     )
     scoring_head, scoring_tail = SCORING_NOTES
+    motion_cap = (
+        "\n" + MOTION_CAP_NOTE.format(max_controls=int(max_controls)).rstrip() + "\n"
+        if max_controls is not None
+        else ""
+    )
     return CELLS_CONTRACT.format(
         budget_s=budget_s,
         image_note=image_note,
@@ -860,7 +881,7 @@ def _arm_contract(
         ending_note=ending_note,
         scoring_head=scoring_head,
         scoring_tail=scoring_tail,
-        interaction_protocol=INTERACTION_PROTOCOL,
+        interaction_protocol=INTERACTION_PROTOCOL + motion_cap,
         **words,
     )
 
