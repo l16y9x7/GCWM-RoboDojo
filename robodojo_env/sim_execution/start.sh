@@ -155,7 +155,14 @@ case "${1:-}" in
     fi
     ;;
   build)
-    docker build -t "${SIM_EXEC_IMAGE:-robodojo-go-sim:local}" "${ROOT_DIR}"
+    build_network_args=()
+    case "${DOCKER_HOST:-}" in
+      unix:///run/robodojo-docker/docker.sock|unix:///var/run/robodojo-docker/docker.sock)
+        # The dedicated simulator daemon disables the default bridge.
+        build_network_args=(--network=host)
+        ;;
+    esac
+    docker build "${build_network_args[@]}" -t "${SIM_EXEC_IMAGE:-robodojo-go-sim:local}" "${ROOT_DIR}"
     ;;
   logs)
     touch "${LOG_FILE}"
