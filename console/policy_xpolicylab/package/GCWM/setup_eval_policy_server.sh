@@ -15,7 +15,6 @@ policy_server_host=${10:-"localhost"}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
-UTILS_DIR="${XPL_ROOT}/utils"
 
 # The package vendored next to this script.  GCWM_SOURCE names another checkout.
 GCWM_ROOT="${GCWM_SOURCE:-${SCRIPT_DIR}/GCWM}"
@@ -35,6 +34,18 @@ if [[ -f "${GCWM_ENV_FILE}" ]]; then
     set +a
 fi
 
+# Reuse the repository-wide model gateway configuration when the policy is
+# launched by the console. Keep credentials in the private model_api env file;
+# they do not need to be copied into each policy package.
+REPOSITORY_ROOT="$(cd "${XPL_ROOT}/../.." && pwd)"
+MODEL_API_ENV_FILE="${ROBODOJOGO_MODEL_API_ENV_FILE:-${REPOSITORY_ROOT}/console/policy_xpolicylab/model_api/.env}"
+if [[ -f "${MODEL_API_ENV_FILE}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${MODEL_API_ENV_FILE}"
+    set +a
+fi
+
 # Older launches used the ROBODOJO_ prefix. Fill GCWM_ from those only when unset.
 while IFS='=' read -r old_name _; do
     [[ "${old_name}" == ROBODOJO_* ]] || continue
@@ -45,13 +56,26 @@ while IFS='=' read -r old_name _; do
 done < <(compgen -e)
 
 export GCWM_MODEL="${GCWM_MODEL:-}"
-export GCWM_BASE_URL="${GCWM_BASE_URL:-${OPENAI_BASE_URL:-}}"
+export GCWM_MODEL="${GCWM_MODEL:-${ROBODOJOGO_MODEL_API_MODEL:-}}"
+export GCWM_BASE_URL="${GCWM_BASE_URL:-${ROBODOJOGO_MODEL_API_BASE_URL:-${OPENAI_BASE_URL:-}}}"
+if [[ -z "${OPENAI_API_KEY:-}" && -n "${ROBODOJOGO_MODEL_API_KEY:-}" ]]; then
+    export OPENAI_API_KEY="${ROBODOJOGO_MODEL_API_KEY}"
+fi
 if [[ -z "${GCWM_API_KEY_ENV:-}" && -n "${OPENAI_API_KEY:-}" ]]; then
     export GCWM_API_KEY_ENV=OPENAI_API_KEY
 fi
 
 if [[ -z "${GCWM_MODEL}" || -z "${GCWM_BASE_URL}" ]]; then
     echo "[SERVER] missing model settings; set GCWM_MODEL/GCWM_BASE_URL or provide ${GCWM_ENV_FILE}" >&2
+    exit 1
+fi
+
+# All policy instances use the shared SAM3 service. Do not fall back to a
+# per-instance checkpoint, which would duplicate the model on the GPU.
+export GCWM_SAM3_API_URL="${GCWM_SAM3_API_URL:-${ROBODOJO_SAM3_API_URL:-http://127.0.0.1:25552}}"
+export GCWM_SAM3_API_TIMEOUT_S="${GCWM_SAM3_API_TIMEOUT_S:-180}"
+if ! curl -fsS --max-time 3 "${GCWM_SAM3_API_URL}/health" >/dev/null; then
+    echo "[SERVER] shared SAM3 service is unavailable at ${GCWM_SAM3_API_URL}" >&2
     exit 1
 fi
 
@@ -63,10 +87,8 @@ echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${po
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "${policy_conda_env}"
 
-# SAM3's checkpoint: where download_assets.sh puts it, unless the caller names another.
-if [[ -z "${SAM3_CHECKPOINT_PATH:-}" && -f "${SCRIPT_DIR}/checkpoints/sam3.pt" ]]; then
-    export SAM3_CHECKPOINT_PATH="${SCRIPT_DIR}/checkpoints/sam3.pt"
-fi
+# The shared SAM3 endpoint is mandatory; never load a local checkpoint here.
+unset SAM3_CHECKPOINT_PATH
 
 # Vendored src first, so this copy is imported ahead of any other GCWM install.
 # BENCH_ROOT on the path: `XPolicyLab.policy.GCWM` resolves whether or not XPolicyLab
