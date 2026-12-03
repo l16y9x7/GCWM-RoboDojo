@@ -6,7 +6,9 @@ import uuid
 import os
 import sys
 import json
+import hashlib
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from threading import Lock, RLock
 from typing import Any, Callable
 
@@ -25,6 +27,7 @@ from core.models import (
 
 from .environment_manager import EnvironmentError, EnvironmentManager, PolicyEnvironmentSpec
 from .instance_manager import PolicyInstanceManager, PolicyLaunchSpec
+from .catalog import load_launch_profile, load_policy_manifest
 from .session_runtime import ActionPollResult, PolicySessionRuntime, PolicySessionStateError
 from .validator import ValidationReport, validate_policy_package
 from .xpolicylab_client import XPolicyLabClient, XPolicyLabClientConfig
@@ -51,6 +54,22 @@ def _log_event(name: str, identity: ExecutionIdentity, **fields: Any) -> None:
         **fields,
     }
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def _package_revision(package_dir: Path) -> str:
+    digest = hashlib.sha256()
+    relevant_suffixes = {".py", ".sh", ".json", ".yml", ".yaml", ".toml", ".lock", ".md"}
+    ignored_parts = {".git", ".venv", "__pycache__"}
+    files = sorted(
+        path for path in package_dir.rglob("*")
+        if path.is_file()
+        and not ignored_parts.intersection(path.relative_to(package_dir).parts)
+        and (path.name == ".env" or path.suffix in relevant_suffixes)
+    )
+    for path in files:
+        digest.update(path.relative_to(package_dir).as_posix().encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 @dataclass
@@ -87,6 +106,9 @@ class PolicyAccessService:
         self._policies: dict[str, PolicyDefinition] = {}
         self._launch_specs: dict[str, PolicyLaunchSpec] = {}
         self._control_protocols: dict[str, dict[str, Any]] = {}
+        self._package_dirs: dict[str, Path] = {}
+        self._package_revisions: dict[str, str] = {}
+        self._instance_package_revisions: dict[str, str] = {}
         self._launch_locks: dict[str, RLock] = {}
         self._sessions: dict[str, _SessionHandle] = {}
         self._active_instances: set[str] = set()
@@ -126,6 +148,10 @@ class PolicyAccessService:
                 self._launch_specs[definition.policy_id] = launch_spec
             if control_protocol is not None:
                 self._control_protocols[definition.policy_id] = dict(control_protocol)
+            if package_dir is not None:
+                package_path = Path(package_dir).resolve()
+                self._package_dirs[definition.policy_id] = package_path
+                self._package_revisions[definition.policy_id] = _package_revision(package_path)
         return report
 
     def list_policies(self) -> tuple[PolicyDefinition, ...]:
@@ -183,7 +209,40 @@ class PolicyAccessService:
         with launch_lock:
             with self._lock:
                 self._ensure_capacity_locked(policy_id, self.instances_per_gpu)
-            return self.instance_manager.start(policy_id, spec)
+            instance = self.instance_manager.start(policy_id, spec)
+            with self._lock:
+                revision = self._package_revisions.get(policy_id)
+                if revision is not None:
+                    self._instance_package_revisions[instance.policy_instance_id] = revision
+            return instance
+
+    def _refresh_changed_package_locked(self, policy_id: str) -> None:
+        package_dir = self._package_dirs.get(policy_id)
+        if package_dir is None:
+            return
+        revision = _package_revision(package_dir)
+        if revision != self._package_revisions.get(policy_id):
+            profile = load_launch_profile(package_dir)
+            manifest = load_policy_manifest(package_dir)
+            self._launch_specs[policy_id] = PolicyLaunchSpec(
+                command=tuple(profile["command"]),
+                port=profile["port"],
+                port_count=profile.get("port_count", 1),
+                host=profile.get("host", "127.0.0.1"),
+                cwd=profile.get("cwd"),
+                env=profile.get("env"),
+                log_path=profile.get("log_path"),
+                ready_timeout_s=profile.get("ready_timeout_s", 30.0),
+                poll_interval_s=profile.get("poll_interval_s", 0.1),
+            )
+            self._control_protocols[policy_id] = dict(manifest.get("control_protocol") or {})
+            self._package_revisions[policy_id] = revision
+
+        for instance in self.instance_manager.list(policy_id=policy_id):
+            if (instance.state is PolicyInstanceState.READY
+                    and instance.policy_instance_id not in self._active_instances
+                    and self._instance_package_revisions.get(instance.policy_instance_id) != revision):
+                self.instance_manager.stop(instance.policy_instance_id)
 
     def _ensure_capacity_locked(self, policy_id: str, max_instances: int) -> None:
         live_states = {
@@ -250,6 +309,8 @@ class PolicyAccessService:
         # concurrent requests cannot bind to the same READY process.
         with launch_lock:
             with self._lock:
+                self._refresh_changed_package_locked(policy_id)
+                launch_spec = self._launch_specs.get(policy_id)
                 instance = self._find_available_instance(policy_id)
             if instance is None:
                 if launch_spec is None:

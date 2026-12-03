@@ -19,7 +19,7 @@ A model thinks for minutes between two actions, far longer than the client waits
 answer, so ``get_action`` never holds the client longer than ``poll_s``: when no tool has
 stepped by then it answers :data:`WAIT`, and the adapter's ``deploy.py`` asks again.  An empty
 answer means the program has finished.  ``deploy.py`` adds the episode's step count and limit
-to each observation (``additional_info["GCWM"]``) and reports the benchmark's verdict
+to each observation (``additional_info["robodojo"]``) and reports the benchmark's verdict
 when the episode is over (the protocol's ``trial_end``, which the server hands to
 ``on_trial_end``).
 
@@ -35,9 +35,9 @@ import time
 from typing import Any
 
 #: ``get_action``'s answer while the program is still thinking.
-WAIT = [{"GCWM": "wait"}]
-#: The key ``deploy.py`` puts the episode's status under, in an observation's additional_info.
-STATUS_KEY = "GCWM"
+WAIT = [{"robodojo": "wait"}]
+#: Shared key used by the RoboDojo XPolicyLab adapters for episode status.
+STATUS_KEY = "robodojo"
 
 
 class EpisodeOver(RuntimeError):

@@ -197,6 +197,8 @@ class PolicySessionStateError(RuntimeError):
 def _is_wait(result: list[Any], control_protocol: Mapping[str, Any] | None = None) -> bool:
     if len(result) != 1 or not isinstance(result[0], dict):
         return False
+    if result[0] == {"robodojo": "wait"}:
+        return True
     marker = (control_protocol or {}).get("wait")
     if not isinstance(marker, Mapping):
         return False
