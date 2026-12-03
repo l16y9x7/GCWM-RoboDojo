@@ -171,7 +171,6 @@ def play_episode(
             feedback=feedback,
             budget_mode="calls" if max_turns else "wall",
             adapter=adapter,
-            max_controls=max_controls,
         )
         prompt = build_slimroboharness_prompt(base_prompt)
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")

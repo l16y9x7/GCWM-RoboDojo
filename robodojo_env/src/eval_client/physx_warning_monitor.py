@@ -42,6 +42,7 @@ import atexit
 import fcntl
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -335,25 +336,35 @@ class PhysXWarningMonitor:
                     except Exception:
                         pass
 
-    def _enlarge_pipe(self, read_fd: int) -> None:
-        """Best-effort: grow the pipe buffer for `read_fd`.
-
-        A larger kernel buffer gives the Python reader slack to catch up
-        after a brief GIL stall without back-pressuring the C++ Kit/PhysX
-        threads writing to fd=1 (which would otherwise block in pipe_write
-        and stall the simulation). Target is DESIRED_PIPE_BYTES, capped by
-        /proc/sys/fs/pipe-max-size. Any failure is ignored.
-        """
+    def _capture_fds(self) -> tuple[int, int]:
+        """Buffer native startup logs while the reader is waiting for the GIL."""
         target = self.DESIRED_PIPE_BYTES
         try:
             with open("/proc/sys/fs/pipe-max-size", "rb") as fp:
                 target = min(target, int(fp.read().strip()))
-        except Exception:
+        except (OSError, ValueError):
             pass
+        read_fd, write_fd = os.pipe()
         try:
-            fcntl.fcntl(read_fd, self._F_SETPIPE_SZ, target)
-        except Exception:
+            capacity = fcntl.fcntl(read_fd, self._F_SETPIPE_SZ, target)
+        except OSError:
+            capacity = fcntl.fcntl(read_fd, fcntl.F_GETPIPE_SZ)
+        if capacity >= 256 * 1024:
+            return read_fd, write_fd
+
+        # Docker can limit every pipe to 8 KiB. A local stream socket has a
+        # separate buffer quota and supports the same read/write/dup2 calls.
+        try:
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self.DESIRED_PIPE_BYTES)
+                if writer.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) > capacity:
+                    os.close(read_fd)
+                    os.close(write_fd)
+                    return reader.detach(), writer.detach()
+        except OSError:
             pass
+        return read_fd, write_fd
 
     def _check_fatal(self, line: bytes) -> None:
         """Scan a single log line for the fatal kernel-failure pattern.
@@ -478,8 +489,7 @@ class PhysXWarningMonitor:
         # 3) For each target fd, build the pipe and remember the saved fd so we
         #    can both echo back to the original terminal/tee AND reattach later.
         for target_fd in self._TARGET_FDS:
-            r, w = os.pipe()
-            self._enlarge_pipe(r)
+            r, w = self._capture_fds()
             saved_fd = os.dup(target_fd)
             os.dup2(w, target_fd)
             os.close(w)
@@ -605,8 +615,7 @@ class PhysXWarningMonitor:
         if self._shutdown:
             return
         try:
-            r, w = os.pipe()
-            self._enlarge_pipe(r)
+            r, w = self._capture_fds()
             # Claim target_fd back. This may race with another Kit dup2 -- if
             # so, the next EOF will trigger another reattach.
             os.dup2(w, target_fd)

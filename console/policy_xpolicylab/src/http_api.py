@@ -17,7 +17,12 @@ from core.codec import decode_identity, decode_observation, decode_policy_defini
 from .access_service import (
     PolicyAccessError, PolicyAccessService, PolicyExecutionError, PolicySessionConflict,
 )
-from .catalog import load_launch_profile, policy_root, validate_package_in_runtime
+from .catalog import (
+    load_launch_profile,
+    load_policy_manifest,
+    policy_root,
+    validate_package_in_runtime,
+)
 from .instance_manager import PolicyLaunchSpec
 from .validator import ValidationReport
 
@@ -158,7 +163,10 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 self._json_response(HTTPStatus.OK, result.action.to_dict())
                 return
             if suffix == "":
-                self._json_response(HTTPStatus.OK, self.server.service.get_session(session_id).to_dict())
+                session = self.server.service.get_session(session_id)
+                response = session.to_dict()
+                response["control_protocol"] = self.server.service.get_session_control_protocol(session_id)
+                self._json_response(HTTPStatus.OK, response)
                 return
         except PolicyAccessError as exc:
             self._json_error(HTTPStatus.NOT_FOUND, "session_not_found", str(exc))
@@ -178,7 +186,9 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 package_dir = policy_root() / definition.policy_id
                 launch_spec = None
                 validation_report = None
+                manifest = None
                 if (package_dir / "manifest.json").is_file():
+                    manifest = load_policy_manifest(package_dir)
                     profile = load_launch_profile(package_dir)
                     checked = validate_package_in_runtime(package_dir, profile["python"])
                     if checked["package"] != definition.policy_name or checked["entrypoint"] != definition.entrypoint:
@@ -204,6 +214,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                     package_dir=str(package_dir) if (package_dir / "manifest.json").is_file() else None,
                     launch_spec=launch_spec,
                     validation_report=validation_report,
+                    control_protocol=manifest.get("control_protocol") if manifest is not None else None,
                 )
                 self._json_response(HTTPStatus.CREATED, {
                     "policy": definition.to_dict(),

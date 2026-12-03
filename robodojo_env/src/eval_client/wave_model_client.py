@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.eval_client.policy_access_client import PolicyAccessModelClient
+from src.eval_client.policy_access_client import CONTROL_KEY, PolicyAccessModelClient
 
 
 class WaveModelClient:
@@ -40,8 +40,10 @@ class WaveModelClient:
         if not isinstance(env_idx, int) or not 0 <= env_idx < len(self.clients):
             raise ValueError(f"wave model call requires a valid env_idx, got {env_idx!r}")
         result = self.clients[env_idx].call(func_name, *args, **kwargs)
+        if func_name == "get_action" and result == [self.clients[env_idx].wait_marker]:
+            return [{CONTROL_KEY: "wait"}]
         if func_name == "get_action" and result == []:
-            return [{"robodojo": "policy_done"}]
+            return [{CONTROL_KEY: "policy_done"}]
         return result
 
     def close(self) -> None:
