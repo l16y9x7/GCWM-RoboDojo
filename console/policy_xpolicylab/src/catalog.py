@@ -71,6 +71,27 @@ def load_launch_profile(package_dir: str | Path) -> dict[str, Any]:
     return value
 
 
+def load_policy_manifest(package_dir: str | Path) -> dict[str, Any]:
+    """Load the package manifest used as the registered policy contract."""
+
+    path = Path(package_dir) / "manifest.json"
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("manifest.json must contain an object")
+    protocol = value.get("control_protocol")
+    if protocol is not None:
+        if not isinstance(protocol, dict):
+            raise ValueError("manifest control_protocol must be an object")
+        wait = protocol.get("wait")
+        if wait is not None and (
+            not isinstance(wait, dict)
+            or not isinstance(wait.get("key"), str)
+            or not isinstance(wait.get("value"), str)
+        ):
+            raise ValueError("manifest control_protocol.wait must define string key and value")
+    return value
+
+
 def _inspect_package(package_dir: Path, *, timeout_s: float) -> dict[str, Any] | None:
     manifest_path = package_dir / "manifest.json"
     if not manifest_path.is_file():

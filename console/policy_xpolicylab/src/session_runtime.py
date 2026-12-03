@@ -23,7 +23,8 @@ class ActionPollResult:
 class PolicySessionRuntime:
     """Adapt XPolicyLab calls to one episode's observation/action queue."""
 
-    def __init__(self, session: PolicySession, model: Any) -> None:
+    def __init__(self, session: PolicySession, model: Any,
+                 control_protocol: Mapping[str, Any] | None = None) -> None:
         self.session = session
         self.model = model
         self.queue = ActionQueue(session.policy_session_id)
@@ -33,6 +34,7 @@ class PolicySessionRuntime:
         self._policy_done = False
         self._session_ended = False
         self._call_lock = RLock()
+        self._control_protocol = dict(control_protocol or {})
 
     def reset(self) -> Any:
         return self.model.reset()
@@ -134,7 +136,7 @@ class PolicySessionRuntime:
             return ActionPollResult("policy_done")
         if not isinstance(result, list):
             raise TypeError("XPolicyLab get_action must return a list")
-        if _is_wait(result):
+        if _is_wait(result, self._control_protocol):
             _event("policy_wait", observation.identity,
                    observation_sequence=observation.sequence, return_kind="wait",
                    duration_ms=duration_ms)
@@ -192,11 +194,15 @@ class PolicySessionStateError(RuntimeError):
     """A request that conflicts with the current policy-session lifecycle."""
 
 
-def _is_wait(result: list[Any]) -> bool:
+def _is_wait(result: list[Any], control_protocol: Mapping[str, Any] | None = None) -> bool:
     if len(result) != 1 or not isinstance(result[0], dict):
         return False
-    return any(value == "wait" for key, value in result[0].items()
-               if key in {"roboskylar", "pyrualean", "robodojo"})
+    marker = (control_protocol or {}).get("wait")
+    if not isinstance(marker, Mapping):
+        return False
+    key = marker.get("key")
+    value = marker.get("value")
+    return isinstance(key, str) and isinstance(value, str) and result[0] == {key: value}
 
 
 def _event(name: str, identity: Any, **fields: Any) -> None:

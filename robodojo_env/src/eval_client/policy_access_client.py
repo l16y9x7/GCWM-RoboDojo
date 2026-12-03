@@ -12,6 +12,9 @@ import urllib.parse
 import urllib.request
 
 
+CONTROL_KEY = "__robodojo_control__"
+
+
 def _policy_observation(observation: Any) -> Any:
     """Compress camera RGB images without changing their geometry or availability."""
     if not isinstance(observation, dict):
@@ -110,6 +113,14 @@ class PolicyAccessModelClient:
         self.closed = False
         session = self._request("GET", f"/v1/policy-sessions/{self.session_id}")
         self.identity = session.get("identity")
+        wait = (session.get("control_protocol") or {}).get("wait")
+        self.wait_marker = (
+            {wait["key"]: wait["value"]}
+            if isinstance(wait, dict)
+            and isinstance(wait.get("key"), str)
+            and isinstance(wait.get("value"), str)
+            else None
+        )
         if not isinstance(self.identity, dict):
             raise RuntimeError("policy access API returned a session without identity")
         if self.identity.get("policy_session_id") != session_id:
@@ -156,7 +167,7 @@ class PolicyAccessModelClient:
             path = f"/v1/policy-sessions/{self.session_id}/actions?timeout_s={timeout:g}"
             message = self._request("GET", path, request_timeout_s=timeout + 10, allow_empty=True)
             if message is None:
-                return [{"roboskylar": "wait"}]
+                return [self.wait_marker or {CONTROL_KEY: "wait"}]
             if message.get("kind") == "policy_done":
                 if message.get("policy_session_id") != self.identity["policy_session_id"]:
                     raise RuntimeError("policy access API completed a different session")
