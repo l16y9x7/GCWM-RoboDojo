@@ -143,6 +143,11 @@ class Move:
         is in the way, or a held object is pushing against something.
     steps_used: native actions consumed.
     truncated: the native-action budget ran out.
+    partial: the call hit ``max_controls`` before finishing the planned path;
+        remaining controls were discarded.  Re-observe and continue with another
+        ``move_to`` when this is true.
+    controls_planned: number of joint waypoints planned before execution.
+    controls_cap: the ``max_controls`` limit used for this call, or None.
     """
 
     arm: str
@@ -161,6 +166,9 @@ class Move:
     blocked: bool
     steps_used: int
     truncated: bool
+    partial: bool = False
+    controls_planned: int | None = None
+    controls_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -779,6 +787,7 @@ class RobodojoRobot(RobotBase):
         yaw: float | None = None,
         roll: float | None = None,
         path: str = "auto",
+        max_controls: int | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -809,9 +818,14 @@ class RobodojoRobot(RobotBase):
             path: ``"auto"`` (default), ``"line"`` (straight line or nothing)
                 or ``"joint"`` (swing the joints: fewer actions, but the grasp
                 point does not follow a line: not near objects).
+            max_controls: optional cap on native actions for this call.  When
+                omitted, the episode default (if any) applies.  Hitting the
+                cap sets ``partial=True`` and discards the rest of the path so
+                you can re-observe before continuing.
         Returns:
             Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
-            means the arm was stopped by something on the way.
+            means the arm was stopped by something on the way.  When
+            ``partial`` is true, the motion was cut short by ``max_controls``.
         Raises:
             ValueError: a malformed argument (nothing is sent).
         """
@@ -820,7 +834,17 @@ class RobodojoRobot(RobotBase):
         command = _command(gripper, allow_keep=True)
         if path not in ("auto", "line", "joint"):
             raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
+        cap = self._max_controls if max_controls is None else max_controls
+        if cap is not None:
+            try:
+                cap = int(cap)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"max_controls must be a positive integer, got {max_controls!r}") from exc
+            if cap < 1:
+                raise ValueError(f"max_controls must be a positive integer, got {cap!r}")
         kwargs: dict[str, Any] = {"xyz": list(target), "arm": arm, "gripper": command, "path": path}
+        if cap is not None:
+            kwargs["max_controls"] = cap
         for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
             angle = _angle(value, name)
             if angle is not None:
@@ -918,6 +942,8 @@ class RobodojoRobot(RobotBase):
     def _move(self, arm: str, target: tuple[float, ...], p: dict[str, Any]) -> Move:
         commanded = p.get("target_xyz")
         angles = p.get("final_angles") or {}
+        planned = p.get("controls_planned")
+        cap = p.get("controls_cap")
         return Move(
             arm=str(p.get("arm", arm)),
             target_xyz=_tuple3(commanded if commanded is not None else target),
@@ -935,6 +961,9 @@ class RobodojoRobot(RobotBase):
             blocked=bool(p.get("blocked")),
             steps_used=int(p.get("steps_used", 0)),
             truncated=self._latest_state().truncated,
+            partial=bool(p.get("partial")),
+            controls_planned=int(planned) if planned is not None else None,
+            controls_cap=int(cap) if cap is not None else None,
         )
 
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:

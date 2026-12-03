@@ -1,0 +1,37 @@
+policy_name: slim
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+
+# Same robot API as robodojo: colour images + joint state, code-as-policy via `robo`.
+robot: robodojo_xpl_rgb
+primitives: no-vla
+
+# JustRUA-style short motions: each robo.move_to spends at most this many native
+# controls; the rest of the planned path is discarded so the agent must re-observe.
+max_controls: 20
+
+runtime: openai
+model: null
+max_turns: 100
+budget_s: 3600
+images: on-sim-step
+feedback: pure
+openai_options:
+  max_tokens: 8192
+  max_context_images: 40
+  nudges: 20
+  extra_body:
+    reasoning_effort: high
+
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: ./results

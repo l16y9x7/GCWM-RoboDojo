@@ -78,6 +78,9 @@ class RobotBase:
         self._ledger = ledger if ledger is not None else Ledger()
         self._last_state: Any = None
         self._done = False
+        #: Episode default for ``move_to(..., max_controls=...)`` when the
+        #: caller omits it.  ``None`` keeps unbounded motions (legacy behaviour).
+        self._max_controls: int | None = None
         self._truncated = False
         self._stop_reason: str | None = None
         self._show_requests: list[str] = []

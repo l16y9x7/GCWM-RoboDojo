@@ -70,6 +70,7 @@ def build_prompt(
     feedback: str = "rich",
     budget_mode: str = "wall",
     adapter: RobotAdapter | None = None,
+    max_controls: int | None = None,
 ) -> str:
     """The agent's prompt: contract, API reference, knowledge, task card."""
 
@@ -80,6 +81,7 @@ def build_prompt(
         feedback=feedback,
         budget_mode=budget_mode,
         robot=robot_words(adapter),
+        max_controls=max_controls,
     )
     reference = api_reference(adapter.robot_cls)
     return "\n\n".join(
@@ -107,6 +109,7 @@ def play_episode(
     robot: str = "robodojo_xpl_rgb",
     boot_options: dict[str, Any] | None = None,
     openai_options: dict[str, Any] | None = None,
+    max_controls: int | None = None,
 ) -> dict[str, Any]:
     """Run one episode on ``cell`` and write ``result.json``.
 
@@ -118,6 +121,8 @@ def play_episode(
     ``max_tokens``, ``extra_body``, ``image_max_side``, ``nudges`` ...).  ``max_turns``
     switches the episode to a decision budget: at most that many tool calls, ``budget_s``
     then being only a safety ceiling that the prompt does not mention.
+    ``max_controls`` caps native actions inside each ``robo.move_to`` (JustRUA-style short
+    motions); ``None`` keeps unbounded motions.
     """
 
     adapter = get_adapter(robot)
@@ -142,6 +147,7 @@ def play_episode(
         "images": images,
         "feedback": feedback,
         "max_turns": max_turns,
+        "max_controls": max_controls,
         "budget_mode": "calls" if max_turns else "wall",
         "environment_success": False,
         "status": "boot_error",
@@ -198,6 +204,8 @@ def play_episode(
         card = host.dump_card(toolkit, cell, out_dir)
         result["task_language"] = card.task_language
         robo = adapter.robot_cls(backend, ledger=ledger)
+        if max_controls is not None:
+            robo._max_controls = int(max_controls)
         # The contract tells the agent its working directory is the scratch workspace; make
         # that true for code run by the `python` tool.  Everything the host touches from here
         # on uses absolute paths.
@@ -216,6 +224,7 @@ def play_episode(
             feedback=feedback,
             budget_mode="calls" if max_turns else "wall",
             adapter=adapter,
+            max_controls=max_controls,
         )
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {

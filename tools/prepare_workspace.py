@@ -17,19 +17,23 @@ POLICY_FILES = (
     "setup_eval_policy_server.sh", "setup_eval_env_client.sh", "eval.sh", "install.sh",
     "download_assets.sh", "README.md",
 )
+POLICY_PACKAGES = ("robodojo", "slim")
 
 def prepare_policy():
-    source = ROOT / "console/policy_xpolicylab/package/robodojo"
-    target = ENV_ROOT / "XPolicyLab/policy/robodojo"
-    target.mkdir(parents=True, exist_ok=True)
-    for name in POLICY_FILES:
-        original, copy = source / name, target / name
-        if copy.is_symlink():
-            raise RuntimeError(f"Refusing to overwrite symlink: {copy}")
-        if not copy.exists() or copy.read_bytes() != original.read_bytes():
-            shutil.copyfile(original, copy)
-        copy.chmod(0o755 if name.endswith(".sh") else 0o644)
-    print(f"Policy adapter ready: {target}")
+    for package in POLICY_PACKAGES:
+        source = ROOT / "console/policy_xpolicylab/package" / package
+        target = ENV_ROOT / "XPolicyLab/policy" / package
+        if not source.is_dir():
+            raise RuntimeError(f"Missing policy package source: {source}")
+        target.mkdir(parents=True, exist_ok=True)
+        for name in POLICY_FILES:
+            original, copy = source / name, target / name
+            if copy.is_symlink():
+                raise RuntimeError(f"Refusing to overwrite symlink: {copy}")
+            if not copy.exists() or copy.read_bytes() != original.read_bytes():
+                shutil.copyfile(original, copy)
+            copy.chmod(0o755 if name.endswith(".sh") else 0o644)
+        print(f"Policy adapter ready: {target}")
 
 def prepare_dependencies(source_root=None):
     lock = json.loads((ENV_ROOT / "dependencies.lock.json").read_text())
