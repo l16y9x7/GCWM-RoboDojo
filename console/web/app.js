@@ -298,6 +298,22 @@ function itemVerdict(item) {
   if (item.state === 'failed' && isRuntimeException(item.result)) return 'error';
   return item.state === 'scene_ready' ? 'preparing' : item.state;
 }
+function taskGroupStatus(items, batch) {
+  if (items.some(item => activeEpisodeStates.has(item.state))) {
+    return batch?.state === 'stopping' ? 'stopping' : 'running';
+  }
+  if (items.some(item => itemVerdict(item) === 'error' && item.state !== 'interrupted')) return 'error';
+  if (items.some(item => item.state === 'interrupted')) return 'interrupted';
+  if (items.some(item => itemVerdict(item) === 'failed')) return 'failed';
+  if (items.length && items.every(item => item.state === 'succeeded')) return 'completed';
+  if (items.some(item => item.state === 'queued')) {
+    return ['stopping', 'stopped', 'paused', 'cancelled'].includes(batch?.state) ? batch.state : 'queued';
+  }
+  for (const status of ['paused', 'stopped', 'cancelled']) {
+    if (items.some(item => item.state === status)) return status;
+  }
+  return 'unknown';
+}
 function isRuntimeException(result) {
   if (result?.state === 'exception') return true;
   if (!result || result.success !== false) return false;
@@ -712,11 +728,9 @@ function renderBatches() {
     const completedItems = items.filter(item => item.state === 'succeeded');
     const activeCount = items.filter(item => activeEpisodeStates.has(item.state)).length;
     const active = activeCount > 0;
-    const failed = items.some(item => itemVerdict(item) === 'failed');
     const errors = items.filter(item => itemVerdict(item) === 'error').length;
     const failures = items.filter(item => itemVerdict(item) === 'failed').length;
-    const allSucceeded = items.length > 0 && items.every(item => item.state === 'succeeded');
-    const status = active ? 'running' : errors ? 'error' : failed ? 'failed' : allSucceeded ? 'completed' : 'queued';
+    const status = taskGroupStatus(items, current);
     const measuredItems = terminalItems.filter(item => item.duration_seconds != null &&
       taskMetrics[item.item_id]?.inference_seconds != null);
     const durations = measuredItems.map(item => Number(item.duration_seconds)).filter(Number.isFinite);
