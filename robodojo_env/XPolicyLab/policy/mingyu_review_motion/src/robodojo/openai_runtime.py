@@ -56,7 +56,7 @@ DEFAULT_RETRIES = int(os.environ.get("ROBODOJO_OPENAI_RETRIES", "10"))
 #: their first request.
 RATE_LIMIT_MAX_WAIT_S = float(os.environ.get("ROBODOJO_RATE_LIMIT_MAX_WAIT_S", "120"))
 #: Seconds one chat request may take (a 40-call episode on a slow model needs it).
-DEFAULT_TIMEOUT_S = float(os.environ.get("ROBODOJO_OPENAI_TIMEOUT_S", "900"))
+DEFAULT_TIMEOUT_S = float(os.environ.get("ROBODOJO_OPENAI_TIMEOUT_S", "180"))
 #: Reminders sent when the model replies without a tool call before the episode is over.
 DEFAULT_NUDGES = 2
 NUDGE_TEXT = (

@@ -105,44 +105,64 @@ class ObsManager:
         if capture is None or not capture.num_cams:
             return 0
 
-        valid_deliveries = 0
-        monochrome_limit = 8
-        monochrome = False
-
-        def frames_ready():
-            nonlocal valid_deliveries, monochrome
+        def read_exposure():
             try:
                 data = capture.step(env_ids=env_ids)
             except CameraFrameUnavailable:
-                return False
-            monochrome = False
+                return None
+            exposure = []
+            dim_or_gray = False
             for camera, annotators in enumerate(capture.annotator_type):
                 width, height = capture.tiled_cameras[camera].camera_resolution
                 for annotator in annotators:
                     frames = data[camera].get(annotator, [])
                     if len(frames) != len(env_ids):
-                        return False
+                        return None
                     for frame in frames:
                         pixels = frame["data"]
                         if pixels.shape[:2] != (height, width):
-                            return False
-                        if annotator == "rgb" and (pixels.ndim != 3 or pixels.shape[2] < 3):
-                            return False
+                            return None
                         if annotator == "rgb":
-                            # RTX can first deliver a gray image of the geometry before its materials arrive.
+                            if pixels.ndim != 3 or pixels.shape[2] < 3:
+                                return None
                             rgb = pixels[::max(1, height // 24), ::max(1, width // 32), :3]
-                            if np.ptp(rgb, axis=2).mean() <= 3:
-                                monochrome = True
+                            if not rgb.any():
+                                return None
+                            luma = rgb @ (0.299, 0.587, 0.114)
+                            # Compare exposure without requiring every noisy RTX pixel to match.
+                            exposure.append((*rgb.mean(axis=(0, 1)), *np.percentile(luma, (50, 75))))
+                            if luma.mean() < 35 or np.ptp(rgb, axis=2).mean() <= 3:
+                                dim_or_gray = True
+            return np.asarray(exposure), dim_or_gray
+
+        valid_deliveries = 0
+        stable_deliveries = 0
+        reference = None
+        dim_view_frames = 8
+
+        def frames_ready():
+            nonlocal valid_deliveries, stable_deliveries, reference
+            reading = read_exposure()
+            if reading is None:
+                reference, stable_deliveries = None, 0
+                return False
             valid_deliveries += 1
-            # Naturally grayscale views are valid too. Bound their warmup without advancing physics.
-            return not monochrome or valid_deliveries >= monochrome_limit
+            exposure, dim_or_gray = reading
+            if not exposure.size:
+                return True
+            # Compare each camera and station with the start of the stable window.
+            # An underexposed material pass can already contain plenty of color.
+            if reference is None or np.max(np.abs(exposure - reference)) > 6:
+                reference, stable_deliveries = exposure, 0
+            stable_deliveries += 1
+            return stable_deliveries >= (dim_view_frames if dim_or_gray else 3)
 
         passes = wait_for_latest_cameras(
             self.env, min_passes=self.capture_render_passes,
-            max_passes=self.capture_render_max_passes + monochrome_limit, frame_ready=frames_ready,
+            max_passes=self.capture_render_max_passes + dim_view_frames, frame_ready=frames_ready,
         )
         print(f"[camera_warmup] render_passes={passes} valid_deliveries={valid_deliveries} "
-              f"monochrome={monochrome}", flush=True)
+              f"stable_deliveries={stable_deliveries}", flush=True)
         return passes
 
     def get_obs(self, env_idx_list=None):  # batch
