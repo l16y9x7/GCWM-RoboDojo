@@ -299,9 +299,11 @@ function itemVerdict(item) {
   return item.state === 'scene_ready' ? 'preparing' : item.state;
 }
 function taskGroupStatus(items, batch) {
-  if (items.some(item => activeEpisodeStates.has(item.state))) {
-    return batch?.state === 'stopping' ? 'stopping' : 'running';
-  }
+  const active = items.some(item => activeEpisodeStates.has(item.state));
+  if (active && batch?.state === 'stopping') return 'stopping';
+  if (items.some(item => item.state === 'running')) return 'running';
+  if (items.some(item => ['preparing', 'scene_ready'].includes(item.state))) return 'preparing';
+  if (items.some(item => item.state === 'assigned')) return 'assigned';
   if (items.some(item => itemVerdict(item) === 'error' && item.state !== 'interrupted')) return 'error';
   if (items.some(item => item.state === 'interrupted')) return 'interrupted';
   if (items.some(item => itemVerdict(item) === 'failed')) return 'failed';
