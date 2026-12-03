@@ -1,0 +1,16 @@
+{
+  "source": "https://robodojo-benchmark.com/leaderboard/detail-description",
+  "asset_sha256": "291a0a617e7a4b7da9f583802e14b886e0f25067d8c9f93ffdfdf64d7f5a2553",
+  "source_task": {
+    "sweep_blocks_random": "sweep_blocks",
+    "fill_egg_holder": "fill_egg_holder",
+    "hang_mugs_random": "hang_mugs",
+    "plug_in_charger": "plug_in_charger"
+  },
+  "description": {
+    "sweep_blocks_random": "Use the brush and dustpan to sweep all target objects from the tabletop into the dustpan. Avoid pushing objects outside the pan or toward the table edge, and check for objects left in their original positions, scattered nearby, or stopped at the pan entrance. Continue until every target object is completely inside and remains contained. At completion, the dustpan must be more than 10 cm to the left of the brush along the world x-axis, measured between their object origins. Finish with the dustpan level on the table and positioned to the left of the brush, then fully open both grippers and return both arms to their initial poses.",
+    "fill_egg_holder": "Transfer every egg from the basket into the egg holder, ensuring that each egg is fully inside and resting stably before closing the lid. Keep the holder open until loading is complete. If the lid closes early or an egg is displaced or pushed out, restore the holder and eggs before continuing. Confirm that all eggs are inside and that the lid is completely closed without being propped open by an egg. Fully open both grippers and return both arms to their initial poses.",
+    "hang_mugs_random": "Hang every mug in the scene on the rack by its handle, one mug at a time. Each supporting branch must pass through the handle so that the rack bears the mug's weight, rather than the mug merely leaning against the rack or remaining held by a gripper. Confirm that each mug stays securely suspended after release before proceeding to the next, and correct any slipping, detachment, or interference between mugs. Release all mugs, fully open both grippers and return both arms to their initial poses.",
+    "plug_in_charger": "Match the charger's prongs to the designated socket on the power strip and insert the charger completely. Keep the prongs matched to the socket, and correct any misalignment or stalled insertion rather than leaving the charger above the socket or leaning against the strip. Confirm that the charger is fully seated and remains correctly plugged in after release, then fully open both grippers and return both arms to their initial poses."
+  }
+}

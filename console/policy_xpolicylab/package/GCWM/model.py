@@ -166,8 +166,16 @@ class Model(ModelTemplate):
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
         seed_tag = "" if eval_seed in (None, "") else f"_s{eval_seed}"
-        out = self.result_dir / f"{task}{seed_tag}-{int(time.time())}"
-        out.mkdir(parents=True, exist_ok=True)
+        out_base = self.result_dir / f"{task}{seed_tag}-{int(time.time())}"
+        out = out_base
+        collision = 0
+        while True:
+            try:
+                out.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                collision += 1
+                out = out_base.with_name(f"{out_base.name}-{collision}")
         runtime = {
             "batch_id": os.environ.get("BATCH_ID", ""),
             "execution_id": os.environ.get("BATCH_EXECUTION_ID", ""),

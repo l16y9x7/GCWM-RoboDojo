@@ -1,0 +1,15 @@
+{
+  "python": "/home/skylar/miniconda3/envs/pyrualean/bin/python",
+  "command": [
+    "bash",
+    "{package_dir}/serve.sh",
+    "{policy_port}"
+  ],
+  "cwd": "/data4/robodojo/GCWM-RoboDojo/robodojo_env/XPolicyLab/policy/mingyu_m1_shared",
+  "host": "127.0.0.1",
+  "port": 50410,
+  "port_count": 4,
+  "max_instances": 1,
+  "ready_timeout_s": 90,
+  "log_path": "var/policy_instances/mingyu_m1_shared.log"
+}

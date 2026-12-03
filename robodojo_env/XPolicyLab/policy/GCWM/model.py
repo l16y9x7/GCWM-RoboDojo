@@ -102,9 +102,15 @@ class Model(ModelTemplate):
             return
         first = self._episode is None
         robot = self._robot() if first else ""
-        self.bridge.update_obs(obs)
+        observation = dict(obs)
+        additional_info = dict(observation.get("additional_info") or {})
+        platform_identity = additional_info.pop("robodojo_go_identity", None)
+        observation["additional_info"] = additional_info
+        self.bridge.update_obs(observation)
         if first:
             info = (obs.get("additional_info") or {}).get(STATUS_KEY) or {}
+            if platform_identity:
+                info = {**info, "_robodojo_go_identity": platform_identity}
             self._episode = threading.Thread(
                 target=self._play,
                 args=(self.bridge, dict(info), robot),
@@ -166,19 +172,58 @@ class Model(ModelTemplate):
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
         seed_tag = "" if eval_seed in (None, "") else f"_s{eval_seed}"
-        out = self.result_dir / f"{task}{seed_tag}-{int(time.time())}"
-        out.mkdir(parents=True, exist_ok=True)
+        platform_identity = info.get("_robodojo_go_identity") or {}
+        run_id = str(
+            platform_identity.get("simulation_run_id")
+            or os.environ.get("GCWM_RUN_ID")
+            or ""
+        )
+        out_base = self.result_dir / (
+            f"{task}{seed_tag}-{int(time.time())}"
+            f"{f'-{run_id}' if run_id else ''}"
+        )
+        out = out_base
+        collision = 0
+        while True:
+            try:
+                out.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                collision += 1
+                out = out_base.with_name(f"{out_base.name}-{collision}")
+
+        def identity_value(platform_key: str, env_key: str) -> str:
+            return os.environ.get(env_key) or str(platform_identity.get(platform_key) or "")
+
         runtime = {
-            "batch_id": os.environ.get("BATCH_ID", ""),
-            "execution_id": os.environ.get("BATCH_EXECUTION_ID", ""),
-            "item_id": os.environ.get("BATCH_ITEM_ID", ""),
+            **{
+                key: platform_identity[key]
+                for key in (
+                    "batch_id",
+                    "item_id",
+                    "execution_id",
+                    "simulation_run_id",
+                    "node_id",
+                    "resource_pool_id",
+                    "workstation_id",
+                    "gpu_id",
+                    "policy_id",
+                    "policy_instance_id",
+                    "policy_session_id",
+                    "config_version",
+                )
+                if platform_identity.get(key)
+            },
+            "batch_id": identity_value("batch_id", "BATCH_ID"),
+            "execution_id": identity_value("execution_id", "BATCH_EXECUTION_ID"),
+            "item_id": identity_value("item_id", "BATCH_ITEM_ID"),
             # Keep both names: RoboDojo calls this native identity
             # ``evaluation_id`` while the batch control plane calls it
             # ``simulation_run_id``.  They must remain equal for result,
             # timing and video correlation.
-            "run_id": os.environ.get("GCWM_RUN_ID", ""),
-            "simulation_run_id": os.environ.get("GCWM_RUN_ID", ""),
-            "evaluation_id": os.environ.get("GCWM_RUN_ID", ""),
+            "run_id": run_id,
+            "simulation_run_id": run_id,
+            "evaluation_id": run_id,
             "control_run_id": os.environ.get("GCWM_CONTROL_RUN_ID", ""),
             "task": task,
             "model": str(self.cfg.get("model") or os.environ.get("GCWM_MODEL") or ""),
@@ -187,11 +232,19 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
+        trace_env = {
+            "ROBODOJO_TRACE_SIMULATION_RUN_ID": run_id,
+            "ROBODOJO_TRACE_EXECUTION_ID": runtime.get("execution_id", ""),
+            "ROBODOJO_TRACE_POLICY_SESSION_ID": str(platform_identity.get("policy_session_id") or ""),
+            "ROBODOJO_TRACE_WORKSTATION_ID": str(platform_identity.get("workstation_id") or ""),
+        }
+        previous_trace_env = {key: os.environ.get(key) for key in trace_env}
         if runtime["batch_id"] or runtime["item_id"]:
             (out / "batch_runtime.json").write_text(
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        os.environ.update(trace_env)
         try:
             result = play_episode(
                 cell,
@@ -216,5 +269,10 @@ class Model(ModelTemplate):
                 flush=True,
             )
         finally:
+            for key, value in previous_trace_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
             # whatever happened, the client must not wait for an action that will not come
             bridge.finish()

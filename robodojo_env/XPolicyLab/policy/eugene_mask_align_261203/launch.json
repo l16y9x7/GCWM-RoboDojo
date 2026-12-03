@@ -1,0 +1,15 @@
+{
+  "python": "/home/skylar/miniconda3/envs/pyrualean/bin/python",
+  "command": [
+    "bash",
+    "{package_dir}/serve.sh",
+    "{policy_port}"
+  ],
+  "cwd": "/data4/robodojo/GCWM-RoboDojo/console",
+  "host": "127.0.0.1",
+  "port": 50340,
+  "port_count": 30,
+  "max_instances": 30,
+  "ready_timeout_s": 90,
+  "log_path": "var/policy_instances/eugene_mask_align_261203.log"
+}

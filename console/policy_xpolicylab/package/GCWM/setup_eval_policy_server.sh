@@ -13,7 +13,14 @@ policy_server_port=${9}
 policy_server_host=${10:-"localhost"}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+XPL_ROOT="${ROBODOJO_XPL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
+    XPL_ROOT="$(cd "${SCRIPT_DIR}/../../../../robodojo_env/XPolicyLab" && pwd)"
+fi
+if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
+    echo "[SERVER] cannot locate XPolicyLab runtime; set ROBODOJO_XPL_ROOT" >&2
+    exit 1
+fi
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 
 # The package vendored next to this script.  GCWM_SOURCE names another checkout.
@@ -96,7 +103,7 @@ unset SAM3_CHECKPOINT_PATH
 exec env \
     PYTHONUNBUFFERED=1 \
     PYTHONWARNINGS=ignore::UserWarning \
-    PYTHONPATH="${GCWM_ROOT}/src:${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    PYTHONPATH="${GCWM_ROOT}/src:${REPOSITORY_ROOT}/src:${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
     python "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \

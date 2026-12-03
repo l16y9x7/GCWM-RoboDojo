@@ -1,0 +1,15 @@
+{
+  "policy_name": "mingyu_t0_shared",
+  "interface_name": "xpolicylab.robodojo",
+  "interface_version": "v1",
+  "entrypoint": "model:Model",
+  "protocol": "ws",
+  "control_protocol": {
+    "wait": {
+      "key": "robodojo",
+      "value": "wait"
+    }
+  },
+  "eval_batch": false,
+  "agent_source_type": "external_package"
+}

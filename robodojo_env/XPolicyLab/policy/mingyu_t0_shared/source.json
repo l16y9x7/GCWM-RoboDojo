@@ -1,0 +1,14 @@
+{
+  "runtime_sha256": "85e33bd2a89068a79f082999747e915434e0392889ec604c7969204982f0cf62",
+  "source": "/data4/mingyu/RoboDojo/versions/T0",
+  "factors": {
+    "review": false,
+    "opening_images": false,
+    "same_cell_checks": false,
+    "other_wrist": false,
+    "move_both": false,
+    "step_budget": false
+  },
+  "model_route": "team",
+  "sam3": "shared"
+}

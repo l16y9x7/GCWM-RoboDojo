@@ -368,10 +368,9 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     ]
     assert [frame["seq"] for frame in frames] == sorted(frame["seq"] for frame in frames)
     assert len(frames) == moved["log"]["result"]["steps_used"]
-    assert all(frame["cameras"] == ["cam_head"] for frame in frames)
-    assert (frame_root / "sim_001" / "cam_head.png").is_file()
-    assert not (frame_root / "sim_001" / "cam_left_wrist.png").exists()
-    assert not (frame_root / "sim_001" / "cam_right_wrist.png").exists()
+    assert all(frame["cameras"] == list(CAMERAS) for frame in frames)
+    for camera in CAMERAS:
+        assert (frame_root / "sim_001" / f"{camera}.png").is_file()
     assert (frame_root / "final" / "cam_head.png").is_file()
     assert (frame_root / "final" / "cam_left_wrist.png").is_file()
     assert (frame_root / "final" / "cam_right_wrist.png").is_file()
@@ -379,7 +378,8 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     sim_frames = robot.sim_frames(step=1)
     assert [frame["sim_step"] for frame in sim_frames] == list(range(1, len(frames) + 1))
     assert [frame["seq"] for frame in sim_frames] == [frame["seq"] for frame in frames]
-    assert sim_frames[0]["images"]["cam_head"].shape[-1] == 3
+    assert set(sim_frames[0]["images"]) == set(CAMERAS)
+    assert all(image.shape == (480, 640, 3) for image in sim_frames[0]["images"].values())
     assert robot.sim_frames(step=1, sim_step=1)[0]["sim_step"] == 1
     assert (
         task_env.take_action_cnt[0] == backend.env_steps() == moved["log"]["result"]["steps_used"]
@@ -421,6 +421,46 @@ def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
     assert info["status"]["over"] is True and "step_limit" not in info["status"]
     with pytest.raises(xb.EpisodeOver):
         bridge.step({})
+
+
+def test_bridge_frames_save_any_available_camera_as_immutable_images(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    bridge = xb.Bridge()
+    events = []
+    bridge.subscribe_frames(events.append)
+    first = {
+        camera: {"color": np.full((4, 6, 3), index + 10, dtype=np.uint8)}
+        for index, camera in enumerate(CAMERAS)
+    }
+    bridge.update_obs({"vision": first})
+    for camera in first.values():
+        camera["color"][:] = 255
+    bridge.update_obs({"vision": {
+        "cam_head": {"color": None},
+        "cam_left_wrist": None,
+        "cam_right_wrist": {"color": np.full((4, 6, 3), 23, dtype=np.uint8)},
+    }})
+    bridge.update_obs({"vision": {"cam_head": {"color": None}}})
+
+    assert len(events) == 2
+    assert set(events[0]["images"]) == set(CAMERAS)
+    assert set(events[1]["images"]) == {"cam_right_wrist"}
+    steps = native.Steps(tmp_path)
+    steps.record({}, {})
+    for event in events:
+        steps.record_sim_frame(0, event)
+    frames = steps.sim_frames(0)
+    assert len(frames) == 2
+    assert set(frames[0]["images"]) == set(CAMERAS)
+    assert set(frames[1]["images"]) == {"cam_right_wrist"}
+    for index, camera in enumerate(CAMERAS):
+        with Image.open(BytesIO(frames[0]["images"][camera])) as image:
+            np.testing.assert_array_equal(np.asarray(image), index + 10)
+    with Image.open(BytesIO(frames[1]["images"]["cam_right_wrist"])) as image:
+        np.testing.assert_array_equal(np.asarray(image), 23)
 
 
 def test_get_action_does_not_keep_the_client_waiting_while_the_program_thinks():

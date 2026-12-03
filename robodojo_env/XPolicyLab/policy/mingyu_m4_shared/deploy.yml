@@ -1,0 +1,38 @@
+action_type: joint
+bench_name: null
+budget_s: 5400
+ckpt_name: null
+env_cfg_type: null
+eval_batch: false
+feedback: pure
+gpu_id: null
+host: localhost
+images: on-motion
+independent_review: true
+max_turns: 100
+model: null
+openai_options:
+  extra_body:
+    reasoning_effort: high
+  max_context_images: 40
+  max_tokens: 8192
+  nudges: 20
+policy_features:
+  auto_end: true
+  move_both: true
+  opening_images: true
+  other_wrist: true
+  same_cell_checks: true
+  step_budget: true
+policy_name: mingyu_m4_shared
+poll_s: 20.0
+port: null
+protocol: ws
+require_detailed_instruction: true
+result_dir: ./results
+review_method: uniform6
+review_trigger: on_error
+robot: robodojo_xpl_rgb
+seed: null
+task_name: null
+wrap_up_s: 30.0

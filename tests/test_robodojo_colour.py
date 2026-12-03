@@ -462,6 +462,46 @@ def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
         bridge.step({})
 
 
+def test_bridge_frames_save_any_available_camera_as_immutable_images(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    bridge = xb.Bridge()
+    events = []
+    bridge.subscribe_frames(events.append)
+    first = {
+        camera: {"color": np.full((4, 6, 3), index + 10, dtype=np.uint8)}
+        for index, camera in enumerate(CAMERAS)
+    }
+    bridge.update_obs({"vision": first})
+    for camera in first.values():
+        camera["color"][:] = 255
+    bridge.update_obs({"vision": {
+        "cam_head": {"color": None},
+        "cam_left_wrist": None,
+        "cam_right_wrist": {"color": np.full((4, 6, 3), 23, dtype=np.uint8)},
+    }})
+    bridge.update_obs({"vision": {"cam_head": {"color": None}}})
+
+    assert len(events) == 2
+    assert set(events[0]["images"]) == set(CAMERAS)
+    assert set(events[1]["images"]) == {"cam_right_wrist"}
+    steps = native.Steps(tmp_path)
+    steps.record({}, {})
+    for event in events:
+        steps.record_sim_frame(0, event)
+    frames = steps.sim_frames(0)
+    assert len(frames) == 2
+    assert set(frames[0]["images"]) == set(CAMERAS)
+    assert set(frames[1]["images"]) == {"cam_right_wrist"}
+    for index, camera in enumerate(CAMERAS):
+        with Image.open(BytesIO(frames[0]["images"][camera])) as image:
+            np.testing.assert_array_equal(np.asarray(image), index + 10)
+    with Image.open(BytesIO(frames[1]["images"]["cam_right_wrist"])) as image:
+        np.testing.assert_array_equal(np.asarray(image), 23)
+
+
 def test_get_action_does_not_keep_the_client_waiting_while_the_program_thinks():
     bridge = xb.Bridge(poll_s=0.02)
     model = PolicyModel(bridge)

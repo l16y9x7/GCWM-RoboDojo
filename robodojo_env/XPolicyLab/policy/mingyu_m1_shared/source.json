@@ -1,0 +1,10 @@
+{
+  "policy_id": "mingyu_m1_shared",
+  "source": "/data4/mingyu/RoboDojo/versions/M1-run",
+  "git_head": "4438abe317dcc0ddd1df27b0e44001580d8620ed",
+  "runtime_sha256": "6872ee751a5ca598fa2d627316ec4cf40979dba8e1dc8d2ab75c6044ee7bcfbe",
+  "segmentation": "shared-sam3",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "high",
+  "model_route": "team runtime"
+}
