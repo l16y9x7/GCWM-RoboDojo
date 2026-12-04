@@ -757,15 +757,8 @@ IMAGE_NOTES = {
 }
 
 IMAGE_CONTEXT_NOTE = (
-    "Keep the task's initial scene image and the current goal's complete "
-    "action evidence available while that goal is unresolved. Once a goal is "
-    "confirmed, retain its final-state view as the next goal's scene checkpoint "
-    "and let intermediate views fall out of context as needed. Do not discard "
-    "evidence for a failed or unconfirmed goal. When using the OpenAI runtime, "
-    "at most `max_context_images` images (default 40) remain in later requests; "
-    "the oldest are dropped first, while "
-    "local run archives keep all images. `on-primitive` can "
-    "attach several images per call, so keep context limits in mind."
+    "Historical checkpoints show past states; use the latest observations to assess "
+    "the current scene. SAM3 results apply only to their labelled source images."
 )
 
 #: What a tool result holds besides images, per feedback mode.

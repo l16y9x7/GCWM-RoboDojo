@@ -1,0 +1,9 @@
+{
+  "policy_id": "mingyu_parent22_shared",
+  "source": "/data4/mingyu/RoboDojo/versions/T-22a5f4b",
+  "git_head": "22a5f4bf28385c73a74eac1d774d90c628e262fe",
+  "segmentation": "shared-sam3",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "high",
+  "model_route": "team runtime"
+}

@@ -146,7 +146,7 @@ function renderEpisodePicker() {
   const html = pageRecords.map(row => {
     const key = episodeKey(row);
     const selected = key === state.selectedEpisodeKey;
-    const verdict = row.result?.success === true ? 'succeeded' : row.result?.success === false ? 'failed' : 'unknown';
+    const verdict = resultVerdict(row.result);
     return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><small class="episode-command-badge" data-snapshot-badge="${escapeHtml(key)}">正在检查命令记录…</small></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
   }).join('') || `<div class="episode-empty">${!state.selectedEpisodeBatchId ? '选择批次后，在这里选择任务。' : !state.selectedEpisodeTask ? '选择任务后查看已有记录。' : '这个任务在所选批次中暂无结果记录。'}</div>`;
   if (list._html !== html) { list.innerHTML = html; list._html = html; }
@@ -432,7 +432,7 @@ function updateEpisodeReplay() {
 
 function renderEpisodeDetail(result, replay, main, info) {
   const identity = result.identity || {};
-  const verdict = result.result?.success === true ? 'succeeded' : result.result?.success === false ? 'failed' : 'unknown';
+  const verdict = resultVerdict(result.result);
   const runId = result.result_id || identity.simulation_run_id || '—';
   main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真视频</h2><span>三个视角 · 独立播放</span></div><div class="episode-video-grid">${renderEpisodeVideos(result)}</div></section>
     <section class="episode-panel episode-tui-panel"><div class="episode-panel-head episode-tui-head"><div class="episode-tui-heading"><h2><span class="episode-task-name">${escapeHtml(result.task_name || '未记录任务名')}</span><span class="episode-seed">Seed ${escapeHtml(result.seed ?? '—')}</span></h2><p title="${escapeHtml(runId)}">${escapeHtml(runId)}</p></div>${tag(verdict)}</div><div class="episode-tui-content" data-slot="episode-replay" tabindex="0" aria-label="策略执行内容"></div></section>`;

@@ -19,7 +19,6 @@ import json
 import os
 import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +36,7 @@ def _shared_sam3(checkpoint=None, cuda_device=None):
 sam3_local.shared = _shared_sam3
 
 from XPolicyLab.model_template import ModelTemplate
+from XPolicyLab.utils.result_paths import allocate_result_directory
 
 from robodojo.checkpoint import Study
 from robodojo.hosts import xpolicylab_robodojo as host
@@ -117,12 +117,14 @@ class Model(ModelTemplate):
             return
         first = self._episode is None
         robot = self._robot() if first else ""
-        self.bridge.update_obs(obs)
+        additional = dict(obs.get("additional_info") or {})
+        identity = additional.pop("robodojo_go_identity", None) or {}
+        self.bridge.update_obs({**obs, "additional_info": additional})
         if first:
             info = (obs.get("additional_info") or {}).get(STATUS_KEY) or {}
             self._episode = threading.Thread(
                 target=self._play,
-                args=(self.bridge, dict(info), robot),
+                args=(self.bridge, dict(info), robot, identity),
                 name="robodojo-episode",
                 daemon=True,
             )
@@ -163,7 +165,7 @@ class Model(ModelTemplate):
 
         return str(self.cfg.get("robot") or ROBOT)
 
-    def _play(self, bridge: Bridge, info: dict[str, Any], robot: str) -> None:
+    def _play(self, bridge: Bridge, info: dict[str, Any], robot: str, identity: dict[str, Any]) -> None:
         from robodojo.play import play_episode
 
         # The task's name and the eval seed are the ones the policy server was started with
@@ -180,20 +182,17 @@ class Model(ModelTemplate):
             seed=layout,
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
-        seed_tag = "" if eval_seed in (None, "") else f"_s{eval_seed}"
-        out = self.result_dir / f"{task}{seed_tag}-{int(time.time())}-{uuid.uuid4().hex[:10]}"
-        out.mkdir(parents=True)
         runtime = {
-            "batch_id": os.environ.get("BATCH_ID", ""),
-            "execution_id": os.environ.get("BATCH_EXECUTION_ID", ""),
-            "item_id": os.environ.get("BATCH_ITEM_ID", ""),
+            "batch_id": identity.get("batch_id") or os.environ.get("BATCH_ID", ""),
+            "execution_id": identity.get("execution_id") or os.environ.get("BATCH_EXECUTION_ID", ""),
+            "item_id": identity.get("item_id") or os.environ.get("BATCH_ITEM_ID", ""),
             # Keep both names: RoboDojo calls this native identity
             # ``evaluation_id`` while the batch control plane calls it
             # ``simulation_run_id``.  They must remain equal for result,
             # timing and video correlation.
-            "run_id": os.environ.get("ROBODOJO_RUN_ID", ""),
-            "simulation_run_id": os.environ.get("ROBODOJO_RUN_ID", ""),
-            "evaluation_id": os.environ.get("ROBODOJO_RUN_ID", ""),
+            "run_id": identity.get("simulation_run_id") or os.environ.get("ROBODOJO_RUN_ID", ""),
+            "simulation_run_id": identity.get("simulation_run_id") or os.environ.get("ROBODOJO_RUN_ID", ""),
+            "evaluation_id": identity.get("simulation_run_id") or os.environ.get("ROBODOJO_RUN_ID", ""),
             "control_run_id": os.environ.get("ROBODOJO_CONTROL_RUN_ID", ""),
             "task": task,
             "model": str(self.cfg.get("model") or os.environ.get("ROBODOJO_MODEL") or ""),
@@ -202,6 +201,10 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
+        out = allocate_result_directory(
+            self.result_dir, runtime, task=task, layout=layout, seed=eval_seed,
+            opaque_workspace=True,
+        )
         if runtime["batch_id"] or runtime["item_id"]:
             (out / "batch_runtime.json").write_text(
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",

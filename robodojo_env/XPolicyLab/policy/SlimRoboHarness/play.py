@@ -142,6 +142,16 @@ def play_episode(
     harness_events = None
     try:
         toolkit, daemons = host.boot(cell, out_dir, **boot_options)
+        configure_gripper = getattr(toolkit, "configure_gripper_feedback", None)
+        if not callable(configure_gripper):
+            raise RuntimeError(
+                "SlimRoboHarness requires a runtime with configure_gripper_feedback; "
+                "update the shared src/robodojo package together with this policy"
+            )
+        # Official XPolicyLab observations expose gripper control targets.
+        # Configure this episode before the task card or robot sees state.
+        configure_gripper(feedback_source="command_target")
+        result["gripper_feedback_source"] = "command_target"
         result["host"]["boot_options"] = _recordable(boot_options)
         if result["robodojo"].get("evaluation_id"):
             result["robodojo"]["source"] = "xpolicylab.websocket"
@@ -238,6 +248,7 @@ def play_episode(
             if (
                 status == "completed"
                 and generation.get("errors")
+                and (generation.get("provider_error") or {}).get("retryable", True)
                 and not arm_toolkit.turns
                 and attempts < max_attempts
             ):
@@ -280,7 +291,8 @@ def play_episode(
             and not result["environment_success"]
         ):
             result["status"] = "planner_error"
-            result["reason"] = "provider error mid-episode"
+            result["error"] = result["generation"].get("provider_error")
+            result["reason"] = (result["error"] or {}).get("message") or "provider error mid-episode"
         result["env_steps_total"] = backend.env_steps()
         if status == "completed" and returncode != 0:
             result["notes"].append(f"the agent loop exited {returncode}")

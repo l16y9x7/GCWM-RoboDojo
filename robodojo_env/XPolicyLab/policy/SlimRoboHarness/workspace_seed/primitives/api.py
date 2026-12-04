@@ -17,6 +17,8 @@ sk.home()
 ```
 
 Primitives return :class:`Result` with ``ok`` / ``evidence`` for harness verify.
+Check ``needs_verification`` before treating a false ``ok`` as a failure: an
+executed gripper command alone does not establish its physical outcome.
 Prefer staged calls over composites; keep irreversible actions alone in a cell.
 """
 
@@ -27,6 +29,17 @@ from typing import Any, Sequence
 from .results import Result
 
 _ARMS = ("left", "right")
+
+
+def _gripper_feedback_source(value: Any, field: str = "feedback_source") -> str:
+    # Older backends exposed measured openings without a source field. Preserve
+    # their contract; explicit unknown sources must never inherit that assumption.
+    source = getattr(value, field, "legacy_measured")
+    return source if isinstance(source, str) and source else "unspecified"
+
+
+def _measured_gripper_feedback(source: str) -> bool:
+    return source in {"measured", "legacy_measured"}
 
 
 def _arm(name: str) -> str:
@@ -299,7 +312,7 @@ class Skills:
         return result
 
     def close(self, arm: str) -> Result:
-        """Close one gripper and report whether something is held."""
+        """Close one gripper; report a hold only when feedback supports it."""
 
         arm = _arm(arm)
         try:
@@ -311,8 +324,29 @@ class Skills:
                 evidence="set_gripper raised",
                 error=f"{type(exc).__name__}: {exc}",
                 data={"arm": arm},
+                action_ok=False,
             )
-        holding = bool(getattr(grip, "holding", False))
+        source = _gripper_feedback_source(grip)
+        reported_holding = getattr(grip, "holding", None)
+        if not _measured_gripper_feedback(source) or not isinstance(reported_holding, bool):
+            return Result(
+                ok=False,
+                primitive="close",
+                evidence=f"{arm} close command completed; grasp is unverified (feedback_source={source})",
+                observation="Use current permitted observations to verify the grasp before choosing a subsequent action.",
+                data={
+                    "arm": arm,
+                    "holding": None,
+                    "grasp_status": "unknown",
+                    "opening": float(grip.opening),
+                    "width_m": None,
+                    "feedback_source": source,
+                    "raw": grip,
+                },
+                action_ok=True,
+                status="needs_verification",
+            )
+        holding = reported_holding
         return Result(
             ok=holding,
             primitive="close",
@@ -326,9 +360,12 @@ class Skills:
                 "holding": holding,
                 "opening": float(grip.opening),
                 "width_m": getattr(grip, "width_m", None),
+                "feedback_source": source,
+                "grasp_status": getattr(grip, "grasp_status", "holding" if holding else "empty"),
                 "raw": grip,
             },
             error=None if holding else "not_holding",
+            action_ok=True,
         )
 
     def open(self, arm: str, *, opening: float | None = None) -> Result:
@@ -344,12 +381,27 @@ class Skills:
                 evidence="set_gripper raised",
                 error=f"{type(exc).__name__}: {exc}",
                 data={"arm": arm},
+                action_ok=False,
+            )
+        source = _gripper_feedback_source(grip)
+        if not _measured_gripper_feedback(source):
+            return Result(
+                ok=False,
+                primitive="open",
+                evidence=f"{arm} open command completed; physical opening is unverified (feedback_source={source})",
+                data={
+                    "arm": arm, "opening": float(grip.opening), "feedback_source": source,
+                    "holding": None, "grasp_status": "unknown", "width_m": None, "raw": grip,
+                },
+                action_ok=True,
+                status="needs_verification",
             )
         return Result(
             ok=True,
             primitive="open",
             evidence=f"{arm} opened to {grip.opening:.3f}",
-            data={"arm": arm, "opening": float(grip.opening), "raw": grip},
+            data={"arm": arm, "opening": float(grip.opening), "feedback_source": source, "raw": grip},
+            action_ok=True,
         )
 
     def lift(self, arm: str, dz: float = 0.08) -> Result:
@@ -478,18 +530,31 @@ class Skills:
     # -- evidence helpers ---------------------------------------------------
 
     def holding(self, arm: str) -> Result:
-        """Read current gripper opening as a weak holding check (no motion)."""
+        """Use measured opening as a weak check; command targets cannot prove a hold."""
 
         arm = _arm(arm)
         state = self.robo.state()
-        opening = float(state.arm(arm).gripper)
+        arm_state = state.arm(arm)
+        opening = float(arm_state.gripper)
+        source = _gripper_feedback_source(arm_state, "gripper_feedback_source")
+        if not _measured_gripper_feedback(source):
+            return Result(
+                ok=False,
+                primitive="holding",
+                evidence=f"{arm} grasp is unverified (feedback_source={source}); no measured opening is available",
+                data={
+                    "arm": arm, "opening": opening, "feedback_source": source,
+                    "holding": None, "likely_holding": None, "grasp_status": "unknown", "width_m": None,
+                },
+                status="needs_verification",
+            )
         # Measured opening: 0 = closed on nothing, >~0.01 often means something between fingers.
         likely = opening > 0.01
         return Result(
             ok=likely,
             primitive="holding",
             evidence=f"{arm} opening={opening:.3f} (likely_holding={likely})",
-            data={"arm": arm, "opening": opening, "likely_holding": likely},
+            data={"arm": arm, "opening": opening, "likely_holding": likely, "feedback_source": source},
             error=None if likely else "likely_empty",
         )
 
@@ -504,6 +569,8 @@ class Skills:
             "right_tcp": list(state.right.tcp_pos),
             "left_grip": float(state.left.gripper),
             "right_grip": float(state.right.gripper),
+            "left_grip_feedback_source": _gripper_feedback_source(state.left, "gripper_feedback_source"),
+            "right_grip_feedback_source": _gripper_feedback_source(state.right, "gripper_feedback_source"),
         }
         return Result(
             ok=not state.truncated,

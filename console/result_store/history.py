@@ -6,6 +6,7 @@ the selected result tree and video directories matched by native run IDs.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import mimetypes
@@ -56,6 +57,58 @@ def contained(path: Path, root: Path) -> bool:
         return True
     except (ValueError, OSError, RuntimeError):
         return False
+
+
+@lru_cache(maxsize=4096)
+def _agent_provider_error(result_path: Path, mtime_ns: int) -> dict | None:
+    """Read a finished policy verdict once per file version."""
+    policy = read_json(result_path)
+    error = policy.get("error")
+    if policy.get("environment_success") is True or not isinstance(error, dict):
+        return None
+    if (policy.get("status") == "planner_error" and error.get("type") == "provider_error"
+            and error.get("code") and error.get("message")):
+        return error
+
+    # Old planners could fail while reopening their first request directory. Attribute
+    # that failure to billing only when the archived response was the sole attempt.
+    suffix = "/model_io/request_0001/attempt_01"
+    if (policy.get("status") != "boot_error" or error.get("type") != "FileExistsError"
+            or policy.get("tool_turns") != 0
+            or not str(error.get("message")).replace("\\", "/").rstrip("'\"").endswith(suffix)):
+        return None
+    directory = result_path.parent
+    attempt = directory / "model_io" / "request_0001" / "attempt_01"
+    if ((attempt.parent / "attempt_02").exists() or (attempt.parent.parent / "request_0002").exists()
+            or not contained(attempt / "response.json", directory)
+            or not contained(attempt / "metadata.json", directory)):
+        return None
+    response = read_json(attempt / "response.json")
+    if (response.get("reason") == "NOT_ENOUGH_BALANCE"
+            and read_json(attempt / "metadata.json").get("status_code") == 403):
+        return {"type": "provider_error", "code": "NOT_ENOUGH_BALANCE", "http_status": 403,
+                "message": str(response.get("message") or "not enough balance"), "retryable": False}
+    return None
+
+
+def _with_provider_error(result, directory, execution_id):
+    if not execution_id or not isinstance(result, dict) or result.get("success") is not False:
+        return result
+    previous = result.get("error")
+    if result.get("source") == "robodojo_runtime" or (
+            previous and not (isinstance(previous, dict)
+                              and previous.get("code") == "policy_ended_before_task_success")):
+        return result
+    result_path = directory / "result.json"
+    if result_path.is_symlink():
+        return result
+    try:
+        error = _agent_provider_error(result_path, result_path.stat().st_mtime_ns)
+    except OSError:
+        return result
+    if not error or read_json(directory / "batch_runtime.json").get("execution_id") != execution_id:
+        return result
+    return {**result, "status": "exception", "error": error, "reason": error["message"]}
 
 
 def _live_trace(directory: Path) -> dict:
@@ -184,7 +237,7 @@ class HistoryCatalog:
             row, files = {"artifacts": []}, {}
             self._attach_agent_run(row, files, directory)
             agent_runs[key] = ({artifact["filename"]: artifact for artifact in row["artifacts"]}, files)
-            agent_result_dirs[key] = directory.name
+            agent_result_dirs[key] = directory.relative_to(self.agent_results_root).as_posix()
         if self.root.is_dir():
             for directory in self.root.glob("*/results/*"):
                 batch = directory.parent.parent.name
@@ -203,6 +256,8 @@ class HistoryCatalog:
                 agent_directory = agent_index.get((batch, str(run))) if run else None
                 if agent_directory is not None:
                     self._attach_agent_run(row, files, agent_directory)
+                    row["result"] = _with_provider_error(
+                        row.get("result"), agent_directory, row["identity"].get("execution_id"))
                 key = (batch, directory.name)
                 records[key], filemaps[key] = row, files
         with self._lock:
@@ -214,14 +269,30 @@ class HistoryCatalog:
             self._loaded = True
             self._expires = time.monotonic() + self.cache_seconds
 
+    def _valid_agent_directory(self, directory):
+        root = self.agent_results_root
+        if (not root or directory.parent.name == ".workspaces"
+                or directory.parent.is_symlink() or not contained(directory, root)):
+            return False
+        if directory.is_symlink():
+            # Only generated aliases to an opaque workspace inside this root are allowed.
+            target = directory.resolve()
+            return (target.parent == root.resolve() / ".workspaces"
+                    and re.fullmatch(r"[a-f0-9]{32}", target.name) is not None)
+        return True
+
     def _agent_run_index(self):
         index = {}
         root = self.agent_results_root
         if not root or not root.is_dir():
             return index
-        for metadata_path in root.glob("*/batch_runtime.json"):
+        # Bounded depth avoids traversing potentially huge model/frame artifacts.
+        paths = list(root.glob("*/batch_runtime.json"))
+        paths.extend(root.glob("*/*/batch_runtime.json"))
+        # Imported legacy copies must not shadow the canonical batch/instance directory.
+        for metadata_path in sorted(paths, key=lambda path: (len(path.relative_to(root).parts), str(path))):
             directory = metadata_path.parent
-            if directory.is_symlink() or not contained(metadata_path, root):
+            if metadata_path.is_symlink() or not self._valid_agent_directory(directory):
                 continue
             metadata = read_json(metadata_path)
             batch = metadata.get("batch_id")
@@ -254,7 +325,7 @@ class HistoryCatalog:
     def live_directory(self, batch_id, run_id):
         key = (batch_id, run_id)
         with self._lock:
-            if key not in self._live_dirs and time.monotonic() - self._live_index_at >= 2:
+            if (key not in self._live_dirs or not self._live_dirs[key].is_dir()) and time.monotonic() - self._live_index_at >= 2:
                 self._live_dirs = self._agent_run_index()
                 self._live_index_at = time.monotonic()
             directory = self._live_dirs.get(key)
@@ -275,9 +346,9 @@ class HistoryCatalog:
 
     def _attach_agent_run(self, row, files, directory):
         root = self.agent_results_root
-        if not root or directory.is_symlink() or not contained(directory, root):
+        if not self._valid_agent_directory(directory):
             return
-        row["agent_result_dir"] = directory.name
+        row["agent_result_dir"] = directory.relative_to(root).as_posix()
         artifacts = row["artifacts"]
 
         def add(path, name, kind, relative):
@@ -427,9 +498,14 @@ class HistoryCatalog:
             return dict(artifacts), dict(files)
 
     def agent_result_directory(self, batch_id, simulation_run_id):
-        self._refresh()
-        with self._lock:
-            return self._agent_result_dirs.get((batch_id, str(simulation_run_id)))
+        directory = self.live_directory(batch_id, simulation_run_id)
+        return directory.relative_to(self.agent_results_root).as_posix() if directory else None
+
+    def with_provider_error(self, batch_id, identity, result):
+        if not isinstance(result, dict) or result.get("success") is not False:
+            return result
+        directory = self.live_directory(batch_id, identity.get("simulation_run_id"))
+        return _with_provider_error(result, directory, identity.get("execution_id")) if directory else result
 
     def agent_result_directories(self):
         self._refresh()

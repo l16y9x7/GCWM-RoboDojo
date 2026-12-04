@@ -10,7 +10,7 @@ export ROBODOJO_BASE_URL="${ROBODOJOGO_MODEL_API_BASE_URL:?platform model endpoi
 : "${ROBODOJOGO_MODEL_API_KEY:?platform model credential is missing}"
 export ROBODOJO_API_KEY_ENV=ROBODOJOGO_MODEL_API_KEY
 export ROBODOJO_SAM3_API_URL="${ROBODOJO_SAM3_API_URL:-http://127.0.0.1:25552}"
-export ROBODOJO_RESULT_DIR="${ROBODOJO_RESULT_DIR:-${AGENT_RESULTS_ROOT:-/data4/skylar/Jasper/RoboDojoGo/results}}"
+export ROBODOJO_RESULT_DIR="${AGENT_RESULTS_ROOT:-/data4/robodojo/GCWM-RoboDojo/console/results}"
 source_root="/data4/mingyu/RoboDojo/versions/M2-run"
 export PYTHONPATH="$source_root/src:$xpl_root/..:$xpl_root${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1

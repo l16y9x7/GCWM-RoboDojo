@@ -12,7 +12,7 @@ Motion and grasping are this library's own (``hosts/robodojo_tools.py``): ``move
 full-pose IK in the host (``hosts/robodojo_kinematics.py``, the benchmark's URDF fitted to the
 reported poses exactly) and moves the grasp point along a straight line, so a program can
 orient the fingers for a grasp and bring an arm back to its starting pose; ``set_gripper`` (a
-full stroke that reports what it holds) and ``home`` complete the motion set.  Perception is
+stroke that reports available grasp evidence) and ``home`` complete the motion set. Perception is
 ``segment``, ``back_project`` and ``locate`` (an object's 3D extent from its mask).  Only what
 a program cannot compose from the others is a primitive: pushing down on a point is a ``move_to`` past
 the surface, a twist is a ``move_to`` with another ``roll``.  The calling convention is the
@@ -74,10 +74,14 @@ class ArmState:
         down, ``yaw`` alone says how the fingers lie and ``roll`` reads 0.
     eef_pos: position of the end-effector link (the wrist flange), metres.
     eef_quat: end-effector orientation as a unit quaternion [w, x, y, z].
-    gripper: measured gripper opening, normalised: 1.0 = open, 0.0 = closed on
-        nothing; closed on an object 0.002 + 0.109 x this reading is the
-        object's width in metres.
-        (Gripper COMMANDS use the opposite sign convention: see ``set_gripper``.)
+    gripper: reported opening, normalised: 1.0 = open, 0.0 = closed.
+        With ``gripper_feedback_source="command_target"`` this is a control
+        target, not actual finger separation or evidence of an empty/held object.
+        COMMANDS use a different convention: see ``set_gripper``.
+    gripper_feedback_source: ``"measured"``, ``"command_target"``,
+        ``"unspecified"`` for older backends, or ``"unavailable"`` when the
+        report is missing/invalid. In the last case ``gripper`` is only a
+        compatibility placeholder and must not be used as evidence.
     joints: the six arm joint angles, radians (the last turns the fingers about
         the pointing direction).
     """
@@ -90,6 +94,7 @@ class ArmState:
     eef_quat: tuple[float, float, float, float]
     gripper: float
     joints: tuple[float, ...]
+    gripper_feedback_source: str = "unspecified"
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,8 @@ class State:
     left / right: the two arms (``state.arm("left")`` picks one by name).
     truncated: the native-action budget of the episode is exhausted; no
         further motion is possible.
+    gripper_feedback_source: the episode's source for gripper reports; each
+        arm additionally marks a missing report as ``"unavailable"``.
     """
 
     step: int
@@ -109,6 +116,7 @@ class State:
     left: ArmState
     right: ArmState
     truncated: bool
+    gripper_feedback_source: str = "unspecified"
 
     def arm(self, name: str) -> ArmState:
         if name == "left":
@@ -195,13 +203,18 @@ class Gripper:
     """Outcome of ``set_gripper``.
 
     commanded: ``"closed"`` or ``"open"``.
-    opening: the opening once the fingers stopped (1.0 = open, 0.0 = closed on
-        nothing).
-    holding: after a close, the fingers stopped apart (an opening above 0.01,
-        about 3 mm): something is between them.  It does not say what: check
-        that the intended object moves with the arm.
-    width_m: after a close, the width of what is held, across the fingers
-        (0.0 when nothing is), else None.
+    opening: the final reported opening (1.0 = open, 0.0 = closed). A report
+        from ``"command_target"`` is not actual finger separation.
+    holding: a measured-opening heuristic, or None when no valid contact
+        inference is available. None means UNKNOWN, not empty; test with
+        ``is True`` / ``is False`` and inspect images before releasing.
+    width_m: width estimated from measured feedback after a close, otherwise
+        None. No width is inferred from command targets.
+    feedback_source: ``"measured"``, ``"command_target"``, ``"unspecified"``
+        for older backends, or ``"unavailable"``. An unavailable ``opening``
+        is only a compatibility placeholder, not evidence.
+    grasp_status: ``"likely_holding"``, ``"not_detected"``, or ``"unknown"``.
+        Even likely_holding does not identify the intended object.
     steps_used: native actions consumed.
     step: native actions executed so far (None if the runtime did not report it).
     truncated: the native-action budget ran out.
@@ -210,11 +223,13 @@ class Gripper:
     arm: str
     commanded: str
     opening: float
-    holding: bool
+    holding: bool | None
     width_m: float | None
     steps_used: int
     step: int | None
     truncated: bool
+    feedback_source: str = "unspecified"
+    grasp_status: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -415,13 +430,19 @@ def gripper_angles(quat: Sequence[float]) -> tuple[float, float, float]:
     return pitch, _wrap(yaw), _wrap(math.degrees(math.atan2(r21, r11)))
 
 
-def _arm_state(raw: dict[str, Any], name: str) -> ArmState:
+def _arm_state(
+    raw: dict[str, Any], name: str, *, gripper_feedback_source: str = "unspecified"
+) -> ArmState:
     pose = _sequence(raw.get(f"{name}_ee_pose"))
     if len(pose) != 7:
         pose = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
     r = _rotation(pose[3:])
     tcp = tuple(pose[i] + r[i][0] * TCP_OFFSET for i in range(3))
     pitch, yaw, roll = gripper_angles(pose[3:])
+    opening = _scalar(raw.get(f"{name}_ee_joint_state"), math.nan)
+    if not math.isfinite(opening):
+        opening = 0.0
+        gripper_feedback_source = "unavailable"
     return ArmState(
         tcp_pos=tcp,  # type: ignore[arg-type]
         pitch=round(pitch, 2),
@@ -429,8 +450,9 @@ def _arm_state(raw: dict[str, Any], name: str) -> ArmState:
         roll=round(roll, 2),
         eef_pos=pose[:3],  # type: ignore[arg-type]
         eef_quat=pose[3:],  # type: ignore[arg-type]
-        gripper=_scalar(raw.get(f"{name}_ee_joint_state")),
+        gripper=opening,
         joints=_sequence(raw.get(f"{name}_arm_joint_state")),
+        gripper_feedback_source=gripper_feedback_source,
     )
 
 
@@ -476,8 +498,9 @@ class RobodojoRobot(RobotBase):
 
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
     ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
-    leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    keeps the last gripper command. Reports (``state().left.gripper``,
+    ``Gripper.opening``) use 1.0 = open, 0.0 = closed. Check their feedback
+    source: a ``command_target`` report is not a measurement or grasp evidence.
 
     Every native action (one step of ``move_to``, ``set_gripper`` or
     ``home``) counts against the episode's
@@ -589,8 +612,8 @@ class RobodojoRobot(RobotBase):
             step: recorded step to read; ``-1`` is the latest, ``0`` the
                 initial scene.  A new step is recorded after every motion call.
         Returns:
-            State with ``left`` / ``right`` end-effector poses, measured
-            gripper openings and joint angles, and the ``truncated`` flag.
+            State with ``left`` / ``right`` end-effector poses, gripper reports
+            and their feedback source, joint angles, and the ``truncated`` flag.
         """
         return super().state(step)
 
@@ -854,9 +877,11 @@ class RobodojoRobot(RobotBase):
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
 
-        The command is repeated until the fingers stop (2 to 10 native
-        actions).  After a close, ``holding`` tells whether something stopped
-        the fingers apart and ``width_m`` how wide it is.  Later motions with
+        The command repeats until the reported opening stops changing (2 to
+        10 native actions). Only measured feedback supports a holding/width
+        heuristic; a stable command target does not prove the fingers stopped.
+        With command-target feedback ``holding=None`` and ``width_m=None``;
+        keep holding UNKNOWN until images provide evidence. Later motions with
         ``robo.KEEP`` keep commanding what was commanded last, so a held
         object stays squeezed and a partial opening stays as it is.
 
@@ -865,10 +890,11 @@ class RobodojoRobot(RobotBase):
             gripper: ``robo.CLOSE`` (1) or ``robo.OPEN`` (-1).
             opening: with ``robo.OPEN`` only: open to this reading
                 (0 < opening <= 1) instead of all the way, e.g. to reach
-                between close neighbours.  Something 0.002 + 0.109 x opening
-                metres wide then just fits between the fingers.
+                between close neighbours. This is a requested opening, not a
+                measurement of the resulting gap or the width of an object.
         Returns:
-            Gripper.  ``holding`` is not proof that the INTENDED object is
+            Gripper. None must not be interpreted as a failed or empty grasp.
+            A True ``holding`` is not proof that the INTENDED object is
             held: confirm it moves with the arm (wrist camera, or ``locate``
             it again after a lift).
         """
@@ -888,15 +914,33 @@ class RobodojoRobot(RobotBase):
             status = p.get("status") or {}
             state = self._latest_state()
             width = p.get("width_m")
+            source = str(p.get("feedback_source") or state.arm(arm).gripper_feedback_source)
+            reported_opening = _scalar(p.get("opening", state.arm(arm).gripper), math.nan)
+            if not math.isfinite(reported_opening):
+                reported_opening = 0.0
+                source = "unavailable"
+            holding = p.get("holding")
+            if holding is not True and holding is not False:
+                holding = None
+            if source in {"command_target", "unavailable"}:
+                holding = None
+            if holding is None:
+                width = None
+            grasp_status = (
+                "unknown" if holding is None else
+                "likely_holding" if holding else "not_detected"
+            )
             return Gripper(
                 arm=arm,
                 commanded=str(p.get("gripper") or ("closed" if command > 0 else "open")),
-                opening=float(p.get("opening", state.arm(arm).gripper)),
-                holding=bool(p.get("holding")),
+                opening=reported_opening,
+                holding=holding,
                 width_m=float(width) if width is not None else None,
                 steps_used=int(p.get("steps_used", 0)),
                 step=int(status["step"]) if status.get("step") is not None else None,
                 truncated=state.truncated,
+                feedback_source=source,
+                grasp_status=grasp_status,
             )
 
         return self._stateful("grip", kwargs, build)
@@ -969,12 +1013,14 @@ class RobodojoRobot(RobotBase):
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:
         summary = envelope.get("state") or {}
         raw = summary.get("state") or {}
+        source = str(summary.get("gripper_feedback_source") or "unspecified")
         return State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or summary.get("instruction") or ""),
-            left=_arm_state(raw, "left"),
-            right=_arm_state(raw, "right"),
+            left=_arm_state(raw, "left", gripper_feedback_source=source),
+            right=_arm_state(raw, "right", gripper_feedback_source=source),
             truncated=bool(envelope.get("truncated")),
+            gripper_feedback_source=source,
         )
 
     def _absorb(self, envelope: dict[str, Any] | None) -> None:
@@ -1003,6 +1049,7 @@ class RobodojoRobot(RobotBase):
                 round(arm.roll, 1),
             ]
             out[f"{name}_gripper"] = round(arm.gripper, 3)
+            out[f"{name}_gripper_feedback_source"] = arm.gripper_feedback_source
         out["truncated"] = state.truncated
         return out
 

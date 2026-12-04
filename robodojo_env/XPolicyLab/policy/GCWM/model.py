@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from XPolicyLab.model_template import ModelTemplate
+from XPolicyLab.utils.result_paths import allocate_result_directory
 
 from GCWM.hosts import xpolicylab_robodojo as host
 from GCWM.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
@@ -171,26 +172,12 @@ class Model(ModelTemplate):
             seed=layout,
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
-        seed_tag = "" if eval_seed in (None, "") else f"_s{eval_seed}"
         platform_identity = info.get("_robodojo_go_identity") or {}
         run_id = str(
             platform_identity.get("simulation_run_id")
             or os.environ.get("GCWM_RUN_ID")
             or ""
         )
-        out_base = self.result_dir / (
-            f"{task}{seed_tag}-{int(time.time())}"
-            f"{f'-{run_id}' if run_id else ''}"
-        )
-        out = out_base
-        collision = 0
-        while True:
-            try:
-                out.mkdir(parents=True, exist_ok=False)
-                break
-            except FileExistsError:
-                collision += 1
-                out = out_base.with_name(f"{out_base.name}-{collision}")
 
         def identity_value(platform_key: str, env_key: str) -> str:
             return os.environ.get(env_key) or str(platform_identity.get(platform_key) or "")
@@ -232,6 +219,9 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
+        out = allocate_result_directory(
+            self.result_dir, runtime, task=task, layout=layout, seed=eval_seed,
+        )
         trace_env = {
             "ROBODOJO_TRACE_SIMULATION_RUN_ID": run_id,
             "ROBODOJO_TRACE_EXECUTION_ID": runtime.get("execution_id", ""),

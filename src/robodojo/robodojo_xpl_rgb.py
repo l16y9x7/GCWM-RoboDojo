@@ -120,8 +120,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
     ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
-    leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    keeps the last gripper command. Reports (``state().left.gripper``,
+    ``Gripper.opening``) use 1.0 = open, 0.0 = closed. Check
+    ``gripper_feedback_source`` / ``feedback_source``: ``command_target``
+    reports the requested opening, not measured finger separation or grasp
+    evidence. Only measured feedback supports an opening-based holding
+    heuristic; an unknown ``holding`` is not evidence of an empty grasp.
 
     Every native action (one step of ``move_to``, ``set_gripper`` or
     ``home``) counts against the episode's

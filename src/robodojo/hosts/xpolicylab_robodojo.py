@@ -31,7 +31,7 @@ from typing import Any
 
 from ..prompt import TaskCard
 from ..robodojo import _arm_state
-from .robodojo_cell import Cell, _fmt, _opening
+from .robodojo_cell import Cell, _fmt
 from .robodojo_native import CAMERAS, NativeBackend, NativeToolkit
 from .xpolicylab_bridge import Bridge, BridgeEnv
 
@@ -85,12 +85,13 @@ def make_backend(toolkit: NativeToolkit) -> NativeBackend:
 def dump_card(toolkit: NativeToolkit, cell: Cell, out_dir: Path) -> TaskCard:
     """Write ``card.json`` plus the step-0 images and return the card.
 
-    Both arms' initial grasp points, gripper angles and measured openings.
+    Both arms' initial grasp points, gripper angles and available gripper reports.
     The evaluator's task-specific action limit is not part of the task card.
     """
 
     record = toolkit.state.records[0]
     raw = record["state"]
+    feedback_source = str(record.get("gripper_feedback_source") or "measured")
     card_dir = out_dir / "card"
     card_dir.mkdir(exist_ok=True)
     images: dict[str, str] = {}
@@ -102,13 +103,20 @@ def dump_card(toolkit: NativeToolkit, cell: Cell, out_dir: Path) -> TaskCard:
             images[camera] = str(target)
     facts: dict[str, Any] = {}
     for arm in ("left", "right"):
-        start = _arm_state(raw, arm)
+        start = _arm_state(raw, arm, gripper_feedback_source=feedback_source)
         facts[f"{arm} arm initial grasp point [x, y, z]"] = f"{_fmt(start.tcp_pos)} m"
         facts[f"{arm} gripper initial pitch / yaw / roll"] = (
             f"{round(start.pitch)} / {round(start.yaw)} / {round(start.roll)} deg"
         )
-        opening = _opening(raw.get(f"{arm}_ee_joint_state"))
-        facts[f"{arm} gripper opening"] = f"{opening:.2f} (1 = open, 0 = closed)"
+        if start.gripper_feedback_source == "command_target":
+            facts[f"{arm} gripper command target"] = (
+                f"{start.gripper:.2f} (1 = request open, 0 = request closed; "
+                "not measured finger separation or grasp evidence)"
+            )
+        elif start.gripper_feedback_source == "unavailable":
+            facts[f"{arm} gripper report"] = "unavailable; no opening or grasp evidence"
+        else:
+            facts[f"{arm} gripper opening"] = f"{start.gripper:.2f} (1 = open, 0 = closed)"
     card = TaskCard(
         suite=cell.suite,
         task=cell.task,
