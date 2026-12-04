@@ -24,6 +24,7 @@ from client_server.ws.protocol.keepalive import normalize_ws_ping
 from client_server.ws.protocol.messages import MessageType
 from client_server.ws.protocol.schemas import Frame
 from XPolicyLab.utils.process_data import decode_obs_images
+from XPolicyLab.utils.prompt_capture import evaluation_scope, install_prompt_capture
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +334,8 @@ class PolicyServer:
 
     async def _execute_frame(self, frame: Frame) -> Frame | None:
         try:
-            response = await self._dispatch_frame(frame)
+            with evaluation_scope(frame.evaluation_id):
+                response = await self._dispatch_frame(frame)
         except WsError as exc:
             # The client only receives str(exc), so a model failure wrapped in
             # CALL_FAILED/RESET_FAILED/INFER_FAILED would otherwise leave no
@@ -608,6 +610,7 @@ def main() -> None:
     policy_name = deploy_cfg.get("policy_name")
     if not policy_name:
         raise ValueError("policy_name must be specified in config")
+    install_prompt_capture(deploy_cfg)
     module = importlib.import_module(f"XPolicyLab.policy.{policy_name}.model")
     model_class = getattr(module, "Model")
     model = model_class(deploy_cfg)
