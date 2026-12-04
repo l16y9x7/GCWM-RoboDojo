@@ -1173,6 +1173,42 @@ def test_prompt_keeps_initial_grippers_but_hides_evaluator_limit(world, tmp_path
     assert "step_limit" not in repr(robot._ledger.records[-1].summary)
 
 
+def test_command_target_card_and_reference_do_not_claim_measured_grasp(world, tmp_path):
+    from robodojo.hosts.xpolicylab_robodojo import Cell, dump_card
+    from robodojo.play import build_prompt
+
+    scene, sam3, _prim = world
+    scene.grip.update(left=0.25, right=0.0)
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path)
+    toolkit.configure_gripper_feedback("command_target")
+    card = dump_card(toolkit, Cell(suite="arx_x5", task="test", seed=0), tmp_path)
+    prompt = build_prompt(card, budget_s=60)
+
+    assert "left gripper command target: 0.25" in prompt
+    assert "right gripper command target: 0.00" in prompt
+    assert "not measured finger separation or grasp evidence" in prompt
+    assert "left gripper opening:" not in prompt
+    assert "right gripper opening:" not in prompt
+    assert "command_target" in api_reference(get_adapter("robodojo_xpl_rgb").robot_cls)
+    assert "0.0 = closed on nothing" not in prompt
+    recorded = json.loads((tmp_path / "card.json").read_text())
+    assert recorded["facts"] == card.facts
+
+
+def test_card_does_not_label_missing_gripper_feedback_as_closed(world, tmp_path):
+    from robodojo.hosts.xpolicylab_robodojo import Cell, dump_card
+
+    scene, sam3, _prim = world
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path)
+    toolkit.configure_gripper_feedback("command_target")
+    del toolkit.state.records[0]["state"]["right_ee_joint_state"]
+    card = dump_card(toolkit, Cell(suite="arx_x5", task="test", seed=0), tmp_path)
+
+    assert card.facts["right gripper report"] == "unavailable; no opening or grasp evidence"
+    assert "right gripper command target" not in card.facts
+    assert "right gripper opening" not in card.facts
+
+
 def test_bridge_filters_legacy_action_limits_without_changing_gripper_observation():
     bridge = xb.Bridge()
     observation = {

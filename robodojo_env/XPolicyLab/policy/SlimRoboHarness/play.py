@@ -142,6 +142,16 @@ def play_episode(
     harness_events = None
     try:
         toolkit, daemons = host.boot(cell, out_dir, **boot_options)
+        configure_gripper = getattr(toolkit, "configure_gripper_feedback", None)
+        if not callable(configure_gripper):
+            raise RuntimeError(
+                "SlimRoboHarness requires a runtime with configure_gripper_feedback; "
+                "update the shared src/robodojo package together with this policy"
+            )
+        # Official XPolicyLab observations expose gripper control targets.
+        # Configure this episode before the task card or robot sees state.
+        configure_gripper(feedback_source="command_target")
+        result["gripper_feedback_source"] = "command_target"
         result["host"]["boot_options"] = _recordable(boot_options)
         if result["robodojo"].get("evaluation_id"):
             result["robodojo"]["source"] = "xpolicylab.websocket"

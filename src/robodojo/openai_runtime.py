@@ -569,28 +569,6 @@ def run_openai_agent(
             "(multiply pixel coordinates you read off an image by "
             f"{1 / factor:.3f} before using them as 1024x1024 coordinates)."
         )
-    if history_image_cameras is not None:
-        retained = ", ".join(history_image_cameras) or "none"
-        text += (
-            "\n\nImage history policy: when new images arrive, previous image batches "
-            f"retain only these camera views: {retained}. The latest image batch keeps "
-            "all available views, including explicit displays. Displays without a camera "
-            "source are removed when the next image batch arrives. Text and archived image "
-            f"files remain available. The total context limit is {max_context_images} images; "
-            "oldest images are removed first if this limit is exceeded."
-        )
-    if history_milestones_only:
-        text += (
-            "\n\nMilestone image history: only the latest head-camera checkpoint for each "
-            "confirmed, failed or blocked milestone remains as historical imagery. Initial "
-            "scene images and ordinary intermediate frames are latest-batch-only. Each "
-            "checkpoint image is preceded by its milestone, source and SAM3 evidence metadata. "
-            "A checkpoint is a policy self-check, not an environment success verdict. "
-            "Use the SAM3 relation and source camera/step: earlier or other-camera detections "
-            "are not detections on this head image. An empty detection list means no recorded "
-            "matching SAM3 evidence; never invent one. Rechecking a milestone replaces its "
-            "older checkpoint in context. Image archives and checkpoint records remain on disk."
-        )
     transcript.add(
         {"role": "user", "content": text}, card_images, image_cameras=initial_image_cameras,
     )

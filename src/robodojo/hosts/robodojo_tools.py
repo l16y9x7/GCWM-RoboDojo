@@ -10,7 +10,7 @@
 
 ``move_pose``    the grasp point to a position AND an orientation, along a straight line,
                  with the host's own IK (:mod:`.robodojo_kinematics`);
-``grip``         a full gripper stroke, repeated until the fingers stop, with what they hold;
+``grip``         a gripper stroke with the available feedback and grasp evidence;
 ``locate``       an object's 3D extent, heading and top from its masks in the colour cameras
                  (:mod:`.robodojo_sight`);
 ``back_project`` the world point a pixel shows;
@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD
+from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD, _scalar
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 
@@ -557,7 +557,10 @@ def move_pose(
 def grip(
     primitives: Any, arm: str = "right", gripper: float = 1, opening: float | None = None
 ) -> dict[str, Any]:
-    """Close (1) or open (-1) one gripper: repeat the command until the fingers stop.
+    """Close (1) or open (-1): repeat until the reported opening stops changing.
+
+    A command-target report is not a measurement of finger motion or contact.
+    In that mode the same actions are sent, but no grasp or width is inferred.
 
     ``opening`` (0..1, with an open command only) opens to that reading instead of all the
     way, e.g. to reach between close neighbours.
@@ -594,15 +597,28 @@ def grip(
             break
     measured = _opening(state, arm)
     closing = command == 0.0
-    holding = bool(closing and measured > HOLD_MIN_OPENING)
-    width = GRIP_ZERO_M + GRIP_SPAN_M * measured if holding else 0.0
+    feedback_source = getattr(primitives, "gripper_feedback_source", "measured")
+    if not math.isfinite(_scalar(state.get(f"{arm}_ee_joint_state"), math.nan)):
+        feedback_source = "unavailable"
+    holding = (
+        bool(closing and measured > HOLD_MIN_OPENING)
+        if feedback_source == "measured" else None
+    )
+    width = (
+        (GRIP_ZERO_M + GRIP_SPAN_M * measured if holding else 0.0)
+        if holding is not None and closing else None
+    )
     return {
         "arm": arm,
         "gripper": "closed" if closing else "open",
         "opening": round(measured, 3),
         "opening_before": round(before, 3),
         "holding": holding,
-        "width_m": round(width, 4) if closing else None,
+        "width_m": round(width, 4) if width is not None else None,
+        "feedback_source": feedback_source,
+        "grasp_status": "unknown" if holding is None else (
+            "likely_holding" if holding else "not_detected"
+        ),
         "steps_used": steps,
         "status": {"step": status["step"]} if "step" in status else {},
     }

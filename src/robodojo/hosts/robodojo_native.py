@@ -106,6 +106,7 @@ class Steps:
         self.root = Path(out_dir) / "steps"
         self.root.mkdir(parents=True, exist_ok=True)
         self.records: list[dict[str, Any]] = []
+        self.gripper_feedback_source = "measured"
 
     def record(self, obs: dict[str, Any], status: dict[str, Any]) -> int:
         step = len(self.records)
@@ -138,6 +139,7 @@ class Steps:
         self.records.append(
             {
                 "state": _plain(obs.get("state") or {}),
+                "gripper_feedback_source": self.gripper_feedback_source,
                 "instruction": instruction_of(obs),
                 "truncated": bool(spent or status.get("over")),
                 "cameras": cameras,
@@ -266,6 +268,7 @@ class NativeToolkit:
     ) -> None:
         obs = env.get_obs()
         self._primitives = _Primitives(env, sam3_client)
+        self._primitives.gripper_feedback_source = "measured"
         self.state = Steps(out_dir)
         self._verdict = verdict
         self._lock = threading.Lock()
@@ -290,6 +293,22 @@ class NativeToolkit:
         if bridge is not None and callable(getattr(bridge, "subscribe_frames", None)):
             bridge.subscribe_frames(self._record_bridge_frame)
             self._frame_unsubscribe = bridge.unsubscribe_frames
+
+    def configure_gripper_feedback(self, feedback_source: str = "command_target") -> None:
+        """Declare this episode's gripper report before its first motion.
+
+        ``command_target`` disables contact/width inferences without changing
+        commands or KEEP. Other toolkit instances retain their own setting.
+        """
+        if feedback_source not in {"measured", "command_target"}:
+            raise ValueError("gripper feedback must be 'measured' or 'command_target'")
+        with self._lock:
+            if len(self.state.records) > 1:
+                raise RuntimeError("configure gripper feedback before the first motion")
+            self._primitives.gripper_feedback_source = feedback_source
+            self.state.gripper_feedback_source = feedback_source
+            for record in self.state.records:
+                record["gripper_feedback_source"] = feedback_source
 
     def enable_perception_evidence(self, context_provider=None) -> None:
         """Audit actual SAM calls for this episode; ordinary episodes stay unchanged."""
@@ -350,6 +369,7 @@ class NativeToolkit:
                 "state": record["state"],
                 "instruction": record["instruction"],
                 "cameras": record["cameras"],
+                "gripper_feedback_source": record["gripper_feedback_source"],
             },
             "log": {"tool": tool, "result": payload},
         }

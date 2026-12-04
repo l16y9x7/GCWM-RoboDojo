@@ -36,22 +36,42 @@ Preferred staged grammar (each irreversible step in its own cell):
 ```python
 import harness, primitives
 plan, memory, verify = harness.Plan(), harness.Memory(), harness.Verify()
+plan.add_milestone("grasp", target="the red cube held", evidence="object follows fingers")
 sk = primitives.bind(robo)
 
 obj = sk.find("the red cube")      # Result; pass directly to later skills
 sk.approach_top("right", obj)      # inspect
 sk.descend_grasp("right", obj)     # inspect
-grip = sk.close("right")           # confirm holding
-sk.lift("right", dz=0.08)
-support = sk.find("the blue cube")
-sk.place_on("right", support)      # do not open yet
-sk.open("right")
-sk.home()
+grip = sk.close("right")           # a completed command still needs visual verification
+progress = verify.check_result("grasp", grip)
+plan.mark("grasp", progress["plan_status"], note=progress["evidence"])
+# End the cell and inspect current images before choosing the next action.
 ```
 
-Each call returns `Result(ok, evidence, data, error)` for `verify.check(...)`.
+Each call returns `Result` with `ok`, `status`, `action_ok`, `evidence`, `data`, and
+`error`. `verify.check_result(...)` records primitive progress; a passed command
+does not confirm an entire milestone. Use `verify.check(ok=True/False, ...)` only
+for an explicit evidence-based milestone verdict.
 `approach_top` / `descend_grasp` / `place_on` accept a `find` Result, a locate object, or `[x,y,z]`.
 Low-level `robo.*` remains available for unusual motions.
+
+SlimRoboHarness configures its native toolkit per episode with
+`gripper_feedback_source="command_target"`: official XPolicyLab gripper observations
+contain control targets, not measured finger openings. Raw gripper results expose
+`feedback_source="command_target"`, `holding=None`, `grasp_status="unknown"`, and
+`width_m=None`. Zero must not be interpreted as an empty grasp. A completed
+`close`/`open` returns `action_ok=True`, `ok=False`, `status="needs_verification"`,
+and no error; the readonly `holding` check has the same pending status without
+claiming an action was executed. `require()` blocks pending results.
+
+Pending checks keep the plan `in_progress`, do not create a failed milestone image,
+and do not trigger any automatic open. Confirm using current permitted observations;
+SAM3 localization alone is not proof of contact or a stable hold. Snapshots and ledger
+entries label their gripper feedback source. Other strategies keep the shared native
+toolkit's default behavior unless they opt into this mode. The client, observation
+payloads, action format, and simulator are unchanged. Deployment must include both
+this policy package and its updated shared `src/robodojo` runtime. Startup rejects
+an older runtime that cannot declare the feedback source, before constructing the robot.
 
 ## Installation
 
@@ -85,7 +105,8 @@ EVAL_ENV_TYPE=debug bash eval.sh RoboDojo stack_bowls no-checkpoint arx_x5 joint
 
 1. **Plan** — first `python` cell: `import harness`; set goal and milestones with observable evidence.
 2. **Execute** — bounded action phase for the current milestone only.
-3. **Verify** — after motion: `verify.check(...)`, `plan.mark(...)`, update `memory` on failures/skills.
+3. **Verify** — log progress via `verify.check_result(...)`; confirm milestone evidence with
+   `verify.check(...)`, then `plan.mark(...)`. Pending results are not failures.
 4. **Finish** — when the final milestone is evidence-confirmed, or when stuck after recovery.
 
 Episode outputs under `result_dir` include `harness_final/` and `harness_snapshot.json` for inspection.
@@ -119,6 +140,9 @@ request does not age the current batch. Each retained checkpoint carries adjacen
 with its milestone target, status, evidence, original image source and related SAM3
 records. Rechecking a milestone replaces its old image and adjacent metadata together.
 The 40-image total includes the latest batch; oldest images are removed above that cap.
+The runtime enforces retention, replacement and eviction in code. These mechanics are
+not appended to the model prompt; the prompt only distinguishes historical evidence
+from current observations. Per-image milestone and SAM3 source metadata remain attached.
 
 SAM3 tracing records actual calls without adding detections. Records include the prompt
 or point, source camera/primitive step/RGB fingerprint, found/score/box/centroid/area,
@@ -144,5 +168,5 @@ Offline (no simulator / no LLM):
 
 ```bash
 # from the repo root
-python -m pytest tests/test_slimroboharness_policy.py -q
+python -m pytest tests/test_command_gripper_feedback.py tests/test_slim_gripper_feedback.py tests/test_milestone_capture.py tests/test_slim_harness_ledger.py -q
 ```

@@ -255,19 +255,50 @@ HARNESS_FILES: dict[str, str] = {
                 evidence: str,
                 observation: str = "",
             ) -> dict:
+                """Record an explicit evidence-based milestone verdict, not command success."""
+                if not isinstance(ok, bool):
+                    raise TypeError("ok must be a verified bool; use check_result for pending outcomes")
                 record = {
                     "milestone": str(milestone),
-                    "ok": bool(ok),
+                    "ok": ok,
                     "evidence": str(evidence),
                     "observation": str(observation),
                 }
+                return self._append(record, capture=True)
+
+            def check_result(self, milestone: str, result, *, observation: str = "") -> dict:
+                """Log primitive progress without turning command success into a milestone verdict.
+
+                Use the returned ``plan_status`` with Plan.mark. Confirm completion
+                separately with check(ok=True, ...) after inspecting the evidence.
+                """
+                status = result.status
+                if status not in {"passed", "failed", "needs_verification"}:
+                    raise ValueError(f"invalid primitive result status: {status!r}")
+                pending = status == "needs_verification"
+                record = {
+                    "milestone": str(milestone),
+                    "kind": "primitive_result",
+                    "primitive": str(result.primitive),
+                    "status": status,
+                    "ok": None if pending else status == "passed",
+                    "action_ok": result.action_ok,
+                    "plan_status": "failed" if status == "failed" else "in_progress",
+                    "evidence": str(result.evidence),
+                    "observation": str(observation or result.observation),
+                    "error": result.error,
+                }
+                return self._append(record, capture=status == "failed")
+
+            def _append(self, record: dict, *, capture: bool) -> dict:
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
-                checkpoint = emit("verify.check", {
-                    "record": dict(record), "plan": plan_snapshot(),
-                })
-                if checkpoint is not None:
-                    record["checkpoint"] = checkpoint
+                if capture:
+                    checkpoint = emit("verify.check", {
+                        "record": dict(record), "plan": plan_snapshot(),
+                    })
+                    if checkpoint is not None:
+                        record["checkpoint"] = checkpoint
                 return record
 
             def recent(self, n: int = 5) -> list:
@@ -302,7 +333,11 @@ HARNESS_FILES: dict[str, str] = {
         def _arm_fields(state: Any, arm: str) -> dict:
             handle = state.arm(arm)
             tcp = [round(float(v), 4) for v in handle.tcp_pos]
-            return {"tcp": tcp, "gripper": round(float(handle.gripper), 3)}
+            return {
+                "tcp": tcp,
+                "gripper": round(float(handle.gripper), 3),
+                "gripper_feedback_source": getattr(handle, "gripper_feedback_source", "unspecified"),
+            }
 
 
         class Ledger:
@@ -359,7 +394,7 @@ HARNESS_FILES: dict[str, str] = {
                 arms: tuple = ("left", "right"),
                 note: str = "",
             ) -> dict:
-                """Record arm poses and gripper openings, plus current object estimates."""
+                """Record arm poses and source-labelled gripper values, plus object estimates."""
                 data = self._read()
                 record = {
                     "name": str(name),
@@ -404,7 +439,11 @@ HARNESS_FILES: dict[str, str] = {
                     last = data["checkpoints"][-1]
                     lines.append(f"LEDGER last checkpoint: {last['name']} at step {last['step']}")
                     for arm, fields in sorted(last["arms"].items()):
-                        lines.append(f"  {arm}: tcp={fields['tcp']} gripper={fields['gripper']}")
+                        source = fields.get("gripper_feedback_source", "unspecified")
+                        lines.append(
+                            f"  {arm}: tcp={fields['tcp']} gripper={fields['gripper']} "
+                            f"(feedback_source={source})"
+                        )
                 return "\\n".join(lines)
 
             def show(self) -> dict:
@@ -423,22 +462,23 @@ PRIMITIVES_CONTRACT = textwrap.dedent(
     `robo.move_to` / `robo.set_gripper` for ordinary pick-place work:
 
     ```python
-    import primitives
+    import harness, primitives
+    plan, verify = harness.Plan(), harness.Verify()
+    plan.add_milestone("grasp", target="the red cube held", evidence="object follows fingers")
     sk = primitives.bind(robo)
 
     obj = sk.find("the red cube")                 # perceive → Result
     sk.approach_top("right", obj)                 # accepts find Result; INSPECT
     sk.descend_grasp("right", obj)                # descend; INSPECT alignment
-    grip = sk.close("right")                      # irreversible; confirm holding
-    sk.lift("right", dz=0.08)
-    support = sk.find("the blue cube")
-    sk.place_on("right", support)                 # carry + descend; do not open yet
-    sk.open("right")                              # release; INSPECT placement
-    sk.home()
+    grip = sk.close("right")                      # command completion is not proof of holding
+    progress = verify.check_result("grasp", grip)
+    plan.mark("grasp", progress["plan_status"], note=progress["evidence"])
+    # End this cell. Inspect current images before choosing the next action.
     ```
 
 
-    Primitive catalogue (all return `Result(ok, evidence, data, error)`):
+    Primitive catalogue (all return `Result` with `ok`, `status`, `action_ok`,
+    `evidence`, `data` and `error`):
 
     | Primitive | Role |
     | --- | --- |
@@ -456,14 +496,34 @@ PRIMITIVES_CONTRACT = textwrap.dedent(
     Grammar rules:
     - Keep observe → approach → descend → close → lift → place → open → home
       in **separate cells** whenever the next action depends on new evidence.
-    - After each motion-bearing primitive, feed `result.ok` / `result.evidence`
-      into `verify.check(...)` and `plan.mark(...)`.
+    - After each motion-bearing primitive, use `verify.check_result(milestone, result)`
+      and its `plan_status` for `plan.mark(...)`. A passed primitive means that
+      primitive's own check passed, not that the whole milestone is confirmed.
+    - `status="needs_verification"` is pending, not failed. `ok=False` in that
+      case is a conservative guard; `action_ok=True` only means the command completed.
+      Do not pass that `ok` to `verify.check` as a physical verdict. `require()`
+      blocks unverified outcomes as well as failures.
     - Composites like `place_on` still do **not** open the gripper; release is
       always an explicit `open` cell.
     - Low-level `robo.*` remains available for unusual motions; prefer primitives
       for the common path.
     - Primitives are general skills, not task recipes: choose arguments from the
       current official description and live observations only.
+
+    Gripper feedback in this SlimRoboHarness episode:
+    - Official XPolicyLab gripper observations are control targets. With
+      `feedback_source="command_target"`, raw `Gripper.opening` and
+      `state().arm(arm).gripper` are reported targets, not measured finger openings.
+      Zero does not prove an empty grasp; a nonzero value does not prove a hold.
+    - `holding=None`, `grasp_status="unknown"`, and `width_m=None` express missing
+      physical evidence. `close`, `open`, and `holding` return `needs_verification`.
+      Unknown or unavailable sources must also stay unverified.
+    - Use current permitted images and object motion to verify the outcome.
+      SAM3 detection/segmentation can locate an object, but is not contact or holding
+      proof. Keep gripper commands while gathering evidence; do not reopen a gripper
+      or release supporting fingers solely because of a zero target or pending result.
+      During a handoff, uncertainty is a reason to inspect before releasing support.
+    - Raw `robo.*`, snapshots and the ledger carry the same source semantics.
     """
 )
 
@@ -509,15 +569,19 @@ HARNESS_CONTRACT = textwrap.dedent(
 
     3. **Verify (after every motion-bearing cell).**
        - Inspect returned images and state.
-       - `verify.check(milestone, ok=result.ok, evidence=result.evidence, observation=...)`.
-       - `plan.mark(milestone, "confirmed"|"blocked"|"in_progress", note=...)`.
+       - Log primitive progress with `progress = verify.check_result(milestone, result)`
+         and `plan.mark(milestone, progress["plan_status"], note=progress["evidence"])`.
+         Passed commands and pending evidence keep the milestone `in_progress`.
+       - After inspecting evidence for the actual milestone target, explicitly use
+         `verify.check(milestone, ok=True_or_False, evidence=..., observation=...)`,
+         then `plan.mark(milestone, "confirmed"|"failed"|"blocked", note=...)`.
+         If the evidence is still uncertain, keep `in_progress` and gather evidence.
        - `verify.check(...)` and confirmed/failed/blocked `plan.mark(...)` capture
          the current head-camera image immediately, even if the same cell later moves.
          The return value's `checkpoint` identifies that evidence. These are your
          self-checks, not the simulator's final success verdict.
-       - Historical images retain only the latest checkpoint for each milestone.
-         Ordinary latest views remain available for the next decision. Record checks
-         when a phase is confirmed or fails; `in_progress` does not create a checkpoint.
+       - Record checks when a phase is confirmed or fails;
+         `in_progress` does not create a checkpoint.
        - Checkpoints include actual SAM3 evidence when it exists. `same_image` is
          a head detection on that exact step/image; `same_native_step_other_camera`
          means another camera within the same native primitive stage, not proof of the
@@ -525,7 +589,8 @@ HARNESS_CONTRACT = textwrap.dedent(
          no SAM3 call was recorded, not success.
          Capture does not trigger an extra SAM3 call. Read `harness/checkpoints.jsonl`
          to recover the structured evidence and its source references.
-       - On failure: `memory.remember_failure(...)`, recover, then continue.
+       - On an actual failure: `memory.remember_failure(...)`, recover, then continue.
+         `needs_verification` alone is not a failure or a reason to open/retry a grasp.
        - On useful reusable procedure: `memory.remember_skill(name, how=...)`.
 
     4. **Finish.**
