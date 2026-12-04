@@ -48,6 +48,7 @@ def test_slim_play_forwards_task_card_camera_order_and_history_option(
     backend = SimpleNamespace(solved=lambda: True, env_steps=lambda: 0, episode_over=lambda: False)
     host_toolkit = SimpleNamespace(
         close=lambda: None, configure_gripper_feedback=lambda **_kwargs: None,
+        configure_motion_safety=lambda **kwargs: kwargs,
     )
     host = SimpleNamespace(
         boot=lambda *_args, **_kwargs: (host_toolkit, []),

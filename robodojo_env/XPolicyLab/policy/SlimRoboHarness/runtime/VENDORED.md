@@ -1,0 +1,45 @@
+# SlimRoboHarness private runtime
+
+This directory is a working-tree snapshot of this repository's `src/robodojo`
+runtime, including the current motion, gripper-feedback and image-history fixes.
+It is imported only as `XPolicyLab.policy.SlimRoboHarness.runtime` (or underneath
+the importing policy package), never installed or aliased as top-level `robodojo`.
+Other policies continue to use their existing runtime.
+
+`SOURCE.json` records the source base commit and SHA-256 hashes of the original
+source bytes. The snapshot includes uncommitted source changes, so the base commit
+alone does not identify its contents. The unused standalone CLI entrypoints are
+excluded. Knowledge Markdown, LICENSE and NOTICE are included for distribution.
+
+The initial bundling changes relocated namespaces/resources:
+
+- `robots.py` resolves adapter imports relative to this package.
+- `robodojo_xpl_rgb.py` points its host at this package's host module.
+- `prompt.py` reads knowledge resources from this package.
+
+The private copy now also implements phase-one progressive disclosure: a compact
+core contract and API index replace the eager full prompt, and a read-only skill
+loader supplies detailed operating guides/API documentation on first use. The
+tool interface and prompt assembly are therefore intentionally different from the
+shared source. `SOURCE.json` still records the **original imported snapshot**,
+not hashes of the subsequent private implementation.
+
+Existing `robodojo` strings in observation/action protocols, robot identifiers,
+environment variables and result schemas are intentionally unchanged; they are
+not imports. Motion implementations and the official client contract are unchanged
+by the progressive-disclosure work. The skill loader keeps loaded text in history;
+this phase does not implement document eviction or rewrite action evidence.
+
+Integration with the updated repository also carries forward provider-error
+classification and unique request archive numbering, so planner retries preserve
+earlier exchanges and non-retryable quota failures stop promptly.
+
+Changes to the repository's shared runtime are not automatically picked up here.
+Future SlimRoboHarness runtime fixes must update this private copy and its tests.
+When deliberately refreshing from the shared source, preserve namespace relocation
+and private prompt/tool behavior, record the new source snapshot, and rerun isolation
+and policy regression tests.
+
+The official XPolicyLab framework, simulator, Python dependencies and configured
+model/SAM3 services remain external dependencies. Bundling this library does not
+by itself supply those services or establish official evaluation readiness.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from types import SimpleNamespace
 
@@ -41,7 +42,12 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
      "insufficient_quota"),
     ((503, {"error": "temporarily unavailable"}), None),
 ])
-def test_provider_failure_and_planner_retry(tmp_path, monkeypatch, first, error_code):
+@pytest.mark.parametrize("runtime", [
+    "robodojo.play",
+    "XPolicyLab.policy.SlimRoboHarness.runtime.play",
+])
+def test_provider_failure_and_planner_retry(tmp_path, monkeypatch, first, error_code, runtime):
+    play = importlib.import_module(runtime)
     monkeypatch.chdir(tmp_path)
     backend = SimpleNamespace(solved=lambda: False, env_steps=lambda: 0)
     card = SimpleNamespace(task_language="stack bowls", images={})

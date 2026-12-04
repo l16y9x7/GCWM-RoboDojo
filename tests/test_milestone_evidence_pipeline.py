@@ -14,12 +14,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from robodojo.arms import ArmToolkit
-from robodojo.hosts.perception_evidence import image_fingerprint
-from robodojo.hosts.robodojo_native import CAMERAS, NativeBackend, NativeToolkit
-from robodojo.hosts.sam3_local import Segmented
-from robodojo.openai_runtime import run_openai_agent
-from robodojo.robodojo_xpl_rgb import RobodojoOfficialColourRobot
+from XPolicyLab.policy.SlimRoboHarness import evidence
+from XPolicyLab.policy.SlimRoboHarness.runtime.arms import ArmToolkit
+from XPolicyLab.policy.SlimRoboHarness.runtime.hosts.perception_evidence import image_fingerprint
+from XPolicyLab.policy.SlimRoboHarness.runtime.hosts.robodojo_native import CAMERAS, NativeBackend, NativeToolkit
+from XPolicyLab.policy.SlimRoboHarness.runtime.hosts.sam3_local import Segmented
+from XPolicyLab.policy.SlimRoboHarness.runtime.openai_runtime import run_openai_agent
+from XPolicyLab.policy.SlimRoboHarness.runtime.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
 
 POLICY = Path(__file__).resolve().parents[1] / "robodojo_env/XPolicyLab/policy/SlimRoboHarness"
@@ -109,9 +110,21 @@ def _pixels(data):
         return np.asarray(image).tolist()
 
 
+def _assert_model_context(actual, checkpoint):
+    assert "sam3_detections" not in actual
+    assert actual["sam3_count"] == len(checkpoint["sam3_detections"])
+    assert set(actual) == (set(checkpoint) - {"sam3_detections"}) | {"sam3_count"}
+    for key in set(checkpoint) - {"sam3_detections"}:
+        assert actual[key] == checkpoint[key]
+    encoded = json.dumps(actual)
+    for detection in checkpoint["sam3_detections"]:
+        assert detection["id"] not in encoded
+        assert detection["input_image_ref"] not in encoded
+        assert detection["result"]["mask_ref"] not in encoded
+
+
 def test_seeded_harness_sam_checkpoint_arm_runtime_evidence_pipeline(tmp_path, monkeypatch):
     harness = _load_module("_evidence_pipeline_harness", POLICY / "harness.py", monkeypatch)
-    evidence = _load_module("_evidence_pipeline_recorder", POLICY / "evidence.py", monkeypatch)
     previous_path = list(sys.path)
     previous_seeded = {
         name: module for name, module in sys.modules.items()
@@ -240,9 +253,16 @@ print(verify.check("A", ok=True, evidence="A reconfirmed", observation="at step 
     assert [ctx["checkpoint_id"] for _, ctx in first_batch if ctx] == [
         checkpoints[1]["checkpoint_id"], checkpoints[2]["checkpoint_id"],
     ]
+    first_contexts = [context for _, context in first_batch if context]
+    assert [context["sam3_count"] for context in first_contexts] == [1, 3]
+    assert all(context["sam3_status"] == "recorded" for context in first_contexts)
+    for context, checkpoint in zip(first_contexts, checkpoints[1:3], strict=True):
+        _assert_model_context(context, checkpoint)
     final_images = _request_images(requests[-1])
     final_contexts = [context for _, context in final_images if context]
-    assert final_contexts == [checkpoints[2], checkpoints[3]]
+    assert len(final_contexts) == 2
+    for context, checkpoint in zip(final_contexts, checkpoints[2:4], strict=True):
+        _assert_model_context(context, checkpoint)
     assert len(final_images) == 5
     assert [_pixels(data) for data, context in final_images if context is None] == [
         _pixels(native.state.load_bytes(f"{camera}.png", step=4)) for camera in CAMERAS
@@ -261,4 +281,9 @@ print(verify.check("A", ok=True, evidence="A reconfirmed", observation="at step 
         assert len(entries) == len(actual_images)
         for entry, (data, context) in zip(entries, actual_images, strict=True):
             assert Path(entry["image_ref"]).read_bytes() == data
-            assert entry.get("context") == by_ref[entry["image_ref"]]["context"] == context
+            archived_context = by_ref[entry["image_ref"]]["context"]
+            assert entry.get("context") == archived_context
+            if archived_context is None:
+                assert context is None
+            else:
+                _assert_model_context(context, archived_context)

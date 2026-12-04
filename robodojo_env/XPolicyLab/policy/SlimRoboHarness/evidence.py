@@ -157,7 +157,7 @@ class MilestoneRecorder:
                     raise TypeError("head-camera artifact must be PNG bytes")
                 from PIL import Image
 
-                from robodojo.hosts.perception_evidence import image_fingerprint
+                from .runtime.hosts.perception_evidence import image_fingerprint
 
                 with Image.open(io.BytesIO(data)) as image:
                     fingerprint = image_fingerprint(image.convert("RGB"))

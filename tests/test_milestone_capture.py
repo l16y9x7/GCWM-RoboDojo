@@ -14,9 +14,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from PIL import Image
 
-from robodojo._backend import Ledger
-from robodojo.arms import ArmToolkit
-from robodojo.hosts.perception_evidence import image_fingerprint
+from XPolicyLab.policy.SlimRoboHarness.runtime._backend import Ledger
+from XPolicyLab.policy.SlimRoboHarness.runtime.arms import ArmToolkit
+from XPolicyLab.policy.SlimRoboHarness.runtime.hosts.perception_evidence import image_fingerprint
 
 PACKAGE = Path(__file__).resolve().parents[1] / "robodojo_env/XPolicyLab/policy/SlimRoboHarness"
 
@@ -327,14 +327,22 @@ def test_real_slim_play_binds_perception_context_and_checkpoint_images(
     backend.solved = lambda: True
     enabled = []
     configured = []
+    motion_configured = []
+
+    def configure_motion(**options):
+        motion_configured.append(options)
+        return {"enabled": options["enabled"], "settle_actions": 3}
+
     host_toolkit = SimpleNamespace(
         close=lambda: None,
         enable_perception_evidence=lambda **options: enabled.append(options),
         configure_gripper_feedback=lambda **options: configured.append(options),
+        configure_motion_safety=configure_motion,
     )
 
     def make_backend(_toolkit):
         assert configured == [{"feedback_source": "command_target"}]
+        assert motion_configured == [{"enabled": True}]
         return backend
 
     host = SimpleNamespace(
@@ -373,6 +381,7 @@ verify.check("pick", ok=True, evidence="held")
     )
     assert result["error"] is None
     assert result["gripper_feedback_source"] == "command_target"
+    assert result["motion_safety"] == {"enabled": True, "settle_actions": 3}
     assert len(captured) == 1
     assert captured[0]["source"]["native_step"] == 1
     assert Path(result["milestone_evidence"]["index"]).is_file()
@@ -380,11 +389,16 @@ verify.check("pick", ok=True, evidence="held")
     assert "harness.events" not in sys.modules
 
 
-def test_slim_rejects_old_runtime_before_constructing_a_robot(policy_modules, monkeypatch, tmp_path):
+@pytest.mark.parametrize("gripper_supported", [False, True])
+def test_slim_rejects_old_runtime_before_constructing_a_robot(
+    policy_modules, monkeypatch, tmp_path, gripper_supported,
+):
     play = policy_modules.play
     closed = []
     constructed = []
     host_toolkit = SimpleNamespace(close=lambda: closed.append(True))
+    if gripper_supported:
+        host_toolkit.configure_gripper_feedback = lambda **_kwargs: None
     host = SimpleNamespace(
         boot=lambda *_args, **_kwargs: (host_toolkit, []),
         make_backend=lambda _toolkit: constructed.append(True),
@@ -394,6 +408,8 @@ def test_slim_rejects_old_runtime_before_constructing_a_robot(policy_modules, mo
     cell = SimpleNamespace(suite="test", task="test", seed=0, cuda_device=0, max_episode_steps=10)
     result = play.play_episode(cell, tmp_path / "run", model="test")
     assert result["status"] == "boot_error"
-    assert "update the shared src/robodojo package" in result["error"]["message"]
+    assert "restore the matching bundled SlimRoboHarness.runtime" in result["error"]["message"]
+    required = "configure_motion_safety" if gripper_supported else "configure_gripper_feedback"
+    assert required in result["error"]["message"]
     assert constructed == []
     assert closed == [True]

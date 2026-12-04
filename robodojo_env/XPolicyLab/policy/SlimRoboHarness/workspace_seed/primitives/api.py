@@ -11,7 +11,11 @@ sk.approach_top("right", obj)          # cell boundary: inspect images
 sk.descend_grasp("right", obj)         # cell boundary: inspect alignment
 grip = sk.close("right")               # cell boundary: confirm holding
 sk.lift("right", dz=0.08)
-sk.place_at("right", [x, y, z])
+# Each transport stage belongs in its own cell; inspect before advancing.
+raised = sk.place_at("right", [x, y, z], stage="raise")
+shifted = sk.place_at("right", [x, y, z], stage="translate", transit_z=raised.data["transit_z"])
+lowered = sk.place_at("right", [x, y, z], stage="descend", transit_z=raised.data["transit_z"])
+# Verify the object's placement before deciding to release it.
 sk.open("right")
 sk.home()
 ```
@@ -24,11 +28,37 @@ Prefer staged calls over composites; keep irreversible actions alone in a cell.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Sequence
 
 from .results import Result
 
 _ARMS = ("left", "right")
+# Match move_to's documented Cartesian arrival tolerance. Stage motions still
+# keep the measured fixed coordinates, rather than correcting them diagonally.
+_TRANSPORT_POSITION_TOL_M = 0.01
+
+
+def _finite_number(value: Any, name: str, *, nonnegative: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number) or (nonnegative and number < 0):
+        suffix = "nonnegative " if nonnegative else ""
+        raise ValueError(f"{name} must be a finite {suffix}number")
+    return number
+
+
+def _finite_xyz(value: Any, name: str) -> list[float]:
+    xyz = _xyz(value)
+    if not all(math.isfinite(component) for component in xyz):
+        raise ValueError(f"{name} must contain three finite coordinates")
+    return xyz
+
+
+def _transport_rejected(primitive: str, error: str, evidence: str, **data: Any) -> Result:
+    return Result(ok=False, primitive=primitive, evidence=evidence, error=error,
+                  action_ok=False, data={"next_stage": None, **data})
 
 
 def _gripper_feedback_source(value: Any, field: str = "feedback_source") -> str:
@@ -221,24 +251,43 @@ class Skills:
                 error=f"{type(exc).__name__}: {exc}",
                 data={"arm": arm, "xyz": target},
             )
-        ok = bool(getattr(move, "reached", False)) and not bool(getattr(move, "blocked", False))
+        partial = bool(getattr(move, "partial", False))
+        try:
+            final_xyz = _finite_xyz(getattr(move, "final_xyz", None), "final_xyz")
+        except (OverflowError, TypeError, ValueError):
+            final_xyz = None
+        ok = (bool(getattr(move, "reached", False))
+              and not bool(getattr(move, "blocked", False)) and not partial and final_xyz is not None)
+
+        def measurement(value: Any, digits: int) -> str:
+            try:
+                return f"{_finite_number(value, 'motion feedback'):.{digits}f}"
+            except (OverflowError, TypeError, ValueError):
+                return "unavailable"
+
+        position_text = tuple(round(v, 3) for v in final_xyz) if final_xyz is not None else "unavailable"
         return Result(
             ok=ok,
             primitive="goto",
             evidence=(
-                f"{arm} reached {tuple(round(v, 3) for v in move.final_xyz)}; "
-                f"err={move.dist_to_target_m:.3f}m/{move.orientation_error_deg:.1f}deg"
+                f"{arm} {'reached' if ok else 'stopped at'} {position_text}; "
+                f"err={measurement(getattr(move, 'dist_to_target_m', None), 3)}m/"
+                f"{measurement(getattr(move, 'orientation_error_deg', None), 1)}deg"
             ),
-            observation=str(getattr(move, "note", None) or getattr(move, "ik_error", None) or ""),
+            observation=str(getattr(move, "stop_reason", None) or getattr(move, "note", None)
+                            or getattr(move, "ik_error", None) or ""),
             data={
                 "arm": arm,
                 "reached": bool(move.reached),
                 "blocked": bool(move.blocked),
-                "partial": bool(getattr(move, "partial", False)),
-                "final_xyz": list(move.final_xyz),
+                "partial": partial,
+                "stop_reason": getattr(move, "stop_reason", None),
+                "final_xyz": final_xyz,
                 "raw": move,
             },
-            error=None if ok else (move.ik_error or "not_reached"),
+            error=None if ok else ("partial_motion" if partial else
+                                  (getattr(move, "ik_error", None) or
+                                   ("motion_feedback_unavailable" if final_xyz is None else "not_reached"))),
         )
 
     def approach_top(
@@ -405,13 +454,19 @@ class Skills:
         )
 
     def lift(self, arm: str, dz: float = 0.08) -> Result:
-        """Lift the named arm by ``dz`` metres while keeping the gripper command."""
+        """Lift vertically, keeping the measured wrist orientation and gripper command."""
 
-        arm = _arm(arm)
-        state = self.robo.state()
-        pos = list(state.arm(arm).tcp_pos)
-        pos[2] += float(dz)
-        result = self.goto(arm, pos, pitch=90.0, keep_hold=True)
+        try:
+            arm = _arm(arm)
+            distance = _finite_number(dz, "dz", nonnegative=True)
+            current = self.robo.state().arm(arm)
+            pos = _finite_xyz(current.tcp_pos, "current tcp_pos")
+            orientation = {name: _finite_number(getattr(current, name), name)
+                           for name in ("pitch", "yaw", "roll")}
+            pos[2] = _finite_number(pos[2] + distance, "lift target z")
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            return _transport_rejected("lift", "invalid_lift", str(exc))
+        result = self.goto(arm, pos, **orientation, keep_hold=True, path="line")
         result.primitive = "lift"
         return result
 
@@ -420,22 +475,102 @@ class Skills:
         arm: str,
         xyz: Sequence[float],
         *,
-        pitch: float = 90.0,
+        pitch: float | None = None,
         yaw: float | None = None,
+        roll: float | None = None,
         clearance: float = 0.06,
+        transit_z: float | None = None,
+        stage: str = "raise",
     ) -> Result:
-        """Carry to above ``xyz``, descend to place height; do not open yet."""
+        """Execute one orientation-preserving transport stage, without releasing.
 
-        arm = _arm(arm)
-        target = _xyz(xyz)
-        above = [target[0], target[1], target[2] + float(clearance)]
-        pre = self.goto(arm, above, pitch=pitch, yaw=yaw, keep_hold=True)
-        if not pre.ok:
-            pre.primitive = "place_at"
-            return pre
-        down = self.goto(arm, target, pitch=pitch, yaw=yaw, keep_hold=True)
-        down.primitive = "place_at"
-        return down
+        Call ``raise``, inspect, then ``translate``, inspect, then ``descend``.
+        Pass the returned ``transit_z`` to later stages. Its default is
+        max(current TCP z, target z + clearance); it is a path height, not a
+        guarantee of obstacle clearance. Explicit orientation changes must be
+        made with a separate ``goto`` and inspected before transport.
+
+        Reaching any stage, including the final descent, still requires visual
+        verification of the object. It does not certify a successful placement.
+        """
+
+        try:
+            arm = _arm(arm)
+            if stage not in ("raise", "translate", "descend"):
+                raise ValueError("stage must be 'raise', 'translate', or 'descend'")
+            target = _finite_xyz(xyz, "xyz")
+            clear = _finite_number(clearance, "clearance", nonnegative=True)
+            minimum_z = _finite_number(target[2] + clear, "target z + clearance")
+            current = self.robo.state().arm(arm)
+            position = _finite_xyz(current.tcp_pos, "current tcp_pos")
+            orientation = {name: _finite_number(getattr(current, name), name)
+                           for name in ("pitch", "yaw", "roll")}
+            for name, requested in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
+                if requested is not None:
+                    angle = _finite_number(requested, name)
+                    difference = (angle - orientation[name] + 180.0) % 360.0 - 180.0
+                    if abs(difference) > 1e-6:
+                        return _transport_rejected(
+                            "place_at", "transport_orientation_change",
+                            f"{name} differs from the current wrist orientation; use a separate goto and inspect first",
+                            stage=stage,
+                        )
+            height = (max(position[2], minimum_z) if transit_z is None
+                      else _finite_number(transit_z, "transit_z"))
+            if height < minimum_z:
+                raise ValueError("transit_z must be at least target z + clearance")
+            if stage == "raise" and height + _TRANSPORT_POSITION_TOL_M < position[2]:
+                raise ValueError("raise transit_z must not be below the current TCP height")
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            return _transport_rejected("place_at", "invalid_transport", str(exc), stage=stage)
+
+        details = {"arm": arm, "stage": stage, "target_xyz": target,
+                   "transit_z": height, "orientation": orientation}
+        if stage == "raise":
+            # A small measured overshoot must neither lower the arm nor change
+            # the fixed transit height returned to subsequent stages.
+            waypoint = [position[0], position[1], max(position[2], height)]
+            next_stage = "translate"
+        elif stage == "translate":
+            if position[2] + _TRANSPORT_POSITION_TOL_M < height:
+                return _transport_rejected(
+                    "place_at", "transport_height_not_reached",
+                    "raise to transit_z and inspect before translating", **details,
+                )
+            waypoint = [target[0], target[1], position[2]]
+            next_stage = "descend"
+        else:
+            if math.hypot(position[0] - target[0], position[1] - target[1]) > _TRANSPORT_POSITION_TOL_M:
+                return _transport_rejected(
+                    "place_at", "transport_xy_not_aligned",
+                    "translate to the target XY and inspect before descending", **details,
+                )
+            if target[2] > position[2]:
+                return _transport_rejected(
+                    "place_at", "transport_target_above_current",
+                    "descend cannot raise the TCP; begin a new raised transport", **details,
+                )
+            waypoint = [position[0], position[1], target[2]]
+            next_stage = None
+
+        motion = self.goto(arm, waypoint, **orientation, keep_hold=True, path="line")
+        reached = bool(motion.ok) and not bool(motion.data.get("partial"))
+        details.update(waypoint_xyz=waypoint, motion_reached=reached,
+                       next_stage=next_stage if reached else stage,
+                       transport_complete=stage == "descend" and reached,
+                       placement_verified=False, motion=motion.to_dict())
+        if not reached:
+            return Result(
+                ok=False, primitive="place_at", evidence=motion.evidence,
+                observation=motion.observation, data=details,
+                error=motion.error or "transport_stage_incomplete", action_ok=False,
+            )
+        return Result(
+            ok=False, primitive="place_at",
+            evidence=f"{stage} motion reached its waypoint; object placement is unverified",
+            observation="Inspect the current images and held object before advancing or releasing; transit_z does not prove obstacle clearance.",
+            data=details, action_ok=True, status="needs_verification",
+        )
 
     def place_on(
         self,
@@ -444,27 +579,33 @@ class Skills:
         *,
         clearance: float = 0.02,
         approach_clearance: float = 0.08,
+        transit_z: float | None = None,
+        stage: str = "raise",
     ) -> Result:
-        """Carry above a support object and descend to its top + clearance; do not open."""
+        """One transport stage toward a support's top, preserving the held orientation.
 
-        arm = _arm(arm)
-        xyz = _obj_xyz(support)
-        top_z = _obj_top_z(support)
-        if xyz is None or top_z is None:
-            return Result(
-                ok=False,
-                primitive="place_on",
-                evidence="support has no center_xyz/top_z",
-                error="bad_support",
-            )
-        place_xyz = [xyz[0], xyz[1], float(top_z) + float(clearance)]
-        return self.place_at(
-            arm,
-            place_xyz,
-            pitch=90.0,
-            yaw=_obj_yaw(support),
-            clearance=float(approach_clearance),
-        )
+        ``clearance`` offsets the target above the support; ``approach_clearance``
+        sets the minimum transit height above that target. Neither proves that
+        the path is obstacle-free. Inspect between stages and before releasing.
+        """
+
+        try:
+            arm = _arm(arm)
+            offset = _finite_number(clearance, "clearance", nonnegative=True)
+            approach = _finite_number(approach_clearance, "approach_clearance", nonnegative=True)
+            xyz = _obj_xyz(support)
+            top_z = _obj_top_z(support)
+            if xyz is None or top_z is None:
+                raise ValueError("support has no center_xyz/top_z")
+            xyz = _finite_xyz(xyz, "support center_xyz")
+            top = _finite_number(top_z, "support top_z")
+            target_z = _finite_number(top + offset, "support top_z + clearance")
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            return _transport_rejected("place_on", "bad_support", str(exc), stage=stage)
+        result = self.place_at(arm, [xyz[0], xyz[1], target_z], clearance=approach,
+                               transit_z=transit_z, stage=stage)
+        result.primitive = "place_on"
+        return result
 
     def home(self, arm: str = "both") -> Result:
         """Return arm(s) to the episode start pose."""

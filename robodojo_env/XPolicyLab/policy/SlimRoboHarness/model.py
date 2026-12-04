@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from XPolicyLab.model_template import ModelTemplate
-from XPolicyLab.utils.result_paths import allocate_result_directory
 
-from robodojo.hosts import xpolicylab_robodojo as host
-from robodojo.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
+from .result_paths import allocate_result_directory
+from .runtime.hosts import xpolicylab_robodojo as host
+from .runtime.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
 
 ARM_DIM, EE_DIM = [6, 6], [1, 1]
 ROBOT = "robodojo_xpl_rgb"

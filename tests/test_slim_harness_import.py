@@ -12,13 +12,9 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-SRC = REPO / "src"
 PKG = REPO / "robodojo_env" / "XPolicyLab" / "policy" / "SlimRoboHarness"
 
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-
-from robodojo.sandbox import make_builtins  # noqa: E402
+from XPolicyLab.policy.SlimRoboHarness.runtime.sandbox import make_builtins  # noqa: E402
 
 
 def _load_harness_module():

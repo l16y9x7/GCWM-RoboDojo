@@ -234,6 +234,15 @@ class _ModelExchange:
 # -- the loop -------------------------------------------------------------------
 
 
+def _model_image_context(context: dict[str, Any]) -> dict[str, Any]:
+    """Keep checkpoint meaning in the prompt; leave detailed SAM3 traces in archives."""
+    projected = {key: value for key, value in context.items() if key != "sam3_detections"}
+    detections = context.get("sam3_detections")
+    if isinstance(detections, list):
+        projected["sam3_count"] = len(detections)
+    return projected
+
+
 @dataclass
 class _ContextImage:
     sent: dict[str, Any]
@@ -350,7 +359,9 @@ class _Transcript:
                     recorded_part["camera"] = camera
                     entry.annotation = {
                         "type": "text",
-                        "text": "Milestone image context: " + json.dumps(context, ensure_ascii=False),
+                        "text": "Milestone image context: " + json.dumps(
+                            _model_image_context(context), ensure_ascii=False,
+                        ),
                     }
                     parts_sent.append(entry.annotation)
                     parts_recorded.append(entry.annotation)
@@ -526,8 +537,10 @@ def run_openai_agent(
     total image limit. Unknown sources (including explicit displays) are latest-only.
     ``initial_image_cameras`` identifies the task-card images in ``image_paths`` order.
     ``history_milestones_only`` retains only the latest confirmed/failed/blocked
-    head-camera checkpoint per milestone in history. Its semantic and perception
-    metadata travels with that image and is evicted from context with it.
+    head-camera checkpoint per milestone in history. Its milestone metadata and
+    detection status/count travel with that image and are evicted from context
+    with it. Detailed SAM3 records remain in image/checkpoint archives and are
+    omitted from the model's image annotation.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
