@@ -82,7 +82,7 @@ def result_directory(
     metadata = dict(runtime)
     batch_id = str(metadata.get("batch_id") or "")
     item_id = str(metadata.get("item_id") or "")
-    resolved = _scheduler_metadata(batch_id, item_id, Path(database).resolve() if database else _DEFAULT_DATABASE)
+    resolved = {} if metadata.get("batch_name") else _scheduler_metadata(batch_id, item_id, Path(database).resolve() if database else _DEFAULT_DATABASE)
     metadata.update({k: v for k, v in resolved.items() if v is not None})
     batch_name = str(metadata.get("batch_name") or batch_id or "unbatched")
     metadata["batch_name"] = batch_name

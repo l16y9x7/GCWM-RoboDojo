@@ -545,58 +545,68 @@ required final state is unconfirmed.
 
 ## Module 3: Motion Rules
 
-### Grasping and Carrying
+### Grasping
 
-#### Approach the Target
+Follow this procedure to grasp an object:
 
-First move near the target and stop before closing the gripper. Inspect the
-images and robot state; relocalize or make a small correction if needed.
-Close the gripper only after the approach appears credible and aligned with
-the target.
+1. Move to a pre-grasp position near the target and stop before closing the
+   gripper.
+2. Check whether the position is accurate: closing the gripper from the
+   current position should grasp the object. Reposition or make a small
+   correction if needed.
+3. Close the gripper, then use gripper feedback and visual information to
+   confirm a stable grasp.
 
-#### Close the Gripper and Confirm the Grasp
+### Picking Up
 
-Close the gripper in its own tool call. When it returns, inspect gripper
-feedback, robot state, and images before deciding what to do next. Lift or
-transport only after evidence confirms that the target is actually held.
+Warning: Do not pick up irregular objects that are prone to slipping with the
+gripper oriented vertically downward.
 
-When available, combine a `holding` signal or measured gripper opening with
-visual evidence. A closed gripper or successful command alone does not prove a
-grasp. If the evidence is unclear, hold the current pose and continue
-observing, relocalize, or adjust; do not begin transport.
+Follow this procedure to pick up an object:
+
+1. Confirm a stable grasp on the object; adjust the gripper orientation if
+   needed.
+2. Lift the object high enough and confirm that it is held securely.
+3. Move the arm above the target location.
 
 ### Placement
 
-Keep the gripper closed while moving near the destination, then stop and
-inspect. Check the images and robot state, and correct the position if needed.
-Release only in a later, separate tool call once alignment is credible. After
-releasing, inspect the images and state to confirm that the object was placed
-successfully.
+Follow this procedure to place an object:
+
+1. Keep the gripper closed and move above the target location.
+2. Stop and check whether the position is correct in the vertical plane;
+   correct it if needed.
+3. Lower the arm until the object is stably resting on the supporting surface
+   or inside the container.
+4. Open the gripper, then inspect the images and state to confirm that the
+   object is stably placed.
 
 ### Insertion
 
-For an insertion, first move the working hand to the approach position aligned
-with the insertion point and stop before entering it. In a separate tool call,
-move the other hand to a suitable observation position where it can see the
-insertion point and the working hand without blocking either. Inspect the
-images and robot state to confirm the working hand and object are aligned with
-the opening. Only after alignment is confirmed, use a separate tool call to
-perform the insertion. If alignment is uncertain, adjust or observe again; do
-not insert based only on the commanded pose.
+Follow this procedure to insert an object:
+
+1. Move the working hand to an approach position aligned with the opening and
+   stop before entering it.
+2. Move the other hand to a suitable observation position where it can see
+   both the opening and the working hand without blocking either.
+3. Inspect the images and robot state to confirm that the working hand and
+   object are aligned with the opening.
+4. Insert only after alignment is confirmed.
+5. If alignment is uncertain, adjust and observe again.
 
 ### Two-arm Collaboration and Handoffs
 
-When handing an object between hands, approach from opposite sides of the
-object, with the hands facing each other.
+When handing off an object, approach it from opposite sides, with the two
+hands facing each other.
 
 Perform a handoff in stages, using a separate tool call for each stage:
 
 1. Keep the holding hand's gripper closed until the receiving hand is confirmed
    to have a secure grasp.
-2. After the receiving hand closes its gripper, inspect images and available
-   state to confirm it actually holds the object.
-3. Only after the receiving hand's grasp is confirmed may the holding hand
-   release.
+2. After the receiving hand closes its gripper, inspect the images and
+   available state to confirm that it has actually grasped the object.
+3. The holding hand may release only after the receiving hand's secure grasp
+   is confirmed.
 4. After the holding hand releases, confirm the receiving hand still holds the
    object, then move the hands out of the handoff area one at a time.
 
