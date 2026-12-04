@@ -64,6 +64,28 @@ def _image_bytes(request):
     return [data for data, _ in _images(request)]
 
 
+def _assert_model_context(actual, archived):
+    if archived is None:
+        assert actual is None
+        return
+    assert "sam3_detections" not in actual
+    expected_keys = set(archived) - {"sam3_detections"}
+    if isinstance(archived.get("sam3_detections"), list):
+        expected_keys.add("sam3_count")
+        assert actual["sam3_count"] == len(archived["sam3_detections"])
+    assert set(actual) == expected_keys
+    for key in set(archived) - {"sam3_detections", "sam3_count"}:
+        assert actual[key] == archived[key]
+
+
+def _assert_images(request, expected):
+    actual = _images(request)
+    assert len(actual) == len(expected)
+    for (data, context), (expected_data, archived_context) in zip(actual, expected, strict=True):
+        assert data == expected_data
+        _assert_model_context(context, archived_context)
+
+
 def _run(tmp_path, rounds, *, initial=True, before_tool=None, **options):
     paths = []
     if initial:
@@ -127,8 +149,7 @@ def _run(tmp_path, rounds, *, initial=True, before_tool=None, **options):
         assert archived_bytes == [data for data, _ in sent]
         for entry, (_, context) in zip(refs, sent, strict=True):
             assert entry.get("context") == archived_by_ref[entry["image_ref"]]["context"]
-            if entry.get("context") is not None:
-                assert context == entry["context"]
+            _assert_model_context(context, entry.get("context"))
     for entry in archive:
         assert Path(entry["image_ref"]).is_file()
         context = entry["context"]
@@ -166,6 +187,9 @@ def test_only_milestone_heads_age_into_history_and_blocked_evidence_is_retained(
 def test_new_checkpoint_replaces_older_history_for_same_milestone(tmp_path):
     first = _context("cp-a1", "A", b"A first")
     second = _context("cp-a2", "A", b"A blocked retry", status="blocked", step=2)
+    for context, detection_id in [(first, "d-old-private"), (second, "d-retry-private")]:
+        context["sam3_status"] = "recorded"
+        context["sam3_detections"] = [{"id": detection_id, "relation": "same_image"}]
     other = _context("cp-b", "B", b"B latest", step=3)
     requests, archive, _ = _run(tmp_path, [
         [_result([(b"A first", "cam_head", first)])],
@@ -177,6 +201,10 @@ def test_new_checkpoint_replaces_older_history_for_same_milestone(tmp_path):
     assert _image_bytes(requests[2]) == [b"A blocked retry"]
     assert _image_bytes(requests[3]) == [b"A blocked retry", b"B latest"]
     assert [entry["context"]["checkpoint_id"] for entry in archive] == ["cp-a1", "cp-a2", "cp-b"]
+    assert [entry["context"] for entry in archive] == [first, second, other]
+    assert "sam3_detections" not in json.dumps(requests)
+    assert "d-old-private" not in json.dumps(requests)
+    assert "d-retry-private" not in json.dumps(requests)
     # The removed image's adjacent JSON block must disappear as well.
     assert "cp-a1" not in json.dumps(requests[-1])
 
@@ -197,15 +225,15 @@ def test_same_cell_multiple_checkpoints_keep_latest_for_each_milestone(tmp_path)
     assert "cp-a1" not in json.dumps(requests[2])
 
 
-def test_checkpoint_camera_and_sam3_metadata_stay_bound_to_their_image(tmp_path):
+def test_checkpoint_keeps_source_and_sam3_summary_in_requests_and_details_in_archive(tmp_path):
     head = _context("cp-head", "A", b"head")
-    head["sam3_status"] = "available"
+    head["sam3_status"] = "recorded"
     head["sam3_detections"] = [
         {"id": "d-head", "label": "red block", "relation": "same_image"},
         {"id": "d-earlier", "label": "blue block", "relation": "earlier_evidence"},
     ]
     wrist = _context("cp-wrist", "B", b"wrist", camera="cam_left_wrist", step=2)
-    wrist["sam3_status"] = "available"
+    wrist["sam3_status"] = "recorded"
     wrist["sam3_detections"] = [{"id": "d-wrist", "label": "bowl", "relation": "same_image"}]
     unknown = _context("cp-unknown", "Unknown", b"unknown")
     latest = _context("cp-latest", "C", b"latest", step=3)
@@ -215,19 +243,26 @@ def test_checkpoint_camera_and_sam3_metadata_stay_bound_to_their_image(tmp_path)
         [_result([(b"latest", "cam_head", latest)])],
     ], initial=False)
 
-    assert _images(requests[1]) == [(b"head", head), (b"wrist", wrist), (b"unknown", unknown)]
-    assert _images(requests[2]) == [(b"head", head), (b"latest", latest)]
+    _assert_images(requests[1], [(b"head", head), (b"wrist", wrist), (b"unknown", unknown)])
+    _assert_images(requests[2], [(b"head", head), (b"latest", latest)])
+    assert [context["sam3_count"] for _, context in _images(requests[1])] == [2, 1, 0]
+    assert _images(requests[1])[0][1]["sam3_status"] == "recorded"
     assert {Path(entry["image_ref"]).read_bytes(): entry["camera"] for entry in archive} == {
         b"head": "cam_head", b"wrist": "cam_left_wrist", b"unknown": None, b"latest": "cam_head",
     }
-    assert "d-wrist" not in json.dumps(requests[2])
-    assert "d-earlier" in json.dumps(requests[2])
+    assert [entry["context"] for entry in archive] == [head, wrist, unknown, latest]
+    for detail in ("sam3_detections", "d-head", "d-earlier", "d-wrist", "red block", "blue block"):
+        assert detail not in json.dumps(requests)
+    assert head["sam3_detections"][1]["id"] == "d-earlier"
 
 
 def test_milestone_history_keeps_forty_image_fifo_cap_and_removes_context_pairs(tmp_path):
     first = [(f"head {index}".encode(), "cam_head",
               _context(f"cp-{index}", f"milestone {index}", f"head {index}".encode(), step=index))
              for index in range(40)]
+    for index, (_, _, context) in enumerate(first):
+        context["sam3_status"] = "recorded"
+        context["sam3_detections"] = [{"id": f"private-detection-{index}"}]
     latest = [(b"new head", "cam_head", _context("cp-new", "new", b"new head", step=40)),
               (b"new wrist", "cam_left_wrist", None)]
     requests, archive, _ = _run(tmp_path, [[_result(first)], [_result(latest)]],
@@ -239,19 +274,43 @@ def test_milestone_history_keeps_forty_image_fifo_cap_and_removes_context_pairs(
                           if context]
     assert remaining_contexts == [f"cp-{index}" for index in range(2, 40)] + ["cp-new"]
     assert len(archive) == 42
+    assert [entry["context"] for entry in archive[:40]] == [item[2] for item in first]
+    assert "private-detection-" not in json.dumps(requests)
     assert '"checkpoint_id": "cp-0"' not in json.dumps(requests[2])
     assert '"checkpoint_id": "cp-1"' not in json.dumps(requests[2])
 
 
 def test_false_milestone_option_preserves_previous_head_history_behavior(tmp_path):
-    requests, _, _ = _run(tmp_path, [
-        [_result([(b"ordinary head", "cam_head", None), (b"wrist", "cam_left_wrist", None)])],
-        [_result([(b"latest head", "cam_head", None)])],
+    first = _context("cp-first", "A", b"first checkpoint")
+    second = _context("cp-second", "A", b"second checkpoint", step=2)
+    for context, detection_id in [(first, "private-first"), (second, "private-second")]:
+        context["sam3_status"] = "recorded"
+        context["sam3_detections"] = [{"id": detection_id}]
+    requests, archive, _ = _run(tmp_path, [
+        [_result([(b"ordinary head", "cam_head", None), (b"wrist", "cam_left_wrist", None),
+                  (b"first checkpoint", "cam_head", first)])],
+        [_result([(b"latest head", "cam_head", None), (b"second checkpoint", "cam_head", second)])],
     ], history_milestones_only=False)
 
     assert _image_bytes(requests[-1]) == [
-        b"initial head without milestone", b"ordinary head", b"latest head",
+        b"initial head without milestone", b"ordinary head", b"first checkpoint",
+        b"latest head", b"second checkpoint",
     ]
+    assert [entry["context"] for entry in archive if entry["context"]] == [first, second]
+    assert "sam3_detections" not in json.dumps(requests)
+    assert "private-first" not in json.dumps(requests)
+    assert "private-second" not in json.dumps(requests)
+
+
+def test_context_without_sam3_details_is_unchanged(tmp_path):
+    context = _context("cp-no-sam", "A", b"head")
+    del context["sam3_detections"]
+    requests, archive, _ = _run(tmp_path, [
+        [_result([(b"head", "cam_head", context)])],
+    ], initial=False)
+
+    assert _images(requests[-1]) == [(b"head", context)]
+    assert archive[0]["context"] == context
 
 
 def test_failed_checkpoint_remains_as_historical_evidence(tmp_path):
@@ -262,7 +321,7 @@ def test_failed_checkpoint_remains_as_historical_evidence(tmp_path):
         [_result([(b"next goal", "cam_head", next_goal)])],
     ], initial=False)
 
-    assert _images(requests[-1]) == [(b"failed grasp", failed), (b"next goal", next_goal)]
+    _assert_images(requests[-1], [(b"failed grasp", failed), (b"next goal", next_goal)])
 
 
 def test_unfinished_or_missing_checkpoint_id_does_not_replace_confirmed_history(tmp_path):
@@ -279,7 +338,7 @@ def test_unfinished_or_missing_checkpoint_id_does_not_replace_confirmed_history(
     ], initial=False)
 
     assert _image_bytes(requests[2]) == [b"confirmed", b"in progress", b"missing checkpoint id"]
-    assert _images(requests[3]) == [(b"confirmed", confirmed), (b"latest", latest)]
+    _assert_images(requests[3], [(b"confirmed", confirmed), (b"latest", latest)])
 
 
 def test_later_tool_cannot_mutate_earlier_images_checkpoint_or_sam3_context(tmp_path):
@@ -304,7 +363,7 @@ def test_later_tool_cannot_mutate_earlier_images_checkpoint_or_sam3_context(tmp_
         _result([(b"second image", "cam_head", shared)]),
     ]], initial=False, before_tool=mutate_for_second_tool)
 
-    assert _images(requests[-1]) == [
+    _assert_images(requests[-1], [
         (b"first image", expected_first), (b"second image", expected_second),
-    ]
+    ])
     assert [entry["context"] for entry in archive] == [expected_first, expected_second]

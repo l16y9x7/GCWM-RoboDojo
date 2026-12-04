@@ -257,6 +257,7 @@ def play_episode(
             if (
                 status == "completed"
                 and generation.get("errors")
+                and (generation.get("provider_error") or {}).get("retryable", True)
                 and not arm_toolkit.turns
                 and attempts < max_attempts
             ):
@@ -299,7 +300,8 @@ def play_episode(
             and not result["environment_success"]
         ):
             result["status"] = "planner_error"
-            result["reason"] = "provider error mid-episode"
+            result["error"] = result["generation"].get("provider_error")
+            result["reason"] = (result["error"] or {}).get("message") or "provider error mid-episode"
         result["env_steps_total"] = backend.env_steps()
         if status == "completed" and returncode != 0:
             result["notes"].append(f"the agent loop exited {returncode}")

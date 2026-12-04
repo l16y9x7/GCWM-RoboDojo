@@ -21,6 +21,9 @@ def eval_function_decorator(policy_model_name, Func_and_Class_name):
 
 def main(deploy_cfg):
     """Main entry: load model, start server, run indefinitely"""
+    from XPolicyLab.utils.prompt_capture import install_prompt_capture
+
+    install_prompt_capture(deploy_cfg)
     # Extract basic arguments
     policy_name = deploy_cfg.get("policy_name")
     port = deploy_cfg.get("port")

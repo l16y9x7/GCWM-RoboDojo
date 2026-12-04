@@ -37,6 +37,10 @@ existing shared `src/robodojo` or installed dependency. Changes to that shared s
 do not automatically update this bundled snapshot; port and test relevant changes
 inside `runtime/` when updating SlimRoboHarness.
 
+Result directories use the console's shared layout helper when installed; on an
+official XPolicyLab checkout without that extension, the package creates unique
+opaque episode directories under the configured result root.
+
 ## Progressive disclosure
 
 The initial prompt contains one compact execution contract, a generated Robot API

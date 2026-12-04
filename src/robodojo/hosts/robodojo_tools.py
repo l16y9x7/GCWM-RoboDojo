@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import zlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -128,6 +129,39 @@ HOLD_MIN_OPENING = 0.01
 #: span: with it a 3.5 cm cube read 2.6 cm.
 GRIP_ZERO_M = 0.0023
 GRIP_SPAN_M = 0.1091
+
+
+@dataclass(frozen=True)
+class MotionSafety:
+    """Opt-in line planning and bounded waypoint tracking, per native toolkit.
+
+    Feedback is the observed arm joints (and their FK TCP), never gripper/holding
+    inference. Thresholds tolerate normal dynamics; a failure is not a collision
+    diagnosis. Settle retries hold the current waypoint rather than advancing.
+    """
+
+    enabled: bool = False
+    joint_tolerance_rad: float = 0.08
+    position_tolerance_m: float = 0.015
+    settle_actions: int = 3
+    min_progress_rad: float = 0.005
+    min_progress_m: float = 0.001
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("motion safety enabled must be a boolean")
+        if (
+            isinstance(self.settle_actions, bool)
+            or not isinstance(self.settle_actions, int)
+            or not 1 <= self.settle_actions <= SETTLE_ACTIONS
+        ):
+            raise ValueError(f"settle_actions must be an integer from 1 to {SETTLE_ACTIONS}")
+        for name in (
+            "joint_tolerance_rad", "position_tolerance_m", "min_progress_rad", "min_progress_m"
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite positive number")
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +332,8 @@ def _pose_of(arm: str, q: Sequence[float]) -> np.ndarray:
 
 
 def _plan(
-    arm: str, q: Sequence[float], target: np.ndarray, path: str, start_joints
+    arm: str, q: Sequence[float], target: np.ndarray, path: str, start_joints,
+    *, auto_joint_fallback: bool = True, allow_near_target: bool = True,
 ) -> tuple[list, str | None, str | None, str | None]:
     """(joint waypoints, the path taken, why nothing can be done, a note) for one target pose.
 
@@ -309,7 +344,11 @@ def _plan(
 
     res = kin.best_solution(arm, target, q, extra_seeds=[start_joints[arm]])
     near = res.pos_err_m <= NEAR_M and res.rot_err_deg <= NEAR_DEG
-    if not res.ok and not near:
+    if not res.ok and (not near or not allow_near_target):
+        if near and not allow_near_target:
+            return [], None, (
+                _unreachable(res) + "; near-pose substitution disabled by motion safety"
+            ), None
         return [], None, _unreachable(res), None
     if res.collides:
         return [], None, "every solution puts part of the arm into the table", None
@@ -325,6 +364,11 @@ def _plan(
         ways, why = kin.line_path(arm, q, goal)
         if why is None:
             return _followable(q, ways), "line", None, note
+        if not auto_joint_fallback:
+            return [], "line", (
+                why + "; automatic joint swing disabled by motion safety; "
+                "re-observe and choose a new line target"
+            ), None
         if path == "line":
             return [], "line", why + " (the target itself is reachable: path='auto' swings)", None
     if not _joint_path_clear(arm, q, res.q):
@@ -368,8 +412,8 @@ def _alternatives(
 def _followable(q: Sequence[float], ways: Sequence[Sequence[float]]) -> list[list[float]]:
     """Waypoints split into steps the simulator can follow in one action each.
 
-    It turns a joint about 0.2 rad per action; an arm that then falls behind its waypoints is
-    one that something stopped.
+    Nominal joint travel is about 0.2 rad per action. Dynamic lag or a constraint can
+    still prevent tracking; a lag alone does not identify the physical cause.
     """
 
     out: list[list[float]] = []
@@ -380,6 +424,40 @@ def _followable(q: Sequence[float], ways: Sequence[Sequence[float]]) -> list[lis
         out.extend(list(a + (b - a) * (i / n)) for i in range(1, n + 1))
         a = b
     return out
+
+
+def _tracking_error(
+    state: dict[str, Any], arm: str, waypoint: Sequence[float]
+) -> tuple[float, float]:
+    """Max joint and TCP errors against the last command, from joint feedback."""
+    try:
+        actual = np.asarray(_joints(state, arm), float)
+        target = np.asarray(waypoint, float)
+        if actual.shape != target.shape or not np.all(np.isfinite(actual)):
+            return math.inf, math.inf
+        joint = float(np.max(np.abs(actual - target)))
+        position = float(np.linalg.norm(
+            kin.tcp(kin.fk(arm, actual)) - kin.tcp(kin.fk(arm, target))
+        ))
+        return joint, position
+    except (KeyError, TypeError, ValueError):
+        return math.inf, math.inf
+
+
+def _tracking_lag(error: tuple[float, float], safety: MotionSafety) -> bool:
+    return error[0] > safety.joint_tolerance_rad or error[1] > safety.position_tolerance_m
+
+
+def _tracking_stop_reason(
+    initial: tuple[float, float], error: tuple[float, float], safety: MotionSafety
+) -> str:
+    if not all(math.isfinite(v) for v in error):
+        return "tracking_feedback_unavailable"
+    progressed = (
+        initial[0] - error[0] >= safety.min_progress_rad
+        or initial[1] - error[1] >= safety.min_progress_m
+    )
+    return "tracking_not_settled" if progressed else "tracking_stalled"
 
 
 def move_pose(
@@ -402,7 +480,13 @@ def move_pose(
     tried too and the one needing less joint travel is taken.  ``path``: ``"line"`` moves the
     grasp point along a straight line (waypoints every 2.5 cm or 8 degrees, each solved from the
     last), ``"joint"`` swings the joints straight to the solution, ``"auto"`` takes the line and
-    falls back to the swing when the line cannot be followed.  Nothing moves when the target is
+    falls back to the swing when the line cannot be followed. With motion safety enabled,
+    ``auto`` refuses that fallback regardless of any inferred grasp; explicit ``joint`` is
+    still allowed. Safety also refuses near-pose replacement and implicit half-turns, so the
+    requested pose is preserved within normal IK tolerances. Each waypoint is checked
+    against observed joints/FK. Sustained lag after
+    bounded retries stops the remaining path without identifying a collision or opening a
+    gripper. Nothing moves when the target is
     out of reach or the motion would take the arm into the table: the result says why.
 
     ``max_controls`` caps how many native actions this call may spend (waypoints and settle).
@@ -428,6 +512,7 @@ def move_pose(
     if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
         return {"error": "xyz must be three finite numbers"}
     grip = _command(gripper)
+    safety = getattr(primitives, "motion_safety", MotionSafety())
     state = _obs(primitives)["state"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
@@ -439,8 +524,11 @@ def move_pose(
     empty = _opening(state, arm) >= OPEN_FOR_HALF_TURN and grip != 0.0
     options = []
     first_why: str | None = None
-    for t in (target, flipped) if empty else (target,):
-        ways, taken, why, note = _plan(arm, q, t, path, start_joints)
+    for t in (target, flipped) if empty and not safety.enabled else (target,):
+        ways, taken, why, note = _plan(
+            arm, q, t, path, start_joints, auto_joint_fallback=not safety.enabled,
+            allow_near_target=not safety.enabled,
+        )
         if why is None:
             travel = float(np.sum(np.abs(np.asarray(ways[-1]) - np.asarray(q))))
             # an exact solution beats a near miss
@@ -461,8 +549,20 @@ def move_pose(
         "partial": False,
         "controls_planned": 0,
         "controls_cap": max_controls,
+        "motion_safety": safety.enabled,
+        "stop_reason": None,
+        "tracking_feedback_source": "joint_state_fk" if safety.enabled else None,
+        "tracking_joint_error_rad": None,
+        "tracking_position_error_m": None,
+        "tracking_settle_actions": 0,
     }
     if not options:
+        if (
+            safety.enabled and path == "auto" and first_why
+            and "automatic joint swing disabled by motion safety" in first_why
+        ):
+            result["stop_reason"] = "auto_joint_fallback_disabled"
+            result["note"] = "motion safety allows only a line for auto; no joint swing was sent"
         if first_why and first_why.startswith("out of reach"):
             alts = _alternatives(arm, q, xyz, want, start_joints)
             first_why += (
@@ -497,23 +597,58 @@ def move_pose(
     steps = 0
     status: dict[str, Any] = {}
     partial = False
+    tracking_stopped = False
+    final_q = q
     for index, way in enumerate(ways):
         if max_controls is not None and steps >= max_controls:
             partial = True
             left = controls_planned - index
             cap_note = (
-                f"executed the first {steps} of {controls_planned} planned controls "
+                f"sent {index} of {controls_planned} planned waypoints using {steps} actions "
                 f"(max_controls={max_controls}); {left} remaining controls were discarded"
             )
             result["note"] = f"{result['note']}; {cap_note}" if result.get("note") else cap_note
             break
         primitives._check_cancelled()
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
+        final_q = way
         steps += 1
         if _spent(status):
             break
-    final_q = ways[-1]
-    if not partial:
+        if safety.enabled:
+            initial_error = _tracking_error(state, arm, way)
+            error = initial_error
+            # Freeze this waypoint while ordinary dynamic lag has a chance to settle.
+            # Both arms and grippers use the same hold/KEEP plumbing as normal motion.
+            for _ in range(safety.settle_actions):
+                if not all(math.isfinite(v) for v in error) or not _tracking_lag(error, safety):
+                    break
+                if max_controls is not None and steps >= max_controls:
+                    partial = True
+                    result["note"] = "max_controls reached during waypoint tracking; re-observe"
+                    break
+                if _spent(status):
+                    break
+                primitives._check_cancelled()
+                state, status = _act(primitives, state, {arm: way}, {arm: grip})
+                steps += 1
+                result["tracking_settle_actions"] += 1
+                error = _tracking_error(state, arm, way)
+            result["tracking_joint_error_rad"] = error[0] if math.isfinite(error[0]) else None
+            result["tracking_position_error_m"] = error[1] if math.isfinite(error[1]) else None
+            if partial or _spent(status):
+                break
+            if _tracking_lag(error, safety):
+                result["stop_reason"] = _tracking_stop_reason(initial_error, error, safety)
+                result["blocked"] = (
+                    "joint feedback did not track the last waypoint within the bounded "
+                    "settle allowance; remaining controls were discarded. The cause is unknown"
+                )
+                tracking_stopped = True
+                break
+    if not partial and not tracking_stopped:
+        final_lag_start: tuple[float, float] | None = None
+        final_lag_retries = 0
         for _ in range(SETTLE_ACTIONS):
             if max_controls is not None and steps >= max_controls:
                 partial = True
@@ -531,8 +666,63 @@ def move_pose(
             primitives._check_cancelled()
             state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
             steps += 1
+            if safety.enabled:
+                error = _tracking_error(state, arm, final_q)
+                if final_lag_start is not None:
+                    final_lag_retries += 1
+                    result["tracking_settle_actions"] += 1
+                invalid_feedback = not all(math.isfinite(v) for v in error)
+                if invalid_feedback or (
+                    _tracking_lag(error, safety)
+                    and final_lag_retries >= safety.settle_actions
+                    and not _spent(status)
+                ):
+                    result["stop_reason"] = _tracking_stop_reason(
+                        final_lag_start or error, error, safety,
+                    )
+                    result["tracking_joint_error_rad"] = (
+                        error[0] if math.isfinite(error[0]) else None
+                    )
+                    result["tracking_position_error_m"] = (
+                        error[1] if math.isfinite(error[1]) else None
+                    )
+                    result["blocked"] = (
+                        "joint feedback failed to track the last waypoint during final "
+                        "settle; motion stopped. The cause is unknown"
+                    )
+                    tracking_stopped = True
+                    break
+                if _tracking_lag(error, safety):
+                    if final_lag_start is None:
+                        final_lag_start = error
+                else:
+                    final_lag_start = None
+                    final_lag_retries = 0
+    if safety.enabled and not all(math.isfinite(v) for v in _tracking_error(state, arm, final_q)):
+        # A cap or episode end can precede the normal tracking branch. Still do
+        # not parse missing/invalid feedback as a valid final pose.
+        result["stop_reason"] = "tracking_feedback_unavailable"
+        result["blocked"] = "arm joint feedback is unavailable; final pose cannot be verified"
+        result["tracking_joint_error_rad"] = None
+        result["tracking_position_error_m"] = None
+    if result["stop_reason"] == "tracking_feedback_unavailable":
+        result.update(
+            final_xyz=None,
+            final_angles={},
+            dist_to_target_m=None,
+            orientation_error_deg=None,
+            reached=False,
+            steps_used=steps,
+            ik_error=None,
+            partial=partial,
+        )
+        return result
     q_now = _joints(state, arm)
     now = _pose_summary(arm, q_now)
+    if safety.enabled:
+        joint_error, position_error = _tracking_error(state, arm, final_q)
+        result["tracking_joint_error_rad"] = joint_error
+        result["tracking_position_error_m"] = position_error
     dist = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - np.asarray(xyz)))
     turn = kin.rotation_error(kin.fk(arm, q_now)[:3, :3], goal[:3, :3])
     result.update(
@@ -540,7 +730,9 @@ def move_pose(
         final_angles={k: now[k] for k in ("pitch", "yaw", "roll")},
         dist_to_target_m=round(dist, 4),
         orientation_error_deg=round(turn, 1),
-        reached=bool(dist <= ARRIVE_M and turn <= ARRIVE_DEG) and not partial,
+        reached=(
+            bool(dist <= ARRIVE_M and turn <= ARRIVE_DEG) and not partial and not tracking_stopped
+        ),
         steps_used=steps,
         ik_error=None,
         partial=partial,
@@ -549,8 +741,13 @@ def move_pose(
     # at the grasp point (a press stalled 1.5 cm short read as no lag at all)
     planned = kin.tcp(kin.fk(arm, final_q))
     lag_m = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - planned))
-    if lag_m > 0.005 and not _spent(status) and not partial:
-        result["blocked"] = "the arm stopped short of the planned pose: something is in the way"
+    if lag_m > 0.005 and not _spent(status) and not partial and not tracking_stopped:
+        if safety.enabled:
+            result["blocked"] = "the arm stopped short of the last commanded pose; cause unknown"
+            result["stop_reason"] = "tracking_not_settled"
+            result["reached"] = False
+        else:
+            result["blocked"] = "the arm stopped short of the planned pose: something is in the way"
     return result
 
 

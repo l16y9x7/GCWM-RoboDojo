@@ -30,6 +30,10 @@ not imports. Motion implementations and the official client contract are unchang
 by the progressive-disclosure work. The skill loader keeps loaded text in history;
 this phase does not implement document eviction or rewrite action evidence.
 
+Integration with the updated repository also carries forward provider-error
+classification and unique request archive numbering, so planner retries preserve
+earlier exchanges and non-retryable quota failures stop promptly.
+
 Changes to the repository's shared runtime are not automatically picked up here.
 Future SlimRoboHarness runtime fixes must update this private copy and its tests.
 When deliberately refreshing from the shared source, preserve namespace relocation

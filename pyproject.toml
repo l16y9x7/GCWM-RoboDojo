@@ -42,7 +42,7 @@ robodojo = ["knowledge/*.md"]
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
-pythonpath = ["src"]
+pythonpath = ["src", "robodojo_env"]
 testpaths = ["tests"]
 
 [tool.ruff]

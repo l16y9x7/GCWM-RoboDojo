@@ -30,6 +30,7 @@ import json
 import threading
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,7 @@ class Steps:
         self.root.mkdir(parents=True, exist_ok=True)
         self.records: list[dict[str, Any]] = []
         self.gripper_feedback_source = "measured"
+        self.motion_safety = asdict(tools.MotionSafety())
 
     def record(self, obs: dict[str, Any], status: dict[str, Any]) -> int:
         step = len(self.records)
@@ -140,6 +142,7 @@ class Steps:
             {
                 "state": _plain(obs.get("state") or {}),
                 "gripper_feedback_source": self.gripper_feedback_source,
+                "motion_safety": dict(self.motion_safety),
                 "instruction": instruction_of(obs),
                 "truncated": bool(spent or status.get("over")),
                 "cameras": cameras,
@@ -269,6 +272,7 @@ class NativeToolkit:
         obs = env.get_obs()
         self._primitives = _Primitives(env, sam3_client)
         self._primitives.gripper_feedback_source = "measured"
+        self._primitives.motion_safety = tools.MotionSafety()
         self.state = Steps(out_dir)
         self._verdict = verdict
         self._lock = threading.Lock()
@@ -309,6 +313,45 @@ class NativeToolkit:
             self.state.gripper_feedback_source = feedback_source
             for record in self.state.records:
                 record["gripper_feedback_source"] = feedback_source
+
+    def configure_motion_safety(
+        self,
+        enabled: bool = True,
+        *,
+        joint_tolerance_rad: float = 0.08,
+        position_tolerance_m: float = 0.015,
+        settle_actions: int = 3,
+        min_progress_rad: float = 0.005,
+        min_progress_m: float = 0.001,
+    ) -> dict[str, Any]:
+        """Configure this instance before its first motion; return the effective settings.
+
+        Enabled auto moves never fall back to a joint swing. Near-pose replacements
+        and implicit half-turns are disabled; normal IK tolerances still apply.
+        Observed arm joints/FK
+        are checked after every waypoint, irrespective of grasp inference. A lag
+        over 0.08 rad or 0.015 m holds that waypoint for at most 3 extra actions.
+        A persistent lag stops the path; progress of 0.005 rad or 0.001 m during
+        retries distinguishes slow following from a stall, not collision causes.
+        Settle actions count against normal caps/budgets and remain cancellable.
+        Explicit joint moves remain available with the same tracking checks.
+        """
+        config = tools.MotionSafety(
+            enabled=enabled,
+            joint_tolerance_rad=joint_tolerance_rad,
+            position_tolerance_m=position_tolerance_m,
+            settle_actions=settle_actions,
+            min_progress_rad=min_progress_rad,
+            min_progress_m=min_progress_m,
+        )
+        with self._lock:
+            if len(self.state.records) > 1:
+                raise RuntimeError("configure motion safety before the first motion")
+            self._primitives.motion_safety = config
+            self.state.motion_safety = asdict(config)
+            for record in self.state.records:
+                record["motion_safety"] = asdict(config)
+        return asdict(config)
 
     def enable_perception_evidence(self, context_provider=None) -> None:
         """Audit actual SAM calls for this episode; ordinary episodes stay unchanged."""
@@ -370,6 +413,7 @@ class NativeToolkit:
                 "instruction": record["instruction"],
                 "cameras": record["cameras"],
                 "gripper_feedback_source": record["gripper_feedback_source"],
+                "motion_safety": dict(record["motion_safety"]),
             },
             "log": {"tool": tool, "result": payload},
         }

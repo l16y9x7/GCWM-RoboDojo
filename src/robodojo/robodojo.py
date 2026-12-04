@@ -109,6 +109,8 @@ class State:
         further motion is possible.
     gripper_feedback_source: the episode's source for gripper reports; each
         arm additionally marks a missing report as ``"unavailable"``.
+    motion_safety: whether auto moves require a line and waypoint tracking
+        stops persistent lag. This does not provide scene collision avoidance.
     """
 
     step: int
@@ -117,6 +119,7 @@ class State:
     right: ArmState
     truncated: bool
     gripper_feedback_source: str = "unspecified"
+    motion_safety: bool = False
 
     def arm(self, name: str) -> ArmState:
         if name == "left":
@@ -147,8 +150,8 @@ class Move:
     note: set when the exact pose was out of reach but one within 2 cm and
         8 degrees was not: the arm went there instead (``dist_to_target_m``
         and ``orientation_error_deg`` say how far off it is).
-    blocked: the arm stopped short of a planned pose it could reach: something
-        is in the way, or a held object is pushing against something.
+    blocked: observed arm motion did not follow the commanded pose. This can
+        be a constraint or dynamic lag; it does not identify a collision.
     steps_used: native actions consumed.
     truncated: the native-action budget ran out.
     partial: the call hit ``max_controls`` before finishing the planned path;
@@ -156,6 +159,17 @@ class Move:
         ``move_to`` when this is true.
     controls_planned: number of joint waypoints planned before execution.
     controls_cap: the ``max_controls`` limit used for this call, or None.
+    motion_safety: whether line-only auto and bounded tracking checks were enabled.
+    stop_reason: ``"tracking_stalled"`` (no meaningful progress),
+        ``"tracking_not_settled"`` (still behind after bounded settling),
+        ``"tracking_feedback_unavailable"``, ``"auto_joint_fallback_disabled"``,
+        or None. A tracking stop discards later waypoints and never opens a gripper.
+    tracking_feedback_source: ``"joint_state_fk"`` when safety is enabled;
+        checks use observed arm joints and their FK TCP, not gripper reports.
+    tracking_joint_error_rad / tracking_position_error_m: last checked waypoint
+        errors, or None without valid tracking feedback. These are not errors
+        against an unexecuted final waypoint.
+    tracking_settle_actions: extra actions spent holding lagging waypoints.
     """
 
     arm: str
@@ -177,6 +191,12 @@ class Move:
     partial: bool = False
     controls_planned: int | None = None
     controls_cap: int | None = None
+    motion_safety: bool = False
+    stop_reason: str | None = None
+    tracking_feedback_source: str | None = None
+    tracking_joint_error_rad: float | None = None
+    tracking_position_error_m: float | None = None
+    tracking_settle_actions: int = 0
 
 
 @dataclass(frozen=True)
@@ -562,6 +582,15 @@ class RobodojoRobot(RobotBase):
         "final_xyz",
         "path",
         "blocked",
+        "stop_reason",
+        "motion_safety",
+        "tracking_feedback_source",
+        "tracking_joint_error_rad",
+        "tracking_position_error_m",
+        "tracking_settle_actions",
+        "partial",
+        "controls_planned",
+        "controls_cap",
         "steps_used",
         "max_joint_error_rad",
         "holding",
@@ -819,6 +848,14 @@ class RobodojoRobot(RobotBase):
         with ``path="auto"``, moves the grasp point along a straight line to
         it, about 2.5 cm or 8 degrees per native action; when the line leaves
         the arm's reach it swings the joints straight to the solution instead.
+        With motion safety enabled, auto requires a line and refuses this
+        automatic swing. Explicit joint moves remain available and are also
+        checked for tracking. Near-pose replacements and implicit half-turns
+        are disabled; normal IK tolerances still apply. Persistent lag after
+        bounded settling discards
+        remaining waypoints, returns blocked/reached=False, and preserves
+        gripper commands. This is not scene collision avoidance; inspect the
+        images before choosing another move.
         Nothing moves when the pose is out of reach or every way there takes
         the arm into the table: ``ik_error`` says why.
 
@@ -846,8 +883,8 @@ class RobodojoRobot(RobotBase):
                 cap sets ``partial=True`` and discards the rest of the path so
                 you can re-observe before continuing.
         Returns:
-            Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
-            means the arm was stopped by something on the way.  When
+            Move; test ``reached`` (within 0.01 m and 5 degrees). ``blocked``
+            means observed motion did not track the command; its cause is unknown. When
             ``partial`` is true, the motion was cut short by ``max_controls``.
         Raises:
             ValueError: a malformed argument (nothing is sent).
@@ -993,8 +1030,13 @@ class RobodojoRobot(RobotBase):
             target_xyz=_tuple3(commanded if commanded is not None else target),
             start_xyz=_tuple3(p.get("start_xyz")),
             final_xyz=_tuple3(p.get("final_xyz")),
-            dist_to_target_m=float(p.get("dist_to_target_m", math.inf)),
-            orientation_error_deg=float(p.get("orientation_error_deg", math.nan)),
+            dist_to_target_m=(
+                float(p["dist_to_target_m"]) if p.get("dist_to_target_m") is not None else math.inf
+            ),
+            orientation_error_deg=(
+                float(p["orientation_error_deg"])
+                if p.get("orientation_error_deg") is not None else math.nan
+            ),
             pitch=float(angles.get("pitch", math.nan)),
             yaw=float(angles.get("yaw", math.nan)),
             roll=float(angles.get("roll", math.nan)),
@@ -1008,12 +1050,27 @@ class RobodojoRobot(RobotBase):
             partial=bool(p.get("partial")),
             controls_planned=int(planned) if planned is not None else None,
             controls_cap=int(cap) if cap is not None else None,
+            motion_safety=bool(p.get("motion_safety")),
+            stop_reason=str(p["stop_reason"]) if p.get("stop_reason") else None,
+            tracking_feedback_source=(
+                str(p["tracking_feedback_source"]) if p.get("tracking_feedback_source") else None
+            ),
+            tracking_joint_error_rad=(
+                float(p["tracking_joint_error_rad"])
+                if p.get("tracking_joint_error_rad") is not None else None
+            ),
+            tracking_position_error_m=(
+                float(p["tracking_position_error_m"])
+                if p.get("tracking_position_error_m") is not None else None
+            ),
+            tracking_settle_actions=int(p.get("tracking_settle_actions", 0)),
         )
 
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:
         summary = envelope.get("state") or {}
         raw = summary.get("state") or {}
         source = str(summary.get("gripper_feedback_source") or "unspecified")
+        motion_safety = summary.get("motion_safety") or {}
         return State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or summary.get("instruction") or ""),
@@ -1021,6 +1078,9 @@ class RobodojoRobot(RobotBase):
             right=_arm_state(raw, "right", gripper_feedback_source=source),
             truncated=bool(envelope.get("truncated")),
             gripper_feedback_source=source,
+            motion_safety=(
+                bool(motion_safety.get("enabled")) if isinstance(motion_safety, dict) else False
+            ),
         )
 
     def _absorb(self, envelope: dict[str, Any] | None) -> None:
@@ -1039,7 +1099,7 @@ class RobodojoRobot(RobotBase):
     def _summary_dict(self) -> dict[str, Any]:
         """Compact state for the per-turn tool feedback (host-facing)."""
         state = self.state()
-        out: dict[str, Any] = {"step": state.step}
+        out: dict[str, Any] = {"step": state.step, "motion_safety": state.motion_safety}
         for name in self.ARMS:
             arm = state.arm(name)
             out[f"{name}_tcp"] = [round(v, 4) for v in arm.tcp_pos]

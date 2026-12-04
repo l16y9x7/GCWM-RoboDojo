@@ -32,20 +32,23 @@ asset.
   they close along the line at `yaw` degrees from +x (counter-clockwise seen
   from above), and `roll` reads 0.  An EMPTY open gripper's fingers are
   interchangeable, so `yaw` and `yaw + 180` are the same grasp and such a
-  move may arrive at either (`note` says so).  Holding something, a move
-  always arrives at exactly the angles asked: that is how a held object is
-  turned (pouring, standing something up, twisting).
+  move in the default runtime may arrive at either (`note` says so). Motion
+  safety disables that implicit half-turn even for an open gripper. A closed
+  gripper also disables it: only an explicitly requested orientation change
+  should turn a held object (pouring, standing something up, twisting).
 - An angle you leave out of `move_to` keeps its current value: a plain
   position move does not turn the gripper.
 
 ## Motion
 - `move_to(xyz, arm, gripper, pitch, yaw, roll, path)` solves the arm's
   inverse kinematics for the full pose in the library (not in the simulator)
-  and commands joint angles.  With `path="auto"` the grasp point follows a
-  straight line, about 2 cm or 8 degrees per native action; where the line
-  cannot be followed the joints swing straight to the solution (up to 0.15 rad
-  per joint per action) - away from objects only.  `path="line"` is the line
-  or nothing: use it for every approach, descent and lift near objects.
+  and commands joint angles. `path="line"` follows a straight Cartesian path
+  or refuses it, about 2 cm or 8 degrees per planned waypoint; joint changes
+  are subdivided to at most 0.15 rad per action. Use it near objects.
+  With motion safety enabled (as in SlimRoboHarness), `path="auto"` also uses
+  only the line and refuses an implicit joint swing. In the default runtime
+  without this mode, `auto` can fall back to a joint swing when the line fails.
+  Explicit `path="joint"` remains a joint swing: use it only with visible clearance.
 - Pointing-down targets over the table are reached well inside the
   `reached` tolerance, and line descents stay on the line.  `reached`
   means within 0.01 m and 5 degrees.
@@ -53,9 +56,10 @@ asset.
   into the table: `ik_error` says which, `steps_used` is 0, and for a pose
   out of reach it names nearby poses that ARE reachable ("reachable instead:
   pitch=45 at this position, or z=0.860 with this orientation").  Take one of
-  those, or the other arm; do not repeat the pose.  A pose missed by at most
-  2 cm and 8 degrees is taken anyway: the arm goes to the closest reachable
-  pose and `note` says how far off it is.
+  those, or the other arm; do not repeat the pose. With motion safety enabled,
+  a target that fails IK is refused without substituting a nearby pose. In the
+  default runtime without this mode, a pose missed by at most 2 cm and 8 degrees
+  can be replaced by the closest reachable pose; `note` says how far off it is.
 - Reach depends on height and pitch (measured from the arm's kinematics and
   joint limits, pointing away from the robot).  Straight down (`pitch=90`)
   the grasp point must stay LOW: at z = 0.80 an arm reaches out to y = 0.0
@@ -73,10 +77,17 @@ asset.
   cannot get that high.  Beyond that reach use the other arm, or push or hand
   the object closer first.
 - Carrying past things: lift first (straight up, `path="line"`), travel
-  above everything in the way, come down over the destination.  A container
-  or fixture may move if an arm bumps it.
-- `blocked` set means the arm stopped short of its waypoints: something is in
-  the way (an object, the other arm).  Look before trying again.
+  above everything in the way, come down over the destination. Preserve the
+  held orientation; inspect after each stage. Clearance must include the
+  carried object's full extent and the other arm. Table checks cover sampled
+  joint locations and fingertips, not full arm volumes, scene obstacles or
+  held geometry. A planned path is not a collision-free guarantee.
+- `blocked` means measured motion stopped short of its commanded path; it
+  can indicate obstruction or tracking error, not a proven contact. With
+  motion safety enabled, each waypoint gets a bounded chance to settle; a
+  persistent joint/TCP error stops remaining waypoints. Read `stop_reason`,
+  inspect current images and replan. Without this mode, the check is at the
+  end of the move. Neither mode detects every collision or a dropped object.
 - The other arm holds its joints during a motion.  Move one arm at a time and
   keep the idle arm out of the working arm's way.
 - To twist something held, `move_to` the same point
@@ -104,18 +115,23 @@ asset.
 - Two conventions.  Commands are signed: `robo.CLOSE` (1) closes / holds,
   `robo.OPEN` (-1) opens, `robo.KEEP` (0) keeps commanding what the gripper
   was last told (a held object stays squeezed, a partial opening stays).
-  Measurements are openings: `state().left.gripper` and `Gripper.opening`
-  read 1.0 when open and 0.0 when closed on nothing.
-- `set_gripper(arm, command)` runs a full stroke (repeats the command until
-  the fingers stop, 2 to 10 native actions) without moving the arms.  After a
-  close, `holding` says the fingers stopped on something (anything thicker
-  than about 3 mm) and `width_m` how wide it is across the fingers
+  Read `gripper_feedback_source` in state and `feedback_source` on results
+  before interpreting reported openings. With `command_target` (official
+  XPolicyLab / SlimRoboHarness), `state().left.gripper` and `Gripper.opening`
+  are control targets, not measured finger positions. Zero is not an empty
+  grasp verdict. `holding=None`, `grasp_status="unknown"` and `width_m=None`
+  mean physical evidence is unavailable; unknown sources stay unverified too.
+- `set_gripper(arm, command)` repeats commands without moving the arms. A
+  completed command does not prove contact or release. Only with
+  `feedback_source="measured"` do openings describe finger motion (1.0 open,
+  0.0 closed on nothing). In that mode a close can estimate `holding` from
+  fingers stopping on something thicker than about 3 mm, and `width_m`
+  estimates how wide it is across the fingers
   (0.002 m + 0.109 m x opening: a cube of side s reads about s held across
   two faces and about 1.4 s across its diagonal; within 1 mm from 3 to 8 cm).
-  `set_gripper(arm, robo.OPEN, opening=0.5)` opens only that far: something
-  0.002 + 0.109 x opening metres wide then just fits (0.5: 5.7 cm), to reach
-  between closely spaced neighbours without
-  catching them.
+  `set_gripper(arm, robo.OPEN, opening=0.5)` commands a partial opening;
+  the measured-mode calibration predicts about 5.7 cm. A target report alone
+  cannot confirm the actual clearance between closely spaced neighbours.
 - The fingers are position-controlled: the squeeze grows with how far the
   object keeps them from closing (about 23 N per cm per finger), so a thin
   part is held weakly.  Grasp it near its centre of mass and turn it in small
@@ -124,11 +140,14 @@ asset.
   moved with the arm after a lift (wrist camera, or `locate` it at its old
   place and see it gone).  A held object is hard to `locate` because the
   gripper covers it.
-- Carry with `gripper=robo.CLOSE` in every `move_to` that transports an
-  object; `robo.OPEN` in a motion drops it.
-- A thin, flat part is easy to miss or let
-  slip: close across the thin side, and compare `width_m` with the part's
-  thickness before lifting; `holding` False or a width far from it is a miss.
+- Carry with `gripper=robo.KEEP` after closing, or explicitly `robo.CLOSE`;
+  `robo.OPEN` releases. Do not open or release supporting fingers because a
+  target reads zero or the grasp result is pending. Use current images and
+  object motion to verify; SAM3 localization alone is not contact evidence.
+- A thin, flat part is easy to miss or let slip. With measured feedback,
+  compare estimated width with the part's thickness as supporting evidence.
+  With command-target or unavailable feedback, verify visually instead;
+  never infer an empty grasp from a zero target or an unknown `holding`.
 - A top grasp with these tools: `locate` the object; `set_gripper(arm, OPEN)`;
   `move_to` above it pointing down (`pitch=90`, 8-10 cm above `top_z`) and
   `locate` it again from there (see Perception); turn to `yaw=grasp_yaw` and
@@ -143,7 +162,9 @@ asset.
   short of the object, towards the robot, is often out of reach this close to
   the base.
 - To put something down, lower it with `path="line"` until its bottom is just
-  above the surface (support top + object height, plus a few mm), open, and
+  above the surface. Choose the grasp-point height from support top plus the
+  actual grasp-point-to-object-bottom offset and a small clearance; full
+  object height is not generally that offset. Verify alignment, open, and
   lift straight up before moving sideways.
 
 ## Perception
@@ -246,8 +267,9 @@ asset.
   object rises less than the grasp point does.  Allow for that gap when the
   instruction asks for a particular displacement.
 - Transport: the hold stays stable through the lift and the lateral move.
-- Placement: the object rests where the instruction wants it, fully supported
-  there, after the gripper has opened and the arm has withdrawn.
+- Placement: the object is where and how the instruction requires. If the
+  task requires leaving it supported, verify it remains stable after release
+  and withdrawal; retain grasp or contact when the required final state says so.
 - Finish when the scene shows that the instruction is satisfied.
 
 ## Safety and recovery

@@ -17,6 +17,8 @@ import sqlite3
 import unicodedata
 import uuid
 
+from .prompt_capture import bind_result_directory
+
 _CONSOLE_ROOT = Path(__file__).resolve().parents[3] / "console"
 _DEFAULT_DATABASE = Path(os.environ.get("SCHEDULER_DATABASE") or "var/scheduler.sqlite3")
 # Policy launchers change cwd; relative scheduler paths remain relative to console/.
@@ -153,4 +155,6 @@ def allocate_result_directory(root: Path, runtime: dict, *, opaque_workspace=Fal
             candidate = root / relative.with_name(f"{relative.name}__{collision + 1}")
     metadata["result_relative_dir"] = candidate.relative_to(root).as_posix()
     runtime.update(metadata)
-    return physical if physical is not None else candidate
+    directory = physical if physical is not None else candidate
+    bind_result_directory(directory, metadata)
+    return directory
