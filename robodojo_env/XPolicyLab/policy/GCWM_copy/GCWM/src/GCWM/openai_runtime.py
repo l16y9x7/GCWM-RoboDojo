@@ -43,6 +43,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -149,16 +150,50 @@ def httpx_transport(api_key: str | None) -> Transport:
 # -- the loop -------------------------------------------------------------------
 
 
+@dataclass
+class _ContextImage:
+    sent: dict[str, Any]
+    recorded: dict[str, Any]
+    camera: str | None
+    context: dict[str, Any] | None = None
+    annotation: dict[str, Any] | None = None
+
+    def milestone_key(self) -> str | None:
+        context = self.context or {}
+        milestone = context.get("milestone")
+        if not isinstance(milestone, dict) or not context.get("checkpoint_id"):
+            return None
+        name = milestone.get("name")
+        if (
+            self.camera == "cam_head" and isinstance(name, str) and name.strip()
+            and milestone.get("status") in {"confirmed", "failed", "blocked"}
+        ):
+            return name
+        return None
+
+
 class _Transcript:
     """The messages the model sees, plus a copy with images swapped for file references."""
 
-    def __init__(self, out_dir: Path) -> None:
+    def __init__(
+        self, out_dir: Path, *, history_image_cameras: list[str] | tuple[str, ...] | None = None,
+        history_milestones_only: bool = False,
+    ) -> None:
+        if history_image_cameras is not None and (
+            not isinstance(history_image_cameras, (list, tuple))
+            or any(not isinstance(camera, str) or not camera for camera in history_image_cameras)
+        ):
+            raise ValueError("history_image_cameras must be a list of camera names or None")
         self.messages: list[dict[str, Any]] = []  # what is sent to the model
         self.recorded: list[dict[str, Any]] = []  # same, images as {"image_ref": path}
         self.images_dir = out_dir / "images"
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self._image_index = 0
-        self._image_parts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        self._history_image_cameras = (
+            frozenset(history_image_cameras) if history_image_cameras is not None else None
+        )
+        self._history_milestones_only = history_milestones_only
+        self._image_parts: list[_ContextImage] = []
 
     def _save_image(self, data: bytes, name: str) -> str:
         self._image_index += 1
@@ -169,7 +204,11 @@ class _Transcript:
         path.write_bytes(data)
         return str(path)
 
-    def add(self, message: dict[str, Any], images: list[tuple[str, bytes]] | None = None) -> None:
+    def add(
+        self, message: dict[str, Any], images: list[tuple[str, bytes]] | None = None,
+        *, image_cameras: list[str | None] | None = None,
+        image_contexts: list[dict[str, Any] | None] | None = None,
+    ) -> None:
         """Append ``message``; ``images`` (name, png) become content parts of a user message."""
 
         sent = dict(message)
@@ -184,12 +223,42 @@ class _Transcript:
             elif isinstance(text, list):
                 parts_sent.extend(text)
                 parts_recorded.extend(text)
-            for name, data in images:
-                parts_sent.append(image_part(data))
+            cameras = image_cameras if image_cameras is not None else [None] * len(images)
+            contexts = image_contexts if image_contexts is not None else [None] * len(images)
+            if len(cameras) != len(images) or len(contexts) != len(images):
+                raise ValueError("image metadata must match the number of images")
+            if self._history_image_cameras is not None or self._history_milestones_only:
+                self._remove_images([
+                    part for part in self._image_parts
+                    if (
+                        self._history_image_cameras is not None
+                        and part.camera not in self._history_image_cameras
+                    ) or (self._history_milestones_only and part.milestone_key() is None)
+                ])
+            for (name, data), camera, context in zip(images, cameras, contexts, strict=True):
+                sent_part = image_part(data)
                 image_ref = self._save_image(data, name)
                 recorded_part = {"type": "image_ref", "image_ref": image_ref}
+                entry = _ContextImage(sent_part, recorded_part, camera, context)
+                key = entry.milestone_key()
+                if self._history_milestones_only and key is not None:
+                    self._remove_images([part for part in self._image_parts
+                                         if part.milestone_key() == key])
+                if context is not None:
+                    recorded_part["context"] = context
+                    recorded_part["camera"] = camera
+                    entry.annotation = {
+                        "type": "text",
+                        "text": "Milestone image context: " + json.dumps(
+                            {key: value for key, value in context.items()
+                             if key != "sam3_detections"}, ensure_ascii=False,
+                        ),
+                    }
+                    parts_sent.append(entry.annotation)
+                    parts_recorded.append(entry.annotation)
                 parts_recorded.append(recorded_part)
-                self._image_parts.append((parts_sent[-1], recorded_part))
+                parts_sent.append(sent_part)
+                self._image_parts.append(entry)
             sent["content"] = parts_sent
             recorded["content"] = parts_recorded
         self.messages.append(sent)
@@ -199,17 +268,25 @@ class _Transcript:
         """Retain the newest images in future requests, dropping oldest first."""
 
         overflow = max(0, len(self._image_parts) - limit)
-        for sent_part, recorded_part in self._image_parts[:overflow]:
-            for transcript, target in (
-                (self.messages, sent_part),
-                (self.recorded, recorded_part),
-            ):
-                for message in transcript:
-                    content = message.get("content")
-                    if isinstance(content, list):
-                        content[:] = [part for part in content if part is not target]
-        del self._image_parts[:overflow]
+        self._remove_images(self._image_parts[:overflow])
         return overflow
+
+    def _remove_images(self, parts: list[_ContextImage]) -> None:
+        if not parts:
+            return
+        sent_ids = {id(part.sent) for part in parts}
+        recorded_ids = {id(part.recorded) for part in parts}
+        annotation_ids = {id(part.annotation) for part in parts if part.annotation is not None}
+        for transcript, removed in (
+            (self.messages, sent_ids | annotation_ids),
+            (self.recorded, recorded_ids | annotation_ids),
+        ):
+            for message in transcript:
+                content = message.get("content")
+                if isinstance(content, list):
+                    content[:] = [part for part in content if id(part) not in removed]
+        removed_ids = {id(part.sent) for part in parts}
+        self._image_parts[:] = [part for part in self._image_parts if id(part.sent) not in removed_ids]
 
     def request_manifest(self, request: int, attempt: int) -> dict[str, Any]:
         """Describe this request's transcript without copying message or image data."""
@@ -314,6 +391,9 @@ def run_openai_agent(
     tool_choice: str = "auto",
     image_max_side: int = 0,
     max_context_images: int = 40,
+    history_image_cameras: list[str] | tuple[str, ...] | None = None,
+    history_milestones_only: bool = False,
+    initial_image_cameras: list[str | None] | None = None,
     nudges: int = DEFAULT_NUDGES,
     retries: int = DEFAULT_RETRIES,
     request_timeout_s: float = DEFAULT_TIMEOUT_S,
@@ -336,7 +416,8 @@ def run_openai_agent(
     ``image_max_side`` downscales every image the model receives (0 keeps the
     native 1024 px that the prompt's pixel coordinates refer to).
     ``max_context_images`` bounds images retained in each request; oldest
-    images are removed first when the limit is exceeded.
+    images are removed first when the limit is exceeded. Historical image
+    filtering can retain only named cameras and completed milestone checkpoints.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
@@ -367,7 +448,10 @@ def run_openai_agent(
         on_timeout()
 
     tools = openai_tools(arm_toolkit.get_tools_spec())
-    transcript = _Transcript(out_dir)
+    transcript = _Transcript(
+        out_dir, history_image_cameras=history_image_cameras,
+        history_milestones_only=history_milestones_only,
+    )
     started = time.perf_counter()
 
     def event(kind: str, **fields: Any) -> None:
@@ -405,7 +489,10 @@ def run_openai_agent(
             "(multiply pixel coordinates you read off an image by "
             f"{1 / factor:.3f} before using them as 1024x1024 coordinates)."
         )
-    transcript.add({"role": "user", "content": text}, card_images)
+    transcript.add(
+        {"role": "user", "content": text}, card_images,
+        image_cameras=initial_image_cameras,
+    )
     transcript.enforce_image_limit(max_context_images)
 
     totals = {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
@@ -602,6 +689,8 @@ def run_openai_agent(
             # from its `tool_calls` by another role, so every call's images wait until the last
             # tool reply has been appended and then travel together in one `user` message.
             pending_images: list[tuple[str, bytes]] = []
+            pending_cameras: list[str | None] = []
+            pending_contexts: list[dict[str, Any] | None] = []
             image_sources: list[str] = []
             malformed = 0
             for index, call in enumerate(calls):
@@ -629,17 +718,27 @@ def run_openai_agent(
                 )
                 names = result.result.get("images") or []
                 call_images: list[tuple[str, bytes]] = []
+                call_cameras: list[str | None] = []
+                call_contexts: list[dict[str, Any] | None] = []
+                cameras = result.image_cameras or [None] * len(result.images)
+                contexts = result.image_contexts or [None] * len(result.images)
+                if len(cameras) != len(result.images) or len(contexts) != len(result.images):
+                    raise ValueError("tool image metadata must match the number of images")
                 for position, data in enumerate(result.images):
                     label = names[position] if position < len(names) else f"image_{position}"
                     png, _ = _resize_png(data, image_max_side)
                     call_images.append(
                         (f"{label}.png" if not label.endswith(".png") else label, png)
                     )
+                    call_cameras.append(cameras[position])
+                    call_contexts.append(contexts[position])
                 if call_images:
                     image_sources.append(
                         f"{call_id} ({', '.join(name for name, _ in call_images)})"
                     )
                     pending_images.extend(call_images)
+                    pending_cameras.extend(call_cameras)
+                    pending_contexts.extend(call_contexts)
                 event(
                     "tool",
                     tool=name,
@@ -673,6 +772,8 @@ def run_openai_agent(
                         "content": IMAGE_NOTE.format(sources="; ".join(image_sources)),
                     },
                     pending_images,
+                    image_cameras=pending_cameras,
+                    image_contexts=pending_contexts,
                 )
                 transcript.enforce_image_limit(max_context_images)
             # `finish` only ends the episode when the toolkit actually recorded it: a call whose
@@ -733,6 +834,10 @@ def run_openai_agent(
             "tool_choice": tool_choice,
             "image_max_side": image_max_side,
             "max_context_images": max_context_images,
+            "history_image_cameras": (
+                list(history_image_cameras) if history_image_cameras is not None else None
+            ),
+            "history_milestones_only": history_milestones_only,
             "context_images_retained": len(transcript._image_parts),
             "nudges": nudges,
             "retries": retries,

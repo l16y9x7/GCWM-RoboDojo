@@ -68,12 +68,14 @@ Extra `deploy.yml` keys beyond the shared set:
 | `model` | the model that writes the programs, by its name at the OpenAI-compatible chat-completions endpoint (or `GCWM_MODEL`) |
 | `max_turns`, `budget_s` | an episode's decision budget (model replies that call a tool) and its wall-clock limit in seconds |
 | `images`, `feedback` | `on-motion`: final camera images attach after movement; `on-primitive`: each state-changing primitive's final view attaches; `on-sim-step`: every Bridge frame received during each primitive attaches in receive order; `on-demand` attaches requested views; `none` disables automatic return. Each `python` call can override this with `image_return=all|final|none`; `display(image)` always attaches explicitly displayed processed images. `pure`: a tool call returns what the program printed and nothing else |
-| `openai_options` | passed to the endpoint with every request (`max_tokens`, `max_context_images` defaults to 40, `extra_body.reasoning_effort`); `nudges` sets the text-only replies tolerated before the episode is ended |
+| `openai_options` | passed to the endpoint with every request; `max_context_images` defaults to 40, while `history_image_cameras: [cam_head]` and `history_milestones_only: true` keep only the latest completed head-camera checkpoint per milestone in history. The latest image batch still includes available views. `nudges` sets the text-only replies tolerated before the episode is ended |
 | `poll_s` | the longest the policy server holds one `get_action` before answering "wait" |
 | `wrap_up_s` | the longest the verdict's acknowledgement waits for the episode's record to be written |
 | `result_dir` | where each episode's record is written, relative to this directory |
 
 Environment variables: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GCWM_MODEL` (above); `SAM3_CHECKPOINT_PATH` (default `./checkpoints/sam3.pt`); `GCWM_RESULT_DIR` overrides `result_dir`.
+
+The model can use the episode workspace's `harness.Plan` and `harness.Verify` APIs to store its ordered milestones and evidence. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(...)` with `confirmed`, `failed`, or `blocked` captures the current `cam_head` image and adds it to the current model turn. A later checkpoint replaces the earlier image for the same milestone in future requests. These are policy self-checks; RoboDojo still judges episode success. Checkpoint images and JSON records remain under `result_dir/<episode>/milestones/` after context eviction.
 
 ### Observation
 

@@ -29,6 +29,8 @@ from typing import Any
 
 from ._backend import Ledger
 from .arms import ArmToolkit, arm_contract, robot_words
+from .evidence import MilestoneRecorder
+from .harness import build_harness_prompt, seed_workspace
 from .hosts.common import RESULT_SCHEMA, stop_all
 from .openai_runtime import run_openai_agent
 from .prompt import api_reference, knowledge_text
@@ -203,6 +205,18 @@ def play_episode(
         # that true for code run by the `python` tool.  Everything the host touches from here
         # on uses absolute paths.
         os.chdir(workspace)
+        seeded = seed_workspace(workspace)
+        result["harness"] = {"files": seeded, "workspace": str(workspace / "harness")}
+        if str(workspace) not in sys.path:
+            sys.path.insert(0, str(workspace))
+        import harness.events as harness_events
+
+        milestone_recorder = MilestoneRecorder(robo, workspace, out_dir)
+        harness_events.bind(milestone_recorder)
+        result["milestone_evidence"] = {
+            "index": str(milestone_recorder.archive / "checks.jsonl"),
+            "workspace_index": str(workspace / "harness/checkpoints.jsonl"),
+        }
         arm_toolkit = ArmToolkit(
             robo,
             workspace=workspace,
@@ -210,6 +224,7 @@ def play_episode(
             feedback=feedback,
             max_turns=max_turns,
         )
+        arm_toolkit.image_context_provider = milestone_recorder.drain
         prompt = build_prompt(
             card,
             budget_s=int(budget_s),
@@ -218,11 +233,13 @@ def play_episode(
             budget_mode="calls" if max_turns else "wall",
             adapter=adapter,
         )
+        prompt = build_harness_prompt(prompt)
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
             "chars": len(prompt),
             "sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
             "images": list(card.images.values()),
+            "harness": True,
         }
         events_path = out_dir / "openai_events.jsonl"
         events_path.write_bytes(b"")  # fresh for this episode; retries below append
@@ -254,6 +271,7 @@ def play_episode(
                 budget_s=remaining,
                 out_dir=out_dir,
                 on_timeout=lambda: robo._stop_episode("timeout"),
+                initial_image_cameras=list(card.images),
                 # a backend whose environment somebody else owns says when that owner has
                 # ended the episode
                 should_stop=getattr(backend, "episode_over", None),

@@ -63,6 +63,52 @@ def test_request_manifest_indexes_context_without_copying_content(tmp_path):
     assert all(Path(image).is_file() for image in first_images + second_images)
 
 
+def test_transcript_keeps_latest_completed_milestone_and_current_batch(tmp_path):
+    transcript = _Transcript(
+        tmp_path, history_image_cameras=["cam_head"], history_milestones_only=True
+    )
+    checkpoint = {
+        "checkpoint_id": "checkpoint_0001",
+        "milestone": {"name": "grasp", "status": "confirmed"},
+    }
+    transcript.add(
+        {"role": "user", "content": "first"},
+        [("head.png", b"head"), ("wrist.png", b"wrist")],
+        image_cameras=["cam_head", "cam_right_wrist"],
+        image_contexts=[checkpoint, None],
+    )
+    transcript.add(
+        {"role": "user", "content": "second"},
+        [("new_head.png", b"new-head"), ("new_wrist.png", b"new-wrist")],
+        image_cameras=["cam_head", "cam_right_wrist"],
+        image_contexts=[{
+            "checkpoint_id": "checkpoint_0002",
+            "milestone": {"name": "grasp", "status": "confirmed"},
+        }, None],
+    )
+    assert len(transcript._image_parts) == 2
+    assert transcript._image_parts[0].context["checkpoint_id"] == "checkpoint_0002"
+    assert transcript._image_parts[1].camera == "cam_right_wrist"
+
+
+def test_transcript_drops_non_milestone_history_on_new_batch(tmp_path):
+    transcript = _Transcript(
+        tmp_path, history_image_cameras=["cam_head"], history_milestones_only=True
+    )
+    transcript.add(
+        {"role": "user", "content": "scene"},
+        [("head.png", b"head")],
+        image_cameras=["cam_head"],
+    )
+    transcript.add(
+        {"role": "user", "content": "motion"},
+        [("next.png", b"next")],
+        image_cameras=["cam_head"],
+    )
+    assert len(transcript._image_parts) == 1
+    assert transcript._image_parts[0].recorded["image_ref"].endswith("002_next.png")
+
+
 def test_on_primitive_attaches_each_stateful_record_frame():
     class Robot:
         ON_MOTION_IMAGES = ("head.png", "wrist.png")
