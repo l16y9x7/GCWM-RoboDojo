@@ -111,6 +111,20 @@ class ResultLayoutTests(unittest.TestCase):
         directory = self.allocate()
         self.assertEqual(directory.parent.stat().st_mode & 0o777, 0o777)
 
+    def test_api_labels_do_not_require_database_access(self):
+        metadata = {
+            **self.runtime,
+            "batch_name": "API batch",
+            "log_task_name": "stack_bowls",
+            "layout_id": 2,
+            "eval_seed": 3,
+        }
+        with patch("XPolicyLab.utils.result_paths._scheduler_metadata") as lookup:
+            directory, _ = result_directory(metadata, database=self.database)
+        lookup.assert_not_called()
+        self.assertEqual(directory.parent.name, "API_batch__batch_abc")
+        self.assertIn("0024_stack_bowls_l2_s3__sim_one", directory.name)
+
     def test_nested_and_flat_artifacts_and_live_logs_are_both_readable(self):
         root = self.root / "results"
         nested = self.allocate()
