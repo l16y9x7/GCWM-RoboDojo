@@ -42,12 +42,25 @@ completion evidence. Resolve missing prerequisites (e.g. a demonstration)
 before task actions. First Python cell: initialize the Harness plan before
 motion. Update it when evidence changes the plan.
 
-For one working/one idle arm, establish the idle arm's observer pose as the
-first robot-action milestone. Inspect both initial states/views. Confirm an
-existing safe elevated pose only if its wrist sees the work area and obstructs
-neither target nor path; otherwise move only that arm in a separate call, then
-inspect/confirm. Start/home alone is insufficient. Maintain it and replan if
-unsafe or obstructive. Choose poses from this scene, not fixed coordinates.
+When one hand performs the task and the other is idle, first inspect the initial
+images and both arm states. Make bringing the idle hand to an observer pose the
+first robot-action milestone.
+
+- If the idle hand is already in a safe, elevated pose, its wrist camera can see
+  the work area, and it will neither block the target nor enter the working
+  hand's path, confirm the observer pose and begin the task.
+- Otherwise, use a separate tool call only to move the idle hand to an observer
+  pose suited to this scene. Do not start moving the working hand in that call.
+- When that call returns, inspect the images and state. Confirm that the idle
+  hand can see the work area, blocks neither the target nor the working hand's
+  path, and is safe to remain there.
+
+Leaving the idle hand at its starting pose, calling `home` to return it to its
+starting pose, or merely keeping it clear of the work area does not establish
+an observer pose. Keep the idle hand in its observer pose while the working
+hand acts. If that pose becomes unsafe or obstructs the task, replan and
+confirm a new safe observer pose before continuing. Choose the pose from the
+current scene; do not assume fixed coordinates work for every scene.
 
 Use one bounded action phase per Python call; inspect before a dependent action.
 After results, report action, evidence/uncertainty, current or changed milestones
