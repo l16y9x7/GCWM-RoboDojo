@@ -352,6 +352,51 @@ class HistoryTests(unittest.TestCase):
         detail = store.get('batch-new', 'sim-new', include_all_artifacts=True)
         self.assertNotIn('messages.json', {artifact['filename'] for artifact in detail['artifacts']})
 
+    def test_quota_reason_in_batch_and_result_for_current_and_legacy_policy(self):
+        agents = self.base / 'agents'
+        error = {'type': 'provider_error', 'code': 'NOT_ENOUGH_BALANCE', 'message': 'not enough balance',
+                 'http_status': 403, 'retryable': False}
+        for run in ('new', 'old', 'recovered'):
+            directory = agents / run
+            directory.mkdir(parents=True)
+            identity = {'batch_id': 'batch', 'simulation_run_id': run,
+                        'execution_id': 'exec-' + run, 'item_id': 'item-' + run}
+            (directory / 'batch_runtime.json').write_text(json.dumps(identity))
+            policy = {'status': 'planner_error', 'error': error}
+            if run != 'new':
+                attempt = directory / 'model_io/request_0001/attempt_01'
+                attempt.mkdir(parents=True)
+                (attempt / 'response.json').write_text(json.dumps({
+                    'reason': error['code'], 'message': error['message'], 'code': 403}))
+                (attempt / 'metadata.json').write_text('{"status_code":403}')
+                policy = {'status': 'boot_error', 'tool_turns': 0, 'error': {
+                    'type': 'FileExistsError', 'message': f"[Errno 17] File exists: '{attempt}'"}}
+                if run == 'recovered':
+                    (attempt.parent / 'attempt_02').mkdir()
+            (directory / 'result.json').write_text(json.dumps(policy))
+
+        store = ResultStore(self.base / 'uploads', agent_results_root=agents)
+        for run in ('new', 'old', 'recovered'):
+            identity = json.loads((agents / run / 'batch_runtime.json').read_text())
+            native = {'success': False, 'score': 0, 'return_code': 0}
+            upload = {'identity': identity, 'task_name': 'stack_bowls', 'policy_id': 'p',
+                      'seed': 0, 'result': native}
+            store.create(upload)
+            store.create(upload)  # The native verdict remains idempotent.
+            with patch.object(store.history, '_refresh', side_effect=AssertionError('full artifact scan')):
+                result = store.get('batch', run)['result']
+                item = {**identity, 'result': native, 'attempts': []}
+                batch = store.batch_with_policy_errors({'batch_id': 'batch', 'items': [item]})
+            if run == 'recovered':
+                self.assertEqual(result, native)
+                continue
+            self.assertEqual(result['error'], error)
+            self.assertEqual(batch['items'][0]['last_error'], error)
+            for mismatch in ({**identity, 'execution_id': 'different'}, {**identity, 'batch_id': 'other'}):
+                self.assertEqual(store.history.with_provider_error(mismatch['batch_id'], mismatch, native), native)
+            for verdict in ({'success': True}, {'success': False, 'error': {'code': 'gpu_unavailable'}}):
+                self.assertEqual(store.history.with_provider_error('batch', identity, verdict), verdict)
+
     def test_primitive_time_windows_do_not_duplicate_steps_between_turns(self):
         events = [
             {'type': 'tool', 'wall_time': 110, 'elapsed_s': 10},

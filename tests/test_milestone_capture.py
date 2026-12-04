@@ -175,6 +175,80 @@ def test_progress_does_not_capture_and_mark_keeps_verification_source(episode):
     assert verification["ok"] is False
 
 
+@pytest.mark.parametrize("reported_target", [0.0, 0.25])
+def test_command_target_grasp_stays_pending_until_visual_verdict(episode, reported_target):
+    """Real seeded primitive -> Verify -> Plan -> image recorder, with synthetic feedback."""
+    commands = []
+    episode.robo.CLOSE = "close"
+
+    def set_gripper(arm, command):
+        commands.append((arm, command))
+        episode.robo.move()
+        return SimpleNamespace(
+            opening=reported_target, holding=None, width_m=None,
+            feedback_source="command_target", grasp_status="unknown",
+        )
+
+    episode.robo.set_gripper = set_gripper
+    result = episode.arm.execute_tool("python", {"code": """
+import harness, primitives
+plan = harness.Plan()
+plan.add_milestone("grasp", target="object held")
+sk = primitives.bind(robo)
+grip = sk.close("right")
+progress = harness.Verify().check_result("grasp", grip)
+plan.mark("grasp", progress["plan_status"], note=progress["evidence"])
+"""})
+    assert "exception" not in result.result
+    assert result.image_contexts == []
+    assert episode.robo.artifact_calls == []
+    assert commands == [("right", "close")]
+    row = episode.harness.Verify().recent()[-1]
+    assert row["ok"] is None
+    assert row["action_ok"] is True
+    assert row["status"] == "needs_verification"
+    assert row["error"] is None
+    assert row["plan_status"] == "in_progress"
+    assert "checkpoint" not in row
+    assert episode.harness.Plan().show()["milestones"][0]["status"] == "in_progress"
+    assert episode.harness.Memory().show()["failures"] == []
+
+    # A later explicit visual verdict creates the milestone image at that step.
+    record = episode.harness.Verify().check(
+        "grasp", ok=True, evidence="synthetic visual confirmation", observation="object follows fingers",
+    )
+    captured = episode.recorder.drain()
+    assert len(captured) == 1
+    checkpoint = captured[0][3]
+    assert checkpoint["milestone"]["name"] == "grasp"
+    assert checkpoint["milestone"]["status"] == "confirmed"
+    assert checkpoint["checkpoint_id"] == record["checkpoint"]["checkpoint_id"]
+    assert checkpoint["source"]["native_step"] == 1
+    assert commands == [("right", "close")]
+
+
+def test_passed_primitive_does_not_confirm_milestone_but_failure_keeps_evidence(episode):
+    Result = importlib.import_module("primitives.results").Result
+    verify = episode.harness.Verify()
+    progress = verify.check_result("grasp", Result(True, "goto", "reached pose"))
+    assert progress["ok"] is True
+    assert progress["plan_status"] == "in_progress"
+    assert episode.recorder.drain() == []
+    failure = verify.check_result("grasp", Result(False, "goto", "unreachable", error="IK failed"))
+    assert failure["plan_status"] == "failed"
+    assert failure["ok"] is False
+    assert failure["error"] == "IK failed"
+    assert episode.recorder.drain()[0][3]["milestone"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("unknown", [None, "unknown", "false", 0, 1])
+def test_explicit_milestone_verdict_rejects_non_boolean_values(episode, unknown):
+    with pytest.raises(TypeError, match="verified bool"):
+        episode.harness.Verify().check("grasp", ok=unknown, evidence="not verified")
+    assert episode.harness.Verify().recent() == []
+    assert episode.recorder.drain() == []
+
+
 def test_failed_capture_is_recorded_without_a_fake_image(episode):
     episode.robo.fail_capture = True
     record = episode.harness.Verify().check("pick", ok=False, evidence="not visible")
@@ -252,13 +326,20 @@ def test_real_slim_play_binds_perception_context_and_checkpoint_images(
     backend = robo._backend
     backend.solved = lambda: True
     enabled = []
+    configured = []
     host_toolkit = SimpleNamespace(
         close=lambda: None,
         enable_perception_evidence=lambda **options: enabled.append(options),
+        configure_gripper_feedback=lambda **options: configured.append(options),
     )
+
+    def make_backend(_toolkit):
+        assert configured == [{"feedback_source": "command_target"}]
+        return backend
+
     host = SimpleNamespace(
         boot=lambda *_args, **_kwargs: (host_toolkit, []),
-        make_backend=lambda _toolkit: backend,
+        make_backend=make_backend,
         dump_card=lambda *_args: SimpleNamespace(task_language="test", images={}),
     )
     adapter = SimpleNamespace(name="robodojo_xpl_rgb", host_module=lambda: host,
@@ -291,8 +372,28 @@ verify.check("pick", ok=True, evidence="held")
         images="none", feedback="pure",
     )
     assert result["error"] is None
+    assert result["gripper_feedback_source"] == "command_target"
     assert len(captured) == 1
     assert captured[0]["source"]["native_step"] == 1
     assert Path(result["milestone_evidence"]["index"]).is_file()
     assert bound_modules[0]._sink is None
     assert "harness.events" not in sys.modules
+
+
+def test_slim_rejects_old_runtime_before_constructing_a_robot(policy_modules, monkeypatch, tmp_path):
+    play = policy_modules.play
+    closed = []
+    constructed = []
+    host_toolkit = SimpleNamespace(close=lambda: closed.append(True))
+    host = SimpleNamespace(
+        boot=lambda *_args, **_kwargs: (host_toolkit, []),
+        make_backend=lambda _toolkit: constructed.append(True),
+    )
+    adapter = SimpleNamespace(name="robodojo_xpl_rgb", host_module=lambda: host)
+    monkeypatch.setattr(play, "get_adapter", lambda _name: adapter)
+    cell = SimpleNamespace(suite="test", task="test", seed=0, cuda_device=0, max_episode_steps=10)
+    result = play.play_episode(cell, tmp_path / "run", model="test")
+    assert result["status"] == "boot_error"
+    assert "update the shared src/robodojo package" in result["error"]["message"]
+    assert constructed == []
+    assert closed == [True]

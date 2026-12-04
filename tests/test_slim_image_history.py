@@ -46,8 +46,11 @@ def test_slim_play_forwards_task_card_camera_order_and_history_option(
               for index, camera in enumerate(cameras)}
     card = SimpleNamespace(task_language="stack the bowls", images=images)
     backend = SimpleNamespace(solved=lambda: True, env_steps=lambda: 0, episode_over=lambda: False)
+    host_toolkit = SimpleNamespace(
+        close=lambda: None, configure_gripper_feedback=lambda **_kwargs: None,
+    )
     host = SimpleNamespace(
-        boot=lambda *_args, **_kwargs: (SimpleNamespace(close=lambda: None), []),
+        boot=lambda *_args, **_kwargs: (host_toolkit, []),
         make_backend=lambda _toolkit: backend,
         dump_card=lambda *_args: card,
     )

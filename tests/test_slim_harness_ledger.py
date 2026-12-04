@@ -175,6 +175,23 @@ def test_summary_lists_objects_and_last_checkpoint(tmp_path: Path) -> None:
     assert "right: tcp=[0.2456, -0.1909, 0.7854] gripper=0.253" in text
 
 
+def test_ledger_labels_command_targets_in_records_and_summary(tmp_path: Path) -> None:
+    run = _seeded_ledger(tmp_path)
+    state = _state()
+    for arm in ("left", "right"):
+        state.arm(arm).gripper = 0.0
+        state.arm(arm).gripper_feedback_source = "command_target"
+    scope = run(
+        "import harness\n"
+        "ledger = harness.Ledger()\n"
+        "record = ledger.checkpoint('pending_grasp', state)\n"
+        "text = ledger.summary()\n",
+        state=state,
+    )
+    assert scope["record"]["arms"]["right"]["gripper_feedback_source"] == "command_target"
+    assert "gripper=0.0 (feedback_source=command_target)" in scope["text"]
+
+
 def test_forget_object_removes_estimate(tmp_path: Path) -> None:
     run = _seeded_ledger(tmp_path)
     scope = run(

@@ -173,37 +173,12 @@ class Model(ModelTemplate):
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
         platform_identity = info.get("_robodojo_go_identity") or {}
-        run_id = str(
-            platform_identity.get("simulation_run_id")
-            or os.environ.get("GCWM_RUN_ID")
-            or ""
-        )
-
-        def identity_value(platform_key: str, env_key: str) -> str:
-            return os.environ.get(env_key) or str(platform_identity.get(platform_key) or "")
-
+        run_id = str(platform_identity.get("simulation_run_id") or os.environ.get("GCWM_RUN_ID") or "")
         runtime = {
-            **{
-                key: platform_identity[key]
-                for key in (
-                    "batch_id",
-                    "item_id",
-                    "execution_id",
-                    "simulation_run_id",
-                    "node_id",
-                    "resource_pool_id",
-                    "workstation_id",
-                    "gpu_id",
-                    "policy_id",
-                    "policy_instance_id",
-                    "policy_session_id",
-                    "config_version",
-                )
-                if platform_identity.get(key)
-            },
-            "batch_id": identity_value("batch_id", "BATCH_ID"),
-            "execution_id": identity_value("execution_id", "BATCH_EXECUTION_ID"),
-            "item_id": identity_value("item_id", "BATCH_ITEM_ID"),
+            **platform_identity,
+            "batch_id": platform_identity.get("batch_id") or os.environ.get("BATCH_ID", ""),
+            "execution_id": platform_identity.get("execution_id") or os.environ.get("BATCH_EXECUTION_ID", ""),
+            "item_id": platform_identity.get("item_id") or os.environ.get("BATCH_ITEM_ID", ""),
             # Keep both names: RoboDojo calls this native identity
             # ``evaluation_id`` while the batch control plane calls it
             # ``simulation_run_id``.  They must remain equal for result,
@@ -222,20 +197,20 @@ class Model(ModelTemplate):
         out = allocate_result_directory(
             self.result_dir, runtime, task=task, layout=layout, seed=eval_seed,
         )
-        trace_env = {
-            "ROBODOJO_TRACE_SIMULATION_RUN_ID": run_id,
-            "ROBODOJO_TRACE_EXECUTION_ID": runtime.get("execution_id", ""),
-            "ROBODOJO_TRACE_POLICY_SESSION_ID": str(platform_identity.get("policy_session_id") or ""),
-            "ROBODOJO_TRACE_WORKSTATION_ID": str(platform_identity.get("workstation_id") or ""),
-        }
-        previous_trace_env = {key: os.environ.get(key) for key in trace_env}
         if runtime["batch_id"] or runtime["item_id"]:
             (out / "batch_runtime.json").write_text(
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
-        os.environ.update(trace_env)
+        trace_env = {
+            "ROBODOJO_TRACE_SIMULATION_RUN_ID": run_id,
+            "ROBODOJO_TRACE_EXECUTION_ID": str(runtime["execution_id"] or ""),
+            "ROBODOJO_TRACE_POLICY_SESSION_ID": str(runtime.get("policy_session_id") or ""),
+            "ROBODOJO_TRACE_WORKSTATION_ID": str(runtime.get("workstation_id") or ""),
+        }
+        previous_trace_env = {key: os.environ.get(key) for key in trace_env}
         try:
+            os.environ.update(trace_env)
             result = play_episode(
                 cell,
                 out,
