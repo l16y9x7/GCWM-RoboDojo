@@ -142,6 +142,18 @@ class ResultLayoutTests(unittest.TestCase):
         with patch.object(Path, "is_symlink", lambda path: path == nested.parent or original(path)):
             self.assertEqual(store.history._agent_run_index(), {})
 
+    def test_legacy_copy_does_not_shadow_nested_directory(self):
+        root = self.root / "results"
+        nested = self.allocate()
+        legacy = root / "zz_legacy_copy"
+        legacy.mkdir()
+        for directory in (nested, legacy):
+            (directory / "batch_runtime.json").write_text(json.dumps(self.runtime))
+        store = ResultStore(
+            self.root / "uploads", history_root=self.root / "archive", agent_results_root=root
+        )
+        self.assertEqual(store.history._agent_run_index(), {("batch_abc", "sim_one"): nested})
+
     def test_migration_is_dry_by_default_and_preserves_artifacts(self):
         root = self.root / "results"
         source = root / "old_flat_run"
@@ -205,7 +217,7 @@ class ResultLayoutTests(unittest.TestCase):
 
     def test_policy_episode_allocates_and_persists_platform_identity(self):
         # Run real adapter episode setup with inference stubbed out; no robot/model required.
-        repo = Path(__file__).resolve().parents[2]
+        repo = Path(os.environ.get("RESULT_LAYOUT_TEST_ROOT") or Path(__file__).resolve().parents[2])
         models = list((repo / "robodojo_env/XPolicyLab/policy").glob("*/model.py"))
         tested = []
         for path in models:
@@ -227,7 +239,11 @@ class ResultLayoutTests(unittest.TestCase):
                     pass
 
                 def play(cell, out, captured=captured, **kwargs):
-                    captured.update(cell=cell, out=out)
+                    captured.update(
+                        cell=cell, out=out,
+                        trace_run=os.getenv("ROBODOJO_TRACE_SIMULATION_RUN_ID"),
+                        trace_execution=os.getenv("ROBODOJO_TRACE_EXECUTION_ID"),
+                    )
                     raise StopBeforeInference()
 
                 def allocate(root, runtime, **kwargs):
@@ -256,8 +272,14 @@ class ResultLayoutTests(unittest.TestCase):
                 args = [model, bridge, info, "test-robot"]
                 if len(fn.args.args) == 5:
                     args.append(dict(self.runtime))
-                with self.assertRaises(StopBeforeInference):
-                    scope["_play"](*args)
+                with patch.dict(os.environ, {"ROBODOJO_TRACE_SIMULATION_RUN_ID": "previous-run"}):
+                    with self.assertRaises(StopBeforeInference):
+                        scope["_play"](*args)
+                    if path.parent.name == "GCWM":
+                        self.assertEqual(
+                            (captured["trace_run"], captured["trace_execution"]), ("sim_one", "exec_one")
+                        )
+                        self.assertEqual(os.environ["ROBODOJO_TRACE_SIMULATION_RUN_ID"], "previous-run")
                 metadata = json.loads(
                     (captured["out"] / "batch_runtime.json").read_text(encoding="utf-8")
                 )

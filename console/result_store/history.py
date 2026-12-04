@@ -289,7 +289,8 @@ class HistoryCatalog:
         # Bounded depth avoids traversing potentially huge model/frame artifacts.
         paths = list(root.glob("*/batch_runtime.json"))
         paths.extend(root.glob("*/*/batch_runtime.json"))
-        for metadata_path in sorted(paths):
+        # Imported legacy copies must not shadow the canonical batch/instance directory.
+        for metadata_path in sorted(paths, key=lambda path: (len(path.relative_to(root).parts), str(path))):
             directory = metadata_path.parent
             if metadata_path.is_symlink() or not self._valid_agent_directory(directory):
                 continue

@@ -173,6 +173,7 @@ class Model(ModelTemplate):
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
         platform_identity = info.get("_robodojo_go_identity") or {}
+        run_id = str(platform_identity.get("simulation_run_id") or os.environ.get("GCWM_RUN_ID") or "")
         runtime = {
             **platform_identity,
             "batch_id": platform_identity.get("batch_id") or os.environ.get("BATCH_ID", ""),
@@ -182,9 +183,9 @@ class Model(ModelTemplate):
             # ``evaluation_id`` while the batch control plane calls it
             # ``simulation_run_id``.  They must remain equal for result,
             # timing and video correlation.
-            "run_id": platform_identity.get("simulation_run_id") or os.environ.get("GCWM_RUN_ID", ""),
-            "simulation_run_id": platform_identity.get("simulation_run_id") or os.environ.get("GCWM_RUN_ID", ""),
-            "evaluation_id": platform_identity.get("simulation_run_id") or os.environ.get("GCWM_RUN_ID", ""),
+            "run_id": run_id,
+            "simulation_run_id": run_id,
+            "evaluation_id": run_id,
             "control_run_id": os.environ.get("GCWM_CONTROL_RUN_ID", ""),
             "task": task,
             "model": str(self.cfg.get("model") or os.environ.get("GCWM_MODEL") or ""),
@@ -201,7 +202,15 @@ class Model(ModelTemplate):
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        trace_env = {
+            "ROBODOJO_TRACE_SIMULATION_RUN_ID": run_id,
+            "ROBODOJO_TRACE_EXECUTION_ID": str(runtime["execution_id"] or ""),
+            "ROBODOJO_TRACE_POLICY_SESSION_ID": str(runtime.get("policy_session_id") or ""),
+            "ROBODOJO_TRACE_WORKSTATION_ID": str(runtime.get("workstation_id") or ""),
+        }
+        previous_trace_env = {key: os.environ.get(key) for key in trace_env}
         try:
+            os.environ.update(trace_env)
             result = play_episode(
                 cell,
                 out,
@@ -225,5 +234,10 @@ class Model(ModelTemplate):
                 flush=True,
             )
         finally:
+            for key, value in previous_trace_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
             # whatever happened, the client must not wait for an action that will not come
             bridge.finish()
