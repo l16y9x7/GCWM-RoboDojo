@@ -46,7 +46,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, {"policies": self.server.service.list_policies()})
             elif parts == ["v1", "batches"]:
                 limit = int(parse_qs(parsed.query).get("limit", ["100"])[0])
-                self._json(200, {"batches": self.server.service.list_batches(limit=limit)})
+                batches = self.server.service.list_batches(limit=limit)
+                self._json(200, {"batches": [self._batch_with_policy_errors(batch) for batch in batches]})
             elif parts == ["v1", "results"]:
                 limit = int(parse_qs(parsed.query).get("limit", ["500"])[0])
                 self._json(200, self._result_store().list_all(limit=limit))
@@ -68,11 +69,11 @@ class _Handler(BaseHTTPRequestHandler):
             elif len(parts) == 3 and parts[:2] == ["v1", "nodes"]:
                 self._json(200, self.server.service.get_node(parts[2]))
             elif len(parts) == 3 and parts[:2] == ["v1", "batches"]:
-                self._json(200, self.server.service.get_batch(parts[2]))
+                self._json(200, self._batch_with_policy_errors(self.server.service.get_batch(parts[2])))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "results":
                 self._json(200, self._result_store().list_batch(parts[2]))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "metrics":
-                batch = self.server.service.get_batch(parts[2])
+                batch = self._batch_with_policy_errors(self.server.service.get_batch(parts[2]))
                 self._json(200, self._result_store().batch_metrics(parts[2], batch))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "status":
                 self._json(200, self.server.service.batch_status(parts[2]))
@@ -223,6 +224,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(exc.status, {"error": {"code": exc.code, "message": str(exc)}})
         except (SchedulerError, ValueError) as exc:
             self._error(exc)
+
+    def _batch_with_policy_errors(self, batch):
+        store = self.server.result_store
+        return store.batch_with_policy_errors(batch) if store else batch
 
     def _result_store(self) -> ResultStore:
         if self.server.result_store is None:

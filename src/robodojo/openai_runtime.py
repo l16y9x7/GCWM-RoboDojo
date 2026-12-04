@@ -159,8 +159,38 @@ def httpx_transport(api_key: str | None) -> Transport:
     return _HTTPTransport(api_key)
 
 
+def _provider_error(status: int, payload: Any) -> dict[str, Any]:
+    details = payload if isinstance(payload, dict) else {}
+    error = details.get("error", payload)
+    if isinstance(error, dict):
+        details = error
+    codes = [str(details[k]) for k in ("reason", "code", "type") if details.get(k)]
+    quota = next((c for c in codes if c.lower() in {
+        "not_enough_balance", "insufficient_quota", "billing_hard_limit_reached",
+    }), None)
+    return {
+        "type": "provider_error",
+        "code": quota or next((c for c in codes if not c.isdecimal()), "provider_error"),
+        "http_status": status,
+        "message": str(details.get("message") or (error if isinstance(error, str) else "")
+                       or f"Model request failed (HTTP {status})")[:1000],
+        "retryable": not quota and (status in (0, 408, 409, 425, 429) or status >= 500),
+    }
+
+
 class _ModelExchange:
     """Persist one request/response pair before the transcript can be changed."""
+
+    @staticmethod
+    def reserve_request(out_dir: Path, previous: int) -> int:
+        # A restarted planner shares this episode's archive. Keep earlier requests intact.
+        while True:
+            previous += 1
+            try:
+                (out_dir / "model_io" / f"request_{previous:04d}").mkdir(parents=True)
+                return previous
+            except FileExistsError:
+                continue
 
     def __init__(
         self, out_dir: Path, request: int, attempt: int, body: dict[str, Any]
@@ -580,6 +610,7 @@ def run_openai_agent(
     tool_calls: dict[str, int] = {}
     tool_requests: list[dict[str, Any]] = []
     request_rounds = 0
+    provider_error = None
     errors: list[str] = []
     warnings: list[str] = []
     requests = 0
@@ -616,8 +647,7 @@ def run_openai_agent(
     def chat() -> dict[str, Any] | None:
         """One chat request with retries; ``None`` when the provider is down for good."""
 
-        nonlocal requests, request_rounds
-        request_rounds += 1
+        nonlocal requests, request_rounds, provider_error
         body: dict[str, Any] = {
             "model": model,
             "messages": transcript.messages,
@@ -639,6 +669,8 @@ def run_openai_agent(
             if left <= 0 or over():
                 return None
             transport_attempt += 1
+            if transport_attempt == 1:
+                request_rounds = _ModelExchange.reserve_request(out_dir, request_rounds)
             exchange = _ModelExchange(out_dir, request_rounds, transport_attempt, body)
             exchange_path = exchange.path.relative_to(out_dir).as_posix()
             with request_log_path.open("a", encoding="utf-8") as handle:
@@ -684,7 +716,8 @@ def run_openai_agent(
                 request_latency.append(round(latency, 3))
                 return payload
             message = f"request {requests} attempt {attempt}: HTTP {code}: {str(payload)[:500]}"
-            if code == 429:
+            failure = _provider_error(code, payload)
+            if code == 429 and failure["retryable"]:
                 # rate limited: wait it out (only the episode's time limit ends this)
                 if limited < 5:
                     warnings.append(message)
@@ -693,11 +726,8 @@ def run_openai_agent(
                 pause = min(RATE_LIMIT_MAX_WAIT_S, 5.0 * 2.0 ** min(limited - 1, 5))
                 wait(max(0.0, min(pause * (0.5 + random.random()), remaining())))
                 continue
-            # 4xx other than 408/429 is our fault (bad request, context overflow): no retry.
-            retryable = code in (0, 408, 409, 425) or code >= 500
-            if not retryable or attempt > retries:
-                # Fatal: the episode ends on a provider failure (``errors`` is
-                # what play.py judges as planner_error).
+            if not failure["retryable"] or attempt > retries:
+                provider_error = failure
                 errors.append(message)
                 return None
             # Recovered by a retry: recorded, but not held against the episode.
@@ -910,6 +940,7 @@ def run_openai_agent(
         "tool_calls": tool_calls,
         "tool_requests": tool_requests,
         "errors": errors,
+        "provider_error": provider_error,
         "warnings": warnings,
         "compactions": 0,
         "max_turns_hit": False,

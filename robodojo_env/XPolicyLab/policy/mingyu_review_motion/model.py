@@ -19,7 +19,6 @@ import json
 import os
 import sys
 import threading
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ _XPL_ROOT = Path(os.environ.get("ROBODOJO_XPL_ROOT") or _PACKAGE_ROOT.parents[1]
 sys.path[:0] = [str(_GCWM_ROOT / "src"), str(_XPL_ROOT.parent), str(_XPL_ROOT)]
 
 from XPolicyLab.model_template import ModelTemplate
+from XPolicyLab.utils.result_paths import allocate_result_directory
 
 from robodojo.features import PolicyFeatures
 from robodojo.hosts import xpolicylab_robodojo as host
@@ -174,8 +174,6 @@ class Model(ModelTemplate):
             seed=layout,
             cuda_device=int(gpu) if gpu not in (None, "") else None,
         )
-        out = self.result_dir / uuid.uuid4().hex
-        out.mkdir(parents=True, exist_ok=True)
         run_id = identity.get("simulation_run_id") or os.environ.get("ROBODOJO_RUN_ID", "")
         runtime = {
             **{k: identity[k] for k in (
@@ -200,6 +198,10 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
+        out = allocate_result_directory(
+            self.result_dir, runtime, task=task, layout=layout, seed=info.get('eval_seed', 0),
+            opaque_workspace=True,
+        )
         if runtime["batch_id"] or runtime["item_id"]:
             (out / "batch_runtime.json").write_text(
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",

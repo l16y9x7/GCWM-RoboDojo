@@ -30,14 +30,14 @@ const stateLabels = {
   scene_ready: '场景准备完毕', running: '策略服务运行中', occupied: '已占用', cleaning: '清理中', error: '异常', exception: '异常', draft: '草稿', queued: '待分配', stopping: '停止中',
   stopped: '已停止', paused: '已停止', completed: '已完成', cancelled: '已停止', not_started: '未启动', succeeded: '成功', failed: '失败',
   interrupted: '异常', absent: '未运行', unavailable: '不可用', ready: '就绪', registered: '已登记',
-  reconciling: '对账中',
+  reconciling: '对账中', model_quota: '模型额度不足',
   complete: '已完成', partial: '部分完成', pending: '待上传', uploading: '上传中', uploaded: '已上传',
   none: '无视频', unknown: '未知',
 };
 const stateClass = value => ({online: 'online', idle: 'idle', ready: 'ready', assigned: 'assigned', succeeded: 'completed', completed: 'completed',
   running: 'running', occupied: 'running', reserved: 'running', preparing: 'running', scene_ready: 'running', stopping: 'running', queued: 'queued', draft: 'queued',
   paused: 'paused', stopped: 'paused', partial: 'paused', failed: 'failed', interrupted: 'error', error: 'error', exception: 'error', offline: 'failed',
-  degraded: 'paused', cancelled: 'paused'})[value] || 'queued';
+  degraded: 'paused', cancelled: 'paused', model_quota: 'error'})[value] || 'queued';
 const stateText = value => stateLabels[value] || value || '未知';
 const tag = value => `<span class="status-text ${stateClass(value)}">${escapeHtml(stateText(value))}</span>`;
 const policyReady = policy => policy.scheduler_state === 'ready' && policy.access_registered;
@@ -320,13 +320,22 @@ function isRuntimeException(result) {
   if (result.source === 'robodojo_runtime') return true;
   return Boolean(result.error?.code && result.error.code !== 'policy_ended_before_task_success');
 }
+function resultVerdict(result, pending = 'unknown') {
+  if (result?.success === true) return 'succeeded';
+  if (result?.success !== false) return pending;
+  const error = result.error;
+  if (error?.type === 'provider_error' &&
+      ['not_enough_balance', 'insufficient_quota', 'billing_hard_limit_reached'].includes(String(error.code).toLowerCase())) return 'model_quota';
+  return isRuntimeException(result) ? 'error' : 'failed';
+}
 function itemStatus(item, batch) {
   if (batch?.state === 'stopping' && !['queued', 'succeeded', 'failed', 'exception', 'stopped', 'interrupted', 'cancelled'].includes(item.state)) {
     return '<span class="status-text running">停止中</span>';
   }
   if (item.state === 'stopped') return '<span class="status-text paused">已停止</span>';
   const hint = itemFailureHint(item);
-  const verdict = itemVerdict(item);
+  const verdict = ['failed', 'exception'].includes(item.state) && resultVerdict(item.result) === 'model_quota'
+    ? 'model_quota' : itemVerdict(item);
   if (hint) return `<span class="status-text ${stateClass(verdict)}" title="${escapeHtml(hint)}" aria-label="${escapeHtml(stateText(verdict))}：${escapeHtml(hint)}">${escapeHtml(stateText(verdict))}</span>`;
   return tag(verdict);
 }
@@ -868,9 +877,7 @@ function renderResults() {
   document.querySelector('[data-slot="result-count"]').textContent = `${sortedRows.length} 条结果记录`;
   document.querySelector('[data-slot="results"]').innerHTML = pageRows.map(result => {
     const identity = result.identity || {};
-    const success = result.result?.success;
-    const verdict = success === true ? tag('succeeded') : success === false
-      ? tag(isRuntimeException(result.result) ? 'error' : 'failed') : tag('queued');
+    const verdict = tag(resultVerdict(result.result, 'queued'));
     const artifacts = result.artifacts || [];
     const report = artifacts.some(item => item.kind === 'result' || ['_result.json', 'result.json'].includes(item.filename)) ? '已登记' : '未收集';
     const video = result.video_status || (artifacts.some(item => item.kind === 'video') ? 'uploaded' : 'unknown');

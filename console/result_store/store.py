@@ -399,6 +399,18 @@ class ResultStore:
             return []
         return self.history.agent_result_directories()
 
+    def batch_with_policy_errors(self, batch):
+        if self.history:
+            for item in batch.get("items", []):
+                for record in (item, *item.get("attempts", [])):
+                    result = record.get("result")
+                    enriched = self.history.with_provider_error(batch["batch_id"], record, result)
+                    if enriched is not result:
+                        record["result"] = enriched
+                        if record is item:
+                            item["last_error"] = enriched["error"]
+        return batch
+
     def batch_metrics(self, batch_id: str, batch: dict[str, Any]) -> dict[str, Any]:
         from .analytics import batch_metrics
 
@@ -1106,6 +1118,7 @@ class ResultStore:
         identity = value.get("identity") or {}
         run_id = identity.get("simulation_run_id")
         if self.history and run_id:
+            value["result"] = self.history.with_provider_error(identity.get("batch_id"), identity, value.get("result"))
             agent_result_dir = self.history.agent_result_directory(
                 str(identity.get("batch_id") or ""), str(run_id),
             )
