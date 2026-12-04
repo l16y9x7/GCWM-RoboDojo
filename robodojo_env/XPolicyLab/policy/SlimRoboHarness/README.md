@@ -2,7 +2,7 @@
 
 **Idea:** [Code as Agent Harness](https://arxiv.org/abs/2605.18747) — code is the executable, inspectable, stateful medium for agent reasoning, acting, and environment modeling.
 
-SlimRoboHarness is an evaluation-only RoboDojo Agent Track policy. It reuses the same robot API / Bridge / SAM3 stack as `policy/robodojo`, and differs by materializing a **Plan–Execute–Verify harness as episode-local workspace code** before the first model turn.
+SlimRoboHarness is an evaluation-only RoboDojo Agent Track policy. It bundles a private snapshot of the robot API / Bridge / SAM3 runtime originally shared with `policy/robodojo`, and materializes a **Plan–Execute–Verify harness as episode-local workspace code** before the first model turn.
 
 ## What is different from `robodojo`
 
@@ -12,7 +12,7 @@ SlimRoboHarness is an evaluation-only RoboDojo Agent Track policy. It reuses the
 | Memory | Implicit in the chat transcript | Episode-local `harness.Memory` → `harness/memory.json` |
 | Verification | Ad-hoc visual checks in text | Append-only `harness.Verify` → `harness/verify.jsonl` |
 | Acting | Raw `robo.move_to` / `set_gripper` | Embodied `primitives` skills on top of `robo` |
-| Prompt | Robot contract + knowledge + task card | Same, **plus** harness + primitives contracts |
+| Prompt | Full robot contract, API reference and knowledge | Compact core, API/skill indexes and task card; detailed guides load on demand |
 
 Harness / primitives artifacts are seeded into each episode workspace and discarded after the episode. They are task-agnostic scaffolding, not precomputed task recipes (Agent Track §2 / §4).
 
@@ -24,35 +24,82 @@ SlimRoboHarness/
 ├── play.py                      # Episode driver (seeds harness, then LLM loop)
 ├── harness.py                   # Harness/primitives contracts + workspace seeding
 ├── workspace_seed/primitives/   # Embodied skill package copied into each episode
+├── runtime/                     # Private robot, model, prompt, motion and perception runtime
 ├── deploy.py                    # Client eval loop (wait / empty finish)
 ├── deploy.yml / manifest.json / launch.json
 └── *.sh                         # install / eval / server / client
 ```
 
+The runtime imports as `XPolicyLab.policy.SlimRoboHarness.runtime`, including its
+knowledge files and dynamically loaded robot adapter. It does not install, alias,
+or replace the top-level `robodojo` package. Other policies continue using their
+existing shared `src/robodojo` or installed dependency. Changes to that shared source
+do not automatically update this bundled snapshot; port and test relevant changes
+inside `runtime/` when updating SlimRoboHarness.
+
+## Progressive disclosure
+
+The initial prompt contains one compact execution contract, a generated Robot API
+index, a skill catalogue, the task card, and concise Harness/Primitives instructions.
+It does not include the full operating-knowledge file or every API/result docstring.
+Critical evidence, gripper, staged-motion, observer-arm and final-state rules remain
+visible throughout the conversation. Routine summaries report the current or changed
+milestones; the complete structured plan stays available in `harness/plan.json`.
+
+Before the first use of an operation, the agent calls the read-only tool
+`read_skill(names=[...])` with names from the catalogue. It returns the relevant
+operating guide and API details generated from the bundled implementation, together
+with document identifiers/version information. The loader accepts registered skill
+names, not arbitrary filesystem paths. It does not move the robot, produce camera
+images, or consume the Python-call budget. Reading still takes wall time and model
+requests, so related guides can be requested together within the response limit.
+The registered guides are `perception`, `grasp`, `transport`, `insertion`,
+`handoff`, and `recovery`. The agent must receive the guide before submitting
+dependent Python actions, rather than reading and acting in the same tool round.
+
+Within a conversation, the first successful load supplies the text; a repeated read
+of the same version returns a short reference. This phase does **not** evict old skill
+text from the transcript: a guide that was read continues to accompany later model
+requests. The saving comes from the smaller initial prompt, unused guides staying
+unloaded, and avoiding duplicate copies of the same guide. Different guides can
+share API excerpts; this phase does not deduplicate individual API fragments.
+Action feedback, milestone evidence and
+the image-history policy retain their existing behavior.
+
+The compact rules distinguish a small, clear verification lift from full transport:
+after a visually plausible close, such a lift may test whether the target follows,
+with grip/orientation preserved and inspection before further motion. Full transport
+still requires confirmed holding. Home/release choices follow the task's required
+final state rather than an unconditional cleanup sequence.
+
 ## Embodied primitives
 
-Preferred staged grammar (each irreversible step in its own cell):
+Initialize the episode objects in the first Python cell, before motion:
 
 ```python
 import harness, primitives
 plan, memory, verify = harness.Plan(), harness.Memory(), harness.Verify()
 plan.add_milestone("grasp", target="the red cube held", evidence="object follows fingers")
 sk = primitives.bind(robo)
+```
 
-obj = sk.find("the red cube")      # Result; pass directly to later skills
-sk.approach_top("right", obj)      # inspect
-sk.descend_grasp("right", obj)     # inspect
-grip = sk.close("right")           # a completed command still needs visual verification
+Load the relevant guide through `read_skill`, then perform approach and descent
+in separate calls, inspecting each result. A later closing cell can record progress:
+
+```python
+grip = sk.close("right")  # approach/alignment were inspected in earlier calls
 progress = verify.check_result("grasp", grip)
 plan.mark("grasp", progress["plan_status"], note=progress["evidence"])
-# End the cell and inspect current images before choosing the next action.
+print(grip)
+# Stop here and inspect before choosing the next action.
 ```
 
 Each call returns `Result` with `ok`, `status`, `action_ok`, `evidence`, `data`, and
 `error`. `verify.check_result(...)` records primitive progress; a passed command
 does not confirm an entire milestone. Use `verify.check(ok=True/False, ...)` only
 for an explicit evidence-based milestone verdict.
-`approach_top` / `descend_grasp` / `place_on` accept a `find` Result, a locate object, or `[x,y,z]`.
+`approach_top` / `descend_grasp` accept a `find` Result, a locate object, or `[x,y,z]`.
+`place_on` needs a support with both `center_xyz` and `top_z`, directly or in a `find` Result.
 Low-level `robo.*` remains available for unusual motions.
 
 SlimRoboHarness configures its native toolkit per episode with
@@ -67,11 +114,46 @@ claiming an action was executed. `require()` blocks pending results.
 Pending checks keep the plan `in_progress`, do not create a failed milestone image,
 and do not trigger any automatic open. Confirm using current permitted observations;
 SAM3 localization alone is not proof of contact or a stable hold. Snapshots and ledger
-entries label their gripper feedback source. Other strategies keep the shared native
-toolkit's default behavior unless they opt into this mode. The client, observation
-payloads, action format, and simulator are unchanged. Deployment must include both
-this policy package and its updated shared `src/robodojo` runtime. Startup rejects
-an older runtime that cannot declare the feedback source, before constructing the robot.
+entries label their gripper feedback source. Other strategies retain their existing
+runtime and behavior. The client, observation payloads, action format, and simulator
+are unchanged. Deploy the complete policy directory, including `runtime/`. Startup
+checks the bundled runtime's feedback-source support before constructing the robot.
+
+### Staged transport
+
+`lift` moves vertically on a Cartesian line and preserves pitch, yaw, roll and
+the last gripper command. `place_at` / `place_on` execute **one stage per call**:
+`raise` (default), `translate`, then `descend`. Inspect current images and the
+result between calls; pass the same target and returned `data["transit_z"]` to
+the next stage. Translation requires sufficient height, descent requires XY
+alignment, and a partial or failed motion does not advance the stage. Neither
+primitive opens the gripper. A completed stage is `needs_verification` with
+`action_ok=True`; it does not confirm physical placement or a milestone.
+
+Transport preserves the current orientation. Explicit placement angles that
+would rotate it are rejected; use a separate `goto` in inspected free space.
+For `place_at`, the default transit height is
+`max(current_z, target_z + clearance)`. For `place_on`, the target height is
+`support.top_z + clearance` and the transit minimum adds `approach_clearance`.
+These heights are not an obstacle map. Choose a larger `transit_z` when live
+geometry requires it, within the robot's reach. The target describes the grasp
+point; include the held object's bottom offset in `place_on`'s `clearance`, or
+choose the grasp-point target directly with `place_at`.
+
+Slim also calls `configure_motion_safety(enabled=True)` before constructing its
+robot. In this per-instance mode `path="auto"` refuses a failed Cartesian line
+instead of silently falling back to a joint swing. Unreachable targets are
+rejected instead of substituting a nearby position or orientation; automatic
+half-turns for interchangeable open fingers are disabled too. Each waypoint is checked
+against joint-state feedback and FK; bounded settling tolerates lag, while
+persistent error stops the remaining path and reports the tracking reason.
+This is a tracking guard, not a collision sensor. Explicit joint paths and
+`home` still require visual clearance. Table checks do not model scene objects,
+carried geometry or full arm-to-arm collision volumes.
+
+Other policies retain their existing runtime. Deployment must include
+the complete policy directory; startup rejects a bundled runtime lacking the
+motion configuration method. No simulator or client change is required.
 
 ## Installation
 
@@ -79,11 +161,19 @@ Inside the policy environment (CUDA `torch` + matching `torchvision` already pre
 
 ```bash
 cd XPolicyLab/policy/SlimRoboHarness
-bash install.sh              # XPolicyLab server + robodojo package + sam3
+bash install.sh              # XPolicyLab server dependencies + sam3; runtime is bundled
 bash download_assets.sh      # optional local SAM3 weights
 ```
 
-Eval also requires the shared SAM3 service (`ROBODOJO_SAM3_API_URL`), same as `robodojo`.
+Keep this directory inside an XPolicyLab checkout. `install.sh` installs the
+framework dependencies and verifies the bundled runtime from that checkout;
+it does not require an outer `src/robodojo`, a `ROBODOJO_SOURCE` setting, or a
+separate installation of the `robodojo` package. The server adds only the benchmark
+and XPolicyLab roots to its import path, alongside any caller-provided paths.
+
+Eval still requires the shared SAM3 service (`ROBODOJO_SAM3_API_URL`), same as
+before, plus the configured model API. Bundling the runtime does not bundle or
+start those services, and does not replace official-environment evaluation checks.
 
 ## Evaluation
 
@@ -137,12 +227,16 @@ The latest image batch still includes all available views and explicit displays.
 new images arrive, ordinary intermediate head images, initial scene images without a
 milestone, and old wrist/display images leave context. A text-only turn or retried
 request does not age the current batch. Each retained checkpoint carries adjacent JSON
-with its milestone target, status, evidence, original image source and related SAM3
-records. Rechecking a milestone replaces its old image and adjacent metadata together.
+with its milestone target, status, evidence, original image source, `sam3_status`
+and `sam3_count`. Detailed `sam3_detections` records are omitted from model messages
+for both new and historical checkpoints. The count describes recorded calls,
+including misses; it is not a successful-detection count. Rechecking a milestone
+replaces its old image and adjacent metadata together.
 The 40-image total includes the latest batch; oldest images are removed above that cap.
 The runtime enforces retention, replacement and eviction in code. These mechanics are
 not appended to the model prompt; the prompt only distinguishes historical evidence
-from current observations. Per-image milestone and SAM3 source metadata remain attached.
+from current observations. Per-image milestone metadata and lightweight SAM3
+recording status remain attached. SAM3 calls and their normal tool results are unchanged.
 
 SAM3 tracing records actual calls without adding detections. Records include the prompt
 or point, source camera/primitive step/RGB fingerprint, found/score/box/centroid/area,
@@ -155,7 +249,9 @@ Cached geometric estimates and policy-written coordinates are not relabelled as 
 SAM3 detections. Source fingerprints refer to original RGB pixels, before any optional
 `image_max_side` resizing for model requests.
 
-All images and evidence remain on disk after context eviction: `milestones/checks.jsonl`
+Full SAM3 records remain in checkpoint and image manifests on disk; only the
+model-facing annotation is reduced. All images and evidence remain on disk after
+context eviction: `milestones/checks.jsonl`
 and per-checkpoint JSON/PNG, `perception/records.jsonl` and SAM input/mask PNGs,
 `image_manifest.jsonl` linking each model image to its checkpoint, and each actual request
 under `model_io/`. The policy can reread `harness/checkpoints.jsonl` in its workspace.
@@ -169,4 +265,5 @@ Offline (no simulator / no LLM):
 ```bash
 # from the repo root
 python -m pytest tests/test_command_gripper_feedback.py tests/test_slim_gripper_feedback.py tests/test_milestone_capture.py tests/test_slim_harness_ledger.py -q
+python -m pytest tests/test_motion_safety.py tests/test_slim_transport.py tests/test_robodojo_motion.py -q
 ```

@@ -27,7 +27,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "do not open, withdraw or home" in flat
     assert "both arms are home" not in flat and "fully open" not in flat
     assert "### Insertion" in contract
-    assert "Only after alignment is confirmed" in contract
+    assert "Insert only after alignment is confirmed" in contract
     assert "max_context_images" in contract
     assert "head view and both wrist views" not in contract
     assert "vertically downward orientation" not in contract

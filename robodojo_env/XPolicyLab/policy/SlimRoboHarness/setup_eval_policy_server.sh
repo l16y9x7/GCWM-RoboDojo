@@ -17,7 +17,6 @@ XPL_ROOT="${ROBODOJO_XPL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 if [[ ! -f "${XPL_ROOT}/setup_policy_server.py" ]]; then
     XPL_ROOT="$(cd "${SCRIPT_DIR}/../../../../robodojo_env/XPolicyLab" && pwd)"
 fi
-REPO_ROOT="$(cd "${XPL_ROOT}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 
 ROBODOJO_ENV_FILE="${ROBODOJO_ENV_FILE:-${SCRIPT_DIR}/.env}"
@@ -67,12 +66,12 @@ if [[ -z "${ROBODOJO_SAM3_API_URL:-}" ]]; then
 fi
 unset SAM3_CHECKPOINT_PATH
 
-# PYTHONPATH must expose repo src (robodojo package) and the bench root so
-# XPolicyLab.policy.SlimRoboHarness resolves whether or not XPolicyLab is pip-installed.
+# Expose the framework and policy checkout. SlimRoboHarness imports its own runtime
+# by package-relative names, without shadowing an installed top-level robodojo package.
 exec env \
     PYTHONUNBUFFERED=1 \
     PYTHONWARNINGS=ignore::UserWarning \
-    PYTHONPATH="${REPO_ROOT}/src:${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    PYTHONPATH="${BENCH_ROOT}:${XPL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
     "${POLICY_PYTHON}" "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \

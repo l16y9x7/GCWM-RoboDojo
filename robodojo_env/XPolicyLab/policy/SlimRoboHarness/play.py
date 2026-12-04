@@ -17,13 +17,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from robodojo._backend import Ledger
-from robodojo.arms import ArmToolkit
-from robodojo.hosts.common import RESULT_SCHEMA, stop_all
-from robodojo.openai_runtime import run_openai_agent
-from robodojo.play import build_prompt
-from robodojo.robots import get_adapter
-from robodojo.sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
+from .runtime._backend import Ledger
+from .runtime.arms import ArmToolkit
+from .runtime.hosts.common import RESULT_SCHEMA, stop_all
+from .runtime.openai_runtime import run_openai_agent
+from .runtime.play import build_prompt
+from .runtime.robots import get_adapter
+from .runtime.sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
+from .runtime.skills import SkillLibrary
 
 from .evidence import MilestoneRecorder
 from .harness import (
@@ -146,12 +147,19 @@ def play_episode(
         if not callable(configure_gripper):
             raise RuntimeError(
                 "SlimRoboHarness requires a runtime with configure_gripper_feedback; "
-                "update the shared src/robodojo package together with this policy"
+                "restore the matching bundled SlimRoboHarness.runtime with this policy"
             )
         # Official XPolicyLab observations expose gripper control targets.
         # Configure this episode before the task card or robot sees state.
         configure_gripper(feedback_source="command_target")
         result["gripper_feedback_source"] = "command_target"
+        configure_motion = getattr(toolkit, "configure_motion_safety", None)
+        if not callable(configure_motion):
+            raise RuntimeError(
+                "SlimRoboHarness requires a runtime with configure_motion_safety; "
+                "restore the matching bundled SlimRoboHarness.runtime with this policy"
+            )
+        result["motion_safety"] = configure_motion(enabled=True)
         result["host"]["boot_options"] = _recordable(boot_options)
         if result["robodojo"].get("evaluation_id"):
             result["robodojo"]["source"] = "xpolicylab.websocket"
@@ -182,6 +190,7 @@ def play_episode(
             images=images,
             feedback=feedback,
             max_turns=max_turns,
+            skill_library=SkillLibrary(adapter.robot_cls),
         )
         arm_toolkit.image_context_provider = milestone_recorder.drain
         result["milestone_evidence"] = {
@@ -248,7 +257,6 @@ def play_episode(
             if (
                 status == "completed"
                 and generation.get("errors")
-                and (generation.get("provider_error") or {}).get("retryable", True)
                 and not arm_toolkit.turns
                 and attempts < max_attempts
             ):
@@ -291,8 +299,7 @@ def play_episode(
             and not result["environment_success"]
         ):
             result["status"] = "planner_error"
-            result["error"] = result["generation"].get("provider_error")
-            result["reason"] = (result["error"] or {}).get("message") or "provider error mid-episode"
+            result["reason"] = "provider error mid-episode"
         result["env_steps_total"] = backend.env_steps()
         if status == "completed" and returncode != 0:
             result["notes"].append(f"the agent loop exited {returncode}")

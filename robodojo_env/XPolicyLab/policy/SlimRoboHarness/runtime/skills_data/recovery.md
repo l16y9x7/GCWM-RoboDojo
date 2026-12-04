@@ -1,0 +1,37 @@
+# Recovery, reach and finishing
+
+After an unexpected outcome, stop the dependent plan. Inspect current images, actual arm state,
+and the result's `ik_error`, `partial`, `blocked`, `stop_reason` and final pose. A successful command
+does not confirm object state; a blocked move does not identify a collision or measure force.
+
+In Slim's safety mode, an unreachable pose is refused without approximate replacement or implicit
+joint fallback. A tracking error discards the remaining waypoints after bounded settling. Choose
+a meaningful change based on current evidence; never repeat the same unreachable target or recovery
+twice. Do not open a supporting gripper merely because movement failed or holding is unknown.
+
+Reach depends strongly on pitch and height. A downward wrist can reach low positions well but
+cannot simply be raised arbitrarily high. For high/far targets consider a feasible tilt or another
+arm; rotating a held object requires a separate inspected free-space phase. Explicit joint paths
+and home still require visible clearance; they are not general collision-free escape commands.
+
+Re-localize after moving contact or removing occlusion. A lost/low-score SAM3 detection can mean
+occlusion or the wrong match, not object disappearance. If a part slipped, establish its actual
+position before attempting a regrasp. Objects that left the table may be unrecoverable. There is
+one episode and no reset. Use `sim_frames`/`artifact` only to inspect recorded evidence; historical
+frames are not current observations. Report uncertainty rather than inventing a successful step.
+
+`home` preserves the last gripper command and uses a joint swing after an initial lift. Use it only
+when the task's required final state permits it and the route is clear. Release a held object only
+when placement/support has been verified and the task calls for release; never release solely to
+make homing easier. A task requiring continued holding, insertion or contact may forbid both.
+
+For contact pushes, choose a short approach and push direction from current geometry. A fingertip
+extends beyond the grasp point; a stopped-short pose can be the intended contact. Judge the visible
+effect instead of treating `reached=False` as proof that nothing happened, but stop if obstruction
+or object instability makes continuing uncertain.
+
+One read-only diagnostic call:
+```python
+print(sk.snapshot())
+# Inspect evidence, name the failure and choose one changed recovery phase.
+```

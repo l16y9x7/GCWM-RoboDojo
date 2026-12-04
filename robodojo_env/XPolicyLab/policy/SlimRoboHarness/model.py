@@ -9,14 +9,14 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from XPolicyLab.model_template import ModelTemplate
-from XPolicyLab.utils.result_paths import allocate_result_directory
 
-from robodojo.hosts import xpolicylab_robodojo as host
-from robodojo.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
+from .runtime.hosts import xpolicylab_robodojo as host
+from .runtime.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
 
 ARM_DIM, EE_DIM = [6, 6], [1, 1]
 ROBOT = "robodojo_xpl_rgb"
@@ -141,6 +141,19 @@ class Model(ModelTemplate):
             return os.environ.get(env_key) or str(platform_identity.get(platform_key) or default)
 
         run_id = str(platform_identity.get("simulation_run_id") or os.environ.get("ROBODOJO_RUN_ID") or "")
+        out_base = self.result_dir / (
+            f"{task}_l{layout}_s{info.get('eval_seed', 0)}-{int(time.time())}"
+            f"{f'-{run_id}' if run_id else ''}"
+        )
+        out = out_base
+        collision = 0
+        while True:
+            try:
+                out.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                collision += 1
+                out = out_base.with_name(f"{out_base.name}-{collision}")
 
         runtime = {
             **{
@@ -176,9 +189,6 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
-        out = allocate_result_directory(
-            self.result_dir, runtime, task=task, layout=layout, seed=info.get('eval_seed', 0),
-        )
         trace_env = {
             "ROBODOJO_TRACE_SIMULATION_RUN_ID": runtime.get("simulation_run_id", ""),
             "ROBODOJO_TRACE_EXECUTION_ID": runtime.get("execution_id", ""),
