@@ -7,23 +7,36 @@ import re
 from html import escape
 
 _STYLE = """
-:root{color-scheme:light;--ink:#162e3c;--muted:#446373;--line:#cddade}
-*{box-sizing:border-box}body{margin:0;background:#f3f6f6;color:var(--ink);
-font:16px/1.55 Inter,"Segoe UI","Microsoft YaHei",sans-serif}
-main{max-width:1050px;margin:auto;padding:30px clamp(14px,4vw,48px) 60px}
-header{border-bottom:2px solid #22746c;padding-bottom:18px}h1{font-size:28px;margin:0}
-h2{font-size:18px;margin:0}p{margin:4px 0}a{color:#00635e;text-underline-offset:3px}
-.meta,figcaption,.label{color:var(--muted);font-size:13px}
-nav{display:flex;flex-wrap:wrap;gap:18px;margin-top:10px}
-article,aside{background:white;border:1px solid var(--line);border-radius:8px;margin-top:16px;padding:16px}
-.parts{display:flex;align-items:start;flex-wrap:wrap;gap:12px}
-.part{width:100%;min-width:0}.part.image{flex:1 1 280px;max-width:520px}
-figure{margin:0}img{display:block;max-width:100%;height:auto;border-radius:4px}
-.label{margin:9px 0 4px;font-weight:600}
-pre{margin:0;background:#f6f8f8;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;
-font:14px/1.55 ui-monospace,Consolas,"Microsoft YaHei",monospace;max-height:30rem;overflow:auto}
-summary{cursor:pointer;font-weight:600}details+details{margin-top:10px}
-details pre{margin-top:6px}article:target,figure:target{outline:2px solid #27867a}
+:root { color-scheme: light; --ink: #172c32; --muted: #4b666b; --line: #d1deda; --accent: #006559; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: #f1f5f3; font: 16px/1.65 Inter, "Segoe UI", "Microsoft YaHei", sans-serif; }
+main { max-width: 990px; margin: 0 auto; padding: 32px clamp(12px, 3vw, 40px) 64px; }
+.page-head { margin-bottom: 20px; }
+h1 { margin: 0; font-size: clamp(22px, 3.5vw, 32px); }
+h2 { margin: 0; font-size: 16px; }
+p { margin: 4px 0; }
+.meta, figcaption, .source { color: var(--muted); font-size: 13px; }
+nav, .message-head, figcaption { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; }
+nav { margin-top: 8px; }
+.image-index { margin-top: 10px; }
+.image-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 14px; }
+.image-group code { color: var(--muted); }
+a { color: var(--accent); text-underline-offset: 3px; }
+.transcript, aside { background: white; border: 1px solid var(--line); border-radius: 8px; }
+article, aside { padding: 20px clamp(14px, 3vw, 32px); }
+article + article { border-top: 1px solid var(--line); }
+.message-head { margin-bottom: 12px; }
+.message-head h2 { color: var(--accent); }
+.prompt-text, pre { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.flow { display: block; min-width: 0; }
+.prompt-text { font: 15px/1.65 ui-monospace, Consolas, "Microsoft YaHei", monospace; }
+figure { margin: 12px 0; scroll-margin-block-start: 28vh; }
+figure img { display: block; max-width: 100%; height: auto; border-radius: 4px; }
+figcaption { margin-top: 4px; overflow-wrap: anywhere; }
+figure:target img { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fields, aside { margin-top: 14px; }
+summary { color: var(--muted); cursor: pointer; }
+pre { margin: 4px 0; padding: 8px 12px; background: #f4f7f6; font: 14px/1.55 ui-monospace, Consolas, monospace; }
 """
 
 
@@ -37,7 +50,7 @@ def _details(label: str, value: object, *, expanded: bool = False) -> str:
     return f"<details{state}><summary>{escape(label)}</summary>{_pre(value)}</details>"
 
 
-def _image(part: dict) -> tuple[str, dict] | None:
+def _image(part: dict) -> tuple[str, str, dict] | None:
     kind = part.get("type")
     if kind in ("image_url", "input_image"):
         image = part.get("image_url")
@@ -45,92 +58,134 @@ def _image(part: dict) -> tuple[str, dict] | None:
             options = {k: v for k, v in part.items() if k not in ("type", "image_url")}
             if image_fields := {k: v for k, v in image.items() if k != "url"}:
                 options["image_url"] = image_fields
-            return image["url"], options
+            return image["url"], "image_url.url", options
         if isinstance(image, str):
-            return image, {k: v for k, v in part.items() if k not in ("type", "image_url")}
+            return image, "image_url", {k: v for k, v in part.items() if k not in ("type", "image_url")}
     if kind == "image" and isinstance(part.get("source"), dict):
         source = part["source"]
         options = {k: v for k, v in part.items() if k not in ("type", "source")}
         if source.get("type") == "base64":
-            return f'data:{source.get("media_type", "")};base64,{source.get("data", "")}', options
+            url = f'data:{source.get("media_type", "")};base64,{source.get("data", "")}'
+            return url, "source.data", options
         if isinstance(source.get("url"), str):
-            return source["url"], options
+            return source["url"], "source.url", options
     return None
 
 
 def render_request_html(body: dict, title: str) -> str:
     """Use the request's message and content order, including the image bytes supplied by the caller."""
-    messages = body.get("messages", body.get("input", []))
-    if not isinstance(messages, list):
-        messages = [{"role": "user", "content": messages}]
-    image_count = 0
+    image_links = []
+    image_groups = []
 
-    def render_parts(parts, message_number: int, prefix: str = "") -> str:
-        nonlocal image_count
-        if not isinstance(parts, list):
-            parts = [parts]
+    def render_parts(parts, base: str, notes: list[str], prefix: str = "") -> str:
+        indexed = isinstance(parts, list)
         blocks = []
-        for index, part in enumerate(parts, 1):
+        for index, part in enumerate(parts if indexed else [parts], 1):
             position = f"{prefix}{index}"
+            path = f"{base}[{index - 1}]" if indexed else base
             item = part if isinstance(part, dict) else {}
+            kind = item.get("type")
+            attrs = f'data-part="{position}"'
+
+            if kind == "tool_result" and "content" in item:
+                fields = {k: v for k, v in item.items() if k not in ("type", "content")}
+                if fields:
+                    notes.append(_details(path, fields, expanded=True))
+                nested = render_parts(item["content"], f"{path}.content", notes, f"{position}.")
+                blocks.append(f'<div {attrs} data-path="{path}">{nested}</div>')
+                continue
+
             img = _image(item)
-            if img is None:
-                label = escape(str(item.get("type") or ("text" if isinstance(part, str) else "content")))
-                if item.get("type") == "tool_result" and "content" in item:
-                    fields = {k: v for k, v in item.items() if k not in ("type", "content")}
-                    content = _details("工具结果字段", fields, expanded=True) if fields else ""
-                    content += render_parts(item["content"], message_number, f"{position}.")
-                elif item.get("type") in ("text", "input_text", "output_text") and "text" in item:
-                    content = _pre(item["text"])
-                    fields = {k: v for k, v in item.items() if k not in ("type", "text")}
-                    if fields:
-                        content += _details("文本参数", fields)
+            if img is not None:
+                url, field, options = img
+                source = f"{path}.{field}"
+                number = len(image_links) + 1
+                image_links.append(f'<a href="#image-{number}">图 {number}</a>')
+                if re.match(r"^data:image/(?:png|jpeg|jpg|gif|webp|avif);base64,", url, re.I):
+                    visual = f'<img src="{escape(url, quote=True)}" alt="图 {number}" loading="lazy">'
                 else:
-                    content = _pre(part)
+                    visual = _pre(url)
+                    if url.lower().startswith(("http://", "https://")):
+                        visual += f'<a href="{escape(url, quote=True)}" rel="noreferrer">打开请求中的图片地址</a>'
+                if options:
+                    notes.append(_details(f"图 {number} 的参数 · {path}", options))
                 blocks.append(
-                    f'<div class="part" data-part="{position}"><div class="label">片段 {position} · '
-                    f'{label}</div>{content}</div>'
+                    f'<figure id="image-{number}" {attrs} data-path="{source}">{visual}'
+                    f'<figcaption>图 {number}<code>{source}</code></figcaption></figure>'
                 )
                 continue
-            url, options = img
-            image_count += 1
-            label = f"图片 {image_count} · 消息 {message_number} / 片段 {position}"
-            if re.match(r"^data:image/(?:png|jpeg|jpg|gif|webp|avif);base64,", url, re.I):
-                preview = f'<img src="{escape(url, quote=True)}" alt="{label}" loading="lazy">'
+
+            if isinstance(part, str) or (kind in ("text", "input_text", "output_text")
+                                         and isinstance(item.get("text"), str)):
+                if isinstance(part, str):
+                    text = part
+                else:
+                    text = item["text"]
+                    fields = {k: v for k, v in item.items() if k not in ("type", "text")}
+                    if fields:
+                        notes.append(_details(f"文本参数 · {path}", fields))
+                    path += ".text"
+                # Keep adjacent text parts adjacent, including any whitespace supplied by the API caller.
+                literal = escape(text, quote=False).replace("\r", "&#13;")
+                blocks.append(
+                    f'<span class="prompt-text" {attrs} data-path="{path}" title="{path}">{literal}</span>'
+                )
             else:
-                preview = _pre(url)
-                if url.lower().startswith(("http://", "https://")):
-                    preview += f'<a href="{escape(url, quote=True)}" rel="noreferrer">打开请求中的图片地址</a>'
-            if options:
-                preview += _details("图像参数", options)
-            blocks.append(f'<figure class="part image" id="image-{image_count}" data-part="{position}">'
-                          f'<figcaption class="label">{label}</figcaption>{preview}</figure>')
-        return '<div class="parts">' + "".join(blocks) + "</div>"
+                blocks.append(f'<div {attrs} data-path="{path}">{_pre(part)}</div>')
+        return "".join(blocks)
+
+    def flow(parts, path: str, notes: list[str]) -> str:
+        start = len(image_links)
+        content = render_parts(parts, path, notes) if parts is not None else ""
+        if len(image_links) > start:
+            image_groups.append(
+                f'<div class="image-group"><code>{path}</code>{"".join(image_links[start:])}</div>'
+            )
+        return f'<div class="flow">{content}</div>'
+
+    # Top-level instructions are a separate API field, preceding the ordered message transcript.
+    instructions = []
+    for key in ("system", "instructions"):
+        if key in body:
+            notes = []
+            content = flow(body[key], key, notes)
+            instructions.append(f'<aside><h2>{key}</h2>{content}{"".join(notes)}</aside>')
 
     articles = []
-    for m, message in enumerate(messages, 1):
-        msg = message if isinstance(message, dict) else {"content": message}
-        role = str(msg.get("role") or msg.get("type") or "input")
+    key = "messages" if "messages" in body else "input"
+    messages = body.get(key, [])
+    indexed = isinstance(messages, list)
+    for m, message in enumerate(messages if indexed else [messages], 1):
+        path = f"{key}[{m - 1}]" if indexed else key
+        msg = message if isinstance(message, dict) else {}
+        role = str(msg.get("role") or msg.get("type") or ("user" if key == "input" else "input"))
         content_key = "output" if msg.get("type") == "function_call_output" else "content"
-        parts = msg.get(content_key, [])
+        content_path = f"{path}.{content_key}"
+        parts = msg.get(content_key)
         extra = {k: v for k, v in msg.items() if k not in ("role", content_key)}
-        if content_key not in msg and msg.get("type") in ("input_image", "input_text"):
-            parts, extra = [msg], {}
-        fields = _details("消息字段 · " + ", ".join(extra), extra, expanded=True) if extra else ""
+        if not isinstance(message, dict) or msg.get("type") in ("input_image", "input_text"):
+            parts, content_path, extra = message, path, {}
+        notes = []
+        content = flow(parts, content_path, notes)
+        if "tool_calls" in extra:
+            notes.append(_details(f"工具调用 · {path}.tool_calls", extra.pop("tool_calls"), expanded=True))
+        if extra:
+            notes.append(_details("消息字段 · " + ", ".join(extra), extra, expanded=parts is None))
+        fields = f'<div class="fields">{"".join(notes)}</div>' if notes else ""
         articles.append(
-            f'<article id="message-{m}" data-role="{escape(role, quote=True)}"><h2>消息 {m} · '
-            f'{escape(role)}</h2>{render_parts(parts, m)}{fields}</article>'
+            f'<article id="message-{m}" data-role="{escape(role, quote=True)}"><div class="message-head">'
+            f'<h2>{escape(role)}</h2><code class="source">{path}</code></div>{content}{fields}</article>'
         )
 
-    # Instructions and tools are independent request fields. Keep them outside the message sequence.
-    instructions = "".join(f"<aside><h2>{k}</h2>{_pre(body[k])}</aside>"
-                           for k in ("system", "instructions") if k in body)
     params = {k: v for k, v in body.items() if k not in ("messages", "input", "tools", "instructions", "system")}
     settings = _details("工具定义（tools）", body["tools"]) if "tools" in body else ""
     settings += _details("请求参数", params) if params else ""
     nav = []
-    if image_count:
-        nav.append('<a href="#image-1">跳到第一张图</a>')
+    index = ""
+    if image_links:
+        nav.append('<a href="#image-1">看首张图和上文</a>')
+        index = (f'<details class="image-index"><summary>查看图片分布（{len(image_groups)} 个输入字段）</summary>'
+                 f'{"".join(image_groups)}</details>')
     if articles:
         nav.append(f'<a href="#message-{len(articles)}">跳到末条消息</a>')
     if settings:
@@ -140,8 +195,8 @@ def render_request_html(body: dict, title: str) -> str:
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
             'img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
             f"<title>{escape(title)}</title><style>{_STYLE}</style></head><body><main>"
-            f"<header><h1>{escape(title)}</h1><p class=\"meta\">{escape(str(body.get('model') or ''))}"
-            f" · {len(articles)} 条消息 · {image_count} 张图片</p><nav>{''.join(nav)}</nav></header>"
-            f"{instructions}{''.join(articles)}"
+            f'<header class="page-head"><h1>{escape(title)}</h1><p class="meta">{escape(str(body.get("model") or ""))}'
+            f' · {len(articles)} 条消息 · {len(image_links)} 张图片</p><nav aria-label="图文定位">{"".join(nav)}</nav>{index}</header>'
+            f'{"".join(instructions)}<section class="transcript" aria-label="按发送顺序拼装的输入">{"".join(articles)}</section>'
             + (f'<aside id="settings">{settings}</aside>' if settings else "")
             + "</main></body></html>\n")

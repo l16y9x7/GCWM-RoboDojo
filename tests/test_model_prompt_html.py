@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from XPolicyLab.utils import prompt_capture
+from XPolicyLab.utils.prompt_html import render_request_html
 from XPolicyLab.utils.result_paths import allocate_result_directory
 
 
@@ -16,6 +17,7 @@ class PromptParts(HTMLParser):
         self.roles = []
         self.parts = []
         self.images = []
+        self.paths = []
         self.feed(page)
 
     def handle_starttag(self, tag, attrs):
@@ -24,6 +26,7 @@ class PromptParts(HTMLParser):
             self.roles.append(attrs["data-role"])
         if "data-part" in attrs:
             self.parts.append((len(self.roles), attrs["data-part"], tag))
+            self.paths.append(attrs["data-path"])
         if tag == "img":
             self.images.append(attrs["src"])
 
@@ -85,13 +88,34 @@ def test_outgoing_attempts_preserve_images_tools_and_text_in_place(host):
         html = page.read_text(encoding="utf-8")
         view = PromptParts(html)
         assert view.roles == ["user", "assistant", "tool"]
-        assert view.parts == [(1, "1", "div"), (1, "2", "figure"), (1, "3", "div"),
-                              (1, "4", "figure"), (3, "1", "div")]
+        assert view.parts == [(1, "1", "span"), (1, "2", "figure"), (1, "3", "span"),
+                              (1, "4", "figure"), (3, "1", "span")]
+        assert view.paths == ["messages[0].content[0].text", "messages[0].content[1].image_url.url",
+                              "messages[0].content[2].text", "messages[0].content[3].image_url",
+                              "messages[2].content"]
         assert view.images == images
         assert "\n&lt;look&gt;" in html and "call_x" in html and "example-secret" not in html
         assert html.index(images[0]) < html.index("between") < html.index(images[1])
     assert PromptParts(pages[2].read_text(encoding="utf-8")).images == images[:1]
     assert sent[2] == body and sent[0] == sent[1]
+
+
+def test_composed_text_preserves_adjacency_and_image_position():
+    image = "data:image/png;base64,QUFB"
+    body = {"input": [{"role": "user", "content": [
+        {"type": "input_text", "text": "first "},
+        {"type": "input_text", "text": "\r\nsecond", "cache_control": {"type": "ephemeral"}},
+        {"type": "input_image", "image_url": image},
+        {"type": "input_text", "text": " after image"},
+    ]}]}
+    html = render_request_html(body, "mixed")
+    assert "first </span><span " in html
+    assert "&#13;\nsecond</span><figure " in html
+    assert "</figure><span " in html
+    assert html.index(image) < html.index(" after image") < html.index("cache_control")
+    assert PromptParts(html).paths == ["input[0].content[0].text", "input[0].content[1].text",
+                                       "input[0].content[2].image_url", "input[0].content[3].text"]
+    assert PromptParts(render_request_html({"input": "plain"}, "single")).paths == ["input"]
 
 
 def test_async_calls_from_concurrent_evaluations_use_their_own_directories(host):
@@ -139,4 +163,6 @@ def test_requests_transport_recognizes_provider_messages_only(host):
         client.post(url, headers={"anthropic-version": "2023-06-01"}, json=body)
     pages = list(host.rglob("call_*.html"))
     assert len(pages) == 1
-    assert PromptParts(pages[0].read_text(encoding="utf-8")).images == ["data:image/png;base64,QUFB"]
+    view = PromptParts(pages[0].read_text(encoding="utf-8"))
+    assert view.images == ["data:image/png;base64,QUFB"]
+    assert view.paths[-1] == "messages[0].content[0].content[0].source.data"
