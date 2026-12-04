@@ -117,7 +117,13 @@ def allocate_result_directory(root: Path, runtime: dict, *, opaque_workspace=Fal
     root = Path(root).resolve()
     relative, metadata = result_directory(runtime, **kwargs)
     parent = root / relative.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        parent.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        pass
+    else:
+        # Preserve a shared results root's access for writers running as other users.
+        parent.chmod(root.stat().st_mode & 0o777)
     if parent.is_symlink() or not parent.resolve().is_relative_to(root):
         raise ValueError("result batch directory must stay inside the results root")
     candidate = root / relative

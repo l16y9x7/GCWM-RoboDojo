@@ -103,6 +103,14 @@ class ResultLayoutTests(unittest.TestCase):
         self.assertIn("0024_stack_bowls__sim_one", path.name)
         self.assertEqual(metadata["batch_name"], "batch_abc")
 
+    @unittest.skipIf(os.name == "nt", "POSIX shared-directory permissions")
+    def test_new_batch_preserves_shared_root_permissions(self):
+        root = self.root / "results"
+        root.mkdir()
+        root.chmod(0o777)
+        directory = self.allocate()
+        self.assertEqual(directory.parent.stat().st_mode & 0o777, 0o777)
+
     def test_nested_and_flat_artifacts_and_live_logs_are_both_readable(self):
         root = self.root / "results"
         nested = self.allocate()
@@ -217,7 +225,9 @@ class ResultLayoutTests(unittest.TestCase):
 
     def test_policy_episode_allocates_and_persists_platform_identity(self):
         # Run real adapter episode setup with inference stubbed out; no robot/model required.
-        repo = Path(os.environ.get("RESULT_LAYOUT_TEST_ROOT") or Path(__file__).resolve().parents[2])
+        repo = Path(
+            os.environ.get("RESULT_LAYOUT_TEST_ROOT") or Path(__file__).resolve().parents[2]
+        )
         models = list((repo / "robodojo_env/XPolicyLab/policy").glob("*/model.py"))
         tested = []
         for path in models:
@@ -240,7 +250,8 @@ class ResultLayoutTests(unittest.TestCase):
 
                 def play(cell, out, captured=captured, **kwargs):
                     captured.update(
-                        cell=cell, out=out,
+                        cell=cell,
+                        out=out,
                         trace_run=os.getenv("ROBODOJO_TRACE_SIMULATION_RUN_ID"),
                         trace_execution=os.getenv("ROBODOJO_TRACE_EXECUTION_ID"),
                     )
@@ -277,9 +288,12 @@ class ResultLayoutTests(unittest.TestCase):
                         scope["_play"](*args)
                     if path.parent.name == "GCWM":
                         self.assertEqual(
-                            (captured["trace_run"], captured["trace_execution"]), ("sim_one", "exec_one")
+                            (captured["trace_run"], captured["trace_execution"]),
+                            ("sim_one", "exec_one"),
                         )
-                        self.assertEqual(os.environ["ROBODOJO_TRACE_SIMULATION_RUN_ID"], "previous-run")
+                        self.assertEqual(
+                            os.environ["ROBODOJO_TRACE_SIMULATION_RUN_ID"], "previous-run"
+                        )
                 metadata = json.loads(
                     (captured["out"] / "batch_runtime.json").read_text(encoding="utf-8")
                 )
