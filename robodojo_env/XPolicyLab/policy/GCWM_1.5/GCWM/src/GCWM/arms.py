@@ -612,16 +612,21 @@ Each turn, put these in the same reply.
 
 ## Skills
 
+Use the skill dictionary as your own execution guide. It runs nothing.
+Translate its parameters into Python using only the listed APIs. For example,
+implement Pick with arm motions and gripper commands. Never infer a method
+from a skill name or pass the whole dictionary to the robot.
+
 Keep approach, lift, transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
 - Grasp secures contact. Pick adds lift and clearance. Place specifies destination,
   relation, orientation, carry_z and release condition.
 - Push, Pull, Press, Open, Close need contact, stroke or stop cue and any brace.
   Pour needs opening, tilt and stop cue. Adapt other intents as needed.
-- Transfer, Insert and Home have matching executable skills below. Use their
-  Python argument names. preview=True only checks feasibility.
-- Implement other skills with documented primitives. `robo.move_to` moves an
-  arm on this fixed base. Use it directly for a viewpoint or pose adjustment.
+- Transfer, Insert and Home have dedicated methods `robo.transfer`, `robo.insert`
+  and `robo.home`. Follow their signatures. preview=True only checks feasibility.
+- `robo.move_to` moves an arm on this fixed base. Use it directly for a
+  viewpoint or pose adjustment.
   Sensing, preview and waiting need no milestone of their own.
 
 ## Planning principles
@@ -695,18 +700,21 @@ is insufficient, lift higher within reach, reroute or change the grasp.
 Recheck after rotation or scene changes. For delicate holds use short,
 smooth moves and recheck contact between moves.
 
-### Miss, slip or obstruction
+### Unexpected outcomes
+
+For any skill, if the observed effect misses your check, pause even when
+reached=True. Record the discrepancy on the active milestone with
+`verify.check(milestone_id, ok=False, evidence=...)`. Omit image_return.
+End the call to inspect the review before moving again. Identify the first
+sign of trouble by step and frame when visible. For grasps trace contact
+and opening from approach through lift. If evidence is missing, inspect the
+current state. Before retrying, give the likely cause or uncertainty, the
+parameter or strategy to change and how to check the result.
 
 If contact is unclear, keep the grip and check from another angle. If the
 load shifts unexpectedly, stop lifting or carrying. Before regrasping,
 settle it on support with a graspable edge exposed. Separate release from
 the next approach. Locate a lost object again.
-
-Record a failed grasp with `verify.check(milestone_id, ok=False, evidence=...)`
-on the active milestone. End the call to inspect the review. Trace contact
-and opening from approach through lift. Cite the first sign of trouble by
-step and frame. Before retrying, state the likely cause or uncertainty,
-what to change and how to test it. If access is lost, restore it first.
 
 ### Placement
 
