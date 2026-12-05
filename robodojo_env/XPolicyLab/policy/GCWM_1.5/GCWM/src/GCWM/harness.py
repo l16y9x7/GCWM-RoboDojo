@@ -272,14 +272,13 @@ Read the assigned IDs with `plan.show()["milestones"]`. Use the integer ID in
 `verify.check(2, ok=..., evidence=...)`. A unique registered name also works.
 Reuse the milestone ID for each action toward the same target.
 
-In later summaries give only the ID and status of each milestone. Report new
-evidence once in the turn summary.
+After the initial plan, report only changed milestones, for example
+when one stage finishes and the next starts. Omit this list if nothing changed.
 
 ```json
 [
   {"id": 1, "status": "completed"},
-  {"id": 2, "status": "active"},
-  {"id": 3, "status": "pending"}
+  {"id": 2, "status": "active"}
 ]
 ```
 
@@ -310,11 +309,12 @@ def build_harness_prompt(base_prompt: str) -> str:
         "No separate mark is needed after a check. Record obstacles in evidence or notes. "
         "`verify.check`, a failed `verify.check_result`, and "
         "`plan.mark(name, 'completed')` capture the current three-view "
-        "overview. Each caption describes the image immediately below it. Milestone images "
-        "show the scene at the labeled step. Check the "
-        "step before treating one as current. Matching action and milestone views share one image. "
-        "History keeps the latest checkpoint per milestone. New image batches replace "
-        "ordinary previews and requested originals. Use `robo.show` to revisit a previously "
-        "shown camera, step and frame even after its image leaves context.\n\n"
+        "overview. Captions identify the view below them or refer to the opening image. "
+        "Matching action and milestone views share one image. "
+        "The opening view is your starting reference. Use the newest step for current state. "
+        "Views accumulate during a milestone. On completion, older action views can leave "
+        "context while the latest checkpoint for each milestone stays. "
+        "Use `robo.show` to revisit a previously shown view. For a new action, wait for "
+        "the tool reply before looking up its images.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

@@ -148,7 +148,7 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     seen = []
 
     def post(url, body, timeout_s):
-        # The opening overview is removed on turn two, but calibration stays in the text.
+        # Both the opening overview and calibration stay in the prefix.
         assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
                    for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]
@@ -163,11 +163,11 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
                      api_key=None, max_turns=3, budget_s=10, out_dir=tmp_path / "run",
                      transport=post, nudges=0, initial_image_cameras=list(CAMERAS),
                      history_image_cameras=["cam_head"], history_milestones_only=True)
-    assert list(map(len, seen)) == [1, 1]
+    assert list(map(len, seen)) == [1, 2]
     assert seen[0][0].startswith("data:image/jpeg;base64,")
-    assert seen[1][0].startswith("data:image/png;base64,")
-    assert base64.b64decode(seen[1][0].split(",")[1]) == initial[2].read_bytes()
-    # The overview left context in request 2. Its original views stay available.
+    assert seen[1][0] == seen[0][0]
+    assert seen[1][1].startswith("data:image/png;base64,")
+    assert base64.b64decode(seen[1][1].split(",")[1]) == initial[2].read_bytes()
     robot.show("cam_left_wrist", step=0)
 
 

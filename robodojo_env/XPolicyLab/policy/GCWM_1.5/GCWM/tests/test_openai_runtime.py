@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import json
 import io
-from PIL import Image
+import json
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+from PIL import Image
+
 from GCWM._backend import Ledger
 from GCWM.arms import ArmResult, ArmToolkit
-from GCWM.openai_runtime import _Transcript, run_openai_agent
+from GCWM.openai_runtime import _Transcript, _tool_result_text, run_openai_agent
 
 
 def test_transcript_keeps_image_parts_and_records_archive_refs(tmp_path):
@@ -126,7 +127,9 @@ def test_same_cell_milestone_keeps_verified_evidence_next_to_one_image(tmp_path)
     assert "old label" not in caption
     assert parts[2]["text"] == "step 1 | sim frame 16"
     assert all(s not in caption for s in ("checkpoint_", "hash", "/private", "recorded_at"))
-    assert transcript.recorded[0]["content"][1]["context"] == marked
+    saved = transcript.recorded[0]["content"][1]["context"]
+    assert saved["checkpoint_id"] == marked["checkpoint_id"]
+    assert saved["milestone"]["verification"] == verified["milestone"]["verification"]
     assert len(transcript.request_manifest(1, 1)["messages"][0]["images"]) == 2
 
     # A later, different frame replaces both the old image and its caption.
@@ -141,7 +144,7 @@ def test_same_cell_milestone_keeps_verified_evidence_next_to_one_image(tmp_path)
     assert transcript.messages == transcript.recorded == []
 
 
-def test_distinct_milestone_states_survive_this_batch_then_only_latest_remains(tmp_path):
+def test_completion_keeps_latest_checkpoint_for_same_milestone(tmp_path):
     transcript = _Transcript(tmp_path, history_milestones_only=True)
     contexts = [
         {"checkpoint_id": status, "source": {"native_step": step},
@@ -152,15 +155,13 @@ def test_distinct_milestone_states_survive_this_batch_then_only_latest_remains(t
         {"role": "user"}, [("before", b"a"), ("after", b"b")],
         image_cameras=["cam_head", "cam_head"], image_contexts=contexts,
     )
-    assert len(transcript.messages[0]["content"]) == 4
-    assert "grasp | active" in transcript.messages[0]["content"][0]["text"]
-    assert "Check — failed" in transcript.messages[0]["content"][0]["text"]
+    assert len(transcript.messages[0]["content"]) == 2
     transcript.add({"role": "user"}, [("display_0.png", b"new")], caption_views=True)
     history = transcript.messages[0]["content"]
     assert len(history) == 2 and "completed" in history[0]["text"]
 
 
-def test_transcript_drops_non_milestone_history_on_new_batch(tmp_path):
+def test_transcript_appends_non_milestone_images_until_completion(tmp_path):
     transcript = _Transcript(
         tmp_path, history_image_cameras=["cam_head"], history_milestones_only=True
     )
@@ -174,8 +175,122 @@ def test_transcript_drops_non_milestone_history_on_new_batch(tmp_path):
         [("next.png", b"next")],
         image_cameras=["cam_head"],
     )
-    assert len(transcript._image_parts) == 1
-    assert transcript._image_parts[0].recorded["image_ref"].endswith("002_next.png")
+    assert len(transcript._image_parts) == 2
+    assert transcript._image_parts[1].recorded["image_ref"].endswith("002_next.png")
+
+
+def _checkpoint(number, step, status="completed"):
+    return {
+        "checkpoint_id": f"checkpoint_{number}_{step}",
+        "source": {"native_step": step},
+        "milestone": {"id": number, "name": f"stage{number}", "status": status},
+    }
+
+
+def test_model_error_keeps_only_final_exception_and_agent_line():
+    trace = (
+        'Traceback (most recent call last):\n  File "/tmp/old.py", line 1\n'
+        'KeyError: old\n\nThe above exception was the direct cause of the following exception:\n\n'
+        'Traceback (most recent call last):\n  File "/srv/policy/arms.py", line 551, in _python\n'
+        '    exec(code)\n  File "<cell 8>", line 12, in <module>\n'
+        '  File "<cell 3>", line 4, in lookup\n'
+        '  File "/srv/policy/views.py", line 99, in read\n    raise ValueError(message)\n'
+        'ValueError: cam_head.png unavailable at step=13.\nOnly shown views can be queried.\n'
+    )
+    result = ArmResult({"exception": trace, "stdout": "step 13"})
+    feedback = json.loads(_tool_result_text(result))
+    assert feedback == {
+        "exception": "line 4 | ValueError: cam_head.png unavailable at step=13.\n"
+                     "Only shown views can be queried.",
+        "stdout": "step 13",
+    }
+    assert json.loads(result.text)["exception"] == trace
+
+
+def test_model_error_removes_paths_in_messages_and_printed_tracebacks():
+    trace = ('Traceback (most recent call last):\n  File "/tmp/a.py", line 2\n'
+             "FileNotFoundError: [Errno 2] No such file: '/data/a folder/image.png'\n")
+    result = ArmResult({
+        "stderr": "warning\n" + trace,
+        "error": r"PermissionError: 'C:\Users\test user\code.py'",
+        "exception": "SyntaxError: invalid syntax (<cell 7>, line 2)",
+    })
+    assert json.loads(_tool_result_text(result)) == {
+        "stderr": "warning\nFileNotFoundError: [Errno 2] No such file: <path>",
+        "error": "PermissionError: <path>",
+        "exception": "SyntaxError: invalid syntax (line 2)",
+    }
+
+
+def test_stage_appends_then_prunes_both_transcripts_at_completion(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True, history_image_cameras=["cam_head"])
+    t.add({"role": "user", "content": "task"}, [("start", b"opening")], opening=True)
+    t.add({"role": "user"}, [("first", b"first")], image_cameras=["overview"],
+          image_contexts=[_checkpoint(1, 1)])
+    t.add({"role": "tool", "content": "keep this result", "tool_call_id": "a"})
+    t.add({"role": "user"}, [("step_0002_final_overview.jpg", b"move")], caption_views=True)
+    original, recorded = deepcopy(t.messages), deepcopy(t.recorded)
+    t.add({"role": "user"}, [("miss", b"miss")], image_cameras=["overview"],
+          image_contexts=[_checkpoint(2, 2, "failed")])
+    assert t.messages[:-1] == original and t.recorded[:-1] == recorded
+    assert "Check — failed" in t.messages[-1]["content"][0]["text"]
+    before = t.request_manifest(3, 1)
+    t.add({"role": "user"}, [("second", b"done"), ("step_0004_final_overview.jpg", b"new")],
+          image_cameras=["overview", None], image_contexts=[_checkpoint(2, 3), None],
+          caption_views=True)
+    assert t.messages[:3] == original[:3] and t.recorded[:3] == recorded[:3]
+    assert len(t.messages) == len(t.recorded) == 4
+    assert "failed" not in str(t.messages) and "step 2" not in str(t.messages)
+    assert "stage2 | completed" in str(t.messages) and "step 4" in str(t.messages)
+    assert "miss.png" in str(before) and "miss.png" not in str(t.request_manifest(4, 1))
+    assert [Path(x.recorded["image_ref"]).stem.split("_", 1)[1] for x in t._image_parts] == [
+        "start", "first", "second", "step_0004_final_overview"
+    ]
+    assert (tmp_path / "images/004_miss.png").read_bytes() == b"miss"
+
+
+def test_opening_checkpoint_reuses_picture_and_preserves_evidence(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    t.add({"role": "user", "content": "task"}, [("start", b"opening")], opening=True)
+    original = deepcopy(t.messages[0])
+    cp = _checkpoint(1, 0)
+    cp["milestone"]["verification"] = {"ok": True, "evidence": "scene surveyed"}
+    t.add({"role": "user"}, [("survey", b"opening")], image_cameras=["overview"],
+          image_contexts=[cp])
+    assert t.messages[0] == original
+    assert "scene surveyed" in str(t.messages[1]) and "opening image" in str(t.messages[1])
+    assert [len(m["images"]) for m in t.request_manifest(2, 1)["messages"]] == [1, 0]
+    assert len(t._image_parts) == 1
+
+
+def test_stage_limit_trims_in_bulk_and_only_publishes_surviving_views(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    t.add({"role": "user"}, [("start", b"opening")], opening=True)
+    t.add({"role": "user"}, [("first", b"done")], image_cameras=["overview"],
+          image_contexts=[_checkpoint(1, 1)])
+    sent = []
+    for n in range(39):
+        name = str(n)
+        t.add({"role": "user"}, [(name, name.encode())], caption_views=True,
+              on_sent={name: lambda n=n: sent.append(n)})
+        if n < 38:
+            assert t.enforce_image_limit(40) == 0
+    assert t.enforce_image_limit(40) == 17
+    t.publish()
+    assert sent == list(range(17, 39))
+    assert len(t._image_parts) == 24
+    assert t._image_parts[0].opening and t._image_parts[1].milestone_key() == 1
+    assert len(t.messages) == len(t.recorded) == 24
+
+
+def test_compact_tool_feedback_preserves_errors_values_and_full_log():
+    original = {"cell": 4, "stdout": "", "stderr": "warning", "elapsed_s": 3,
+                "value": "0", "exception": "lookup failed", "images": ["x.png"]}
+    result = ArmResult(dict(original), images=[b"x"])
+    assert json.loads(_tool_result_text(result)) == {
+        "stderr": "warning", "value": "0", "exception": "lookup failed",
+    }
+    assert json.loads(result.text) == original
 
 
 def test_on_primitive_attaches_each_stateful_record_frame():
@@ -309,6 +424,9 @@ def test_python_exception_is_logged_and_next_call_can_recover(tmp_path):
     codes = iter(["1 / 0", "import inspect\ninspect.signature(lambda x: x)"])
 
     def transport(_url, body, _timeout):
+        if len(toolkit.turns) == 1:
+            feedback = json.loads(body["messages"][-1]["content"])
+            assert feedback["exception"] == "line 1 | ZeroDivisionError: division by zero"
         code = next(codes, None)
         if code is None:
             return 200, {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
@@ -326,6 +444,8 @@ def test_python_exception_is_logged_and_next_call_can_recover(tmp_path):
     assert [turn["ok"] for turn in toolkit.turns] == [False, True]
     lines = (tmp_path / "openai_events.jsonl").read_text(encoding="utf-8").splitlines()
     events = [json.loads(line) for line in lines]
+    raw = next(e["content"] for e in events if e["type"] == "tool_result")
+    assert "Traceback (most recent call last)" in raw and "arms.py" in raw
     for kind in ("tool", "tool_result"):
         assert [e["ok"] for e in events if e["type"] == kind] == [False, True]
     assert ArmResult({"reached": False}).ok

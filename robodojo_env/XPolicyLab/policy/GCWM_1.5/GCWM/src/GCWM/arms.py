@@ -572,14 +572,9 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Planning and summaries
 
-Use an observe-plan-act-review loop. Decide what to do next from the actual
-images and robot state; do not treat a successful action command as task
-success.
-
-Before the first tool call, briefly state the plan and do not call a tool in
-that first reply. When the prerequisites are available, give the complete plan
-from the current state to the final goal, not just the next step. For example,
-a pick-and-place plan should include:
+Use images and robot state to check the physical outcome of each action.
+Update the plan as evidence changes. A pick-and-place plan might include
+the following stages.
 
 1. Locate the target object.
 2. Reach and confirm alignment at the pre-grasp position.
@@ -591,23 +586,17 @@ a pick-and-place plan should include:
    example, grippers open and both arms back at their initial poses, or the
    object still held) and confirm it.
 
-Write the complete plan before the first task action. Give observable evidence
-for each target. Update the plan when observations change. If evidence is
-missing, inspect before acting on the result. Keep reports brief.
-
 Plan (before the first tool call)
-- Goal: ...
-- Complete milestone plan: use the numbered dictionary format above. List every
-  stage in dependency order with id, name, target, evidence and status.
-- If prerequisites are missing, describe how to obtain them first and give
-  the full plan once they are met.
+- Use the first reply for planning only.
+- Give the goal and the complete numbered milestone plan in dependency order.
+  Include observable evidence for each target.
+- If information is missing, describe how to obtain it. Complete the plan
+  before the first motion.
 
 Summary (after every tool result)
-- Action and result this turn: ...
-- Evidence / unresolved questions: ...
-- Status of every milestone: give only `id` and `status` in each dictionary
-  (`pending` / `active` / `completed`).
-- Next step and where to stop for observation: ...
+- Briefly state the outcome and any new evidence or uncertainty.
+- Include only changed milestone IDs and statuses. Keep the full plan in the harness.
+- Next step and where to stop for observation.
 
 ## Planning principles
 
@@ -813,10 +802,9 @@ IMAGE_NOTES = {
 #: What a tool result holds besides images, per feedback mode.
 FEEDBACK_NOTES = {
     "pure": (
-        "The tool returns exactly what your code produced: stdout, stderr, "
-        "the exception if any, and the value of a trailing expression.  "
-        "Nothing else is added: print what you want to know (for example "
-        "`print(robo.state())` or the result of a motion call)."
+        "The tool returns printed output, errors and the value of a trailing expression. "
+        "Print only new measurements and relevant action results. Avoid reprinting the task, "
+        "the full plan, large arrays or unchanged state. Keep full data in Python variables."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "

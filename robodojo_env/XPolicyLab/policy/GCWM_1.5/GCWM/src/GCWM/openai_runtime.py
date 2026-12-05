@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .arms import ArmResult, ArmToolkit
+from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .milestone_status import milestone_status, review_reason
 from .views import frame_label
 
@@ -205,6 +205,7 @@ class _ContextImage:
     context: dict[str, Any] | None = None
     annotation: dict[str, Any] | None = None
     on_sent: Callable[[], None] | None = None
+    opening: bool = False
 
     def milestone_key(self) -> int | str | None:
         context = self.context or {}
@@ -285,6 +286,7 @@ class _Transcript:
         image_contexts: list[dict[str, Any] | None] | None = None,
         caption_views: bool = False,
         on_sent: dict[str, Callable[[], None]] | None = None,
+        opening: bool = False,
     ) -> None:
         """Append ``message``; ``images`` (name, png) become content parts of a user message."""
 
@@ -305,20 +307,17 @@ class _Transcript:
             contexts = image_contexts if image_contexts is not None else [None] * len(images)
             if any(len(values) != len(images) for values in (cameras, contexts)):
                 raise ValueError("image metadata must match the number of images")
-            history = {}
-            for part in reversed(self._image_parts):
-                key = part.milestone_key()
-                if (
-                    self._history_image_cameras is not None
-                    and part.camera not in self._history_image_cameras
-                    and not (self._history_milestones_only and key is not None)
-                ):
-                    superseded.append(part)
-                elif self._history_milestones_only and (key is None or key in history):
-                    superseded.append(part)
-                elif key is not None:
-                    history.setdefault(key, part)
-            latest = dict(history)
+            previous_count = len(self._image_parts)
+            latest = {}
+            history = self._latest_checkpoints() if self._history_milestones_only else {}
+            completed = False
+            if not self._history_milestones_only:
+                for part in self._image_parts:
+                    if (self._history_image_cameras is not None
+                            and part.camera not in self._history_image_cameras):
+                        superseded.append(part)
+                    elif (key := part.milestone_key()) is not None:
+                        latest[key] = part
             # Keep historical evidence together, then show the action views in execution order.
             batch = zip(images, cameras, contexts, strict=True)
             for (name, data), camera, context in sorted(batch, key=lambda item: item[2] is None):
@@ -326,19 +325,20 @@ class _Transcript:
                 image_ref = self._save_image(data, name)
                 recorded_part = {"type": "image_ref", "image_ref": image_ref}
                 entry = _ContextImage(sent_part, recorded_part, camera, context,
-                                      on_sent=(on_sent or {}).get(name))
+                                      on_sent=(on_sent or {}).get(name), opening=opening)
                 key = entry.milestone_key()
                 if key is not None:
-                    if key in latest:
-                        previous = latest[key]
-                        # Different steps or outcomes in this batch can show a real transition.
-                        if entry.merge_same_frame(previous) or (
-                            self._history_milestones_only and previous is history.get(key)
-                        ):
-                            superseded.append(previous)
+                    if key in latest and entry.merge_same_frame(latest[key]):
+                        superseded.append(latest[key])
+                    elif key not in latest and key in history:
+                        # Carry verification into a repeated mark without editing
+                        # the previously sent message during an active stage.
+                        entry.merge_same_frame(history[key])
                     latest[key] = entry
+                    if milestone_status(context["milestone"]["status"]) == "completed":
+                        completed = True
                 if context is not None:
-                    recorded_part["context"] = context
+                    recorded_part["context"] = entry.context
                     recorded_part["camera"] = camera
                 if key is not None or caption_views:
                     caption = (
@@ -351,6 +351,8 @@ class _Transcript:
                 parts_recorded.append(recorded_part)
                 parts_sent.append(sent_part)
                 self._image_parts.append(entry)
+            if self._history_milestones_only and completed:
+                superseded.extend(self._finished_stage_images(previous_count))
             sent["content"] = parts_sent
             recorded["content"] = parts_recorded
         self.messages.append(sent)
@@ -358,12 +360,67 @@ class _Transcript:
         # Now both transcripts contain this batch, including any same-call duplicates.
         self._remove_images(superseded)
 
-    def enforce_image_limit(self, limit: int) -> int:
-        """Retain the newest images in future requests, dropping oldest first."""
+    def _latest_checkpoints(self) -> dict[int | str, _ContextImage]:
+        return {
+            key: part for part in self._image_parts if (key := part.milestone_key()) is not None
+        }
 
-        overflow = max(0, len(self._image_parts) - limit)
-        self._remove_images(self._image_parts[:overflow])
-        return overflow
+    def _finished_stage_images(self, previous_count: int) -> list[_ContextImage]:
+        """Discard old previews while keeping this call's new action feedback."""
+        latest = self._latest_checkpoints()
+        opening = [part.sent for part in self._image_parts if part.opening]
+        discard = []
+        for index, part in enumerate(self._image_parts):
+            key = part.milestone_key()
+            if key is None:
+                if index < previous_count and not part.opening:
+                    discard.append(part)
+            elif latest[key] is not part:
+                discard.append(part)
+            elif (
+                index >= previous_count and part.annotation is not None
+                and ((part.context or {}).get("source") or {}).get("native_step") == 0
+                and part.sent in opening
+            ):
+                # The opening cameras are already published. Keep the evidence
+                # as text without resending an identical overview every turn.
+                part.annotation["text"] += "\nView — same as the opening image."
+                part.annotation = None
+                discard.append(part)
+        return discard
+
+    def enforce_image_limit(self, limit: int) -> int:
+        """Make room in batches so a long stage does not rewrite history every turn."""
+        parts = self._image_parts
+        if len(parts) <= limit:
+            return 0
+        if not self._history_milestones_only or limit <= 0:
+            dropped = parts[:len(parts) - max(0, limit)]
+        else:
+            # Under an unusually small hard limit the newest observation must
+            # remain visible. Then prefer the opening and recent checkpoints.
+            checkpoints = self._latest_checkpoints()
+            protected = [parts[-1], *(p for p in parts if p.opening)]
+            protected.extend(p for p in reversed(parts) if checkpoints.get(p.milestone_key()) is p)
+            # Keep a large new batch (e.g. explicitly requested frames) up to
+            # the hard limit even when it exceeds the usual post-trim target.
+            current = self.messages[-1].get("content")
+            if isinstance(current, list):
+                current_ids = {id(item) for item in current}
+                protected.extend(p for p in reversed(parts) if id(p.sent) in current_ids)
+            keep = set()
+            for part in protected:
+                if len(keep) >= limit:
+                    break
+                keep.add(id(part))
+            target = max(len(keep), limit * 3 // 5)
+            for part in reversed(parts):
+                if len(keep) >= target:
+                    break
+                keep.add(id(part))
+            dropped = [part for part in parts if id(part) not in keep]
+        self._remove_images(dropped)
+        return len(dropped)
 
     def _remove_images(self, parts: list[_ContextImage]) -> None:
         if not parts:
@@ -420,13 +477,50 @@ def _usage_fields(usage: dict[str, Any] | None) -> dict[str, int]:
     return {"prompt": prompt, "completion": completion, "cached": cached, "reasoning": reasoning}
 
 
+_TRACEBACK = "Traceback (most recent call last):"
+_FILE_PATH = re.compile(
+    r"""(?P<quote>['"])(?:[A-Za-z]:[\\/]|[/\\]|\.\.?[/\\]|[\w.-]+[/\\])"""
+    r"""[^\r\n]*?(?P=quote)|(?<![\w/])(?:[A-Za-z]:[\\/]|\\\\|/|\.\.?[/\\])[^\s'"),;]+"""
+)
+
+
+def _compact_python_error(text: str) -> str:
+    """Keep the final exception and the innermost line in the agent's Python code."""
+    if _TRACEBACK in text:
+        trace = text.rsplit(_TRACEBACK, 1)[1]
+        cells = re.findall(r'(?m)^[ \t]*File "<cell \d+>", line (\d+)', trace)
+        # Frame locations, source excerpts and caret markers are indented.
+        # The exception starts at column zero and may span several lines.
+        frames = list(re.finditer(r'(?m)^[ \t]+File ".+?", line \d+.*$', trace))
+        tail = trace[frames[-1].end():] if frames else trace
+        error = re.search(r"(?m)^[\w.]+(?::|$)", tail)
+        text = tail[error.start():].strip() if error else tail.strip()
+        if cells:
+            text = f"line {cells[-1]} | {text}"
+    text = re.sub(r"\(<cell \d+>, line (\d+)\)", r"(line \1)", text)
+    return _FILE_PATH.sub("<path>", text)
+
+
 def _tool_result_text(result: ArmResult) -> str:
-    """Keep cell numbers and archive filenames in diagnostics only."""
+    """Send compact feedback. The event log keeps the original tool payload."""
     payload = dict(result.result)
     payload.pop("cell", None)
+    payload.pop("elapsed_s", None)
+    for stream in ("stdout", "stderr"):
+        if payload.get(stream) == "":
+            del payload[stream]
+        elif isinstance(payload.get(stream), str) and _TRACEBACK in payload[stream]:
+            before, _, trace = payload[stream].partition(_TRACEBACK)
+            payload[stream] = before + _compact_python_error(_TRACEBACK + trace)
+    if isinstance(payload.get("stderr"), str):
+        payload["stderr"] = _FILE_PATH.sub("<path>", payload["stderr"])
+    for key in ("exception", "error", "milestone_capture_error"):
+        if isinstance(payload.get(key), str):
+            payload[key] = _compact_python_error(payload[key])
     if result.images:
         payload.pop("images", None)
-    return ArmResult(payload).text
+    text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+    return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n[truncated]"
 
 
 def _execute_with_deadline(
@@ -514,9 +608,8 @@ def run_openai_agent(
     which small thinking models need (they otherwise think and emit nothing).
     ``image_max_side`` downscales every image the model receives (0 keeps the
     native 1024 px that the prompt's pixel coordinates refer to).
-    ``max_context_images`` bounds images retained in each request; oldest
-    images are removed first when the limit is exceeded. Historical image
-    filtering can retain only named cameras and completed milestone checkpoints.
+    ``max_context_images`` bounds images retained in each request. In milestone
+    mode, append within a stage and prune on completion or capacity overflow.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
@@ -602,7 +695,7 @@ def run_openai_agent(
         )
     transcript.add(
         {"role": "user", "content": text}, card_images,
-        image_cameras=initial_image_cameras, on_sent=opening_sent,
+        image_cameras=initial_image_cameras, on_sent=opening_sent, opening=True,
     )
     transcript.enforce_image_limit(max_context_images)
 

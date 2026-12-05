@@ -18,10 +18,12 @@ from GCWM.harness import build_harness_prompt, seed_workspace
 
 def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
     prompt = build_harness_prompt("")
-    plan, summary = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", prompt, re.S)]
+    blocks = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
+    plan, summary = [json.loads(block) for block in blocks]
     assert [item["id"] for item in plan] == [1, 2, 3]
     assert [item["status"] for item in plan] == ["completed", "active", "pending"]
-    assert [(m["id"], m["status"]) for m in plan] == [(m["id"], m["status"]) for m in summary]
+    assert [(m["id"], m["status"]) for m in plan[:2]] == [(m["id"], m["status"]) for m in summary]
+    assert "only changed milestones" in prompt
     assert all("target" in m and "evidence" in m for m in plan)
     assert all(set(m) == {"id", "status"} for m in summary)
     assert "observation=" not in prompt

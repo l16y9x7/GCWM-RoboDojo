@@ -7,7 +7,10 @@ version at the dot when importing the model and deployment modules.
 The opening observation, last action and milestone checkpoints each use a
 labeled JPEG. The head view is 640×480 and each wrist is 320×240. Failed
 motions can add a chronological sheet of up to six smaller three-view frames.
-Only the latest checkpoint per milestone survives the next image batch. Original camera PNGs and
+During a milestone, new views are appended. A completed checkpoint clears earlier
+action previews while retaining the opening view, the latest checkpoint for each
+milestone and the current tool reply. A checkpoint identical to the opening view
+at step zero refers back to it. Original camera PNGs and
 geometry remain in native coordinates. The full archive is available for human
 debugging. The policy can retrieve only the original views included in successful
 model requests, even after those views leave context. Missing panels are labeled.
@@ -87,7 +90,7 @@ Extra `deploy.yml` keys beyond the shared set:
 | `model` | the model that writes the programs, by its name at the OpenAI-compatible chat-completions endpoint (or `GCWM_MODEL`) |
 | `max_turns`, `budget_s` | an episode's decision budget (model replies that call a tool) and its wall-clock limit in seconds |
 | `images`, `feedback` | `on-motion`: final camera images attach after movement; `on-primitive`: each state-changing primitive's final view attaches; `on-sim-step`: every Bridge frame received during each primitive attaches in receive order; `on-demand` attaches requested views; `none` disables automatic return. Each `python` call can override this with `image_return=all|final|none`; `display(image)` always attaches explicitly displayed processed images. `pure`: a tool call returns what the program printed and nothing else |
-| `openai_options` | `max_context_images` defaults to 40. With `history_milestones_only: true`, history keeps the latest three-view checkpoint per milestone. The latest image batch still includes available views. `nudges` sets the number of text-only replies tolerated before the episode ends. |
+| `openai_options` | `max_context_images` defaults to 40. In milestone mode, exceeding the limit trims older previews in one pass toward 60% of capacity (24 by default). The newest view, opening, latest checkpoints and current batch take priority, in that order, subject to the hard limit. `nudges` sets the number of text-only replies tolerated before the episode ends. |
 | `poll_s` | the longest the policy server holds one `get_action` before answering "wait" |
 | `wrap_up_s` | the longest the verdict's acknowledgement waits for the episode's record to be written |
 | `result_dir` | where each episode's record is written, relative to this directory |
