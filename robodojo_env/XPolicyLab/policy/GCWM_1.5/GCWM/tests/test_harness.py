@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import io
 import sys
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 from GCWM.evidence import MilestoneRecorder
-from GCWM.harness import seed_workspace
+from GCWM.harness import build_harness_prompt, seed_workspace
 
 
 def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monkeypatch):
@@ -26,6 +27,12 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     )
 
     plan = harness.Plan()
+    prompt = build_harness_prompt("")
+    for prefix, obj in (("plan", plan), ("verify", harness.Verify())):
+        for name, method in inspect.getmembers(obj, inspect.ismethod):
+            if not name.startswith("_"):
+                signature = str(inspect.signature(method)).replace("'", '"')
+                assert f"{prefix}.{name}{signature}" in prompt
     plan.set_goal("move the object")
     plan.add_milestone("grasp", target="held", evidence="visual confirmation")
     plan.mark("grasp", "in_progress")

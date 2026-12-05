@@ -34,7 +34,7 @@ from typing import Any
 
 from ._backend import EpisodeFinished
 from ._robot import RobotBase
-from .sandbox import audit_source, blocked_names, make_builtins
+from .sandbox import audit_source, blocked_names, make_builtins, module_note
 
 #: When camera images are attached to a tool result: after a turn that moved,
 #: after each state-changing primitive, only when ``robo.show()`` is called,
@@ -58,6 +58,11 @@ class ArmResult:
     image_cameras: list[str | None] = field(default_factory=list)
     image_contexts: list[dict[str, Any] | None] = field(default_factory=list)
     on_sent: dict[str, Callable[[], None]] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        """Did the tool run without an error? Physical outcomes are tracked separately."""
+        return "error" not in self.result and "exception" not in self.result
 
     @property
     def text(self) -> str:
@@ -310,7 +315,7 @@ class ArmToolkit:
                     "index": len(self.turns),
                     "tool": name,
                     "elapsed_s": round(time.perf_counter() - started, 3),
-                    "ok": "error" not in result.result,
+                    "ok": result.ok,
                     "moved": bool(result.result.get("moved", moved_flag)),
                     "env_steps": result.result.get("env_steps", steps_delta),
                     "terminated": self.robo._reported_success(),
@@ -529,7 +534,7 @@ class ArmToolkit:
                         extra["value"] = _trim(repr(value), 4000)
         except EpisodeFinished as exc:
             extra["episode_finished"] = exc.reason
-        except SystemExit as exc:  # exit()/quit() are removed, sys is not importable
+        except SystemExit as exc:
             extra["exception"] = f"SystemExit: {exc}"
         except Exception:  # noqa: BLE001 - reported to the agent
             extra["exception"] = _trim(traceback.format_exc(), 4000)
@@ -729,11 +734,14 @@ function or import you create stays
 available in later calls: helpers you define once can be called directly in
 any later call, without re-defining or re-importing them.  {feedback_note}
 {image_note}
-The session is sandboxed: you may import `numpy`, `math`, `time`, `json`,
-`re`, `PIL` and other pure-computation modules, but not `os`, `sys`,
-`subprocess`, `pathlib` or networking, and `open` only works inside your
-workspace; code that reaches for Python internals (`__globals__`,
-`__subclasses__`, ...) is refused.
+{module_note}
+Normal Python imports work, including other installed libraries and workspace
+modules. Use the documented signatures or `inspect.signature(fn)` for public
+APIs. Use only permitted episode inputs. Keep files inside the workspace and
+avoid private state, shell commands, network access and package installation.
+If an import is missing, switch methods. NumPy supports image operations and
+linear least squares (`np.linalg.lstsq`). For nonlinear fits without a solver,
+consider a bounded search.
 
 # How the episode is scored
 
@@ -933,6 +941,7 @@ def _arm_contract(
     )
     scoring_head, scoring_tail = SCORING_NOTES
     return CELLS_CONTRACT.format(
+        module_note=module_note(),
         budget_s=budget_s,
         max_env_steps=max_env_steps,
         image_note=image_note,

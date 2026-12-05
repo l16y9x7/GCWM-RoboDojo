@@ -774,7 +774,7 @@ def run_openai_agent(
                     tool=name,
                     call_id=call_id,
                     elapsed_s=round(elapsed, 3),
-                    ok="error" not in result.result,
+                    ok=result.ok,
                     images=len(call_images),
                     terminated=arm_toolkit.robo._reported_success(),
                 )
@@ -792,7 +792,7 @@ def run_openai_agent(
                     # NameError after the first successful tool call.
                     images=names,
                     elapsed_s=round(elapsed, 3),
-                    ok="error" not in result.result,
+                    ok=result.ok,
                     terminated=arm_toolkit.robo._reported_success(),
                 )
             if pending_images:

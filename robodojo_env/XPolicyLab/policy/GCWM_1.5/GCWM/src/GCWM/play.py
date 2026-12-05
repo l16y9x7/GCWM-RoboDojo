@@ -36,6 +36,7 @@ from .openai_runtime import run_openai_agent
 from .prompt import api_reference, knowledge_text
 from .robots import RobotAdapter, get_adapter
 from .sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
+from .sandbox import module_note
 
 
 def _recordable(options: dict[str, Any]) -> dict[str, Any]:
@@ -196,6 +197,7 @@ def play_episode(
         if result["GCWM"].get("evaluation_id"):
             result["GCWM"]["source"] = "xpolicylab.websocket"
         result["host"]["sandbox"] = SANDBOX_DESCRIPTION
+        result["host"]["sandbox_modules"] = module_note()
         result["startup_s"] = time.perf_counter() - started
         backend = host.make_backend(toolkit)
         card = host.dump_card(toolkit, cell, out_dir)

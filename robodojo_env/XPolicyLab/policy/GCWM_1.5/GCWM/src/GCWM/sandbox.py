@@ -6,75 +6,33 @@
 #
 #     https://www.apache.org/licenses/LICENSE-2.0
 
-"""Execution sandbox and audit for model-written policy code.
+"""Policy cell guardrails and audit for trusted deployments.
 
-In-process Python cannot be sealed, so the sandbox does three things: it
-removes the convenient routes out of the documented ``robo`` API (importing
-``os`` / ``subprocess`` / ``pathlib``, opening files outside the workspace,
-``eval`` / ``exec`` with fresh builtins), it refuses to run code that names
-Python's introspection routes (``__globals__``, ``__func__``,
-``__subclasses__``, ...: :data:`BLOCKED_NAMES`, checked by
-``blocked_names``), and it records what a cell *tried* (``audit_source``),
-so an episode that reached for the simulator's internals is visible in
-``result.json`` instead of silently counting as a success.
+Cells use normal Python imports. The built-in open wrapper and static name
+checks catch common mistakes. Imported modules run with the policy process's
+permissions, so deployments that require isolation must enforce it externally.
 """
 
 from __future__ import annotations
 
 import ast
 import builtins as _builtins
+import importlib
 import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
-#: Top-level modules policy code may import: pure computation only.
-ALLOWED_MODULES = frozenset(
-    {
-        "__future__",
-        "abc",
-        "array",
-        "bisect",
-        "cmath",
-        "collections",
-        "contextlib",
-        "copy",
-        "cv2",
-        "dataclasses",
-        "datetime",
-        "decimal",
-        "enum",
-        "fractions",
-        "functools",
-        "heapq",
-        "io",
-        "itertools",
-        "json",
-        "math",
-        "numbers",
-        "numpy",
-        "operator",
-        "PIL",
-        "pprint",
-        "random",
-        "re",
-        "scipy",
-        "skimage",
-        "statistics",
-        "string",
-        "struct",
-        "textwrap",
-        "time",
-        "traceback",
-        "types",
-        "typing",
-        "warnings",
-    }
-)
+# Probe common scientific packages for the prompt. Other installed modules
+# are importable too. Sensitive imports below are recorded for review only.
+_PROBED_MODULES = ("PIL", "cv2", "numpy", "scipy", "skimage")
+_AUDITED_IMPORTS = frozenset({
+    "builtins", "ctypes", "http", "httpx", "importlib", "os", "pathlib",
+    "requests", "shutil", "socket", "subprocess", "sys", "urllib",
+})
 
-#: Builtins withheld from policy code (``open`` and ``__import__`` are
-#: replaced by guarded versions).
 REMOVED_BUILTINS = frozenset(
-    {"exec", "eval", "compile", "__import__", "open", "breakpoint", "input", "help", "exit", "quit"}
+    {"exec", "eval", "compile", "open", "breakpoint", "input", "help", "exit", "quit"}
 )
 
 #: Introspection routes out of the documented API that policy code may not
@@ -102,10 +60,28 @@ BLOCKED_NAMES = frozenset(
 )
 
 DESCRIPTION = (
-    "imports limited to pure-computation modules and workspace files, open() confined to "
-    "the workspace, exec/eval/compile removed, code naming __globals__/__func__/__subclasses__-"
-    "style introspection refused before it runs; every cell is audited (sandbox_flags)"
+    "standard Python imports, workspace guard on built-in open(), exec/eval/compile removed, "
+    "selected internal names blocked, cell audit enabled (sandbox_flags). "
+    "Imported libraries retain process permissions."
 )
+
+
+@cache
+def module_note() -> str:
+    """Probe the policy interpreter once, before adding the episode workspace to sys.path."""
+    available, unavailable = [], []
+    for name in _PROBED_MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception:
+            # An installed optional extension can still fail to load its native dependencies.
+            unavailable.append(name)
+        else:
+            available.append(name)
+    note = "Scientific imports checked at startup: " + (", ".join(available) or "none") + "."
+    if unavailable:
+        note += " Unavailable here (skip these imports): " + ", ".join(unavailable) + "."
+    return note
 
 
 def _workspace_module(root: Path, top: str) -> bool:
@@ -116,23 +92,7 @@ def make_builtins(workspace: str | Path) -> dict[str, Any]:
     """Return a ``__builtins__`` mapping for code that runs on behalf of the model."""
 
     root = Path(workspace).resolve()
-    real_import = _builtins.__import__
     real_open = _builtins.open
-
-    def guarded_import(
-        name: str,
-        globals: Any = None,  # noqa: A002 - signature of builtins.__import__
-        locals: Any = None,  # noqa: A002
-        fromlist: Any = (),
-        level: int = 0,
-    ) -> Any:
-        top = name.split(".")[0] if name else ""
-        if level == 0 and top not in ALLOWED_MODULES and not _workspace_module(root, top):
-            raise ImportError(
-                f"module {top!r} is not available inside the policy sandbox; available: "
-                f"{', '.join(sorted(ALLOWED_MODULES))}, and .py files in your workspace"
-            )
-        return real_import(name, globals, locals, fromlist, level)
 
     def guarded_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if isinstance(file, int):
@@ -146,7 +106,6 @@ def make_builtins(workspace: str | Path) -> dict[str, Any]:
         return real_open(resolved, mode, *args, **kwargs)
 
     namespace = {k: v for k, v in vars(_builtins).items() if k not in REMOVED_BUILTINS}
-    namespace["__import__"] = guarded_import
     namespace["open"] = guarded_open
     return namespace
 
@@ -182,7 +141,7 @@ MAX_FLAGS = 40
 def audit_source(code: str, *, workspace: str | Path | None = None) -> list[str]:
     """Static flags for code that leaves the documented API.
 
-    Categories: ``import:<module>`` (not allowed), ``host-attr:<name>`` (the
+    Categories: ``import:<module>`` (review only), ``host-attr:<name>`` (the
     host's handles), ``private-attr:<name>``, ``escape:<name>`` (introspection
     that reaches other objects), ``probe:<name>`` (``dir``/``getattr``...),
     ``path:<text>`` (absolute, parent-relative or artifact paths).  Flags are
@@ -202,7 +161,7 @@ def audit_source(code: str, *, workspace: str | Path | None = None) -> list[str]
 
     def check_import(name: str | None) -> None:
         top = (name or "").split(".")[0]
-        if not top or top in ALLOWED_MODULES:
+        if top not in _AUDITED_IMPORTS:
             return
         if root is not None and _workspace_module(root, top):
             return
@@ -265,11 +224,11 @@ def blocked_names(code: str) -> list[str]:
 
 
 __all__ = [
-    "ALLOWED_MODULES",
     "BLOCKED_NAMES",
     "DESCRIPTION",
     "REMOVED_BUILTINS",
     "audit_source",
     "blocked_names",
     "make_builtins",
+    "module_note",
 ]

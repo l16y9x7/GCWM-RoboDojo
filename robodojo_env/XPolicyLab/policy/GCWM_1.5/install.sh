@@ -58,11 +58,15 @@ else
 fi
 # What the episode driver imports (the package declares no dependencies of its own).
 pip_install "numpy" "pillow" "pyyaml>=6" "httpx>=0.27"
+# Numerical and image tools available to policy cells.
+pip_install "scipy>=1.15,<2" "scikit-image>=0.25,<1"
 # SAM3, and what its image model imports without declaring it.
 pip_install "sam3 @ ${SAM3_SOURCE}" "einops" "pycocotools" "psutil"
 
 python - <<'PY'
 import torch
+from scipy.optimize import least_squares  # noqa: F401
+from skimage import measure  # noqa: F401
 from sam3.model.sam3_image_processor import Sam3Processor  # noqa: F401
 from sam3.model_builder import build_sam3_image_model  # noqa: F401
 

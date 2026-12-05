@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+from GCWM._backend import Ledger
 from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.openai_runtime import _Transcript, run_openai_agent
 
@@ -229,6 +230,40 @@ def test_image_return_none_suppresses_automatic_frames_but_keeps_display():
 
     assert result.images == [b"processed.png"]
     assert result.result["images"] == ["display_0"]
+
+
+def test_python_exception_is_logged_and_next_call_can_recover(tmp_path):
+    robot = SimpleNamespace(
+        _backend=SimpleNamespace(env_steps=lambda: 0),
+        _ledger=Ledger(),
+        _take_show_requests=lambda: [],
+        _reported_success=lambda: False,
+    )
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    codes = iter(["1 / 0", "import inspect\ninspect.signature(lambda x: x)"])
+
+    def transport(_url, body, _timeout):
+        code = next(codes, None)
+        if code is None:
+            return 200, {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+        call = {
+            "id": f"call_{len(toolkit.turns)}",
+            "function": {"name": "python", "arguments": json.dumps({"code": code})},
+        }
+        message = {"content": "", "tool_calls": [call]}
+        return 200, {"choices": [{"message": message, "finish_reason": "tool_calls"}]}
+
+    run_openai_agent(
+        "scene", [], toolkit, model="test", base_url="http://localhost/v1", api_key=None,
+        max_turns=4, budget_s=10, out_dir=tmp_path, transport=transport, nudges=0,
+    )
+    assert [turn["ok"] for turn in toolkit.turns] == [False, True]
+    lines = (tmp_path / "openai_events.jsonl").read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines]
+    for kind in ("tool", "tool_result"):
+        assert [e["ok"] for e in events if e["type"] == kind] == [False, True]
+    assert ArmResult({"reached": False}).ok
+    assert not ArmResult({"error": "unknown tool"}).ok
 
 
 def test_initial_images_remain_in_later_provider_requests(tmp_path):

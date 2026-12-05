@@ -205,11 +205,23 @@ def seed_workspace(workspace: Path) -> list[str]:
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "Before motion, import `harness`, create `Plan()` and `Verify()`, and record the "
-        "complete ordered task plan with `plan.add_milestone(name, target=..., evidence=...)`. "
-        "Call `plan.set_next(name)` before working on a milestone. Use `verify.check_result` "
-        "for primitive progress and explicit `verify.check(..., ok=True_or_False, evidence=...)` "
-        "after inspecting evidence. `verify.check`, a failed `verify.check_result`, and "
+        "Before motion, run `import harness`, `plan = harness.Plan()` and "
+        "`verify = harness.Verify()` once. Record the complete ordered plan. "
+        "Use these signatures directly. Pass arguments after * by keyword.\n\n"
+        "```text\n"
+        "plan.set_goal(goal)\n"
+        'plan.add_milestone(name, *, target="", evidence="", status="not_started")\n'
+        "plan.set_next(name)\n"
+        'plan.mark(name, status, *, note="")\n'
+        "plan.show()\n"
+        'verify.check_result(milestone, result, *, observation="")\n'
+        'verify.check(milestone, *, ok, evidence, observation="")\n'
+        "verify.recent(n=5)\n"
+        "```\n\n"
+        "Call `plan.set_next(name)` before working on a registered milestone. "
+        "Pass the returned primitive result to `verify.check_result` for progress. "
+        "After inspecting evidence, pass a Python bool as `ok` to `verify.check`. "
+        "`verify.check`, a failed `verify.check_result`, and "
         "`plan.mark` with `confirmed`, `failed`, or `blocked` capture the current head-camera "
         "image; `in_progress` marks do not. The OpenAI runtime keeps the latest head-camera "
         "checkpoint per completed milestone as historical imagery. New image batches replace "

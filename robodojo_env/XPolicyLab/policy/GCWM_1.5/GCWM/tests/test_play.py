@@ -2,7 +2,42 @@
 
 from __future__ import annotations
 
+import sys
+
+import pytest
+
+from GCWM import sandbox
 from GCWM.arms import arm_contract
+
+
+def test_contract_reports_missing_packages_without_restricting_imports(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    monkeypatch.setitem(sys.modules, "skimage", None)
+    sandbox.module_note.cache_clear()
+    try:
+        prompt = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
+        available, missing = prompt.split("Unavailable here (skip these imports): ")
+        assert "numpy" in available and "scipy" not in available and "skimage" not in available
+        assert "scipy" in missing and "skimage" in missing
+        assert "inspect.signature(fn)" in prompt
+        cell = {"__builtins__": sandbox.make_builtins(tmp_path)}
+        code = "import inspect, itertools, string, uuid\nsig = inspect.signature(uuid.uuid4)"
+        exec(code, cell)
+        assert str(cell["sig"]) == "()"
+        assert sandbox.audit_source(code) == []
+        with pytest.raises(ModuleNotFoundError):
+            exec("import scipy", cell)
+    finally:
+        sandbox.module_note.cache_clear()
+
+
+def test_import_audit_and_workspace_guard_remain_active(tmp_path):
+    cell = {"__builtins__": sandbox.make_builtins(tmp_path)}
+    exec("import os", cell)
+    assert sandbox.audit_source("import os") == ["import:os"]
+    assert sandbox.blocked_names("robo._backend") == ["_backend"]
+    with pytest.raises(PermissionError):
+        cell["__builtins__"]["open"](tmp_path.parent / "outside.txt")
 
 
 def test_the_contract_includes_planning_motion_and_image_context_rules():
