@@ -94,6 +94,70 @@ def test_transcript_keeps_latest_completed_milestone_and_current_batch(tmp_path)
     assert transcript._image_parts[1].camera == "cam_right_wrist"
 
 
+def test_same_cell_milestone_keeps_verified_evidence_next_to_one_image(tmp_path):
+    transcript = _Transcript(tmp_path, history_milestones_only=True)
+    verified = {
+        "checkpoint_id": "checkpoint_0001", "recorded_at": 123,
+        "source": {"native_step": 0, "image_ref": "/private/archive", "image_sha256": "hash"},
+        "milestone": {
+            "id": 1, "name": "survey", "status": "confirmed", "target": "Inspect workspace",
+            "evidence": "Clear view", "verification": {"evidence": "Clear view"},
+        },
+    }
+    marked = deepcopy(verified)
+    marked["checkpoint_id"] = "checkpoint_0002"
+    marked["milestone"].update(verification=None, evidence="Plan criterion", note="Ready")
+    delivered = []
+    transcript.add(
+        {"role": "user"},
+        [("step_0001_sim_016_overview.jpg", b"overview"), ("a", b"head"), ("b", b"head")],
+        image_cameras=[None, "cam_head", "cam_head"], image_contexts=[None, verified, marked],
+        caption_views=True,
+        on_sent={"a": lambda: delivered.append("a"), "b": lambda: delivered.append("b")},
+    )
+    transcript.publish()
+    assert delivered == ["b"]
+    parts = transcript.messages[0]["content"]
+    assert [p["type"] for p in parts] == ["text", "image_url", "text", "image_url"]
+    caption = parts[0]["text"]
+    assert caption.startswith("Milestone 1 | survey | completed\nstep 0\n") and "Ready" in caption
+    assert caption.count("Clear view") == 1
+    assert parts[2]["text"] == "step 1 | sim frame 16"
+    assert all(s not in caption for s in ("checkpoint_", "hash", "/private", "recorded_at"))
+    assert transcript.recorded[0]["content"][1]["context"] == marked
+    assert len(transcript.request_manifest(1, 1)["messages"][0]["images"]) == 2
+
+    # A later, different frame replaces both the old image and its caption.
+    marked["source"]["native_step"] = 2
+    transcript.add({"role": "user"}, [("new", b"changed")], image_cameras=["cam_head"],
+                   image_contexts=[marked], caption_views=True)
+    assert len(transcript.messages) == len(transcript.recorded) == 1
+    parts = transcript.messages[0]["content"]
+    assert len(parts) == 2 and "step 2" in parts[0]["text"]
+    assert "Clear view" not in parts[0]["text"]
+    transcript.enforce_image_limit(0)
+    assert transcript.messages == transcript.recorded == []
+
+
+def test_distinct_milestone_states_survive_this_batch_then_only_latest_remains(tmp_path):
+    transcript = _Transcript(tmp_path, history_milestones_only=True)
+    contexts = [
+        {"checkpoint_id": status, "source": {"native_step": step},
+         "milestone": {"name": "grasp", "status": status}}
+        for step, status in [(2, "failed"), (3, "confirmed")]
+    ]
+    transcript.add(
+        {"role": "user"}, [("before", b"a"), ("after", b"b")],
+        image_cameras=["cam_head", "cam_head"], image_contexts=contexts,
+    )
+    assert len(transcript.messages[0]["content"]) == 4
+    assert "grasp | active" in transcript.messages[0]["content"][0]["text"]
+    assert "Check — failed" in transcript.messages[0]["content"][0]["text"]
+    transcript.add({"role": "user"}, [("display_0.png", b"new")], caption_views=True)
+    history = transcript.messages[0]["content"]
+    assert len(history) == 2 and "completed" in history[0]["text"]
+
+
 def test_transcript_drops_non_milestone_history_on_new_batch(tmp_path):
     transcript = _Transcript(
         tmp_path, history_image_cameras=["cam_head"], history_milestones_only=True

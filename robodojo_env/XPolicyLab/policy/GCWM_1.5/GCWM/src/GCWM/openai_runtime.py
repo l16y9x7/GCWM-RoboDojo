@@ -40,6 +40,7 @@ import io
 import json
 import os
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -48,6 +49,8 @@ from pathlib import Path
 from typing import Any
 
 from .arms import ArmResult, ArmToolkit
+from .milestone_status import milestone_status, review_reason
+from .views import frame_label
 
 #: Retries of one chat request on transport / 5xx / 429 errors (env override).
 DEFAULT_RETRIES = int(os.environ.get("GCWM_OPENAI_RETRIES", "10"))
@@ -64,8 +67,6 @@ NUDGE_TEXT = (
     "The episode is not over: the simulator has not reported success and you have not "
     "called `finish`. Continue by calling the `python` tool, or call `finish`."
 )
-#: One message carries every image the turn produced; ``sources`` names the calls they came from.
-IMAGE_NOTE = "Images returned by tool call {sources}; they are not part of the text result."
 
 #: ``post(url, json_body, timeout_s) -> (status_code, parsed_json_or_text)``.
 Transport = Callable[[str, dict[str, Any], float], tuple[int, Any]]
@@ -151,6 +152,52 @@ def httpx_transport(api_key: str | None) -> Transport:
 # -- the loop -------------------------------------------------------------------
 
 
+def _milestone_caption(context: dict[str, Any]) -> str:
+    """Only task evidence belongs next to the image. Keep archive metadata on disk."""
+    milestone = context["milestone"]
+    source = context.get("source") or {}
+    step = source.get("native_step")
+    status = milestone_status(milestone["status"])
+    number = milestone.get("id")
+    heading = f"Milestone {number}" if number is not None else "Milestone"
+    lines = [f"{heading} | {milestone['name']} | {status}"]
+    if context.get("also_action"):
+        lines.append(_view_caption(context["also_action"]))
+    elif step is not None:
+        lines.append(frame_label(step))
+    if issue := review_reason(milestone):
+        lines.append(f"Check — {issue}")
+    verification = milestone.get("verification") or {}
+    seen = set()
+    for label, value in (
+        ("Target", milestone.get("target")),
+        ("Evidence" if verification else "Criterion",
+         verification.get("evidence") or milestone.get("evidence")),
+        ("Observation", verification.get("observation")),
+        ("Note", milestone.get("note")),
+    ):
+        text = " ".join(str(value or "").split())
+        if text and text not in seen:
+            lines.append(f"{label} — {text}")
+            seen.add(text)
+    return "\n".join(lines)
+
+
+def _view_caption(name: str) -> str:
+    match = re.fullmatch(r"step_(\d+)_(?:sim_(\d+)|final)_overview\.jpg", name)
+    if match:
+        return frame_label(*match.groups())
+    match = re.fullmatch(r"step_(\d+)_error_review\.jpg", name)
+    if match:
+        return frame_label(match[1])
+    match = re.fullmatch(r"original_step_(\d+)_(initial|final|sim_\d+)_cam_(.+)\.png", name)
+    if match:
+        camera = match[3].replace("_", " ").upper()
+        frame = match[2][4:] if match[2].startswith("sim_") else None
+        return f"{camera} | {frame_label(match[1], frame)}"
+    return f"Tool image | {name}"
+
+
 @dataclass
 class _ContextImage:
     sent: dict[str, Any]
@@ -160,18 +207,36 @@ class _ContextImage:
     annotation: dict[str, Any] | None = None
     on_sent: Callable[[], None] | None = None
 
-    def milestone_key(self) -> str | None:
+    def milestone_key(self) -> int | str | None:
         context = self.context or {}
         milestone = context.get("milestone")
         if not isinstance(milestone, dict) or not context.get("checkpoint_id"):
             return None
         name = milestone.get("name")
         if (
-            self.camera == "cam_head" and isinstance(name, str) and name.strip()
-            and milestone.get("status") in {"confirmed", "failed", "blocked"}
+            self.camera in {"overview", "cam_head"} and isinstance(name, str) and name.strip()
+            and milestone.get("status") in {"active", "completed", "confirmed", "failed", "blocked"}
         ):
-            return name
+            return milestone.get("id") or name
         return None
+
+    def merge_same_frame(self, previous: _ContextImage) -> bool:
+        """A plan mark can follow verification of the exact same observation."""
+        old, new = previous.context or {}, self.context or {}
+        before, after = old.get("source") or {}, new.get("source") or {}
+        if (
+            before.get("native_step") != after.get("native_step")
+            or milestone_status(old["milestone"]["status"]) != milestone_status(new["milestone"]["status"])
+            or review_reason(old["milestone"]) != review_reason(new["milestone"])
+            or self.sent != previous.sent
+        ):
+            return False
+        milestone = dict(new["milestone"])
+        for field in ("verification", "note", "target"):
+            if not milestone.get(field):
+                milestone[field] = old["milestone"].get(field)
+        self.context = {**new, "milestone": milestone}
+        return True
 
 
 class _Transcript:
@@ -219,12 +284,14 @@ class _Transcript:
         self, message: dict[str, Any], images: list[tuple[str, bytes]] | None = None,
         *, image_cameras: list[str | None] | None = None,
         image_contexts: list[dict[str, Any] | None] | None = None,
+        caption_views: bool = False,
         on_sent: dict[str, Callable[[], None]] | None = None,
     ) -> None:
         """Append ``message``; ``images`` (name, png) become content parts of a user message."""
 
         sent = dict(message)
         recorded = dict(message)
+        superseded: list[_ContextImage] = []
         if images:
             parts_sent: list[dict[str, Any]] = []
             parts_recorded: list[dict[str, Any]] = []
@@ -237,36 +304,49 @@ class _Transcript:
                 parts_recorded.extend(text)
             cameras = image_cameras if image_cameras is not None else [None] * len(images)
             contexts = image_contexts if image_contexts is not None else [None] * len(images)
-            if len(cameras) != len(images) or len(contexts) != len(images):
+            if any(len(values) != len(images) for values in (cameras, contexts)):
                 raise ValueError("image metadata must match the number of images")
-            if self._history_image_cameras is not None or self._history_milestones_only:
-                self._remove_images([
-                    part for part in self._image_parts
-                    if (
-                        self._history_image_cameras is not None
-                        and part.camera not in self._history_image_cameras
-                    ) or (self._history_milestones_only and part.milestone_key() is None)
-                ])
-            for (name, data), camera, context in zip(images, cameras, contexts, strict=True):
+            history = {}
+            for part in reversed(self._image_parts):
+                key = part.milestone_key()
+                if (
+                    self._history_image_cameras is not None
+                    and part.camera not in self._history_image_cameras
+                    and not (self._history_milestones_only and key is not None)
+                ):
+                    superseded.append(part)
+                elif self._history_milestones_only and (key is None or key in history):
+                    superseded.append(part)
+                elif key is not None:
+                    history.setdefault(key, part)
+            latest = dict(history)
+            # Keep historical evidence together, then show the action views in execution order.
+            batch = zip(images, cameras, contexts, strict=True)
+            for (name, data), camera, context in sorted(batch, key=lambda item: item[2] is None):
                 sent_part = image_part(data)
                 image_ref = self._save_image(data, name)
                 recorded_part = {"type": "image_ref", "image_ref": image_ref}
                 entry = _ContextImage(sent_part, recorded_part, camera, context,
                                       on_sent=(on_sent or {}).get(name))
                 key = entry.milestone_key()
-                if self._history_milestones_only and key is not None:
-                    self._remove_images([part for part in self._image_parts
-                                         if part.milestone_key() == key])
+                if key is not None:
+                    if key in latest:
+                        previous = latest[key]
+                        # Different steps or outcomes in this batch can show a real transition.
+                        if entry.merge_same_frame(previous) or (
+                            self._history_milestones_only and previous is history.get(key)
+                        ):
+                            superseded.append(previous)
+                    latest[key] = entry
                 if context is not None:
                     recorded_part["context"] = context
                     recorded_part["camera"] = camera
-                    entry.annotation = {
-                        "type": "text",
-                        "text": "Milestone image context: " + json.dumps(
-                            {key: value for key, value in context.items()
-                             if key != "sam3_detections"}, ensure_ascii=False,
-                        ),
-                    }
+                if key is not None or caption_views:
+                    caption = (
+                        _milestone_caption(entry.context)
+                        if key is not None and entry.context is not None else _view_caption(name)
+                    )
+                    entry.annotation = {"type": "text", "text": caption}
                     parts_sent.append(entry.annotation)
                     parts_recorded.append(entry.annotation)
                 parts_recorded.append(recorded_part)
@@ -276,6 +356,8 @@ class _Transcript:
             recorded["content"] = parts_recorded
         self.messages.append(sent)
         self.recorded.append(recorded)
+        # Now both transcripts contain this batch, including any same-call duplicates.
+        self._remove_images(superseded)
 
     def enforce_image_limit(self, limit: int) -> int:
         """Retain the newest images in future requests, dropping oldest first."""
@@ -298,8 +380,10 @@ class _Transcript:
                 content = message.get("content")
                 if isinstance(content, list):
                     content[:] = [part for part in content if id(part) not in removed]
-        removed_ids = {id(part.sent) for part in parts}
-        self._image_parts[:] = [part for part in self._image_parts if id(part.sent) not in removed_ids]
+            transcript[:] = [
+                m for m in transcript if not (m.get("role") == "user" and m.get("content") == [])
+            ]
+        self._image_parts[:] = [part for part in self._image_parts if id(part.sent) not in sent_ids]
 
     def request_manifest(self, request: int, attempt: int) -> dict[str, Any]:
         """Describe this request's transcript without copying message or image data."""
@@ -338,9 +422,12 @@ def _usage_fields(usage: dict[str, Any] | None) -> dict[str, int]:
 
 
 def _tool_result_text(result: ArmResult) -> str:
-    """The text block of a tool result."""
-
-    return result.text
+    """Keep cell numbers and archive filenames in diagnostics only."""
+    payload = dict(result.result)
+    payload.pop("cell", None)
+    if result.images:
+        payload.pop("images", None)
+    return ArmResult(payload).text
 
 
 def _execute_with_deadline(
@@ -502,7 +589,7 @@ def run_openai_agent(
     if (initial_image_cameras and set(initial_image_cameras).issubset(CAMERAS)
             and len(initial_image_cameras) == len(card_images)):
         original = dict(zip(initial_image_cameras, (data for _, data in card_images)))
-        card_images = [("step_0000_overview.jpg", overview(original, step=0, action="start"))]
+        card_images = [("step_0000_overview.jpg", overview(original, step=0))]
         if capture is not None:
             opening_sent["step_0000_overview.jpg"] = capture.on_delivery([dict(step=0, images=original)])
         initial_image_cameras = [None]
@@ -718,7 +805,6 @@ def run_openai_agent(
             pending_cameras: list[str | None] = []
             pending_contexts: list[dict[str, Any] | None] = []
             pending_callbacks = {}
-            image_sources: list[str] = []
             malformed = 0
             for index, call in enumerate(calls):
                 function = call.get("function") or {}
@@ -763,9 +849,6 @@ def run_openai_agent(
                 if call_images:
                     pending_callbacks.update(result.on_sent)
                     result.on_sent.clear()
-                    image_sources.append(
-                        f"{call_id} ({', '.join(name for name, _ in call_images)})"
-                    )
                     pending_images.extend(call_images)
                     pending_cameras.extend(call_cameras)
                     pending_contexts.extend(call_contexts)
@@ -785,7 +868,7 @@ def run_openai_agent(
                     "tool_result",
                     tool=name,
                     call_id=call_id,
-                    content=_tool_result_text(result),
+                    content=result.text,
                     # ``names`` is the authoritative list of image names
                     # returned by the primitive.  ``attached`` was never
                     # defined here and caused the whole episode to end with a
@@ -797,13 +880,11 @@ def run_openai_agent(
                 )
             if pending_images:
                 transcript.add(
-                    {
-                        "role": "user",
-                        "content": IMAGE_NOTE.format(sources="; ".join(image_sources)),
-                    },
+                    {"role": "user"},
                     pending_images,
                     image_cameras=pending_cameras,
                     image_contexts=pending_contexts,
+                    caption_views=True,
                     on_sent=pending_callbacks,
                 )
                 pending_callbacks.clear()
@@ -883,7 +964,6 @@ __all__ = [
     "DEFAULT_NUDGES",
     "DEFAULT_RETRIES",
     "DEFAULT_TIMEOUT_S",
-    "IMAGE_NOTE",
     "NUDGE_TEXT",
     "OpenAIRuntimeError",
     "httpx_transport",

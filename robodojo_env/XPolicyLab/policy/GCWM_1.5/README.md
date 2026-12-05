@@ -4,14 +4,14 @@ This version derives from `GCWM_copy`. Keep the sibling import bridge
 `../GCWM_1/5/__init__.py` when copying the adapter. XPolicyLab splits the
 version at the dot when importing the model and deployment modules.
 
-The opening observation and the last action use one labeled JPEG. The head
-view is 640×480 and each wrist is 320×240. Failed motions with multiple
-recorded frames can add a chronological head-camera review. Only milestone
-head checkpoints survive the next image batch. Original camera PNGs and
+The opening observation, last action and milestone checkpoints each use a
+labeled JPEG. The head view is 640×480 and each wrist is 320×240. Failed
+motions can add a chronological sheet of up to six smaller three-view frames.
+Only the latest checkpoint per milestone survives the next image batch. Original camera PNGs and
 geometry remain in native coordinates. The full archive is available for human
 debugging. The policy can retrieve only the original views included in successful
-model requests, even after those views leave context. A head-only review grants
-access only to the displayed head frames. Frame numbers can have gaps.
+model requests, even after those views leave context. Missing panels are labeled.
+Frame numbers can have gaps.
 
 ```python
 robo.show("cam_left_wrist")                      # Latest original
@@ -87,14 +87,14 @@ Extra `deploy.yml` keys beyond the shared set:
 | `model` | the model that writes the programs, by its name at the OpenAI-compatible chat-completions endpoint (or `GCWM_MODEL`) |
 | `max_turns`, `budget_s` | an episode's decision budget (model replies that call a tool) and its wall-clock limit in seconds |
 | `images`, `feedback` | `on-motion`: final camera images attach after movement; `on-primitive`: each state-changing primitive's final view attaches; `on-sim-step`: every Bridge frame received during each primitive attaches in receive order; `on-demand` attaches requested views; `none` disables automatic return. Each `python` call can override this with `image_return=all|final|none`; `display(image)` always attaches explicitly displayed processed images. `pure`: a tool call returns what the program printed and nothing else |
-| `openai_options` | passed to the endpoint with every request; `max_context_images` defaults to 40, while `history_image_cameras: [cam_head]` and `history_milestones_only: true` keep only the latest completed head-camera checkpoint per milestone in history. The latest image batch still includes available views. `nudges` sets the text-only replies tolerated before the episode is ended |
+| `openai_options` | `max_context_images` defaults to 40. With `history_milestones_only: true`, history keeps the latest three-view checkpoint per milestone. The latest image batch still includes available views. `nudges` sets the number of text-only replies tolerated before the episode ends. |
 | `poll_s` | the longest the policy server holds one `get_action` before answering "wait" |
 | `wrap_up_s` | the longest the verdict's acknowledgement waits for the episode's record to be written |
 | `result_dir` | where each episode's record is written, relative to this directory |
 
 Environment variables: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GCWM_MODEL` (above); `SAM3_CHECKPOINT_PATH` (default `./checkpoints/sam3.pt`); `GCWM_RESULT_DIR` overrides `result_dir`.
 
-The model can use the episode workspace's `harness.Plan` and `harness.Verify` APIs to store its ordered milestones and evidence. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(...)` with `confirmed`, `failed`, or `blocked` captures the current `cam_head` image and adds it to the current model turn. A later checkpoint replaces the earlier image for the same milestone in future requests. These are policy self-checks; RoboDojo still judges episode success. Checkpoint images and JSON records remain under `result_dir/<episode>/milestones/` after context eviction.
+The model uses `harness.Plan` and `harness.Verify` to record milestones. New milestones start `pending`. Selecting one makes it `active`. A successful explicit check marks it `completed`. An unsuccessful check keeps it `active` and records the reason separately. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(name, "completed")` captures a synchronized three-view overview. Captions identify the step and, when available, the sim frame. Repeated checks of the same frame and status share the image and retain verification evidence. RoboDojo judges episode success independently. The full records and images remain under `result_dir/<episode>/milestones/`.
 
 ### Observation
 

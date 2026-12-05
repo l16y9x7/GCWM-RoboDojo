@@ -34,6 +34,7 @@ from typing import Any
 
 from ._backend import EpisodeFinished
 from ._robot import RobotBase
+from .milestone_status import review_reason
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
 
 #: When camera images are attached to a tool result: after a turn that moved,
@@ -58,6 +59,36 @@ class ArmResult:
     image_cameras: list[str | None] = field(default_factory=list)
     image_contexts: list[dict[str, Any] | None] = field(default_factory=list)
     on_sent: dict[str, Callable[[], None]] = field(default_factory=dict)
+    overview_sources: dict[tuple[int, str], str] = field(default_factory=dict)
+
+    def combine_matching_overviews(self, labels: list[str]) -> None:
+        """One identical observation can serve as both action feedback and milestone evidence."""
+        redundant = []
+        for index in reversed(range(len(self.image_contexts))):
+            context = self.image_contexts[index]
+            if not context:
+                continue
+            source = context.get("source") or {}
+            action = self.overview_sources.pop(
+                (source.get("native_step"), source.get("frame_sha256")), None
+            )
+            if action is None:
+                continue
+            self.image_contexts[index] = {**context, "also_action": action}
+            label = labels[index]
+            action_sent = self.on_sent.pop(action, None)
+            checkpoint_sent = self.on_sent.get(label)
+            if action_sent and checkpoint_sent:
+                def both(first=action_sent, second=checkpoint_sent):
+                    first()
+                    second()
+                self.on_sent[label] = both
+            elif action_sent:
+                self.on_sent[label] = action_sent
+            redundant.append(labels.index(action))
+        for pos in sorted(redundant, reverse=True):
+            for items in (labels, self.images, self.image_cameras, self.image_contexts):
+                items.pop(pos)
 
     @property
     def ok(self) -> bool:
@@ -278,16 +309,17 @@ class ArmToolkit:
                         labels.extend(
                             f"image_{index}" for index in range(len(labels), len(result.images))
                         )
-                        for label, png, camera, context in checkpoints:
+                        for label, preview, camera, context in checkpoints:
                             labels.append(label)
-                            result.images.append(png)
+                            result.images.append(preview)
                             result.image_cameras.append(camera)
                             result.image_contexts.append(context)
                             milestone = context.get("milestone") or {}
                             step = (context.get("source") or {}).get("native_step")
                             if capture is not None and step is not None:
-                                result.on_sent[label] = capture.on_delivery([dict(step=step, images=[camera])])
-                            if (milestone.get("status") in ("failed", "blocked") and step
+                                cameras = context["source"].get("cameras", [camera])
+                                result.on_sent[label] = capture.on_delivery([dict(step=step, images=cameras)])
+                            if (review_reason(milestone) and step
                                     and self._image_return_override is None
                                     and self.images == "on-sim-step"):
                                 review = self._error_review(step, result.result, result.on_sent)
@@ -297,6 +329,7 @@ class ArmToolkit:
                                     result.images.append(strip)
                                     result.image_cameras.append(None)
                                     result.image_contexts.append(None)
+                        result.combine_matching_overviews(labels)
                         result.result["images"] = labels
                 except Exception as exc:  # noqa: BLE001 - report evidence failure to policy
                     result.result["milestone_capture_error"] = (
@@ -376,7 +409,7 @@ class ArmToolkit:
             return None
         try:
             capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
-            frames = (capture.candidates(step, only_camera="cam_head") if capture
+            frames = (capture.candidates(step) if capture
                       else self.robo.sim_frames(step=step))
             selected = review_frames(frames)
             strip = review_sheet(selected, step=step)
@@ -410,27 +443,16 @@ class ArmToolkit:
         actions = [r for r in records if r.stateful and r.summary.get("step") is not None]
         capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
         on_sent = {}
+        overview_sources = {}
 
         def attach(label, data, camera=None):
             attached.append(label)
             images.append(data)
             image_cameras.append(camera)
 
-        def snapshot(step):
-            if capture is not None:
-                return capture.snapshot(step)
-            data = {}
-            for camera in views.CAMERAS:
-                try:
-                    data[camera] = self.robo.artifact(f"{camera}.png", step=step)
-                except (OSError, IndexError, ValueError, RuntimeError):
-                    continue
-            return data
-
         if moved and policy in ("on-sim-step", "on-motion", "on-primitive"):
             for record in actions:
                 step = int(record.summary["step"])
-                action = getattr(record, "tool", "action")
                 failed = (
                     bool(getattr(record, "error", None) or record.summary.get("ik_error"))
                     or record.summary.get("reached") is False
@@ -451,16 +473,18 @@ class ArmToolkit:
                                     frames = frames[-1:]
                         except (IndexError, RuntimeError, OSError, ValueError) as exc:
                             result.setdefault("image_warnings", []).append(str(exc))
-                    for frame in frames or [{"step": step, "images": snapshot(step)}]:
+                    for frame in frames or [{"step": step, "images": views.snapshot(self.robo, step)}]:
                         index = frame.get("sim_step")
                         source = f"sim_{index:03d}" if index is not None else "final"
                         if not frame["images"]:
                             result.setdefault("image_warnings", []).append(f"No views at step {step}")
                             continue
                         try:
-                            preview = views.overview(frame["images"], step=step, action=action, sim_step=index)
+                            preview = views.overview(frame["images"], step=step, sim_step=index)
                             label = f"step_{step:04d}_{source}_overview.jpg"
                             attach(label, preview)
+                            if image_return != "all":
+                                overview_sources[step, views.frame_digest(frame["images"])] = label
                             if capture is not None:
                                 on_sent[label] = capture.on_delivery([frame])
                         except (OSError, ValueError, TypeError) as exc:
@@ -481,7 +505,8 @@ class ArmToolkit:
                 result.setdefault("display_errors", []).append(f"{type(exc).__name__}: {exc}")
         if attached:
             result["images"] = attached
-        return ArmResult(result, images, image_cameras, on_sent=on_sent)
+        return ArmResult(result, images, image_cameras, on_sent=on_sent,
+                         overview_sources=overview_sources)
 
     def _budget_left(self, used: int) -> bool:
         """False once the decision budget is spent; ends the episode on the robot."""
@@ -575,8 +600,9 @@ first task action.
 
 After every tool result and before the next call, briefly report the result and
 evidence, unresolved questions, and the status and evidence for every
-milestone. Use `not started`, `in progress`, `confirmed`, or `blocked` for
-milestone status. Also judge whether the current plan follows Module 2 and
+milestone. Use `pending` for work awaiting its turn, `active` for work underway
+or awaiting correction, and `completed` only after verifying the target state.
+Describe obstacles in the evidence or note. Also judge whether the current plan follows Module 2 and
 whether the action just taken followed Module 3; for each, answer `yes`, `no`,
 or `not applicable` and give a brief reason. Confirm a milestone only when its
 planned completion evidence is present; command success or script completion
@@ -591,9 +617,8 @@ Plan (before the first tool call; give the complete plan when prerequisites are
 available):
 - Goal: ...
 - Scene facts / unresolved questions: ...
-- Complete milestone plan: list every stage in dependency order, with its
-  target state, confirmation evidence, and status (`not started` / `in
-  progress` / `confirmed` / `blocked`)
+- Complete milestone plan: use the numbered dictionary format above. List every
+  stage in dependency order with id, name, target, evidence and status.
 - If prerequisites are missing: steps to complete them first; then the full
   task plan once they are met
 - Boundary of this call: only ...; inspect ... when it returns
@@ -601,8 +626,8 @@ available):
 Summary (after every tool result):
 - Action and result this turn: ...
 - Evidence / unresolved questions: ...
-- Status of every milestone: list each milestone's status (`not started` /
-  `in progress` / `confirmed` / `blocked`) and its supporting evidence
+- Status of every milestone: use the compact dictionaries above with the same
+  id, current status (`pending` / `active` / `completed`) and actual observation
 - Plan follows planning principles: yes / no / not applicable; reason: ...
 - Action follows motion rules: yes / no / not applicable; reason: ...
 - Next step and call boundary: ...
@@ -779,11 +804,9 @@ IMAGE_NOTES = {
         "Use original camera-local (row, col) coordinates for geometry. Composite "
         "pixel coordinates include borders and scaling. back_project and locate "
         "use current observations only. A failed action may include a chronological "
-        "HEAD review with up to six frames. Similar intermediate frames are skipped. "
-        "The first and last available frames are kept. Use the original sim_step printed on the image. "
-        "A HEAD-only panel grants access to that head image alone. Skipped frames are unavailable. "
-        "For example, if a review shows HEAD frames 1, 3 and 11, do not request frame 2 "
-        "or the wrists at frame 3 unless those views were also shown. "
+        "three-view review with up to six frames. Similar intermediate frames are skipped. "
+        "The first and last available frames are kept. Pass the displayed sim frame as sim_step. "
+        "Only shown cameras can be retrieved. Missing panels and skipped frames are unavailable. "
         "For arrays use robo.image(camera, step=...) or robo.sim_frames(step). "
         "For a new action, image_return='all' requests every frame as an overview, 'final' the final "
         "snapshot, and 'none' suppresses automatic images. Explicit show and display "
@@ -804,10 +827,10 @@ IMAGE_NOTES = {
 IMAGE_CONTEXT_NOTE = (
     "Use the structured `harness.Plan` and `harness.Verify` workspace APIs to record task "
     "milestones and evidence. Explicit `verify.check(...)`, failed `verify.check_result(...)`, "
-    "and `plan.mark(..., 'confirmed'|'failed'|'blocked')` capture the current head-camera "
-    "image; `in_progress` marks do not. With the default OpenAI history settings, a new image "
-    "batch removes ordinary historical views and keeps only the latest head-camera checkpoint "
-    "for each completed milestone. The latest batch can still contain every available camera "
+    "and `plan.mark(name, 'completed')` capture a synchronized three-view "
+    "overview. With the default OpenAI history settings, a new image "
+    "batch removes ordinary historical views and keeps only the latest overview "
+    "for each milestone with evidence. The latest batch can still contain every available camera "
     "and displayed image, subject to `max_context_images` (default 40). "
     "Camera lookup is restricted to the exact step, frame and camera already shown to you. "
     "These views remain available after leaving context. Filtered views in the host archive "

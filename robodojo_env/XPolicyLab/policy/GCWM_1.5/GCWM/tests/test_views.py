@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from GCWM.arms import ArmToolkit
+from GCWM.evidence import MilestoneRecorder
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
@@ -22,6 +23,10 @@ def test_review_compares_to_last_kept_frame_and_preserves_endpoints():
         {"images": {"cam_head": Image.new("RGB", (640, 480), (red, 0, 0))}}
         for red in (0, 2, 3, 3, 3)
     ]
+    assert _review_indices(frames) == [0, 2, 4]
+    for frame in frames:
+        frame["images"]["cam_left_wrist"] = frame["images"]["cam_head"]
+        frame["images"]["cam_head"] = Image.new("RGB", (640, 480))
     assert _review_indices(frames) == [0, 2, 4]
 
 
@@ -54,7 +59,11 @@ def test_lookup_and_failure_review(robot, tmp_path):
     for point, channel in [((320, 200), 0), ((800, 100), 1), ((800, 400), 2)]:
         assert sheet.getpixel(point)[channel] >= 250
     # These eight frames differ by just one pixel. Only the endpoints survive.
-    assert Image.open(io.BytesIO(review)).size == (640, 264)
+    review_image = Image.open(io.BytesIO(review))
+    assert review_image.size == (960, 288)
+    for offset in (0, 480):
+        for x, y, channel in [(160, 120, 0), (400, 80, 1), (400, 220, 2)]:
+            assert review_image.getpixel((offset + x, y))[channel] >= 250
     # Human debugging retains the full archive, even before the first request.
     folder = tmp_path / "steps" / "0001"
     assert len(list(folder.glob("sim_*/*.png"))) == 8 * len(CAMERAS)
@@ -67,7 +76,7 @@ def test_lookup_and_failure_review(robot, tmp_path):
     transcript.publish()
     frames = robot.sim_frames(1)
     assert [f["sim_step"] for f in frames] == [1, 8]
-    assert set(frames[0]["images"]) == {"cam_head"}
+    assert set(frames[0]["images"]) == set(CAMERAS)
     assert set(frames[1]["images"]) == set(CAMERAS)
     assert robot.image("cam_head", step=1)[0, 0].tolist() == [7, 7, 7]
     assert (folder / "sim_004/cam_head.png").is_file()
@@ -75,8 +84,7 @@ def test_lookup_and_failure_review(robot, tmp_path):
     assert len(json.loads((folder / "frames.json").read_text())) == 8
     robot.show("cam_head", step=1, sim_step=1)
     assert len(robot._take_show_requests()) == 1
-    with pytest.raises(ValueError, match="unavailable"):
-        robot.show("cam_left_wrist", step=1, sim_step=1)
+    robot.show("cam_left_wrist", step=1, sim_step=1)
     with pytest.raises(ValueError, match="unavailable"):
         robot.show("cam_head", step=1, sim_step=4)
     with pytest.raises(IndexError, match="unavailable"):
@@ -85,6 +93,41 @@ def test_lookup_and_failure_review(robot, tmp_path):
         robot.artifact("../sim_004/cam_head.png", step=1)
     with pytest.raises(ValueError, match="unavailable"):
         robot.show(step=1, sim_step=99)
+
+
+def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_path):
+    capture = robot._backend._capture
+    # Make the final snapshot match the last simulator frame exactly.
+    last = capture.candidates(1, last_only=True)[0]
+    for camera, data in last["images"].items():
+        capture.artifact_path(camera + ".png", 1).write_bytes(data)
+    recorder = MilestoneRecorder(
+        SimpleNamespace(state=lambda: SimpleNamespace(step=1), _backend=robot._backend),
+        tmp_path, tmp_path / "result",
+    )
+    recorder("verify.check", {"record": {"milestone": "hold", "ok": True, "evidence": "lifted"}})
+    recorder("plan.mark", {"name": "hold", "status": "completed"})
+    tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
+    tools.image_context_provider = recorder.drain
+    record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1})
+    tools._python = lambda code: tools._attach_images({}, True, {}, [record])
+    result = tools.execute_tool("python", {"code": "pass"})
+    transcript = _Transcript(tmp_path, history_milestones_only=True, history_image_cameras=["cam_head"])
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   image_contexts=result.image_contexts, image_cameras=result.image_cameras,
+                   on_sent=result.on_sent)
+    caption, picture = transcript.messages[0]["content"]
+    assert "lifted" in caption["text"] and "sim frame 8" in caption["text"]
+    assert caption["text"].startswith("Milestone | hold | completed\nstep 1 | sim frame 8")
+    assert picture["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_right_wrist", step=1)
+    transcript.publish()
+    for camera in CAMERAS:
+        robot.show(camera, step=1)
+        robot.show(camera, step=1, sim_step=8)
+    transcript.add({"role": "user"}, [("display_0.png", b"next")], caption_views=True)
+    assert transcript.messages[0]["content"] == [caption, picture]
 
 
 def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
@@ -158,8 +201,7 @@ def test_request_limit_grants_only_the_delivered_review(robot, tmp_path):
     assert images[1][0].startswith("data:image/jpeg;base64,")
     assert images[2][0].startswith("data:image/png;base64,")
     assert [f["sim_step"] for f in robot.sim_frames(1)] == [1, 8]
-    with pytest.raises(ValueError, match="unavailable"):
-        robot.show("cam_right_wrist", step=1, sim_step=8)
+    robot.show("cam_right_wrist", step=1, sim_step=8)
 
 
 def test_failed_verification_reviews_once_without_motion(robot, tmp_path):
@@ -176,14 +218,13 @@ def test_failed_verification_reviews_once_without_motion(robot, tmp_path):
     transcript.add({"role": "user"}, list(zip(first.result["images"], first.images)),
                    image_contexts=first.image_contexts, image_cameras=first.image_cameras,
                    on_sent=first.on_sent)
-    # The budget drops the milestone before transmission. Only the head review survives.
+    # The budget drops the milestone before transmission. Only the review survives.
     transcript.enforce_image_limit(1)
     transcript.publish()
     assert len(list((tmp_path / "images").iterdir())) == 2
     # The dropped checkpoint cannot grant access to a distinct final snapshot.
     assert robot.image("cam_head", step=1)[0, 0].tolist() == [7, 7, 7]
-    with pytest.raises(ValueError, match="unavailable"):
-        robot.image("cam_right_wrist", step=1)
+    assert robot.image("cam_right_wrist", step=1)[0, 0].tolist() == [0, 0, 255]
     assert [f["sim_step"] for f in robot.sim_frames(1)] == [1, 8]
     again = tools.execute_tool("python", {"code": "pass"})
     assert again.result["images"] == ["check.png"]

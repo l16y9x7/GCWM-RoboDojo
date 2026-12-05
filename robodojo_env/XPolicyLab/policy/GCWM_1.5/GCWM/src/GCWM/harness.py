@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 HARNESS_FILES = {
+    "harness/status.py": Path(__file__).with_name("milestone_status.py").read_text(encoding="utf-8"),
     "harness/__init__.py": textwrap.dedent(
         '''\
         """Persistent Plan-Execute-Verify state for one episode."""
@@ -30,7 +31,11 @@ HARNESS_FILES = {
             if _sink is None:
                 return None
             try:
-                return _sink(kind, payload)
+                checkpoint = _sink(kind, payload)
+                if isinstance(checkpoint, dict):
+                    # The host archives the path. Cell return values can enter the prompt.
+                    return {k: v for k, v in checkpoint.items() if k != "image_ref"}
+                return checkpoint
             except Exception as exc:
                 return {"capture_error": f"{type(exc).__name__}: {exc}"}
 
@@ -51,6 +56,7 @@ HARNESS_FILES = {
         import json
         from pathlib import Path
         from .events import emit
+        from .status import find_milestone, milestone_status, number_milestones
 
         _PATH = Path("harness") / "plan.json"
 
@@ -59,10 +65,16 @@ HARNESS_FILES = {
                 self.path = Path(path) if path is not None else _PATH
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 if not self.path.exists():
-                    self._write({"goal": "", "milestones": [], "next": None, "notes": []})
+                    self._write({"goal": "", "milestones": [], "next": None, "next_id": None, "notes": []})
 
             def _read(self):
-                return json.loads(self.path.read_text(encoding="utf-8"))
+                data = number_milestones(json.loads(self.path.read_text(encoding="utf-8")))
+                for item in data["milestones"]:
+                    item["status"] = milestone_status(item.get("status", "pending"))
+                if "next_id" not in data:
+                    current = find_milestone(data, data.get("next"))
+                    data["next_id"] = current["id"] if current else None
+                return data
 
             def _write(self, data):
                 self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n",
@@ -74,32 +86,43 @@ HARNESS_FILES = {
                 self._write(data)
                 return data
 
-            def add_milestone(self, name, *, target="", evidence="", status="not_started"):
+            def add_milestone(self, name, *, target="", evidence="", status="pending"):
                 data = self._read()
+                number = 1 + max((m["id"] for m in data["milestones"]), default=0)
                 data["milestones"].append({
-                    "name": str(name), "target": str(target), "evidence": str(evidence),
-                    "status": str(status),
+                    "id": number, "name": str(name), "target": str(target), "evidence": str(evidence),
+                    "status": milestone_status(status),
                 })
-                if data.get("next") is None:
+                if data.get("next") is None and data["milestones"][-1]["status"] != "completed":
                     data["next"] = str(name)
+                    data["next_id"] = number
                 self._write(data)
                 return data
 
             def mark(self, name, status, *, note=""):
+                return self._update(name, status, note=note, capture=True)
+
+            def _update(self, name, status, *, note="", capture=False):
                 data = self._read()
-                for item in data["milestones"]:
-                    if item["name"] == name:
-                        item["status"] = str(status)
-                        if note:
-                            item["last_note"] = str(note)
-                        break
-                else:
+                issue = status if status in ("failed", "blocked") else None
+                status = milestone_status(status)
+                item = find_milestone(data, name)
+                if item is None:
                     raise KeyError(f"unknown milestone: {name!r}")
+                item["status"] = status
+                if note:
+                    item["last_note"] = str(note)
+                if status == "completed" and data.get("next_id") == item["id"]:
+                    following = next(
+                        (m for m in data["milestones"] if m["status"] != "completed"), None
+                    )
+                    data["next"] = following["name"] if following else None
+                    data["next_id"] = following["id"] if following else None
                 self._write(data)
-                if str(status).lower() in {"confirmed", "failed", "blocked"}:
+                if capture and (status == "completed" or issue):
                     checkpoint = emit("plan.mark", {
                         "plan": data, "milestone": dict(item), "goal": data.get("goal", ""),
-                        "name": str(name), "status": str(status),
+                        "name": item["name"], "status": status, "issue": issue,
                         "target": item.get("target", ""), "evidence": item.get("evidence", ""),
                         "note": str(note),
                     })
@@ -109,7 +132,13 @@ HARNESS_FILES = {
 
             def set_next(self, name):
                 data = self._read()
-                data["next"] = name
+                item = find_milestone(data, name)
+                if item is None and name is not None:
+                    raise KeyError(f"unknown milestone: {name!r}")
+                if item and item["status"] == "pending":
+                    item["status"] = "active"
+                data["next"] = item["name"] if item else None
+                data["next_id"] = item["id"] if item else None
                 self._write(data)
                 return data
 
@@ -124,6 +153,8 @@ HARNESS_FILES = {
         import json
         from pathlib import Path
         from .events import emit, plan_snapshot
+        from .plan import Plan
+        from .status import find_milestone
 
         _PATH = Path("harness") / "verify.jsonl"
 
@@ -137,35 +168,33 @@ HARNESS_FILES = {
             def check(self, milestone, *, ok, evidence, observation=""):
                 if not isinstance(ok, bool):
                     raise TypeError("ok must be a verified bool")
-                record = {"milestone": str(milestone), "ok": ok,
+                record = {"milestone": milestone, "ok": ok,
+                          "plan_status": "completed" if ok else "active",
                           "evidence": str(evidence), "observation": str(observation)}
                 return self._append(record, capture=True)
 
             def check_result(self, milestone, result, *, observation=""):
-                status = getattr(result, "status", None)
-                if status is None and isinstance(result, dict):
-                    status = result.get("status")
+                def value(key, default=None):
+                    if isinstance(result, dict):
+                        return result.get(key, default)
+                    return getattr(result, key, default)
+
+                status = value("status")
                 if status is None:
-                    if bool(getattr(result, "blocked", False)) or bool(
-                        getattr(result, "truncated", False)
-                    ):
+                    if value("blocked") or value("truncated"):
                         status = "failed"
-                    elif hasattr(result, "reached") and not bool(result.reached):
+                    elif not value("reached", True):
                         status = "needs_verification"
                     else:
                         status = "passed"
                 if status not in {"passed", "failed", "needs_verification"}:
                     raise ValueError(f"invalid primitive result status: {status!r}")
-                value = lambda key, default=None: (
-                    result.get(key, default) if isinstance(result, dict)
-                    else getattr(result, key, default)
-                )
                 record = {
-                    "milestone": str(milestone), "kind": "primitive_result",
+                    "milestone": milestone, "kind": "primitive_result",
                     "primitive": str(value("primitive", type(result).__name__)), "status": status,
                     "ok": None if status == "needs_verification" else status == "passed",
                     "action_ok": value("action_ok", status == "passed"),
-                    "plan_status": "failed" if status == "failed" else "in_progress",
+                    "plan_status": "active",
                     "evidence": str(value("evidence", repr(result))),
                     "observation": str(observation or value("observation", "")),
                     "error": value("error"),
@@ -173,11 +202,24 @@ HARNESS_FILES = {
                 return self._append(record, capture=status == "failed")
 
             def _append(self, record, *, capture):
+                plan = plan_snapshot()
+                ref = record["milestone"]
+                item = find_milestone(plan, ref)
+                if item is not None:
+                    record["milestone_id"] = item["id"]
+                    record["milestone"] = item["name"]
+                    plan = Plan()._update(item["id"], record["plan_status"])
+                elif isinstance(ref, int) or plan.get("milestones"):
+                    raise KeyError(
+                        f"Unknown milestone {ref!r}. Read plan.show()['milestones'] and "
+                        "repeat only the check with its integer id. Keep action labels in "
+                        "observation. Do not repeat the motion to fix this reference."
+                    )
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
                 if capture:
                     checkpoint = emit("verify.check", {"record": dict(record),
-                                                         "plan": plan_snapshot()})
+                                                         "plan": plan})
                     if checkpoint is not None:
                         record["checkpoint"] = checkpoint
                 return record
@@ -202,6 +244,45 @@ def seed_workspace(workspace: Path) -> list[str]:
     return written
 
 
+MILESTONE_EXAMPLE = """\
+## Milestone format
+
+Use a list of dictionaries, one per milestone. The harness assigns integer IDs
+starting at 1 in registration order. Keep each ID for the whole episode, even
+when retrying. A milestone ID is independent of the action step and sim frame.
+
+Example of a plan partway through execution. Choose the actual milestones,
+their count and their evidence from this episode.
+
+```json
+[
+  {"id": 1, "name": "survey", "target": "Identify the relevant region", "evidence": "The region is visible and distinguishable", "status": "completed"},
+  {"id": 2, "name": "align", "target": "Reach the intended alignment", "evidence": "The wrist view confirms alignment", "status": "active"},
+  {"id": 3, "name": "verify", "target": "Check the requested end state", "evidence": "The final observation meets the task criteria", "status": "pending"}
+]
+```
+
+Register each item once with `plan.add_milestone(name, target=..., evidence=...)`.
+Read the assigned IDs with `plan.show()["milestones"]`. Use the integer ID in
+`plan.set_next(2)`, `plan.mark(2, ...)`, `verify.check_result(2, result)` and
+`verify.check(2, ok=..., evidence=...)`. A unique registered name also works.
+Keep action labels in `observation`. Reuse the milestone ID for each action
+toward the same target, for example `verify.check_result(2, move, observation="approach")`.
+
+In later summaries keep one short dictionary per milestone. Give actual observations
+separately from the planned evidence. Do not repeat unchanged targets.
+
+```json
+[
+  {"id": 1, "status": "completed", "observation": "Region visible in the opening view"},
+  {"id": 2, "status": "active", "observation": "Alignment remains unclear in the wrist view"},
+  {"id": 3, "status": "pending", "observation": ""}
+]
+```
+
+"""
+
+
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
@@ -210,7 +291,7 @@ def build_harness_prompt(base_prompt: str) -> str:
         "Use these signatures directly. Pass arguments after * by keyword.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
-        'plan.add_milestone(name, *, target="", evidence="", status="not_started")\n'
+        'plan.add_milestone(name, *, target="", evidence="", status="pending")\n'
         "plan.set_next(name)\n"
         'plan.mark(name, status, *, note="")\n'
         "plan.show()\n"
@@ -218,16 +299,20 @@ def build_harness_prompt(base_prompt: str) -> str:
         'verify.check(milestone, *, ok, evidence, observation="")\n'
         "verify.recent(n=5)\n"
         "```\n\n"
-        "Call `plan.set_next(name)` before working on a registered milestone. "
-        "Pass the returned primitive result to `verify.check_result` for progress. "
-        "After inspecting evidence, pass a Python bool as `ok` to `verify.check`. "
+        "Use only `pending`, `active` and `completed` for milestones. "
+        "New milestones start pending. Call `plan.set_next(name)` to activate one. "
+        "`verify.check_result` records primitive progress and keeps the milestone active. "
+        "After inspecting evidence, call `verify.check` with a Python bool. "
+        "True marks the milestone completed. False keeps it active for correction. "
+        "No separate mark is needed after a check. Record obstacles in evidence or notes. "
         "`verify.check`, a failed `verify.check_result`, and "
-        "`plan.mark` with `confirmed`, `failed`, or `blocked` capture the current head-camera "
-        "image; `in_progress` marks do not. The OpenAI runtime keeps the latest head-camera "
-        "checkpoint per completed milestone as historical imagery. New image batches replace "
-        "ordinary previews and requested originals. Older filenames can remain in text after "
-        "their images are removed. Use robo.show only for a camera and frame you have seen. "
-        "Context images are capped by `max_context_images` (default 40). "
-        "archived images remain on disk. Command success alone is not physical success.\n\n"
+        "`plan.mark(name, 'completed')` capture the current three-view "
+        "overview. Each caption describes the image immediately below it. Milestone images "
+        "show the scene at the labeled step and reflect your own assessment. Check the "
+        "step before treating one as current. Matching action and milestone views share one image. "
+        "History keeps the latest checkpoint per milestone. New image batches replace "
+        "ordinary previews and requested originals. Use robo.show only for a camera and "
+        "frame you have seen. Context images are capped by `max_context_images` (default 40). "
+        "Command success alone is not physical success.\n\n"
     )
-    return contract + base_prompt
+    return contract + MILESTONE_EXAMPLE + base_prompt

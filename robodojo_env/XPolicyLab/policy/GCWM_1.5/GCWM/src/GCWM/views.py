@@ -1,6 +1,7 @@
 """Build previews only from the policy's RGB arrays or its archived RGB PNGs."""
 from __future__ import annotations
 
+import hashlib
 import io
 from functools import lru_cache
 
@@ -38,7 +39,9 @@ def _label(canvas, x, y, text):
 
 
 def _panel(canvas, x, y, width, height, title, data):
-    _label(canvas, x, y, title if data is not None else title + " | unavailable")
+    _label(canvas, x, y, title)
+    if data is None:
+        _label(canvas, x, y + BAR, "unavailable")
     if data is not None:
         image = ImageOps.contain(_rgb(data), (width, height), Image.Resampling.LANCZOS)
         canvas.paste(image, (x + (width - image.width) // 2, y + BAR + (height - image.height) // 2))
@@ -50,14 +53,52 @@ def _jpeg(canvas):
     return out.getvalue()
 
 
-def overview(views, *, step, action, sim_step=None):
+def snapshot(robo, step):
+    capture = getattr(getattr(robo, "_backend", None), "_capture", None)
+    if capture is not None:
+        return capture.snapshot(step)
+    data = {}
+    for camera in CAMERAS:
+        try:
+            image = robo.artifact(f"{camera}.png", step=step)
+            if image is not None:
+                data[camera] = image
+        except (OSError, IndexError, ValueError, RuntimeError):
+            continue
+    return data
+
+
+def frame_digest(images):
+    """Match exact native RGB files before adding different action and milestone labels."""
+    digest = hashlib.sha256()
+    for camera in CAMERAS:
+        if camera in images:
+            data = images[camera]
+            if not isinstance(data, (bytes, bytearray)):
+                data = _rgb(data).tobytes()
+            digest.update(camera.encode())
+            digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def _draw_views(canvas, x, y, images, footer, *, compact=False):
+    w, h = (320, 240) if compact else (640, 480)
+    _panel(canvas, x, y, w, h, "HEAD", images.get("cam_head"))
+    _panel(canvas, x + w, y, w // 2, h // 2, "LEFT WRIST", images.get("cam_left_wrist"))
+    _panel(canvas, x + w, y + h // 2 + BAR, w // 2, h // 2,
+           "RIGHT WRIST", images.get("cam_right_wrist"))
+    _label(canvas, x, y + h + BAR, footer)
+
+
+def frame_label(step, sim_step=None):
+    label = f"step {int(step)}"
+    return label if sim_step is None else f"{label} | sim frame {int(sim_step)}"
+
+
+def overview(views, *, step, sim_step=None):
     """One observation per sheet. Missing panels never borrow a different frame."""
     canvas = Image.new("RGB", (960, 480 + 2 * BAR), BG)
-    _panel(canvas, 0, 0, 640, 480, "HEAD", views.get("cam_head"))
-    _panel(canvas, 640, 0, 320, 240, "LEFT WRIST", views.get("cam_left_wrist"))
-    _panel(canvas, 640, 240 + BAR, 320, 240, "RIGHT WRIST", views.get("cam_right_wrist"))
-    source = f"sim_step {sim_step}" if sim_step is not None else ("initial" if step == 0 else "final")
-    _label(canvas, 0, 480 + BAR, f"step {step} | {action} | {source}")
+    _draw_views(canvas, 0, 0, views, frame_label(step, sim_step))
     return _jpeg(canvas)
 
 
@@ -74,13 +115,21 @@ def _review_candidates(frames):
         cv2 = None
     if cv2 is not None:
         scores = [0.0]
-        previous = None
+        previous = {}
         for frame in frames:
-            gray = np.asarray(_rgb(frame["images"]["cam_head"]).convert("L").resize((160, 120)))
-            if previous is not None:
-                flow = cv2.calcOpticalFlowFarneback(previous, gray, None, .5, 3, 15, 3, 5, 1.2, 0)
-                scores.append(float(np.hypot(flow[..., 0], flow[..., 1]).mean()))
-            previous = gray
+            current = {}
+            motion = []
+            for camera, data in frame["images"].items():
+                gray = np.asarray(_rgb(data).convert("L").resize((160, 120)))
+                current[camera] = gray
+                if camera in previous:
+                    flow = cv2.calcOpticalFlowFarneback(
+                        previous[camera], gray, None, .5, 3, 15, 3, 5, 1.2, 0
+                    )
+                    motion.append(float(np.hypot(flow[..., 0], flow[..., 1]).mean()))
+            if previous:
+                scores.append(max(motion, default=0.0))
+            previous = current
         peaks = [i for i in range(1, n - 1)
                  if scores[i] >= .05 and scores[i - 1] < scores[i] >= scores[i + 1]]
         for i in sorted(peaks, key=scores.__getitem__, reverse=True):
@@ -100,15 +149,19 @@ def _review_indices(frames):
         return candidates
 
     def thumbnail(index):
-        image = _rgb(frames[index]["images"]["cam_head"])
-        return image.resize((32, 32), Image.Resampling.BOX).tobytes()
+        return {
+            camera: _rgb(data).resize((32, 32), Image.Resampling.BOX).tobytes()
+            for camera, data in frames[index]["images"].items()
+        }
 
     kept = [candidates[0]]
     previous = thumbnail(kept[0])
     for index in candidates[1:-1]:
         current = thumbnail(index)
-        difference = sum(abs(a - b) for a, b in zip(previous, current)) / len(current)
-        if difference >= REVIEW_DUPLICATE_THRESHOLD:
+        if previous.keys() != current.keys() or any(
+            sum(abs(a - b) for a, b in zip(previous[c], current[c])) / len(current[c])
+            >= REVIEW_DUPLICATE_THRESHOLD for c in current
+        ):
             kept.append(index)
             previous = current
     kept.append(candidates[-1])
@@ -117,25 +170,29 @@ def _review_indices(frames):
 
 def review_frames(frames):
     """Select once so the sheet and the retained originals use identical frame numbers."""
-    frames = [f for f in frames if f["images"].get("cam_head") is not None]
+    frames = [
+        {**f, "images": {c: f["images"][c] for c in CAMERAS if f["images"].get(c) is not None}}
+        for f in frames
+    ]
+    frames = [f for f in frames if f["images"]]
     if len(frames) < 2:
         return []
-    return [{**frames[i], "images": {"cam_head": frames[i]["images"]["cam_head"]}}
-            for i in _review_indices(frames)]
+    return [frames[i] for i in _review_indices(frames)]
 
 
 def review_sheet(frames, *, step):
     if not frames:
         return None
-    cols = 2 if len(frames) == 4 else min(3, len(frames))
+    cols = min(2, len(frames))
     rows = (len(frames) + cols - 1) // cols
-    canvas = Image.new("RGB", (320 * cols, (240 + BAR) * rows), BG)
+    height = 240 + 2 * BAR
+    canvas = Image.new("RGB", (480 * cols, height * rows), BG)
     for slot, frame in enumerate(frames):
-        _panel(canvas, slot % cols * 320, slot // cols * (240 + BAR), 320, 240,
-               f"HEAD | step {step} | sim_step {frame['sim_step']}", frame["images"]["cam_head"])
+        _draw_views(canvas, slot % cols * 480, slot // cols * height, frame["images"],
+                    frame_label(step, frame["sim_step"]), compact=True)
     return _jpeg(canvas)
 
 
 def review(frames, *, step):
-    """A chronological head-camera strip for a failed action, with lookup indices."""
+    """Chronological synchronized views of a failed action, with lookup indices."""
     return review_sheet(review_frames(frames), step=step)

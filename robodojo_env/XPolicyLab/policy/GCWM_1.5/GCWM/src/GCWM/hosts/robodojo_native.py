@@ -205,7 +205,7 @@ class Steps:
 
     def on_delivery(self, frames: list[dict]) -> Callable[[], None]:
         """Grant access only after the final request includes this preview and succeeds."""
-        # Keep identifiers only. A review shows the head even when both wrists exist on disk.
+        # Keep identifiers only for the cameras included in the delivered panels.
         sources = [(self.index(f["step"]), f.get("sim_step"), tuple(f["images"]),
                     f.get("endpoint", False)) for f in frames]
 

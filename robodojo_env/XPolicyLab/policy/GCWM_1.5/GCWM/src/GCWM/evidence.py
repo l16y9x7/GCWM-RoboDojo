@@ -11,6 +11,9 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import views
+from .milestone_status import find_milestone, milestone_status, review_reason
+
 
 class MilestoneRecorder:
     """Host callback used by the workspace harness; it never executes robot actions."""
@@ -36,6 +39,7 @@ class MilestoneRecorder:
         next_name = plan.get("next")
         return {
             "milestone_hint": next_name if isinstance(next_name, str) and next_name else None,
+            "milestone_id": plan.get("next_id"),
             "goal": str(plan.get("goal") or ""),
         }
 
@@ -47,28 +51,30 @@ class MilestoneRecorder:
         name = str((record or {}).get("milestone") or payload.get("name") or "")
         if not name:
             raise ValueError("a milestone checkpoint requires a milestone name")
-        item = payload.get("milestone")
-        if not isinstance(item, dict):
-            item = next(
-                (entry for entry in plan.get("milestones", [])
-                 if isinstance(entry, dict) and entry.get("name") == name),
-                {},
-            )
+        provided = payload.get("milestone")
+        provided = provided if isinstance(provided, dict) else {}
+        ref = (record or {}).get("milestone_id") or provided.get("id") or name
+        item = {**(find_milestone(plan, ref) or {}), **provided}
         if record is not None:
             verification = {
                 key: record.get(key) for key in ("ok", "evidence", "observation")
             }
-            status = "confirmed" if verification["ok"] else "failed"
+            status = "completed" if verification["ok"] else "active"
+            issue = None if verification["ok"] else "failed"
         else:
             verification = None
-            status = str(payload.get("status") or item.get("status") or "").lower()
+            raw = payload.get("status") or item.get("status") or "pending"
+            status = milestone_status(raw)
+            issue = review_reason({"status": raw, "issue": payload.get("issue")})
         return {
+            "id": item.get("id") or (record or {}).get("milestone_id"),
             "name": name,
             "goal": str(plan.get("goal") or payload.get("goal") or ""),
             "target": str(item.get("target") or payload.get("target") or ""),
             "evidence": str((verification or {}).get("evidence")
                             or payload.get("evidence") or item.get("evidence") or ""),
             "status": status,
+            "issue": issue,
             "note": str(payload.get("note") or item.get("last_note") or ""),
             "verification": verification,
             "source": "policy_self_check",
@@ -87,32 +93,33 @@ class MilestoneRecorder:
                 "event_kind": kind,
                 "recorded_at": time.time(),
                 "milestone": milestone,
-                "source": {"camera": "cam_head", "native_step": None,
+                "source": {"camera": "overview", "cameras": [], "native_step": None,
                            "image_sha256": None, "image_ref": None},
             }
-            png: bytes | None = None
+            preview: bytes | None = None
             try:
                 state = self.robo.state()
                 step = int(state.step)
                 checkpoint["source"]["native_step"] = step
-                capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
-                data = (capture.artifact_path("cam_head.png", step).read_bytes() if capture is not None
-                        else self.robo.artifact("cam_head.png", step=step))
-                if not isinstance(data, (bytes, bytearray)):
-                    raise TypeError("head-camera artifact must be PNG bytes")
-                png = bytes(data)
-                image_name = f"{checkpoint_id}_cam_head.png"
+                images = views.snapshot(self.robo, step)
+                if not images:
+                    raise ValueError(f"no camera images at step {step}")
+                data = views.overview(images, step=step)
+                image_name = f"{checkpoint_id}_overview.jpg"
                 image_path = self.archive / image_name
-                image_path.write_bytes(png)
+                image_path.write_bytes(data)
                 from PIL import Image
 
-                with Image.open(io.BytesIO(png)) as image:
+                with Image.open(io.BytesIO(data)) as image:
                     image_sha256 = hashlib.sha256(image.convert("RGB").tobytes()).hexdigest()
                 checkpoint["source"].update({
                     "image_sha256": image_sha256,
-                    "png_sha256": hashlib.sha256(png).hexdigest(),
+                    "cameras": list(images),
+                    "frame_sha256": views.frame_digest(images),
+                    "jpeg_sha256": hashlib.sha256(data).hexdigest(),
                     "image_ref": str(image_path),
                 })
+                preview = data
             except Exception as exc:  # noqa: BLE001 - evidence failure is recorded
                 checkpoint["capture_error"] = f"{type(exc).__name__}: {exc}"
             serialized = json.dumps(checkpoint, ensure_ascii=False)
@@ -123,13 +130,14 @@ class MilestoneRecorder:
             (self.archive / f"{checkpoint_id}.json").write_text(
                 json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-            if png is not None:
+            if preview is not None:
                 self._pending.append((
-                    f"{checkpoint_id}_cam_head.png", png, "cam_head", deepcopy(checkpoint)
+                    image_name, preview, "overview", deepcopy(checkpoint)
                 ))
             return {
                 "checkpoint_id": checkpoint_id,
                 "milestone": milestone["name"],
+                "milestone_id": milestone["id"],
                 "status": milestone["status"],
                 "native_step": checkpoint["source"]["native_step"],
                 "image_ref": checkpoint["source"].get("image_ref"),
