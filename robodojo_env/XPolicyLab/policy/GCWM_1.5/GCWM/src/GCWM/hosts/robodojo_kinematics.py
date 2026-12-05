@@ -302,6 +302,40 @@ def clearance_violations(arm: str, q: Sequence[float], offset: float = TCP_OFFSE
     return bad
 
 
+def _arm_envelope(arm: str, q: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
+    """Approximate links and the open hand with overlapping spheres, in metres."""
+    chain = frames(arm, q)
+    points = [np.asarray(BASES[arm][0]), *(t[:3, 3] for t in chain), tcp(chain[-1], TIP_OFFSET)]
+    centers, radii = [], []
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        # Leave room for the wrist camera and finger spread regardless of grip.
+        radius = 0.080 if i >= len(points) - 3 else 0.050
+        n = max(1, math.ceil(float(np.linalg.norm(b - a)) / 0.025))
+        centers.extend(np.linspace(a, b, n + 1))
+        radii.extend([radius] * (n + 1))
+    return np.asarray(centers), np.asarray(radii)
+
+
+def pair_path_issue(start: dict, end: dict) -> str | None:
+    """Screen one simultaneous joint segment, including interior poses and both ends.
+
+    Approximate geometry only. The policy must check objects, loads and visibility.
+    """
+    delta = {a: np.subtract(end[a], start[a]) for a in ARMS}
+    n = max(1, math.ceil(max(float(np.max(np.abs(d))) for d in delta.values()) / 0.04))
+    for t in np.linspace(0.0, 1.0, n + 1):
+        q = {a: start[a] + t * delta[a] for a in ARMS}
+        for a in ARMS:
+            if clearance_violations(a, q[a]):
+                return f"{a} arm may intersect the table"
+        left, lr = _arm_envelope("left", q["left"])
+        right, rr = _arm_envelope("right", q["right"])
+        diff = left[:, None, :] - right[None, :, :]
+        if np.any(np.sum(diff * diff, axis=2) <= (lr[:, None] + rr[None, :]) ** 2):
+            return "arms may come too close; separate their paths or move sequentially"
+    return None
+
+
 def solve(
     arm: str,
     target: np.ndarray,
@@ -453,6 +487,7 @@ __all__ = [
     "frames",
     "jacobian",
     "line_path",
+    "pair_path_issue",
     "orientation",
     "quat_wxyz",
     "rot_from_quat",

@@ -187,6 +187,80 @@ def _now(env: _SimArms, arm: str) -> np.ndarray:
     return kin.fk(arm, env.joints[arm])
 
 
+def test_move_both_overlaps_paths_and_holds_shorter_arm(sim):
+    env, prims, start = sim
+    specs = {"left": dict(xyz=[-0.25, -0.15, 0.90], pitch=90, yaw=0),
+             "right": dict(xyz=[0.25, 0.0, 0.95], pitch=45)}
+    single = {}
+    for arm, spec in specs.items():
+        alone = _SimArms()
+        result = tools.move_pose(_Primitives(alone), start, arm=arm, **spec)
+        assert result["reached"]
+        single[arm] = alone.actions
+    pair = tools.move_both(prims, start, **specs)
+    assert pair["reached"] and not pair["blocked"], pair
+    assert len(single["left"]) != len(single["right"])
+    assert pair["steps_used"] == len(env.actions) == max(map(len, single.values()))
+    for i, action in enumerate(env.actions):
+        for arm, trace in single.items():
+            key = f"{arm}_arm_joint_state"
+            assert action[key] == pytest.approx(trace[min(i, len(trace) - 1)][key])
+
+
+def test_move_both_refuses_both_before_acting(sim):
+    env, prims, start = sim
+    result = tools.move_both(prims, start, {"gripper": 1}, {"xyz": [10, 0, 1]})
+    assert result["blocked"] and "right" in result["reason"]
+    same = dict(xyz=[0, -0.15, 0.90], pitch=90, yaw=0)
+    result = tools.move_both(prims, start, same, same)
+    assert "too close" in result["reason"] and result["steps_used"] == 0
+    assert env.actions == []
+
+
+def test_move_both_preserves_squeeze_and_stops_on_truncation(sim):
+    env, prims, start = sim
+    env.block["left"] = 0.2
+    tools.grip(prims, arm="left", gripper=1)
+    env.actions.clear()
+    env.step_limit = env.step_count + 3
+    pair = tools.move_both(prims, start, dict(xyz=[-0.25, -0.15, 0.90], pitch=90),
+                           dict(gripper=-1, opening=0.5))
+    assert pair["steps_used"] == len(env.actions) == 3
+    assert not pair["reached"] and pair["reason"] == "episode ended"
+    assert all(a["left_ee_joint_state"] == [0.0] for a in env.actions)
+    assert pair["right"]["opening"] == pytest.approx(0.5)
+
+
+def test_pair_checks_between_clear_endpoints():
+    # Both wrists sweep through the middle of the workspace at the same time.
+    def pose(offset):
+        return {arm: [yaw + offset, 2.23, 2.28, -1.62, 0, yaw]
+                for arm, yaw in (("left", -0.785), ("right", 0.785))}
+
+    start, end = pose(-1), pose(1)
+    assert not kin.pair_path_issue(start, start)
+    assert not kin.pair_path_issue(end, end)
+    assert "too close" in kin.pair_path_issue(start, end)
+
+
+def test_move_both_pauses_partner_when_one_arm_stalls(sim):
+    env, prims, start = sim
+    step = env.step
+
+    def stalled(action):
+        result = step(action)
+        env.joints["left"] = [0.0] * 6
+        return result
+
+    env.step = stalled
+    result = tools.move_both(prims, start, dict(xyz=[-0.25, -0.15, 0.90], pitch=90),
+                             dict(xyz=[0.25, 0.0, 0.95], pitch=45))
+    assert result["blocked"] and "left" in result["reason"]
+    assert result["left"]["blocked"]
+    assert not result["reached"]
+    assert env.actions[-1]["right_arm_joint_state"] == env.actions[-2]["right_arm_joint_state"]
+
+
 def test_move_pose_points_down_over_a_spot_and_holds_the_other_arm(sim):
     env, prims, start = sim
     r = tools.move_pose(prims, start, [0.25, -0.15, 0.90], arm="right", pitch=90, yaw=0, gripper=-1)

@@ -10,6 +10,26 @@ from GCWM import sandbox
 from GCWM.arms import arm_contract
 
 
+@pytest.mark.parametrize("mode", ["wall", "calls"])
+def test_prompt_keeps_limits_private_even_when_replaying_an_old_card(mode):
+    from GCWM.harness import build_harness_prompt
+    from GCWM.play import build_prompt
+    from GCWM.prompt import TaskCard
+
+    card = TaskCard(
+        suite="arx_x5", task="", seed=0, task_language="Move the object.", object_names=[],
+        max_env_steps=98765, facts={"native action budget": "98765", "opening": "both open"},
+    )
+    prompt = build_harness_prompt(build_prompt(card, budget_s=54321, budget_mode=mode))
+    for private in ("98765", "54321", "native action budget", "simulator step budget", "step_limit"):
+        assert private not in prompt
+    assert "both open" in prompt and "Move the object." in prompt
+    assert "steps_used" in prompt and "truncated" in prompt
+    assert "robo.move_both(" in prompt and "class DualMove(" in prompt
+    assert "Move one arm at a time" not in prompt
+    assert "Do not start moving the working" not in prompt
+
+
 def test_contract_reports_missing_packages_without_restricting_imports(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "scipy", None)
     monkeypatch.setitem(sys.modules, "skimage", None)

@@ -600,32 +600,30 @@ Summary (after every tool result)
 
 ## Planning principles
 
-When one hand performs the task and the other is idle, first inspect the
-initial images and both arm states. Make establishing an observer pose for the
-idle hand the first robot-action milestone.
+Choose single or paired motion from the latest views and both arm states.
+Before moving, consider whether the other hand has useful independent work.
+Prefer `robo.move_both(left=..., right=...)` when both targets are known,
+their swept paths (including loads) stay clear and neither action needs
+feedback from the other. Two consecutive single-arm calls still run serially.
 
-- If the idle hand is already in a safe, elevated pose, its wrist camera faces
-  the work area, and it will neither block the target nor enter the working
-  hand's path, confirm the observer pose and begin the task.
-- Otherwise, make a separate tool call only to move the idle hand to an
-  observer pose suited to the current scene. Do not start moving the working
-  hand in the same call.
-- When that call returns, inspect the images and state. Confirm that the idle
-  hand can see the work area, does not block the target, and does not obstruct
-  the working hand's path.
-
-Leaving the idle hand at its starting pose, returning it to `home`, or merely
-keeping it clear of the work area does not establish an observer pose. Keep
-the idle hand in its observer pose while the working hand acts. If that pose
-becomes unsafe or obstructs the task, replan and confirm a new safe observer
-pose before continuing. Choose the pose for the current scene; do not assume a
-fixed coordinate works in every scene.
+- For example, move a wrist camera into position while the working hand
+  approaches a clear pre-grasp, or withdraw one hand while the other stages
+  its next approach. Leave an idle hand still if the current view is adequate.
+- If a new view is needed to choose the approach, move the observer first.
+  Keep it steady during delicate contact. Use separate actions for uncertain
+  clearance, crossing paths, unstable grasps and any transfer of support.
+- After a paired move check both outcomes and the shared images. Pass the
+  combined result to `verify.check_result` for the active milestone. If blocked,
+  stop and replan from the measured poses. Never assume either side finished.
+  Keep the same observation and verification points as in a single-arm plan.
 
 After the task result is confirmed, read the task description for the final
 state it requires and make reaching that state the final execution milestone.
 If the description asks for open grippers and both arms back at their initial
-poses, call `set_gripper(arm, robo.OPEN)` for each arm and then return both
-arms home; if it asks for an object to stay held, inserted or in place, keep
+poses, open only the grippers that need it. If both are free and clear, use
+`robo.move_both(left=dict(gripper=robo.OPEN), right=dict(gripper=robo.OPEN))`.
+Check clearance before `robo.home(arm="both")`. If the task asks for an
+object to stay held, inserted or in place, keep
 it so and do not open, withdraw or home. Do only what the description asks.
 Inspect the images and robot state and confirm the required final state before
 submitting the task. Do not submit while the task result or any part of the
@@ -696,8 +694,8 @@ Follow this procedure to insert an object:
 
 1. Move the working hand to an approach position aligned with the opening and
    stop before entering it.
-2. Move the other hand to a suitable observation position where it can see
-   both the opening and the working hand without blocking either.
+2. Move the other hand to a suitable observation position if needed. This
+   can overlap the approach when independent. Keep the opening visible.
 3. Inspect the images and robot state to confirm that the working hand and
    object are aligned with the opening.
 4. Insert only after alignment is confirmed.
@@ -746,7 +744,6 @@ If an import is missing, switch methods.
 # How the episode is scored
 
 {scoring_head}
-{ending_note}
 {scoring_tail}
 
 # Interaction protocol
@@ -814,7 +811,7 @@ FEEDBACK_NOTES = {
 }
 
 
-#: The scoring bullets around ``{ending_note}``.  RoboDojo judges the scene the episode
+#: The scoring bullets. RoboDojo judges the scene the episode
 #: leaves behind and reports nothing meanwhile.
 SCORING_NOTES = (
     "- Success is judged by the benchmark from the final scene, after the episode\n"
@@ -826,22 +823,7 @@ SCORING_NOTES = (
 )
 
 
-#: How the episode ends, per budget mode: a limit ends the episode, and what the
-#: scene shows then is what counts.
-ENDING_NOTES = {
-    "wall": (
-        "- The episode ends after {budget_s} s of wall clock in total (your thinking\n"
-        "  included) or {max_env_steps} simulator steps; the scene is judged as it is\n"
-        "  then."
-    ),
-    "calls": (
-        "- The number of `{tool}` calls in an episode is limited (every call counts,\n"
-        "  including calls that only look, print or display); the episode also ends\n"
-        "  after {max_env_steps} simulator steps.  At either limit the scene is judged\n"
-        "  as it is, so make every call do purposeful work and verify results in code."
-    ),
-}
-BUDGET_MODES = tuple(ENDING_NOTES)
+BUDGET_MODES = ("wall", "calls")
 
 
 #: Wording used when a caller does not pass a robot adapter's own words.
@@ -859,8 +841,8 @@ DEFAULT_ROBOT = {
 
 def arm_contract(
     *,
-    budget_s: int,
-    max_env_steps: int,
+    budget_s: int | None = None,
+    max_env_steps: int | None = None,
     images: str = "on-motion",
     feedback: str = "rich",
     budget_mode: str = "wall",
@@ -868,21 +850,22 @@ def arm_contract(
 ) -> str:
     """Render the contract: how the agent controls the robot and how the episode is scored.
 
-    ``budget_mode="wall"`` states the wall-clock budget; ``"calls"`` states
-    that the number of tool calls is limited (without the number, which the
-    agent is not told).  ``robot`` names
-    the robot for the contract (keys of :data:`DEFAULT_ROBOT`; default RoboDojo).
+    Budget arguments remain accepted for older callers. Runtime limits stay
+    private because a configured fallback may differ from the simulator limit.
     """
 
     if budget_mode not in BUDGET_MODES:
         raise ValueError(f"budget_mode must be one of {BUDGET_MODES}, got {budget_mode!r}")
-    return _arm_contract(
-        budget_s=budget_s,
-        max_env_steps=max_env_steps,
-        images=images,
-        feedback=feedback,
-        budget_mode=budget_mode,
-        robot=robot,
+    words = dict(DEFAULT_ROBOT, **(robot or {}))
+    scoring_head, scoring_tail = SCORING_NOTES
+    return CELLS_CONTRACT.format(
+        module_note=module_note(),
+        image_note=IMAGE_NOTES[images].format(show_examples=words["show_examples"]),
+        feedback_note=FEEDBACK_NOTES[feedback],
+        scoring_head=scoring_head,
+        scoring_tail=scoring_tail,
+        interaction_protocol=INTERACTION_PROTOCOL,
+        **words,
     )
 
 
@@ -899,38 +882,6 @@ def robot_words(adapter: Any) -> dict[str, str]:
         "svc_nl": f", {head}\n{tail}" if tail else (f", {phrase}" if phrase else ""),
         "show_examples": adapter.show_examples,
     }
-
-
-def _arm_contract(
-    *,
-    budget_s: int,
-    max_env_steps: int,
-    images: str = "on-motion",
-    feedback: str = "rich",
-    budget_mode: str = "wall",
-    robot: dict[str, str] | None = None,
-) -> str:
-    words = dict(DEFAULT_ROBOT, **(robot or {}))
-    image_note = IMAGE_NOTES[images].format(show_examples=words["show_examples"])
-    feedback_note = FEEDBACK_NOTES[feedback]
-    ending_note = ENDING_NOTES[budget_mode].format(
-        budget_s=budget_s,
-        max_env_steps=max_env_steps,
-        tool="python",
-    )
-    scoring_head, scoring_tail = SCORING_NOTES
-    return CELLS_CONTRACT.format(
-        module_note=module_note(),
-        budget_s=budget_s,
-        max_env_steps=max_env_steps,
-        image_note=image_note,
-        feedback_note=feedback_note,
-        ending_note=ending_note,
-        scoring_head=scoring_head,
-        scoring_tail=scoring_tail,
-        interaction_protocol=INTERACTION_PROTOCOL,
-        **words,
-    )
 
 
 __all__ = [

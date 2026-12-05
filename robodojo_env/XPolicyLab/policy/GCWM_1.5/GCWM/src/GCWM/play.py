@@ -68,7 +68,7 @@ def _conclude(backend: Any) -> None:
 def build_prompt(
     card: Any,
     *,
-    budget_s: int,
+    budget_s: int | None = None,
     images: str = "on-motion",
     feedback: str = "rich",
     budget_mode: str = "wall",
@@ -78,8 +78,6 @@ def build_prompt(
 
     adapter = adapter or get_adapter(getattr(card, "robot", "robodojo_xpl_rgb"))
     contract = arm_contract(
-        budget_s=budget_s,
-        max_env_steps=card.max_env_steps,
         images=images,
         feedback=feedback,
         budget_mode=budget_mode,
@@ -248,10 +246,8 @@ def play_episode(
         arm_toolkit.image_context_provider = milestone_recorder.drain
         prompt = build_prompt(
             card,
-            budget_s=int(budget_s),
             images=images,
             feedback=feedback,
-            budget_mode="calls" if max_turns else "wall",
             adapter=adapter,
         )
         prompt = build_harness_prompt(prompt)

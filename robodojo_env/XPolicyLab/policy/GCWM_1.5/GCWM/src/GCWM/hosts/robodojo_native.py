@@ -35,10 +35,10 @@ from typing import Any
 
 import numpy as np
 
+from ..robodojo import STATEFUL_TOOLS as STATEFUL
 from . import robodojo_tools as tools
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
-STATEFUL = frozenset({"move_pose", "grip", "home"})
 
 
 class Cancelled(Exception):
@@ -314,6 +314,7 @@ class NativeToolkit:
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
             "move_pose": partial(tools.move_pose, self._primitives, start),
+            "move_both": partial(tools.move_both, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
             "home": partial(tools.home, self._primitives, start),
             "locate": partial(tools.locate, self._primitives),

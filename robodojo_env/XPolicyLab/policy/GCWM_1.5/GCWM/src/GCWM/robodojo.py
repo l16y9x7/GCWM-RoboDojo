@@ -100,8 +100,7 @@ class State:
         recorded after every motion call.
     task: the task instruction given by the benchmark (authoritative).
     left / right: the two arms (``state.arm("left")`` picks one by name).
-    truncated: the native-action budget of the episode is exhausted; no
-        further motion is possible.
+    truncated: the episode has ended and no further motion is possible.
     """
 
     step: int
@@ -142,7 +141,7 @@ class Move:
     blocked: the arm stopped short of a planned pose it could reach: something
         is in the way, or a held object is pushing against something.
     steps_used: native actions consumed.
-    truncated: the native-action budget ran out.
+    truncated: the episode has ended.
     """
 
     arm: str
@@ -172,7 +171,7 @@ class Home:
         angle it had when the episode started.
     max_joint_error_rad: the largest difference that remains.
     steps_used: native actions consumed.
-    truncated: the native-action budget ran out.
+    truncated: the episode has ended.
     """
 
     arm: str
@@ -195,9 +194,8 @@ class Gripper:
     width_m: after a close, the width of what is held, across the fingers
         (0.0 when nothing is), else None.
     steps_used: native actions consumed.
-    step / step_limit: native actions executed so far and the episode budget
-        (None if the runtime did not report them).
-    truncated: the native-action budget ran out.
+    step: native actions executed so far, if reported.
+    truncated: the episode has ended.
     """
 
     arm: str
@@ -207,8 +205,25 @@ class Gripper:
     width_m: float | None
     steps_used: int
     step: int | None
-    step_limit: int | None
     truncated: bool
+
+
+@dataclass(frozen=True)
+class DualMove:
+    """One paired action. Both sides share the same steps_used, counted once.
+
+    A refused plan has zero steps, a reason and no side results. After motion,
+    inspect both sides even if one stopped early. Reached describes execution.
+    Check actual grasp, release and clearance in the returned views.
+    """
+
+    left: Move | Gripper | None
+    right: Move | Gripper | None
+    reached: bool
+    blocked: bool
+    steps_used: int
+    truncated: bool
+    reason: str | None
 
 
 @dataclass(frozen=True)
@@ -295,7 +310,7 @@ class ObjectPose:
     note: str | None
 
 
-STATEFUL_TOOLS = frozenset({"move_pose", "grip", "home"})
+STATEFUL_TOOLS = frozenset({"move_pose", "move_both", "grip", "home"})
 
 
 def _floats(value: Any, n: int, name: str) -> tuple[float, ...]:
@@ -331,7 +346,7 @@ def _camera(name: Any, cameras: tuple[str, ...]) -> str:
 
 
 def _command(value: Any, *, allow_keep: bool) -> int:
-    """A gripper command: 1 closes, -1 opens, 0 keeps (``move_to`` only)."""
+    """A gripper command: 1 closes, -1 opens, 0 keeps during a move."""
     allowed = (-1, 0, 1) if allow_keep else (-1, 1)
     try:
         number = float(value)
@@ -341,6 +356,41 @@ def _command(value: Any, *, allow_keep: bool) -> int:
         words = "1 (close), -1 (open) or 0 (keep)" if allow_keep else "1 (close) or -1 (open)"
         raise ValueError(f"gripper must be {words}, got {value!r}")
     return int(number)
+
+
+def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto") -> dict:
+    if path not in ("auto", "line", "joint"):
+        raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
+    spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
+            "gripper": _command(gripper, allow_keep=True)}
+    for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
+        angle = _angle(value, name)
+        if angle is not None:
+            spec[name] = angle
+    return spec
+
+
+def _grip_args(gripper, opening=None) -> dict:
+    command = _command(gripper, allow_keep=False)
+    spec = {"gripper": command}
+    if opening is not None:
+        try:
+            fraction = float(opening)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"opening must be a number in (0, 1], got {opening!r}") from exc
+        if command != -1 or not 0.0 < fraction <= 1.0:
+            raise ValueError("opening goes with robo.OPEN and must be in (0, 1]")
+        spec["opening"] = fraction
+    return spec
+
+
+def _side_args(arm, spec) -> dict:
+    if not isinstance(spec, dict):
+        raise ValueError(f"{arm} must be a dict with xyz or gripper")
+    try:
+        return _move_args(**spec) if "xyz" in spec else _grip_args(**spec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {arm} command: {exc}") from exc
 
 
 def _scalar(value: Any, default: float = 0.0) -> float:
@@ -452,8 +502,7 @@ class RobodojoRobot(RobotBase):
     appears on the LEFT of the head image), y points away from the robot
     towards the far edge of the table, z is up; metres.  Orientations are unit
     quaternions ordered [w, x, y, z].  The arms are ``"left"`` and ``"right"``
-    (``robo.LEFT`` / ``robo.RIGHT``); a motion call names one arm and holds
-    the other where it is.
+    (``robo.LEFT`` / ``robo.RIGHT``). Use ``move_both`` for simultaneous actions.
 
     ``move_to`` drives an arm's GRASP POINT, the middle of the finger pads
     (``state().left.tcp_pos``), to a world position, with an orientation given
@@ -473,11 +522,8 @@ class RobodojoRobot(RobotBase):
     leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
     ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
 
-    Every native action (one step of ``move_to``, ``set_gripper`` or
-    ``home``) counts against the episode's
-    native-action budget; when it is spent the state reports ``truncated``
-    and motion calls raise ``EpisodeFinished``.  Motion calls block until the
-    primitive finishes and return a typed result; nothing is queued.
+    Motion calls block until the primitive finishes and return a typed result.
+    Once the state reports ``truncated``, further motion raises ``EpisodeFinished``.
 
     Perception is camera based: a fixed head camera (``cam_head``, the whole
     table) and one wrist camera per arm (``cam_left_wrist``,
@@ -499,6 +545,7 @@ class RobodojoRobot(RobotBase):
         State,
         ArmState,
         Move,
+        DualMove,
         Gripper,
         Home,
         ObjectPose,
@@ -539,6 +586,7 @@ class RobodojoRobot(RobotBase):
         "opening",
         "width_m",
         "ik_error",
+        "reason",
         "found",
         "score",
         "centroid_rc",
@@ -820,16 +868,39 @@ class RobodojoRobot(RobotBase):
             ValueError: a malformed argument (nothing is sent).
         """
         arm = _arm(arm)
-        target = _floats(xyz, 3, "xyz")
-        command = _command(gripper, allow_keep=True)
-        if path not in ("auto", "line", "joint"):
-            raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
-        kwargs: dict[str, Any] = {"xyz": list(target), "arm": arm, "gripper": command, "path": path}
-        for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
-            angle = _angle(value, name)
-            if angle is not None:
-                kwargs[name] = angle
+        kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path))
+        target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
+
+    def move_both(self, left: dict, right: dict) -> DualMove:
+        """Run two independent commands together. Each dict takes move_to arguments
+        without arm, or just gripper and optional opening as in set_gripper.
+        Both start together. A gripper command on a move applies from the
+        first frame. Omit it to keep the previous command. The shorter path holds.
+
+        Example: robo.move_both(left=dict(xyz=approach, path="line"),
+                                right=dict(xyz=view, pitch=pitch_to_target))
+        Both paths are checked for reach, table and approximate arm separation.
+        Check scene obstacles and carried objects yourself. On refusal revise
+        the paths. After partial motion inspect both hands before continuing.
+        """
+        specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+
+        def build(p):
+            def side(arm):
+                if arm not in p:
+                    return None
+                if "xyz" in specs[arm]:
+                    return self._move(arm, tuple(specs[arm]["xyz"]), p[arm])
+                return self._gripper(arm, p[arm], specs[arm]["gripper"])
+
+            return DualMove(
+                left=side("left"), right=side("right"), reached=bool(p["reached"]),
+                blocked=bool(p["blocked"]), steps_used=int(p["steps_used"]),
+                truncated=self._latest_state().truncated, reason=p.get("reason"),
+            )
+
+        return self._stateful("move_both", specs, build)
 
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
@@ -853,36 +924,23 @@ class RobodojoRobot(RobotBase):
             it again after a lift).
         """
         arm = _arm(arm)
-        command = _command(gripper, allow_keep=False)
-        kwargs: dict[str, Any] = {"arm": arm, "gripper": command}
-        if opening is not None:
-            try:
-                fraction = float(opening)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"opening must be a number in (0, 1], got {opening!r}") from exc
-            if command != -1 or not 0.0 < fraction <= 1.0:
-                raise ValueError("opening goes with robo.OPEN and must be in (0, 1]")
-            kwargs["opening"] = fraction
+        kwargs = dict(arm=arm, **_grip_args(gripper, opening))
+        return self._stateful("grip", kwargs, lambda p: self._gripper(arm, p, kwargs["gripper"]))
 
-        def build(p: dict[str, Any]) -> Gripper:
-            status = p.get("status") or {}
-            state = self._latest_state()
-            width = p.get("width_m")
-            return Gripper(
-                arm=arm,
-                commanded=str(p.get("gripper") or ("closed" if command > 0 else "open")),
-                opening=float(p.get("opening", state.arm(arm).gripper)),
-                holding=bool(p.get("holding")),
-                width_m=float(width) if width is not None else None,
-                steps_used=int(p.get("steps_used", 0)),
-                step=int(status["step"]) if status.get("step") is not None else None,
-                step_limit=(
-                    int(status["step_limit"]) if status.get("step_limit") is not None else None
-                ),
-                truncated=state.truncated,
-            )
-
-        return self._stateful("grip", kwargs, build)
+    def _gripper(self, arm: str, p: dict[str, Any], command: int) -> Gripper:
+        status = p.get("status") or {}
+        state = self._latest_state()
+        width = p.get("width_m")
+        return Gripper(
+            arm=arm,
+            commanded=str(p.get("gripper") or ("closed" if command > 0 else "open")),
+            opening=float(p.get("opening", state.arm(arm).gripper)),
+            holding=bool(p.get("holding")),
+            width_m=float(width) if width is not None else None,
+            steps_used=int(p.get("steps_used", 0)),
+            step=int(status["step"]) if status.get("step") is not None else None,
+            truncated=state.truncated,
+        )
 
     def home(self, arm: str = "both") -> Home:
         """Return an arm to the joint angles it had when the episode started.
@@ -994,6 +1052,7 @@ __all__ = [
     "MOVE_TOL_DEG",
     "MOVE_TOL_M",
     "Move",
+    "DualMove",
     "ObjectPose",
     "RobodojoRobot",
     "STATEFUL_TOOLS",

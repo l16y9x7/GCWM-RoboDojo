@@ -413,8 +413,38 @@ def move_pose(
         return {"error": "xyz must be three numbers"}
     if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
         return {"error": "xyz must be three finite numbers"}
-    grip = _command(gripper)
     state = _obs(primitives)["state"]
+    ways, goal, grip, result = _prepare_move(
+        state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path
+    )
+    if not ways:
+        return result
+    steps = 0
+    status: dict[str, Any] = {}
+    for way in ways:
+        primitives._check_cancelled()
+        state, status = _act(primitives, state, {arm: way}, {arm: grip})
+        steps += 1
+        if _spent(status):
+            break
+    final_q = ways[-1]
+    for _ in range(SETTLE_ACTIONS):
+        if _spent(status):
+            break
+        err = max(abs(a - b) for a, b in zip(_joints(state, arm), final_q, strict=True))
+        if err < 0.01:
+            break
+        primitives._check_cancelled()
+        state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
+        steps += 1
+    return _finish_move(state, result, xyz, goal, final_q, steps, check_lag=not _spent(status))
+
+
+def _prepare_move(
+    state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto"
+):
+    """Plan without advancing either arm. Both planners use the same starting observation."""
+    grip = _command(gripper)
     q = _joints(state, arm)
     start = _tcp(arm, q)
     target, want = _target(arm, q, xyz, pitch, yaw, roll)
@@ -464,7 +494,7 @@ def move_pose(
             reached=False,
             ik_error=first_why,
         )
-        return result
+        return [], target, grip, result
     _near, _travel, ways, taken, goal, note = min(options, key=lambda o: (o[0], o[1]))
     result["path"] = taken
     if goal is flipped:
@@ -475,24 +505,11 @@ def move_pose(
         note = f"{note}; {half}" if note else half
     if note:
         result["note"] = note
-    steps = 0
-    status: dict[str, Any] = {}
-    for way in ways:
-        primitives._check_cancelled()
-        state, status = _act(primitives, state, {arm: way}, {arm: grip})
-        steps += 1
-        if _spent(status):
-            break
-    final_q = ways[-1]
-    for _ in range(SETTLE_ACTIONS):
-        if _spent(status):
-            break
-        err = max(abs(a - b) for a, b in zip(_joints(state, arm), final_q, strict=True))
-        if err < 0.01:
-            break
-        primitives._check_cancelled()
-        state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
-        steps += 1
+    return ways, goal, grip, result
+
+
+def _finish_move(state, result, xyz, goal, final_q, steps, *, check_lag):
+    arm = result["arm"]
     q_now = _joints(state, arm)
     now = _pose_summary(arm, q_now)
     dist = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - np.asarray(xyz)))
@@ -510,7 +527,7 @@ def move_pose(
     # at the grasp point (a press stalled 1.5 cm short read as no lag at all)
     planned = kin.tcp(kin.fk(arm, final_q))
     lag_m = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - planned))
-    if lag_m > 0.005 and not _spent(status):
+    if lag_m > 0.005 and check_lag:
         result["blocked"] = "the arm stopped short of the planned pose: something is in the way"
     return result
 
@@ -553,6 +570,10 @@ def grip(
         last = now
         if _spent(status):
             break
+    return _grip_result(state, arm, command, before, steps, status)
+
+
+def _grip_result(state, arm, command, before, steps, status):
     measured = _opening(state, arm)
     closing = command == 0.0
     holding = bool(closing and measured > HOLD_MIN_OPENING)
@@ -566,6 +587,120 @@ def grip(
         "width_m": round(width, 4) if closing else None,
         "steps_used": steps,
         "status": {k: status[k] for k in ("step", "step_limit") if k in status},
+    }
+
+
+def move_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> dict[str, Any]:
+    """Execute two independent commands in one stream of joint actions.
+
+    Both paths must pass preflight before the first action, including any grip
+    command. The shorter path holds its last target while the other finishes.
+    """
+    state = _obs(primitives)["state"]
+    specs = {"left": left, "right": right}
+    start = {a: _joints(state, a) for a in ARMS}
+    openings = {a: _opening(state, a) for a in ARMS}
+    paths, goals, grips, details = {}, {}, {}, {}
+
+    def refused(reason):
+        return dict(reached=False, blocked=True, reason=reason, steps_used=0)
+
+    for a, spec in specs.items():
+        primitives._check_cancelled()
+        if "xyz" in spec:
+            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **spec)
+            if not paths[a]:
+                return refused(f"{a}: {details[a]['ik_error']}")
+        else:
+            paths[a] = [start[a]]
+            grips[a] = spec.get("opening", _command(spec["gripper"]))
+
+    targets = [
+        {a: path[min(i, len(path) - 1)] for a, path in paths.items()}
+        for i in range(max(len(path) for path in paths.values()))
+    ]
+    previous = start
+    for i, target in enumerate(targets, 1):
+        primitives._check_cancelled()
+        issue = kin.pair_path_issue(previous, target)
+        if issue:
+            return refused(f"planned step {i}: {issue}")
+        previous = target
+
+    status: dict[str, Any] = {}
+    steps = index = retries = 0
+    reason = None
+    stalled = set()
+    # Gripper-only strokes get the same settling criterion as set_gripper.
+    moving_fingers = set(ARMS) - goals.keys()
+    while True:
+        primitives._check_cancelled()
+        target = targets[index]
+        actual = {a: _joints(state, a) for a in ARMS}
+        # A loaded or obstructed arm can lag behind the preflight trajectory.
+        issue = kin.pair_path_issue(actual, target)
+        if issue:
+            reason = issue
+            break
+        before = state
+        state, status = _act(primitives, state, target, grips)
+        steps += 1
+        if _spent(status) or status.get("over"):
+            reason = "episode ended"
+            break
+        if steps >= 2:
+            moving_fingers = {
+                a for a in moving_fingers
+                if abs(_opening(state, a) - _opening(before, a)) >= GRIP_STILL
+            }
+        if moving_fingers and steps >= GRIP_MAX_ACTIONS:
+            reason = f"{', '.join(sorted(moving_fingers))} gripper did not settle"
+            break
+
+        final = index == len(targets) - 1
+        tolerance = 0.01 if final else 0.05
+        lagging = [
+            a for a in ARMS
+            if np.max(np.abs(np.subtract(_joints(state, a), target[a]))) > tolerance
+        ]
+        if lagging:
+            # Hold both targets while tracking catches up. Never drive the other
+            # arm past a stalled one on a now invalid coordinated path.
+            retries += 1
+            if retries >= (SETTLE_ACTIONS if final else 2):
+                stalled.update(lagging)
+                reason = f"{', '.join(lagging)} arm stopped short of its waypoint"
+                break
+            continue
+        retries = 0
+        if not final:
+            index += 1
+        elif not moving_fingers:
+            break
+
+    ended = _spent(status) or bool(status.get("over"))
+    results = {}
+    for a in ARMS:
+        if a in goals:
+            results[a] = _finish_move(
+                state, details[a], specs[a]["xyz"], goals[a], paths[a][-1], steps,
+                check_lag=reason is None,
+            )
+            if a in stalled:
+                results[a]["blocked"] = True
+        else:
+            results[a] = _grip_result(state, a, grips[a], openings[a], steps, status)
+            # Stopped fingers can mean contact. Never report a requested opening
+            # as complete solely because the fingers stopped moving.
+            if not reason and grips[a] > 0 and abs(_opening(state, a) - grips[a]) > 0.03:
+                reason = f"{a} gripper stopped away from the requested opening"
+    blocked = not ended and (reason is not None or any(r.get("blocked") for r in results.values()))
+    return {
+        **results,
+        "steps_used": steps,
+        "blocked": blocked,
+        "reached": not ended and not blocked and all(r.get("reached", True) for r in results.values()),
+        "reason": reason,
     }
 
 
@@ -1183,6 +1318,7 @@ __all__ = [
     "home",
     "locate",
     "move_pose",
+    "move_both",
     "object_geometry",
     "probe",
 ]

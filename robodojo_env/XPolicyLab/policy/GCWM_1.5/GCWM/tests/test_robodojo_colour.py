@@ -584,7 +584,8 @@ def test_the_adapters_model_runs_an_episode_for_each_reset(monkeypatch, tmp_path
     assert len(played) == 2 and [r["environment_success"] for r in model.results] == [False, True]
 
 
-def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path):
+@pytest.mark.parametrize("paired", [False, True])
+def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, paired):
     """model.py with GCWM.play as it is: only the provider and SAM3 are stood in for."""
 
     from GCWM import openai_runtime as orun
@@ -604,11 +605,14 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path):
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
 
-    cell = (
-        "seen = robo.locate('the cube')\n"
-        "moved = robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)\n"
-        "print(seen.found, moved.reached)\n"
+    motion = (
+        "robo.move_both(left=dict(xyz=[-0.25, -0.15, 0.90], pitch=90), "
+        "right=dict(xyz=[0.25, 0.0, 0.95], pitch=45))"
+        if paired else "robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)"
     )
+    cell = f"seen = robo.locate('the cube')\nmoved = {motion}\nprint(seen.found, moved.reached)\n"
+    if paired:
+        cell += "assert moved.reached and moved.left.reached and moved.right.reached\n"
     replies = [
         reply("python", {"code": cell}, "c1"),
         reply("finish", {"status": "success", "summary": "moved"}, "c2"),
@@ -1128,6 +1132,27 @@ def test_the_adapter_holds_still_in_xpolicylabs_debug_loop(monkeypatch):
 
 
 # -- RoboDojo Agent Track rule: no task identity or seed reaches the policy ------------------
+
+
+def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):
+    scene, sam3, _ = world
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path)
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    with pytest.raises(ValueError, match="right"):
+        robo.move_both(left=dict(gripper=robo.CLOSE), right=dict(xyz=[1, 2]))
+    assert scene.step_count == 0
+    result = robo.move_both(left=dict(gripper=robo.CLOSE), right=dict(gripper=robo.CLOSE))
+    assert result.reached and not result.blocked and result.steps_used == scene.step_count
+    assert result.left.opening == result.right.opening == 0
+    assert robo.state().step == 1 and len(toolkit.state.records) == 2
+    result = robo.move_both(left=dict(gripper=robo.OPEN, opening=0.5),
+                            right=dict(xyz=[0.25, 0.0, 0.95], pitch=45))
+    assert result.left.opening == pytest.approx(0.5) and result.right.reached
+    assert robo.state().step == 2 and result.reached
+    before = scene.step_count
+    refused = robo.move_both(left=dict(gripper=robo.OPEN), right=dict(xyz=[10, 0, 1]))
+    assert refused.blocked and not refused.reached and refused.left is refused.right is None
+    assert scene.step_count == before
 
 
 def test_the_task_card_names_neither_the_task_nor_the_seed():

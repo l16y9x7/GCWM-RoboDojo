@@ -78,8 +78,10 @@ asset.
   load in the latest views, especially after a turn or a shift in the grip.
 - `blocked` set means the arm stopped short of its waypoints: something is in
   the way (an object, the other arm).  Look before trying again.
-- The other arm holds its joints during a motion.  Move one arm at a time and
-  keep the idle arm out of the working arm's way.
+- `move_to` holds the other arm still. For independent actions `move_both`
+  advances both hands in the same frames. Use `path="line"` when clearance
+  depends on the approach direction. Check the space around each carried
+  object throughout the motion, including while the faster hand waits.
 - To twist something held, `move_to` the same point
   with another `roll` (straight down: another `yaw`); the last joint turns
   and the grasp point stays.  The wrist joint stops at about +-178 degrees.
@@ -95,11 +97,8 @@ asset.
   stops short (the surface does not yield) leaves the arm short of the commanded
   pose, so `reached` may read False; judge the result from its visible effect,
   not from `reached`.
-- For budgeting: a 10 cm line costs about 5 native actions, a 40 cm swing
-  with a 90 degree turn about 15; `steps_used` reports it.  Every native action
-  counts against the episode's budget (the task card states it; `Gripper.step`
-  / `Gripper.step_limit` tell you where you stand).  When it is spent the
-  state reports `truncated` and no motion is possible.
+- `steps_used` counts native actions taken by a motion. If `truncated` is
+  true, the episode has ended and no further motion is possible.
 
 ## Gripper
 - Two conventions.  Commands are signed: `robo.CLOSE` (1) closes / holds,

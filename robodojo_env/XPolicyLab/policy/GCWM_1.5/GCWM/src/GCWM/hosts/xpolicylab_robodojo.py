@@ -84,8 +84,8 @@ def make_backend(toolkit: NativeToolkit) -> NativeBackend:
 def dump_card(toolkit: NativeToolkit, cell: Cell, out_dir: Path) -> TaskCard:
     """Write ``card.json`` plus the step-0 images and return the card.
 
-    Both arms' initial grasp points, gripper angles and openings, and the task's own
-    native-action budget.  Nothing privileged.
+    Only the initial arm measurements enter the prompt. Keep the step limit
+    in the host record for diagnostics.
     """
 
     record = toolkit.state.records[0]
@@ -110,7 +110,6 @@ def dump_card(toolkit: NativeToolkit, cell: Cell, out_dir: Path) -> TaskCard:
         budget = int(toolkit._status().get("step_limit"))
     except (TypeError, ValueError):
         budget = cell.max_episode_steps
-    facts["native action budget"] = f"{budget} (a motion call spends one or more)"
     card = TaskCard(
         suite=cell.suite,
         task=cell.task,

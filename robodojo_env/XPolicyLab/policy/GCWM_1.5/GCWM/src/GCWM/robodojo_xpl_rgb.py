@@ -27,6 +27,7 @@ from typing import Any, ClassVar
 
 from .robodojo import (
     ArmState,
+    DualMove,
     Gripper,
     Home,
     Move,
@@ -102,8 +103,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     appears on the LEFT of the head image), y points away from the robot
     towards the far edge of the table, z is up; metres.  Orientations are unit
     quaternions ordered [w, x, y, z].  The arms are ``"left"`` and ``"right"``
-    (``robo.LEFT`` / ``robo.RIGHT``); a motion call names one arm and holds
-    the other where it is.
+    (``robo.LEFT`` / ``robo.RIGHT``). Use ``move_both`` for simultaneous actions.
 
     ``move_to`` drives an arm's GRASP POINT, the middle of the finger pads
     (``state().left.tcp_pos``), to a world position, with an orientation given
@@ -123,11 +123,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
     ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
 
-    Every native action (one step of ``move_to``, ``set_gripper`` or
-    ``home``) counts against the episode's
-    native-action budget; when it is spent the state reports ``truncated``
-    and motion calls raise ``EpisodeFinished``.  Motion calls block until the
-    primitive finishes and return a typed result; nothing is queued.
+    Motion calls block until the primitive finishes and return a typed result.
+    Once the state reports ``truncated``, further motion raises ``EpisodeFinished``.
 
     Perception is from colour images alone; there is no depth image.  A fixed
     head camera (``cam_head``, the whole table) and one wrist camera per arm
@@ -144,6 +141,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         State,
         ArmState,
         Move,
+        DualMove,
         Gripper,
         Home,
         ObjectSight,

@@ -208,11 +208,10 @@ class TaskCard:
     task_language: str
     object_names: list[str]
     images: dict[str, str] = field(default_factory=dict)
-    max_env_steps: int = 10000
+    max_env_steps: int = 10000  # Host metadata only. May be a nominal fallback.
     #: Which robot the card describes (one of :data:`GCWM.robots.ROBOTS`).
     robot: str = "robodojo_xpl_rgb"
-    #: Robot-specific initial facts rendered as extra bullets (both arms'
-    #: initial pose, the action budget).
+    #: Robot-specific initial facts such as both arms' opening poses.
     facts: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:
@@ -246,8 +245,10 @@ class TaskCard:
         if self.object_names:
             lines.append(f"- objects named by the benchmark: {', '.join(self.object_names)}")
         for key, value in self.facts.items():
+            # Older saved cards also put the nominal limit in facts.
+            if key in {"native action budget", "simulator step budget"}:
+                continue
             lines.append(f"- {key}: {value}")
-        lines.append(f"- simulator step budget: {self.max_env_steps}")
         if self.images:
             lines.append(
                 f"- Opening overview, step 0. Available cameras: {', '.join(self.images)}. "

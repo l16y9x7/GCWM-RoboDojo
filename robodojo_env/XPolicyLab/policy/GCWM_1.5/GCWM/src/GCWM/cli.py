@@ -45,17 +45,14 @@ def _prompt(args: argparse.Namespace) -> int:
         task_language="<the task's official description>",
         object_names=[],
         images={camera: f"<{camera} at step 0>" for camera in adapter.cameras},
-        max_env_steps="<the task's step budget>",  # type: ignore[arg-type]
         robot=args.robot,
         facts={"initial arm state": "<both arms' initial state>"},
     )
     print(
         build_prompt(
             card,
-            budget_s=args.budget_s,
             images=args.images,
             feedback=args.feedback,
-            budget_mode="calls",
             adapter=adapter,
         )
     )
@@ -74,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt = sub.add_parser("prompt", help="print the prompt the model sees (deploy.yml defaults)")
     prompt.add_argument("--robot", default=DEFAULT_ROBOT, choices=ROBOTS)
-    prompt.add_argument("--budget-s", type=int, default=5400)
+    prompt.add_argument("--budget-s", type=int, help=argparse.SUPPRESS)  # Legacy option.
     prompt.add_argument("--images", default="on-sim-step", choices=IMAGE_POLICIES)
     prompt.add_argument("--feedback", default="pure", choices=FEEDBACK_MODES)
     prompt.set_defaults(_run=_prompt)
