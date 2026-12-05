@@ -84,6 +84,12 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "## Planning and summaries" in contract
     assert "## Planning principles" in contract
     assert "## Motion rules" in contract
+    assert "what must stay fixed" in flat and "Establish support first" in flat
+    assert "log the drift in verify.check with the bracing hand" in flat
+    assert "Verify stability before continuing" in flat
+    assert "at most four total before reassessing" in flat
+    assert "Stop at the first suitable path" in flat and "Avoid Cartesian grids" in flat
+    assert "A gripper-only side takes OPEN or CLOSE" in flat
     assert "Plan (before the first tool call" in contract
     assert "Summary (after every tool result)" in contract
     assert "Next step and where to stop for observation" in contract
@@ -99,7 +105,12 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "end that call before moving again" in flat
     assert "Before retrying, give the evidence, likely cause or uncertainty" in flat
     assert "Move the other hand to a suitable observation position" in contract
-    assert "The holding hand may release only after the receiving hand's secure grasp" in contract
+    assert "robo.handoff(giver, stage" in flat and "'close' keeps the giver gripping" in flat
+    assert "robo.demo()" in flat and "reference scenes" in flat
+    assert "robo.demo(start=30, end=60, count=6)" in flat and "gripper events" in flat
+    assert "Zero opening can still hold" in flat and "confirmed=True" in flat
+    assert "'release' with evidence describing its secure grasp" in flat
+    assert "Verify the object follows the receiver" in flat
     assert "## Additional Robot-specific Guidance" not in contract
     assert "Keep actions that require inspecting a result" not in contract
     # the final state comes from the task description, not from a fixed rule

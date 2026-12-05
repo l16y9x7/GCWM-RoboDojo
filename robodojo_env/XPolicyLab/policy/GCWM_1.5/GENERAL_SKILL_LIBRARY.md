@@ -23,7 +23,8 @@ policy. SAM3 is used for text-conditioned image segmentation.
 | Estimate object geometry in 3D | `robo.locate(text_prompt, camera, min_score=0.2)` | Measure a segmented object in the table/world frame, returning its center, top height, height, footprint dimensions, long-axis direction, and top-grasp yaw when measurable. Multiple camera views can constrain the estimate; one-view height is explicitly uncertain. |
 | Ground an image pixel in the world | `robo.back_project(row, col, camera)` | Map a selected pixel ray to the visible world surface and return its 3D point. Thin parts, edges, or occlusion can make a pixel ambiguous; a segmentation centroid is usually a better target. |
 | Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path)` | Solve inverse kinematics for the requested grasp-point pose and execute a straight-line, automatic, or joint-space path. The other arm is held stationary. Results report reach, blocking, distance, and action-step information. |
-| Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None)`; `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Open or close a parallel gripper, optionally opening to a partial fraction. Motion calls can keep the previous gripper command active. Results include measured opening, estimated held width, and whether the fingers stopped on an object. |
+| Consult an official example | `robo.demo()`, `robo.demo(frames=[...])`, `robo.demo(start=30, end=60, count=6)` | Inspect a head-camera grid and estimated gripper events. Request selected three-view frames as needed. Measure poses in the live scene. |
+| Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read the measured opening and estimated width when available. |
 | Return arms to their start configuration | `robo.home(arm="both")` | Return one or both arms to their episode-start joint configuration while retaining gripper state. The result reports whether the target was reached. |
 | Inspect motion-time simulator views | `robo.sim_frames(step=-1, sim_step=None)` | Read ordered RGB frames captured by the RoboDojo bridge during a primitive, optionally selecting a frame within that primitive. This is available when the backend records simulator frames. |
 
@@ -38,9 +39,10 @@ policy. SAM3 is used for text-conditioned image segmentation.
 - Use `path="line"` for approaches, descents, and lifts near objects. A joint-space swing
   does not preserve a collision-free Cartesian path. Check `reached`, `blocked`, and
   `ik_error` after motion.
-- Check a grasp by observing the object after lifting it. A gripper reporting `holding`
-  only means its fingers stopped apart; it does not establish that the intended object was
-  grasped.
+- Check pad contact and whether the object moves with the gripper. After closing,
+  `holding=True` suggests contact. At near-zero opening, `holding=None` leaves the grasp
+  uncertain. For a handoff in this case, inspect the receiver before calling
+  `robo.handoff(giver, "release", evidence=..., confirmed=True)` in a later turn.
 - Judge task progress from the images and robot state. RoboDojo does not expose an
   in-episode task-success flag through this API.
 - Every native motion step consumes the episode action budget. Stop issuing motion when

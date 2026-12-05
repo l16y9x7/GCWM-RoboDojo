@@ -283,7 +283,11 @@ class IKResult:
 
 
 def clearance_violations(arm: str, q: Sequence[float], offset: float = TCP_OFFSET) -> list[str]:
-    """Parts of the arm in the table: below its top, over its extent."""
+    """Parts of the arm below the table top and over its extent."""
+    return _table_violations(frames(arm, q), offset)
+
+
+def _table_violations(fr, offset):
 
     def over(p: np.ndarray) -> bool:
         return (
@@ -291,7 +295,6 @@ def clearance_violations(arm: str, q: Sequence[float], offset: float = TCP_OFFSE
             and TABLE_Y[0] - _EDGE_MARGIN <= p[1] <= TABLE_Y[1] + _EDGE_MARGIN
         )
 
-    fr = frames(arm, q)
     bad = []
     for i, t in enumerate(fr[1:], start=2):  # joint1's frame is at the base
         if t[2, 3] < TABLE_Z + 0.015 and over(t[:3, 3]):
@@ -302,37 +305,141 @@ def clearance_violations(arm: str, q: Sequence[float], offset: float = TCP_OFFSE
     return bad
 
 
-def _arm_envelope(arm: str, q: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
-    """Approximate links and the open hand with overlapping spheres, in metres."""
-    chain = frames(arm, q)
-    points = [np.asarray(BASES[arm][0]), *(t[:3, 3] for t in chain), tcp(chain[-1], TIP_OFFSET)]
+# X5A dimensions in the link6 frame (metres). The rail, camera and the
+# tapered fingers move very differently. Enclose each section separately.
+# The fitted contact width is useful for grasp estimates, but differs from
+# the joint target (X5 limits 0..44 mm, command scale -10..44 mm).
+GRIP_ZERO_M = 0.0023
+GRIP_SPAN_M = 0.1091
+_HAND_MARGIN = 0.0015
+
+
+def _hand_boxes(span):
+    """Bound the jaw stroke using both the joint scale and fitted contact width."""
+    low, high = sorted(np.clip(span, 0., 1.))
+    inside = max(0., .054 * low - .010)
+    outside = min(.044, (GRIP_ZERO_M + GRIP_SPAN_M * high) / 2)
+    boxes = [
+        ((-.002, -.032, -.032), (.060, .032, .032)),  # wrist
+        ((.058, -.088, -.032), (.085, .088, .032)),   # palm and rail
+        ((.047, -.034, 0.), (.066, .034, .073)),      # mount
+        ((.058, -.046, .040), (.089, .046, .070)),   # camera
+    ]
+    # Outward-rounded bounds of successive cross sections of the X5A
+    # collision mesh. The last few millimetres matter when tips meet.
+    for side in (-1, 1):
+        for x0, x1, y0, y1, z in (
+            (.071, .103, .006, .038, .031),
+            (.103, .123, .003, .023, .026),
+            (.123, .132, .002, .014, .018),
+            (.132, .143, 0., .011, .015),
+            (.143, .152, 0., .007, .011),
+            (.152, .158, 0., .004, .008),
+        ):
+            a, b = sorted((side * (inside + y0), side * (outside + y1)))
+            boxes.append(((x0, a, -z), (x1, b, z)))
+    lo, hi = np.asarray(boxes).transpose(1, 0, 2)
+    return (lo + hi) / 2, (hi - lo) / 2 + _HAND_MARGIN
+
+
+def _arm_envelope(arm, chain):
+    """Retain the original arm and wrist joint spheres up to link6."""
+    points = [np.asarray(BASES[arm][0]), *(t[:3, 3] for t in chain)]
     centers, radii = [], []
     for i, (a, b) in enumerate(zip(points, points[1:])):
-        # Leave room for the wrist camera and finger spread regardless of grip.
-        radius = 0.080 if i >= len(points) - 3 else 0.050
+        radius = 0.080 if i >= len(points) - 2 else 0.050
         n = max(1, math.ceil(float(np.linalg.norm(b - a)) / 0.025))
         centers.extend(np.linspace(a, b, n + 1))
         radii.extend([radius] * (n + 1))
     return np.asarray(centers), np.asarray(radii)
 
 
-def pair_path_issue(start: dict, end: dict) -> str | None:
-    """Screen one simultaneous joint segment, including interior poses and both ends.
+def _arm_hits_hand(arm, pose, boxes):
+    points, radii = arm
+    centers, half = boxes
+    local = (points - pose[:3, 3]) @ pose[:3, :3]
+    gap = np.maximum(np.abs(local[:, None] - centers) - half, 0)
+    return np.any(np.sum(gap * gap, axis=2) <= radii[:, None] ** 2)
 
-    Approximate geometry only. The policy must check objects, loads and visibility.
-    """
+
+def _hands_overlap(left, lb, right, rb):
+    """Separating axis test. All boxes on a hand share its axes."""
+    a, b = left[:3, :3].T, right[:3, :3].T
+    axes = np.vstack((a, b, np.cross(a[:, None], b).reshape(-1, 3)))
+    lc, lh = lb
+    rc, rh = rb
+    pa = (lc @ a + left[:3, 3]) @ axes.T
+    pb = (rc @ b + right[:3, 3]) @ axes.T
+    ra = lh @ np.abs(a @ axes.T)
+    rb_proj = rh @ np.abs(b @ axes.T)
+    return np.any(np.all(np.abs(pa[:, None] - pb) <= ra[:, None] + rb_proj + 1e-10, axis=2))
+
+
+def _hand_hits_table(pose, boxes):
+    centers, half = boxes
+    world = centers @ pose[:3, :3].T + pose[:3, 3]
+    extent = half @ np.abs(pose[:3, :3].T)
+    lo, hi = world - extent, world + extent
+    return np.any((lo[:, 2] <= TABLE_Z)
+                  & (hi[:, 0] >= TABLE_X[0]) & (lo[:, 0] <= TABLE_X[1])
+                  & (hi[:, 1] >= TABLE_Y[0]) & (lo[:, 1] <= TABLE_Y[1]))
+
+
+# Upper bound on distance from each joint axis to a point on the hand.
+# Sum downstream link lengths plus the furthest padded hand corner.
+_REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1])])[::-1]
+
+
+def _hand_path_issue(poses, boxes, q, delta, travel):
+    # Bound all motion from the start of this interval. Subdivide only
+    # where a swept box might hit, down to sub-millimetre uncertainty.
+    padded = {a: (boxes[a][0], boxes[a][1] + travel[a]) for a in ARMS}
+    reason = None
+    for a in ARMS:
+        if _hand_hits_table(poses[a], padded[a]):
+            reason = f"{a} hand may intersect the table"
+            if _hand_hits_table(poses[a], boxes[a]):
+                return reason
+    left, right = poses["left"], poses["right"]
+    if _hands_overlap(left, padded["left"], right, padded["right"]):
+        reason = "arms may come too close at the hands. Change the approach or expose more of the object"
+        if _hands_overlap(left, boxes["left"], right, boxes["right"]):
+            return reason
+    if not reason or max(travel.values()) <= .0005:
+        return reason
+    half = {a: travel[a] / 2 for a in ARMS}
+    step = {a: delta[a] / 2 for a in ARMS}
+    issue = _hand_path_issue(poses, boxes, q, step, half)
+    if issue:
+        return issue
+    mid = {a: q[a] + step[a] for a in ARMS}
+    return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half)
+
+
+def pair_path_issue(start: dict, end: dict, spans=None) -> str | None:
+    """Check both arms along a joint segment, including the swept jaw openings."""
+    boxes = {a: _hand_boxes(spans[a] if spans is not None else (0., 1.)) for a in ARMS}
     delta = {a: np.subtract(end[a], start[a]) for a in ARMS}
     n = max(1, math.ceil(max(float(np.max(np.abs(d))) for d in delta.values()) / 0.04))
-    for t in np.linspace(0.0, 1.0, n + 1):
+    step = {a: delta[a] / n for a in ARMS}
+    travel = {a: float(_REACH @ np.abs(step[a])) for a in ARMS}
+    for i, t in enumerate(np.linspace(0., 1., n + 1)):
         q = {a: start[a] + t * delta[a] for a in ARMS}
+        chain = {a: frames(a, q[a]) for a in ARMS}
         for a in ARMS:
-            if clearance_violations(a, q[a]):
+            if _table_violations(chain[a], TCP_OFFSET):
                 return f"{a} arm may intersect the table"
-        left, lr = _arm_envelope("left", q["left"])
-        right, rr = _arm_envelope("right", q["right"])
-        diff = left[:, None, :] - right[None, :, :]
-        if np.any(np.sum(diff * diff, axis=2) <= (lr[:, None] + rr[None, :]) ** 2):
-            return "arms may come too close; separate their paths or move sequentially"
+        left, right = (chain[a][-1] for a in ARMS)
+        la, ra = (_arm_envelope(a, chain[a]) for a in ARMS)
+        diff = la[0][:, None] - ra[0]
+        if np.any(np.sum(diff * diff, axis=2) <= (la[1][:, None] + ra[1]) ** 2):
+            return "arms may come too close at the links or wrists"
+        if _arm_hits_hand(la, right, boxes["right"]) or _arm_hits_hand(ra, left, boxes["left"]):
+            return "arms may come too close between a link and the other hand"
+        if i < n:
+            issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel)
+            if issue:
+                return issue
     return None
 
 

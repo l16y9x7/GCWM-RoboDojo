@@ -15,6 +15,7 @@ eval_batch: false
 # images and the robot's state.  A depth image or camera matrices, should a client send them,
 # are not read.
 robot: robodojo_xpl_rgb
+demo_directory: null
 
 # The agent that writes the programs: an OpenAI-compatible chat endpoint (OPENAI_BASE_URL,
 # OPENAI_API_KEY) and a model name (here, or GCWM_MODEL).

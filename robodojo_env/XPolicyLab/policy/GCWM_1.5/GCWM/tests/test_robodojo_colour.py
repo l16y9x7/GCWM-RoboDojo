@@ -1190,6 +1190,153 @@ def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):
     assert scene.step_count == before
 
 
+def test_handoff_approach_checks_contact_and_rejects_overlapping_tips(world, tmp_path):
+    scene, sam3, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    pair = robo.move_both(
+        left=dict(xyz=[-.04, -.075, .96], pitch=0, yaw=-90, roll=0, path="joint"),
+        right=dict(xyz=[.05, -.075, .96], pitch=0, yaw=90, roll=0, path="joint"),
+    )
+    assert pair.reached, pair
+    before = scene.step_count
+    near = dict(xyz=[-.006, -.075, .96], pitch=0, yaw=90, roll=0)
+    overlap = dict(near, xyz=[-.025, -.075, .96])
+    assert robo.handoff("left", "approach", near, preview=True)["feasible"]
+    refused = robo.handoff("left", "approach", overlap)
+    assert refused.blocked and "too close" in refused.reason and scene.step_count == before
+    assert robo.handoff("left", "approach", near).reached
+    # Open fingers can straddle a closed hand, but closing there would hit it.
+    robo.set_gripper("left", robo.CLOSE)
+    interleaved = dict(near, xyz=[-.018, -.075, .96], path="line")
+    assert robo.preview_both(dict(hold=True), interleaved)["feasible"]
+    before = scene.step_count
+    refused = robo.handoff("left", "approach", interleaved)
+    assert refused.blocked and "closure at target" in refused.reason
+    assert scene.step_count == before
+
+
+def test_demo_through_agent_tool_is_read_only(world, tmp_path, monkeypatch):
+    import io
+    import json
+    import subprocess
+    from PIL import Image
+    from GCWM.demonstrations import Demonstrations
+
+    scene, sam3, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    assert "robo.demo(" in api_reference(type(robo), compact=True)
+    robo._demonstrations = Demonstrations(tmp_path, "task")
+    tools = ArmToolkit(robo, workspace=tmp_path / "policy", images=False)
+    cameras = ("cam_head", "cam_left_wrist", "cam_right_wrist")
+
+    def reader(args, **kwargs):
+        request = json.loads(kwargs["input"])
+        if request == ["task", 1, None]:
+            info = dict(available=True, revision="source", episode=1233, length=46, examples=4,
+                        frames=list(range(0, 46, 3)), openings=[[.2, 1.]] * 16,
+                        gripper_events={"left": "close 7", "right": "none detected"},
+                        clips={"cam_head": "head"})
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info).encode())
+        assert request == ["task", 2, [12]]
+        info = dict(available=True, revision="source", episode=1234, length=50, examples=4,
+                    frames=[12], openings=[[0., .4]], clips=dict.fromkeys(cameras))
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info).encode())
+
+    def frame(clip, number):
+        assert clip == "head" or number == 12
+        buf = io.BytesIO()
+        color = (number * 5, 0, 0) if clip == "head" else "red"
+        Image.new("RGB", (64, 48), color).save(buf, "PNG")
+        return buf.getvalue()
+
+    monkeypatch.setattr(subprocess, "run", reader)
+    monkeypatch.setattr(robo._demonstrations, "_frame", frame)
+    out = tools.execute_tool("python", {"code": "print(robo.demo(example=2, frames=[12]))"})
+    assert "exception" not in out.result, out.result
+    assert scene.step_count == 0 and len(out.images) == 1
+    assert "episode" not in out.result["stdout"] and "available" in out.result["stdout"]
+    assert not out.result["primitive_calls"]
+    demo, = [record for record in robo._ledger.records if record.tool == "demo"]
+    assert demo.ok and not demo.stateful and demo.summary["episode"] == 1234
+    assert out.image_cameras == [None]
+    image = Image.open(io.BytesIO(out.images[0]))
+    assert image.format == "JPEG"
+    for xy in ((320, 200), (800, 180), (800, 410)):
+        assert image.getpixel(xy)[0] > 240
+    assert not tools.execute_tool("python", {"code": "print(1)"}).images
+    overview = tools.execute_tool("python", {"code": "robo.demo()"})
+    assert "close 7" in str(overview.result)
+    assert overview.result["images"] == ["official_demo_001_overview.jpg"]
+    assert len(overview.images) == 1 and scene.step_count == 0
+    grid = Image.open(io.BytesIO(overview.images[0]))
+    assert grid.format == "JPEG" and grid.size == (1536, 1320)
+    for i in range(16):
+        xy = (384 * (i % 4) + 192, 24 + 312 * (i // 4) + 144)
+        assert abs(grid.getpixel(xy)[0] - i * 15) < 4
+
+
+def test_handoff_zero_gap_needs_later_visual_confirmation(world, tmp_path):
+    scene, sam3, _ = world
+    toolkit = native.NativeToolkit(scene, sam3, tmp_path)
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    assert "robo.handoff(" in api_reference(type(robo), compact=True)
+    assert robo.handoff("left", "release", preview=True)["feasible"]
+    assert scene.step_count == 0
+    robo._ledger.set_context(cell=1)
+    close = robo.handoff("left", "close")
+    assert close.reached and close.right.holding is None and close.left is None
+    assert close.right.width_m is None
+    before = scene.step_count
+    with pytest.raises(ValueError, match="end this call"):
+        robo.handoff("left", "release", evidence="premature", confirmed=True)
+    robo._ledger.set_context(cell=2)
+    with pytest.raises(ValueError, match="confirmed"):
+        robo.handoff("left", "release", evidence="no contact")
+    with pytest.raises(ValueError, match="release"):
+        robo.handoff("left", "withdraw", dict(xyz=[-.2, 0, .95]))
+    assert scene.step_count == before
+    # The giver starts open in this fixture. Closing it requires a new receiver close.
+    robo.set_gripper("left", robo.CLOSE)
+    robo._ledger.set_context(cell=3)
+    assert robo.handoff("left", "close").reached
+    robo._ledger.set_context(cell=4)
+    with pytest.raises(ValueError, match="evidence"):
+        robo.handoff("left", "release", confirmed=True)
+    assert robo.handoff("left", "release", confirmed=True, evidence="both pads visibly seated").reached
+
+
+@pytest.mark.parametrize("giver,receiver", [("left", "right"), ("right", "left")])
+def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiver):
+    scene, sam3, _ = world
+    step = scene.step
+    commands = []
+
+    def contact(action):
+        commands.append(action)
+        _, reward, done, info = step(action)
+        for a in kin.ARMS:
+            scene.grip[a] = max(.12, scene.grip[a])
+        return scene.get_obs(), reward, done, info
+
+    scene.step = contact
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    robo.set_gripper(giver, robo.CLOSE)
+    assert robo.handoff(giver, "open", opening=.5).reached
+    assert robo.handoff(giver, "close").reached
+    with pytest.raises(ValueError, match="evidence"):
+        robo.handoff(giver, "release")
+    robo.set_gripper(receiver, robo.OPEN)
+    with pytest.raises(ValueError, match="fresh"):
+        robo.handoff(giver, "release", evidence="stale")
+    assert robo.handoff(giver, "close").reached
+    assert all(c[f"{giver}_ee_joint_state"] == [0.] for c in commands)
+    commands.clear()
+    assert robo.handoff(giver, "release", opening=.5, evidence="pads contact opposite faces").reached
+    x = -.25 if giver == "left" else .25
+    assert robo.handoff(giver, "withdraw", dict(xyz=[x, -.15, .90], pitch=90, path="joint")).reached
+    assert all(c[f"{receiver}_ee_joint_state"] == [0.] for c in commands)
+
+
 def test_the_task_card_names_neither_the_task_nor_the_seed():
     from GCWM.prompt import TaskCard
 

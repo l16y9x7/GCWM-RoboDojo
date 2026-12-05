@@ -385,7 +385,9 @@ class ArmToolkit:
                 **{k: v for k, v in r.summary.items() if k != "eef_pos"},
             }
             for r in records
-            if r.tool not in ("artifact",)
+            # Demo results are returned to Python. Keep their source metadata
+            # in the audit ledger without repeating it in model feedback.
+            if r.tool not in ("artifact", "demo")
         ][-40:]
         result["moved"] = moved
         result["env_steps"] = (
@@ -598,12 +600,33 @@ Plan (before the first tool call)
 Summary (after every tool result)
 - State what changed, the evidence and any uncertainty. Report only changed
   milestone IDs and statuses.
+- If contact moved a part that should stay fixed, pause. Before another
+  motion, log the drift in verify.check with the bracing hand, contact and
+  opposing direction, or explain how you will secure the part another way.
 - Next step and where to stop for observation. If both hands have work, name
   the pair or the dependency that prevents overlap. Keep this brief.
 
 ## Planning principles
 
-Batch independent measurements and candidate checks on an unchanged scene.
+When a grasp, transfer or sequence is unclear, consult `robo.demo()` before
+committing or repeating a miss. Read the head grid in time order. Use the
+approximate gripper events below it to find contacts between sampled frames.
+If needed, inspect all three views with `robo.demo(frames=[35, 40])` or
+`robo.demo(start=30, end=60, count=6)` (inclusive, up to 8 frames). Use demo
+frame numbers starting at 0. Keep the same example when following up, or
+try `example=2` for another. These are reference scenes. Measure and plan
+in the live scene. Never replay a trajectory. If unavailable, proceed unaided.
+
+Batch cheap measurements on an unchanged scene. Path checks can be slow.
+For `robo.preview_both`, rank candidates by geometry, clearance and previous
+results. Test at most four total before reassessing, best first. Stop at the
+first suitable path. Avoid Cartesian grids and nested sweeps. If none works,
+use the refusal to change the approach, contact or hand. Reuse checks only
+while the starting state and commands match.
+
+In paired commands use dict(hold=True) for a stationary hand maintaining
+its grip. A gripper-only side takes OPEN or CLOSE. KEEP is valid only with xyz.
+
 Reuse variables. Print only useful results. Assign plan updates to a variable
 to avoid echoing the plan. End the call whenever the next decision needs
 new evidence. Use one motion at a time at such boundaries, including a paired
@@ -629,6 +652,18 @@ Reconsider pairing after every lift, release, withdrawal or change of hand.
 
 Apply the relevant guidance to the scene. Adapt the sequence to the task.
 
+### Support during contact
+
+Before pushing, pulling, turning or inserting, identify what should move,
+what must stay fixed and what resists the force or torque. Compare the moving
+part against its base and the base against the scene. If the base can slide
+or tip, use the free hand to brace a firm surface against the expected drift.
+Keep clear of moving parts, pinch points and the other arm's path.
+
+Establish support first. Hold it while the other hand makes a small test
+motion. If the base shifts, stop and revise the support before retrying.
+Verify stability before continuing. Release only when the result holds.
+
 ### Grasp and test
 
 - For difficult grasps, compare candidate contacts and briefly justify the
@@ -647,7 +682,8 @@ Apply the relevant guidance to the scene. Adapt the sequence to the task.
   until the contact lies near the middle of both finger pads. Before closing,
   check actual depth, clearance from supports and neighbours, and whether
   closing could push the part out. If only the tips reach, adjust the grasp.
-- After closing, note the measured opening and wrist contact. For a risky
+- Zero opening can still hold a thin part. Treat holding=None as uncertain
+  and True as possible contact. Inspect both pads before retrying. For a risky
   lift keep orientation fixed and test just clear of support. Confirm the
   intended object follows and stays seated. Consider help from the free hand.
 
@@ -702,10 +738,29 @@ if resistance or occlusion makes the fit uncertain.
 
 ### Handoff and finish
 
-For a handoff, consider approaching from opposite sides. Stage independently
-where clear. Check each transfer of support before proceeding.
-The holding hand may release only after the receiving hand's secure grasp
-is confirmed. Verify retention after release and resume pairing when clear.
+Check which hand can both pick and finish. If a transfer is needed, plan
+both contacts before picking. Leave enough exposed surface for both
+receiving pads to seat past a rounded or tapered edge. If closing pushes
+the object back, change the contact or regrasp before trying again.
+Present it in shared reach. Consider approaching from opposite sides.
+Allow room for both pads, their opening strokes, cameras and withdrawal.
+If blocked, change the presentation. Check obstacles and the carried load
+visually. The paired check approximates arm and hand geometry only.
+
+Use `robo.handoff(giver, stage, ...)` one stage per observation. For example,
+with the left hand holding, stage the right using 'open' (optional opening)
+and 'approach' (pose=dict(xyz=..., pitch=..., yaw=..., roll=...)). Use
+preview=True to check a stage. 'close' keeps the giver gripping. Inspect
+both wrists and openings for opposing contact on the object. If the receiver
+misses, reopen it and adjust. Otherwise call 'release' with evidence describing
+its secure grasp. If holding=None, add confirmed=True only after visual
+confirmation. Keep the giver closed while uncertain. Check retention,
+then 'withdraw' the giver along a clear
+path. Verify the object follows the receiver on a small test move.
+
+If staging on a support, first verify the next grasp, including clearance
+under the intended contacts. Avoid laying a thin object flush when that
+would hide its only graspable edges. Prefer a stable tilt or exposed edge.
 
 At the end, read the task description for the final state it requires.
 If the object must stay held or engaged, do not open, withdraw or home in

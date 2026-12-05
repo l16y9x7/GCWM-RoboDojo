@@ -121,7 +121,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
     ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
     leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    ``Gripper.opening``) are openings from 0 (minimum) to 1 (open).
 
     Motion calls block until the primitive finishes and return a typed result.
     Once the state reports ``truncated``, further motion raises ``EpisodeFinished``.

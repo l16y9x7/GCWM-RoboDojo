@@ -231,6 +231,29 @@ def test_move_both_preserves_squeeze_and_stops_on_truncation(sim):
     assert pair["right"]["opening"] == pytest.approx(0.5)
 
 
+def test_close_hands_distinguish_tip_clearance_and_opening_stroke():
+    left = np.eye(4)
+    right = np.diag([-1., -1., 1., 1.])
+    closed = kin._hand_boxes((0., 0.))
+    stroke = kin._hand_boxes((0., 1.))
+    # Opposed tips with a 14 mm gap. Old wrist spheres overlapped here.
+    right[:3, 3] = (.330, 0., 0.)
+    assert not kin._hands_overlap(left, stroke, right, stroke)
+    right[:3, 3] = (.306, 0., 0.)
+    assert kin._hands_overlap(left, closed, right, closed)
+    right[1, 3] = .035
+    assert not kin._hands_overlap(left, closed, right, closed)
+    assert kin._hands_overlap(left, closed, right, stroke)
+
+
+def test_tilted_fingers_can_hit_table_even_when_center_is_clear():
+    pose = np.eye(4)
+    pose[:3, :3] = kin.orientation(45, 0, 90)
+    pose[2, 3] = kin.TABLE_Z + .135
+    assert not kin._hand_hits_table(pose, kin._hand_boxes((0., 0.)))
+    assert kin._hand_hits_table(pose, kin._hand_boxes((0., 1.)))
+
+
 def test_pair_checks_between_clear_endpoints():
     # Both wrists sweep through the middle of the workspace at the same time.
     def pose(offset):
@@ -401,8 +424,9 @@ def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     env, prims, _start = sim
     env.joints["left"] = [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]
     empty = tools.grip(prims, "right", 1)
-    assert empty["gripper"] == "closed" and empty["opening"] == 0.0 and not empty["holding"]
-    assert empty["width_m"] == 0.0 and empty["opening_before"] == 1.0
+    assert empty["gripper"] == "closed" and empty["opening"] == 0.0
+    assert empty["holding"] is None and empty["width_m"] is None
+    assert empty["opening_before"] == 1.0
     assert 2 <= empty["steps_used"] <= tools.GRIP_MAX_ACTIONS
     assert empty["status"] == {"step": env.step_count, "step_limit": 500}
     for action in env.actions:  # neither arm moves

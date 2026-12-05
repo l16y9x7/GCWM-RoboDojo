@@ -35,6 +35,7 @@ from them (see :mod:`GCWM.prompt`), so keep them accurate.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -74,9 +75,8 @@ class ArmState:
         down, ``yaw`` alone says how the fingers lie and ``roll`` reads 0.
     eef_pos: position of the end-effector link (the wrist flange), metres.
     eef_quat: end-effector orientation as a unit quaternion [w, x, y, z].
-    gripper: measured gripper opening, normalised: 1.0 = open, 0.0 = closed on
-        nothing; closed on an object 0.002 + 0.109 x this reading is the
-        object's width in metres.
+    gripper: measured opening from 0 (minimum) to 1 (open). The approximate
+        gap in metres is 0.002 + 0.109 x this reading. Zero can still grip.
         (Gripper COMMANDS use the opposite sign convention: see ``set_gripper``.)
     joints: the six arm joint angles, radians (the last turns the fingers about
         the pointing direction).
@@ -186,13 +186,10 @@ class Gripper:
     """Outcome of ``set_gripper``.
 
     commanded: ``"closed"`` or ``"open"``.
-    opening: the opening once the fingers stopped (1.0 = open, 0.0 = closed on
-        nothing).
-    holding: after a close, the fingers stopped apart (an opening above 0.01,
-        about 3 mm): something is between them.  It does not say what: check
-        that the intended object moves with the arm.
-    width_m: after a close, the width of what is held, across the fingers
-        (0.0 when nothing is), else None.
+    opening: measured opening from 0 (minimum) to 1 (open).
+    holding: True suggests contact after closing. None means uncertain,
+        including zero opening. False denotes an opening command.
+    width_m: estimated contact span when measurable, otherwise None.
     steps_used: native actions consumed.
     step: native actions executed so far, if reported.
     truncated: the episode has ended.
@@ -201,7 +198,7 @@ class Gripper:
     arm: str
     commanded: str
     opening: float
-    holding: bool
+    holding: bool | None
     width_m: float | None
     steps_used: int
     step: int | None
@@ -387,6 +384,8 @@ def _grip_args(gripper, opening=None) -> dict:
 def _side_args(arm, spec) -> dict:
     if not isinstance(spec, dict):
         raise ValueError(f"{arm} must be a dict with xyz or gripper")
+    if set(spec) == {"hold"} and spec["hold"] is True:
+        return {"hold": True}
     try:
         return _move_args(**spec) if "xyz" in spec else _grip_args(**spec)
     except (TypeError, ValueError) as exc:
@@ -520,7 +519,7 @@ class RobodojoRobot(RobotBase):
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
     ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
     leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings: 1.0 = open, 0.0 = closed on nothing.
+    ``Gripper.opening``) are openings from 0 (minimum) to 1 (open).
 
     Motion calls block until the primitive finishes and return a typed result.
     Once the state reports ``truncated``, further motion raises ``EpisodeFinished``.
@@ -686,6 +685,39 @@ class RobodojoRobot(RobotBase):
         You can request several views in one cell. For arrays use robo.image().
         """
         super().show(camera, step=step, sim_step=sim_step)
+
+    def demo(
+        self, example: int = 1, frames: list[int] | None = None, *,
+        start: int | None = None, end: int | None = None, count: int | None = None,
+    ) -> dict:
+        """Inspect an official example. Default to a head overview, then request three-view details.
+
+        Examples start at 1 and demo frames at 0. The overview evenly samples
+        up to 16 frames and lists approximate gripper events. For details,
+        pass up to 8 frames or an inclusive start/end range (default count 6,
+        maximum 8). Keep the same example number when following up. Images
+        arrive after this call. Use the live scene for all measurements.
+        """
+        args = dict(example=example, frames=frames, start=start, end=end, count=count)
+        record = self._ledger.open("demo", args, stateful=False)
+        started = time.perf_counter()
+        try:
+            source = getattr(self, "_demonstrations", None)
+            if source is None:
+                info, images = {"available": False}, []
+            else:
+                info, images = source.query(**args)
+            queued = {name for name, _, _ in self._show_requests}
+            self._show_requests.extend(item for item in images if item[0] not in queued)
+            record.summary = dict(info)
+            record.ok = True
+            return {k: v for k, v in info.items() if k not in ("revision", "episode")}
+        except ValueError as exc:
+            record.error = str(exc)
+            raise
+        finally:
+            record.elapsed_s = time.perf_counter() - started
+            self._ledger.commit(record)
 
     def artifact(self, name: str, *, step: int = -1) -> bytes:
         """Return the PNG of a previously shown endpoint (advanced).
@@ -882,8 +914,9 @@ class RobodojoRobot(RobotBase):
         return self._readonly("preview_both", specs)
 
     def move_both(self, left: dict, right: dict) -> DualMove:
-        """Run two independent commands together. Each dict takes move_to arguments
-        without arm, or just gripper and optional opening as in set_gripper.
+        """Run two commands together. Use move_to arguments without arm, gripper
+        and optional opening, or dict(hold=True) to preserve joints and squeeze
+        (that side returns None).
         Both start together. A gripper command on a move applies from the
         first frame. Omit it to keep the previous command. The shorter path holds.
 
@@ -895,10 +928,12 @@ class RobodojoRobot(RobotBase):
         the paths. After partial motion inspect both hands before continuing.
         """
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        return self._run_pair(specs)
 
+    def _run_pair(self, specs: dict) -> DualMove:
         def build(p):
             def side(arm):
-                if arm not in p:
+                if p.get(arm) is None:
                     return None
                 if "xyz" in specs[arm]:
                     return self._move(arm, tuple(specs[arm]["xyz"]), p[arm])
@@ -912,12 +947,95 @@ class RobodojoRobot(RobotBase):
 
         return self._stateful("move_both", specs, build)
 
+    def handoff(
+        self, giver: str, stage: str, pose: dict | None = None, *,
+        opening: float | None = None, evidence: str = "", confirmed: bool = False,
+        preview: bool = False,
+    ) -> DualMove | dict:
+        """Transfer support one stage at a time. Inspect the views between stages.
+
+        The receiver is the other arm. 'open' sets its gap, 'approach' moves
+        it to a move_to pose after checking the path and room to close.
+        'close' squeezes and pauses. 'release'
+        opens the giver only after a successful close and your explicit visual
+        evidence of receiver contact. 'withdraw' moves the giver clear. Use
+        opening for open/release, e.g. a small release before withdrawal.
+        Poses preserve grip. preview=True checks geometry only, without motion
+        or proof of contact. reached reports motion only. If holding is None,
+        release requires confirmed=True after verifying contact in the images.
+        After release verify retention before withdrawing or lifting.
+        Hand geometry is approximate. Check object and scene clearance yourself.
+        """
+        if giver not in self.ARMS:
+            raise ValueError("giver must be left or right")
+        receiver = "right" if giver == "left" else "left"
+        if type(preview) is not bool:
+            raise ValueError("preview must be a bool")
+        moving = stage in ("approach", "withdraw")
+        if moving != (pose is not None) or (opening is not None and stage not in ("open", "release")):
+            raise ValueError("pose is required only for approach/withdraw, opening only for open/release")
+        if moving:
+            if not isinstance(pose, dict) or "xyz" not in pose or pose.get("gripper", 0) != 0:
+                raise ValueError("supply a pose with xyz and leave the grip unchanged")
+            action = {"path": "line", **pose}
+        elif stage in ("open", "release"):
+            action = _grip_args(self.OPEN, opening)
+        elif stage == "close":
+            action = {"gripper": self.CLOSE}
+        else:
+            raise ValueError("stage must be open, approach, close, release or withdraw")
+        if stage == "release" and not preview:
+            if not isinstance(evidence, str) or not evidence.strip():
+                raise ValueError("inspect the receiver and describe its secure contact in evidence")
+            state = self.state()
+            contact = getattr(self, "_handoff_contact", None)
+            if contact is None or contact[:2] != (giver, state.step):
+                raise ValueError("release requires a fresh handoff close")
+            _, _, cell, uncertain = contact
+            if cell is not None and cell == self._ledger.current_cell:
+                raise ValueError("end this call and inspect the receiver before release")
+            if uncertain and confirmed is not True:
+                raise ValueError("opening is inconclusive. Verify contact visually before using confirmed=True")
+            if action.get("opening", 1.) <= state.arm(giver).gripper:
+                raise ValueError("release must widen the giver's grip")
+        if stage == "withdraw" and not preview:
+            if getattr(self, "_handoff_release", None) != (giver, self.state().step):
+                raise ValueError("release the giver and inspect retention before withdrawal")
+        acting = giver if stage in ("release", "withdraw") else receiver
+        specs = {a: _side_args(a, action) if a == acting else {"hold": True} for a in self.ARMS}
+        specs["handoff"] = {"stage": stage, "receiver": receiver}
+        if stage == "release" and not preview:
+            specs["handoff"]["evidence"] = evidence.strip()
+            specs["handoff"]["confirmed"] = confirmed is True
+        if preview:
+            return self._readonly("preview_both", specs)
+        result = self._run_pair(specs)
+        # A rejected path may still create a ledger step. Keep permission
+        # to retry this stage only if the simulator did not advance.
+        if not result.reached and not result.steps_used and stage in ("release", "withdraw"):
+            marker = (giver, self._latest_state().step)
+            if stage == "release":
+                self._handoff_contact = (*marker, *contact[2:])
+            else:
+                self._handoff_release = marker
+            return result
+        self._handoff_contact = self._handoff_release = None
+        if stage == "close" and result.reached:
+            contact = getattr(result, receiver)
+            if isinstance(contact, Gripper) and contact.commanded == "closed":
+                self._handoff_contact = (
+                    giver, self._latest_state().step, self._ledger.current_cell, contact.holding is not True,
+                )
+        elif stage == "release" and result.reached:
+            self._handoff_release = (giver, self._latest_state().step)
+        return result
+
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
 
         The command is repeated until the fingers stop (2 to 10 native
-        actions).  After a close, ``holding`` tells whether something stopped
-        the fingers apart and ``width_m`` how wide it is.  Later motions with
+        actions). After a close, holding=None means uncertain even at zero
+        opening. Check the views and object motion. Later motions with
         ``robo.KEEP`` keep commanding what was commanded last, so a held
         object stays squeezed and a partial opening stays as it is.
 
@@ -945,7 +1063,7 @@ class RobodojoRobot(RobotBase):
             arm=arm,
             commanded=str(p.get("gripper") or ("closed" if command > 0 else "open")),
             opening=float(p.get("opening", state.arm(arm).gripper)),
-            holding=bool(p.get("holding")),
+            holding=p.get("holding"),
             width_m=float(width) if width is not None else None,
             steps_used=int(p.get("steps_used", 0)),
             step=int(status["step"]) if status.get("step") is not None else None,

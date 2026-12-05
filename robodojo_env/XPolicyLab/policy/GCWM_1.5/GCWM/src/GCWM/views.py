@@ -1,8 +1,9 @@
-"""Build previews only from the policy's RGB arrays or its archived RGB PNGs."""
+"""Build labeled previews from live observations and separate reference images."""
 from __future__ import annotations
 
 import hashlib
 import io
+import textwrap
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -100,6 +101,39 @@ def overview(views, *, step, sim_step=None):
     """One observation per sheet. Missing panels never borrow a different frame."""
     canvas = Image.new("RGB", (960, 480 + 2 * BAR), BG)
     _draw_views(canvas, 0, 0, views, frame_label(step, sim_step))
+    return _jpeg(canvas)
+
+
+def demo_overview(heads, example, frames, openings, events):
+    """One chronological head-camera sheet. Event detection never affects sampling."""
+    w, h = 384, 288
+    cols = min(4, len(frames))
+    rows = (len(frames) + cols - 1) // cols
+    width = cols * w
+    footer = []
+    for arm in ("left", "right"):
+        footer.extend(textwrap.wrap(f"{arm.title()} gripper (approx.)  {events[arm]}",
+                                    width=(width - 16) // 10, subsequent_indent="    "))
+    header = f"OFFICIAL DEMO {example}  |  REFERENCE ONLY"
+    if cols >= 3:
+        header += "  |  HEAD  |  25 fps  |  L / R opening from 0 (closed) to 1 (open)"
+    bottom = BAR + rows * (h + BAR)
+    canvas = Image.new("RGB", (width, bottom + BAR * len(footer)), BG)
+    _label(canvas, 0, 0, header)
+    for i, (data, frame, (left, right)) in enumerate(zip(heads, frames, openings, strict=True)):
+        x, y = (i % cols) * w, BAR + (i // cols) * (h + BAR)
+        _panel(canvas, x, y, w, h, f"frame {frame}  |  L {left:.3f}  R {right:.3f}", data)
+    for i, line in enumerate(footer):
+        _label(canvas, 0, bottom + i * BAR, line)
+    return _jpeg(canvas)
+
+
+def demo_detail(images, example, frame, left, right):
+    """Keep the reference label inside every image, even after history pruning."""
+    canvas = Image.new("RGB", (960, 480 + 3 * BAR), BG)
+    _label(canvas, 7, 0, f"OFFICIAL DEMO {example}  |  REFERENCE ONLY  |  frame {frame}")
+    _draw_views(canvas, 0, BAR, images, f"Demo frame {frame}   |   {frame / 25:.2f} s",
+                openings={"left": left, "right": right})
     return _jpeg(canvas)
 
 

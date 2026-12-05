@@ -60,7 +60,7 @@ def _warning(initial, current):
     if current is None:
         return None
     if current <= HOLD_MIN_OPENING:
-        return "nearly closed"
+        return "nearly closed, contact uncertain even at zero"
     if initial is not None and initial - current >= max(0.005, initial * 0.25):
         return "opening narrowed"
     return None

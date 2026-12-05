@@ -146,6 +146,10 @@ class Ledger:
         self._live_hook = live_hook
         self._context: dict[str, Any] = {}
 
+    @property
+    def current_cell(self) -> int | None:
+        return self._context.get("cell")
+
     def set_context(self, **context: Any) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}

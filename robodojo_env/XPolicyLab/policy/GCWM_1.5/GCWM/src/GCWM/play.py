@@ -128,6 +128,7 @@ def play_episode(
     robot: str = "robodojo_xpl_rgb",
     boot_options: dict[str, Any] | None = None,
     openai_options: dict[str, Any] | None = None,
+    demonstrations: Any = None,
 ) -> dict[str, Any]:
     """Run one episode on ``cell`` and write ``result.json``.
 
@@ -220,6 +221,7 @@ def play_episode(
         card = host.dump_card(toolkit, cell, out_dir)
         result["task_language"] = card.task_language
         robo = adapter.robot_cls(backend, ledger=ledger)
+        robo._demonstrations = demonstrations
         # The contract tells the agent its working directory is the scratch workspace; make
         # that true for code run by the `python` tool.  Everything the host touches from here
         # on uses absolute paths.

@@ -4,6 +4,34 @@ This version derives from `GCWM_copy`. Keep the sibling import bridge
 `../GCWM_1/5/__init__.py` when copying the adapter. XPolicyLab splits the
 version at the dot when importing the model and deployment modules.
 
+### Optional official demonstrations
+
+During an episode, `robo.demo()` shows one chronological head-camera grid from
+the first public example. Up to 16 frames span the clip evenly, including
+both endpoints. Each tile shows its frame number and both measured openings.
+The footer estimates opening and closing events from the full recording.
+It marks the first frame of each change of at least 0.15 over six frames.
+These observations alone cannot establish contact.
+
+Use `robo.demo(frames=[10, 25])` or `robo.demo(start=30, end=60, count=6)`
+to see the head and both wrists together at each requested frame. Ranges
+include both endpoints and default to six frames. Detail requests accept
+up to eight frames. Frame numbers start at zero. Set `example=2` on both
+calls to inspect another example. Missing data leaves the policy free to proceed.
+
+On the policy host, set `GCWM_DEMO_DATA` (or `demo_directory` in deploy.yml)
+to the prepared LeRobot v3 video directory. Keep `data/`, `meta/`, `videos/`,
+`task_index.json` (public task names to dataset indices) and `source-manifest.json`
+together. The reader checks the declared RoboDojo release against
+`118aedd788d902d9a4e4de5f3053ebb98ce1aead`. A raw video download alone lacks
+the two local metadata files. Install FFmpeg on PATH and PyArrow in the policy
+interpreter or set `GCWM_DEMO_PYTHON` to a separate interpreter with PyArrow.
+The console launch profile uses the existing prepared copy on the policy host.
+The console task name selects the collection only. Example selection is independent
+of the evaluation layout and seed. Standalone runs use the configured task name.
+
+### Observations
+
 The opening observation, last action and milestone checkpoints each use a
 labeled JPEG. The head view is 640×480 and each wrist is 320×240. Failed
 motions can add a chronological sheet of up to six smaller three-view frames.

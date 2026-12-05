@@ -161,6 +161,7 @@ class Model(ModelTemplate):
 
     def _play(self, bridge: Bridge, info: dict[str, Any], robot: str) -> None:
         from GCWM.play import play_episode
+        from GCWM.demonstrations import Demonstrations, task_for_episode
 
         # The task's name and the eval seed are the ones the policy server was started with
         # (deploy.yml); they name the episode's records and reach no prompt.  The layout is
@@ -252,6 +253,11 @@ class Model(ModelTemplate):
                 base_url=os.environ.get("GCWM_BASE_URL"),
                 api_key_env=os.environ.get("GCWM_API_KEY_ENV"),
                 boot_options={"bridge": bridge},
+                demonstrations=Demonstrations(
+                    os.environ.get("GCWM_DEMO_DATA") or os.environ.get("ROBODOJO_DEMO_DATA")
+                    or self.cfg.get("demo_directory"),
+                    task_for_episode(runtime, task),
+                ),
                 openai_options=dict(self.cfg.get("openai_options") or {}),
             )
             self.results.append(

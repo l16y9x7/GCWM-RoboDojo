@@ -57,7 +57,7 @@ else
     pip_install "GCWM @ ${GCWM_SOURCE}"
 fi
 # What the episode driver imports (the package declares no dependencies of its own).
-pip_install "numpy" "pillow" "pyyaml>=6" "httpx>=0.27"
+pip_install "numpy" "pillow" "pyyaml>=6" "httpx>=0.27" "pyarrow"
 # Numerical and image tools available to policy cells.
 pip_install "scipy>=1.15,<2" "scikit-image>=0.25,<1"
 # SAM3, and what its image model imports without declaring it.

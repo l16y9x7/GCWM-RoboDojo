@@ -6,6 +6,8 @@
     "source /data1/miniconda3/etc/profile.d/conda.sh && exec bash {package_dir}/setup_eval_policy_server.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 /data4/skylar/conda/envs/GCWM {policy_port} 127.0.0.1"
   ],
   "env": {
+    "GCWM_DEMO_DATA": "/data4/mingyu/RoboDojo/demo_data/RoboDojo-118aedd",
+    "GCWM_DEMO_PYTHON": "/data1/miniconda3/bin/python3",
     "GCWM_SAM3_API_URL": "http://127.0.0.1:25552",
     "GCWM_SAM3_API_TIMEOUT_S": "180"
   },

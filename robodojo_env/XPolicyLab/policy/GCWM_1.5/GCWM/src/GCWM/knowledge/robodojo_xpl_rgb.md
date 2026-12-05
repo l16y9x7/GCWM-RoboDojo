@@ -38,8 +38,8 @@ approximate, especially near contact.
   The gap is roughly `0.002 + 0.109 * opening` metres. For a narrower approach
   use `robo.set_gripper(arm, robo.OPEN, opening=f)` with `0 < f <= 1`.
   Compare measured `width_m` after closure with the intended contact span.
-  `holding` uses a small opening threshold. Thin contacts may fall below it,
-  and an obstruction can keep the jaws apart. Verify visually.
+  At near-zero opening, `holding=None` leaves contact uncertain. A thin object
+  may still be held. Even `True` may reflect an obstruction. Verify visually.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space.
   A reachable endpoint alone gives no guarantee about intervening obstacles.

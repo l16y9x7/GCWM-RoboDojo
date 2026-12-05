@@ -116,18 +116,15 @@ PROBE_REACH_PX = 2.5
 PROBE_TABLE_SHARE = 0.25
 #: ``move_pose`` may take the half-turned pose (fingers swapped) only with a gripper this open.
 OPEN_FOR_HALF_TURN = 0.9
-#: A gripper closed on nothing reads an opening of 0.0 (in the self-built test scene almost
-#: every empty close read under 0.0025, all under 0.01); after a close, an opening above this
-#: means the fingers stopped on something.  A higher threshold misses thin parts, which stop
-#: the fingers between 0.01 and 0.05.
+#: Below this resolution the reading cannot distinguish a thin object from air.
 HOLD_MIN_OPENING = 0.01
 #: The width of what is held at a measured opening, metres: GRIP_ZERO_M + GRIP_SPAN_M x
 #: opening.  Fitted in a self-built simulation test scene to cubes of 3.0 and 3.5 cm held
 #: across two faces (openings 0.254 and 0.300) and across the diagonal (0.368 and 0.433) and
 #: to an 8 cm cylinder (0.711): all five within 0.5 mm.  The fingers' travel in the URDF, 0.088 m, is not the
 #: span: with it a 3.5 cm cube read 2.6 cm.
-GRIP_ZERO_M = 0.0023
-GRIP_SPAN_M = 0.1091
+GRIP_ZERO_M = kin.GRIP_ZERO_M
+GRIP_SPAN_M = kin.GRIP_SPAN_M
 
 
 # ---------------------------------------------------------------------------
@@ -576,35 +573,44 @@ def grip(
 def _grip_result(state, arm, command, before, steps, status):
     measured = _opening(state, arm)
     closing = command == 0.0
-    holding = bool(closing and measured > HOLD_MIN_OPENING)
-    width = GRIP_ZERO_M + GRIP_SPAN_M * measured if holding else 0.0
+    holding = False
+    width = None
+    if closing:
+        holding = True if measured > HOLD_MIN_OPENING else None
+        if holding:
+            width = round(GRIP_ZERO_M + GRIP_SPAN_M * measured, 4)
     return {
         "arm": arm,
         "gripper": "closed" if closing else "open",
         "opening": round(measured, 3),
         "opening_before": round(before, 3),
         "holding": holding,
-        "width_m": round(width, 4) if closing else None,
+        "width_m": width,
         "steps_used": steps,
         "status": {k: status[k] for k in ("step", "step_limit") if k in status},
     }
 
 
-def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> dict[str, Any]:
+def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
+                 *, handoff: dict | None = None) -> dict[str, Any]:
     """Run the same path checks as move_both without sending any actions."""
-    return _pair(primitives, start_joints, left, right, preview=True)
+    return _pair(primitives, start_joints, left, right, preview=True, handoff=handoff)
 
 
-def move_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> dict[str, Any]:
-    """Execute two independent commands in one stream of joint actions.
+def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
+              *, handoff: dict | None = None) -> dict[str, Any]:
+    """Execute two commands in one stream of joint actions.
 
     Both paths must pass preflight before the first action, including any grip
     command. The shorter path holds its last target while the other finishes.
     """
-    return _pair(primitives, start_joints, left, right, preview=False)
+    return _pair(primitives, start_joints, left, right, preview=False, handoff=handoff)
 
 
-def _pair(primitives, start_joints, left, right, *, preview):
+def _pair(primitives, start_joints, left, right, *, preview, handoff):
+    stage = (handoff or {}).get("stage")
+    receiver = (handoff or {}).get("receiver")
+    close_at_target = receiver if stage == "approach" else None
     state = _obs(primitives)["state"]
     specs = {"left": left, "right": right}
     start = {a: _joints(state, a) for a in ARMS}
@@ -624,19 +630,38 @@ def _pair(primitives, start_joints, left, right, *, preview):
                 return refused(f"{a}: {details[a]['ik_error']}")
         else:
             paths[a] = [start[a]]
-            grips[a] = spec.get("opening", _command(spec["gripper"]))
+            grips[a] = None if spec.get("hold") else spec.get("opening", _command(spec["gripper"]))
+
+    def spans(obs):
+        # A closing jaw can stop early on a load. Enclose the full possible
+        # stroke even when one hand is commanded to maintain its squeeze.
+        return {a: (_opening(obs, a), _keep(primitives, obs, a) if grips[a] is None else grips[a])
+                for a in ARMS}
 
     targets = [
         {a: path[min(i, len(path) - 1)] for a, path in paths.items()}
         for i in range(max(len(path) for path in paths.values()))
     ]
     previous = start
+    planned_spans = spans(state)
     for i, target in enumerate(targets, 1):
         primitives._check_cancelled()
-        issue = kin.pair_path_issue(previous, target)
+        issue = kin.pair_path_issue(previous, target, planned_spans)
         if issue:
             return refused(f"planned step {i}: {issue}")
         previous = target
+
+    if close_at_target is not None:
+        # Check that the receiver can close at the proposed contact before
+        # spending any actions approaching. The real close gets a fresh check.
+        arm = close_at_target
+        planned_tcp = np.asarray(_tcp(arm, targets[-1][arm]))
+        if np.linalg.norm(planned_tcp - specs[arm]["xyz"]) > .002:
+            return refused("receiver IK misses the requested handoff position by more than 2 mm")
+        stroke = {**planned_spans, arm: (0., max(planned_spans[arm]))}
+        issue = kin.pair_path_issue(targets[-1], targets[-1], stroke)
+        if issue:
+            return refused(f"receiver closure at target: {issue}")
 
     if preview:
         return dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
@@ -647,13 +672,13 @@ def _pair(primitives, start_joints, left, right, *, preview):
     reason = None
     stalled = set()
     # Gripper-only strokes get the same settling criterion as set_gripper.
-    moving_fingers = set(ARMS) - goals.keys()
+    moving_fingers = {a for a in ARMS if a not in goals and grips[a] is not None}
     while True:
         primitives._check_cancelled()
         target = targets[index]
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
-        issue = kin.pair_path_issue(actual, target)
+        issue = kin.pair_path_issue(actual, target, spans(state))
         if issue:
             reason = issue
             break
@@ -678,6 +703,11 @@ def _pair(primitives, start_joints, left, right, *, preview):
             a for a in ARMS
             if np.max(np.abs(np.subtract(_joints(state, a), target[a]))) > tolerance
         ]
+        if final and close_at_target is not None and close_at_target not in lagging:
+            # A few millimetres of tracking lag can miss a thin exposed edge.
+            actual_tcp = _tcp(close_at_target, _joints(state, close_at_target))
+            if np.linalg.norm(actual_tcp - planned_tcp) > .001:
+                lagging.append(close_at_target)
         if lagging:
             # Hold both targets while tracking catches up. Never drive the other
             # arm past a stalled one on a now invalid coordinated path.
@@ -703,18 +733,19 @@ def _pair(primitives, start_joints, left, right, *, preview):
             )
             if a in stalled:
                 results[a]["blocked"] = True
-        else:
+        elif grips[a] is not None:
             results[a] = _grip_result(state, a, grips[a], openings[a], steps, status)
             # Stopped fingers can mean contact. Never report a requested opening
             # as complete solely because the fingers stopped moving.
             if not reason and grips[a] > 0 and abs(_opening(state, a) - grips[a]) > 0.03:
                 reason = f"{a} gripper stopped away from the requested opening"
     blocked = not ended and (reason is not None or any(r.get("blocked") for r in results.values()))
+    reached = not ended and not blocked and all(r.get("reached", True) for r in results.values())
     return {
-        **results,
+        **{a: results.get(a) for a in ARMS},
         "steps_used": steps,
         "blocked": blocked,
-        "reached": not ended and not blocked and all(r.get("reached", True) for r in results.values()),
+        "reached": reached,
         "reason": reason,
     }
 

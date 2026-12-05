@@ -80,11 +80,11 @@ class RobotBase:
         self._done = False
         self._truncated = False
         self._stop_reason: str | None = None
-        self._show_requests: list[tuple[str, str, bytes]] = []
+        self._show_requests: list[tuple[str, str | None, bytes]] = []
 
     # -- host-facing helpers (not part of the policy API) -------------------
 
-    def _take_show_requests(self) -> list[tuple[str, str, bytes]]:
+    def _take_show_requests(self) -> list[tuple[str, str | None, bytes]]:
         """Drain explicit views captured at the instant of the show call."""
         requests, self._show_requests = self._show_requests, []
         return requests
