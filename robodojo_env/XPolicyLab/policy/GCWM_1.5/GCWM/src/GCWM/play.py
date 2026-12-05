@@ -86,9 +86,28 @@ def build_prompt(
         robot=robot_words(adapter),
     )
     reference = api_reference(adapter.robot_cls)
+    calibration = getattr(adapter.robot_cls, "_camera_intrinsics", None)
+    camera_section = []
+    if calibration is not None:
+        cameras = calibration()
+        camera_section.append(
+            "# Fixed camera intrinsics\n\n"
+            "Use `K = np.asarray(robo.intrinsics[camera]['intrinsic_matrix'])`. "
+            "Shape is [height, width, channels]. "
+            "K uses original image pixels (x = column, y = row). Convert overview coordinates "
+            "to original camera pixels first.\n"
+            + "\n".join(
+                f"- {name}  shape={meta['shape']}  K={meta['intrinsic_matrix']}"
+                for name, meta in cameras.items()
+            )
+            + "\nFor a pose, read `robo.camera_meta(camera, step=s)['extrinsic_matrix']` "
+            "at the matching action step. The head pose stays fixed. Refresh wrist poses "
+            "after arm motion."
+        )
     return "\n\n".join(
         [
             contract.rstrip(),
+            *camera_section,
             "# API reference (the `robo` object)\n\n" + reference,
             knowledge_text(adapter.knowledge).strip(),
             card.render(),

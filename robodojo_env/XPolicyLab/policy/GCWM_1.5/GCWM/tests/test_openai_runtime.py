@@ -101,7 +101,8 @@ def test_same_cell_milestone_keeps_verified_evidence_next_to_one_image(tmp_path)
         "source": {"native_step": 0, "image_ref": "/private/archive", "image_sha256": "hash"},
         "milestone": {
             "id": 1, "name": "survey", "status": "confirmed", "target": "Inspect workspace",
-            "evidence": "Clear view", "verification": {"evidence": "Clear view"},
+            "evidence": "Clear view",
+            "verification": {"evidence": "Clear view", "observation": "old label"},
         },
     }
     marked = deepcopy(verified)
@@ -122,6 +123,7 @@ def test_same_cell_milestone_keeps_verified_evidence_next_to_one_image(tmp_path)
     caption = parts[0]["text"]
     assert caption.startswith("Milestone 1 | survey | completed\nstep 0\n") and "Ready" in caption
     assert caption.count("Clear view") == 1
+    assert "old label" not in caption
     assert parts[2]["text"] == "step 1 | sim frame 16"
     assert all(s not in caption for s in ("checkpoint_", "hash", "/private", "recorded_at"))
     assert transcript.recorded[0]["content"][1]["context"] == marked

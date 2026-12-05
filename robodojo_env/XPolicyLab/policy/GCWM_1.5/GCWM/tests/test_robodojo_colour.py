@@ -232,6 +232,12 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
     assert _off(seen.center_xyz, CUBE) < 0.003
     point = robo.back_project(300, 320)
     assert isinstance(point, SeenPoint) and point.surface == "table"
+    fixed = robo.intrinsics
+    assert set(fixed) == set(robo.CAMERAS)
+    for camera, calibration in fixed.items():
+        opening = robo.camera_meta(camera, step=0)
+        assert calibration == {key: opening[key] for key in ("shape", "intrinsic_matrix")}
+    opening_pose = robo.camera_meta("cam_right_wrist", step=0)["extrinsic_matrix"]
     meta = robo.camera_meta("cam_left_wrist")
     assert sorted(meta) == ["extrinsic_matrix", "intrinsic_matrix", "shape"]
     assert np.allclose(
@@ -239,6 +245,9 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
     )
     move = robo.move_to([0.25, 0.0, 0.95], arm="right", pitch=45)
     assert move.reached and robo.state().step == 1
+    assert robo.intrinsics == fixed
+    assert robo.camera_meta("cam_right_wrist")["extrinsic_matrix"] != opening_pose
+    assert robo.camera_meta("cam_right_wrist", step=0)["extrinsic_matrix"] == opening_pose
     with pytest.raises(ValueError, match="unavailable"):
         robo.image("cam_head")
     scene.step_limit = scene.step_count  # the budget is spent

@@ -157,13 +157,33 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         # that verdict; by then no action is taken any more, so the hosts may stop there too
         return bool(self._backend.solved())
 
+    @classmethod
+    def _camera_intrinsics(cls) -> dict[str, dict[str, Any]]:
+        from .hosts import robodojo_sight as sight
+
+        return {
+            camera: {
+                "shape": [*sight.IMAGE_SHAPE, 3],
+                "intrinsic_matrix": sight.intrinsic_matrix(
+                    sight.HEAD_FOCAL_PX if camera == "cam_head" else sight.WRIST_FOCAL_PX
+                ),
+            }
+            for camera in cls.CAMERAS
+        }
+
+    @property
+    def intrinsics(self) -> dict[str, dict[str, Any]]:
+        """Fixed original RGB shape and intrinsic matrix by camera. Reads no robot state."""
+        return self._camera_intrinsics()
+
     def camera_meta(self, camera: str = "cam_head", *, step: int = -1) -> dict[str, Any]:
         """Return the calibration of one camera at a recorded step as a dict.
 
         Keys: ``shape`` (image shape), ``intrinsic_matrix`` (3x3) and
         ``extrinsic_matrix`` (4x4 camera-to-world; the camera looks down its
-        own -z axis with +y up).  The head camera is fixed; a wrist camera
-        moves with its arm, and its pose is worked out from that arm's state.
+        own -z axis with +y up). The head pose is fixed. Wrist poses depend
+        on the arm state. Match step to the image's action endpoint (0 for
+        opening, -1 for latest). Intermediate sim frames have no pose lookup.
         """
         from .hosts import robodojo_sight as sight
 

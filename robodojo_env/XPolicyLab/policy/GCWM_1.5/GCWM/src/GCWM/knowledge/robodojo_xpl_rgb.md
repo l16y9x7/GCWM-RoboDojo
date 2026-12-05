@@ -73,10 +73,9 @@ asset.
   cannot get that high.  Beyond that reach use the other arm, or push or hand
   the object closer first.
 - For a carry, use separate `path="line"` moves to lift, travel level and
-  descend. Estimate the required height from the current scene. After
-  lifting, check the actual `tcp_pos[2]` and confirm that the lowest point
-  of the load and fingers clears the route and destination with room to
-  spare. Recheck reach and clearance if the pose changes.
+  descend. Apply the carry height rule to the measured `tcp_pos[2]`.
+  Recheck the distance from this grasp point to the lowest part of the
+  load in the latest views, especially after a turn or a shift in the grip.
 - `blocked` set means the arm stopped short of its waypoints: something is in
   the way (an object, the other arm).  Look before trying again.
 - The other arm holds its joints during a motion.  Move one arm at a time and
@@ -128,9 +127,10 @@ asset.
   gripper covers it.
 - Carry with `gripper=robo.CLOSE` in every `move_to` that transports an
   object; `robo.OPEN` in a motion drops it.
-- A thin, flat part is easy to miss or let
-  slip: close across the thin side, and compare `width_m` with the part's
-  thickness before lifting; `holding` False or a width far from it is a miss.
+- For thin parts, compare `width_m` with the expected contact thickness.
+  A narrow grip can fall below the `holding` threshold. Inspect the contact
+  in the wrist view. During motion, track the working arm's measured
+  `gripper` opening in `robo.state()` and watch for drift relative to the pads.
 - A top grasp with these tools: `locate` the object; `set_gripper(arm, OPEN)`;
   `move_to` above it pointing down (`pitch=90`, 8-10 cm above `top_z`) and
   `locate` it again from there (see Perception); turn to `yaw=grasp_yaw` and
@@ -144,10 +144,11 @@ asset.
   passing on either side of it, to about half its height.  An approach from
   short of the object, towards the robot, is often out of reach this close to
   the base.
-- Once aligned, lower with `path="line"`. For a simple set-down, target
-  grasp-point z = support top + distance from grasp point down to the object
-  bottom + a few mm. Check that the fingers clear the support. Release near
-  the support and lift straight up before moving sideways.
+- Once aligned, lower with `path="line"`. For a simple set-down, estimate
+  contact z at the grasp point as support top plus the current vertical
+  distance down to the object bottom. Approach just above contact, then
+  seat the load gently. Check support and finger clearance before opening.
+  Withdraw clear of the object before moving sideways.
 
 ## Perception
 - Three colour cameras, 640x480, and no depth image.  `cam_head` is the

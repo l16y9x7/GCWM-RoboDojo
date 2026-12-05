@@ -43,12 +43,13 @@ def test_import_audit_and_workspace_guard_remain_active(tmp_path):
 def test_the_contract_includes_planning_motion_and_image_context_rules():
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
     flat = " ".join(contract.split())
-    assert "## Module 1: Planning and Summary Pattern" in contract
-    assert "## Module 2: Planning Principles" in contract
-    assert "## Module 3: Motion Rules" in contract
+    assert "## Planning and summaries" in contract
+    assert "## Planning principles" in contract
+    assert "## Motion rules" in contract
     assert "Plan (before the first tool call" in contract
     assert "Summary (after every tool result)" in contract
-    assert "Plan follows planning principles: yes / no / not applicable" in contract
+    assert "Next step and where to stop for observation" in contract
+    assert "offset_below_grasp" in contract and "pause lateral travel" in contract
     assert "from opposite sides" in contract
     assert "Move to a pre-grasp position near the target" in contract
     assert "closing the gripper from the current position should grasp the object" in flat
@@ -63,6 +64,6 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "both arms are home" not in flat and "fully open" not in flat
     assert "### Insertion" in contract
     assert "Insert only after alignment is confirmed" in contract
-    assert "max_context_images" in contract
+    assert "max_context_images" not in contract
     assert "head view and both wrist views" not in contract
     assert "vertically downward orientation" not in contract

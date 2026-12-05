@@ -23,7 +23,8 @@ def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
     assert [item["status"] for item in plan] == ["completed", "active", "pending"]
     assert [(m["id"], m["status"]) for m in plan] == [(m["id"], m["status"]) for m in summary]
     assert all("target" in m and "evidence" in m for m in plan)
-    assert all("observation" in m for m in summary)
+    assert all(set(m) == {"id", "status"} for m in summary)
+    assert "observation=" not in prompt
 
 
 def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monkeypatch):
@@ -43,9 +44,13 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     prompt = build_harness_prompt("")
     for prefix, obj in (("plan", plan), ("verify", harness.Verify())):
         for name, method in inspect.getmembers(obj, inspect.ismethod):
-            if not name.startswith("_"):
-                signature = str(inspect.signature(method)).replace("'", '"')
-                assert f"{prefix}.{name}{signature}" in prompt
+            if name.startswith("_"):
+                continue
+            sig = inspect.signature(method)
+            # The legacy keyword is accepted for replay but omitted from new prompts.
+            params = [p for p in sig.parameters.values() if p.name != "observation"]
+            signature = str(sig.replace(parameters=params)).replace("'", '"')
+            assert f"{prefix}.{name}{signature}" in prompt
     plan.set_goal("move the object")
     plan.add_milestone("grasp", target="held", evidence="visual confirmation")
     assert plan.show()["milestones"][0]["id"] == 1
@@ -53,11 +58,16 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     assert events == []
     assert plan.set_next(1)["next"] == "grasp"
     assert plan.show()["milestones"][0]["status"] == "active"
-    progress = harness.Verify().check_result("grasp", {"status": "passed"})
+    progress = harness.Verify().check_result(
+        "grasp", {"status": "passed", "observation": "old label"}, observation="old label"
+    )
+    assert "observation" not in progress and "old label" not in progress["evidence"]
     assert progress["plan_status"] == "active"
     harness.Verify().check("grasp", ok=False, evidence="not yet lifted")
     assert plan.show()["milestones"][0]["status"] == "active"
-    check = harness.Verify().check(1, ok=True, evidence="object lifted with gripper")
+    check = harness.Verify().check(1, ok=True, evidence="object lifted with gripper",
+                                   observation="old label")
+    assert "observation" not in check and check["evidence"] == "object lifted with gripper"
     assert (check["milestone_id"], check["milestone"]) == (1, "grasp")
     assert plan.show()["milestones"][0]["status"] == "completed"
     # Existing callers can still mark a verified milestone with the old spelling.

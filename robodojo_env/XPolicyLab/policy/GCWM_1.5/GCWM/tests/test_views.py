@@ -10,8 +10,10 @@ from PIL import Image
 
 from GCWM.arms import ArmToolkit
 from GCWM.evidence import MilestoneRecorder
+from GCWM.harness import build_harness_prompt
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
+from GCWM.play import build_prompt
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 from GCWM.views import CAMERAS, _review_indices
 
@@ -132,12 +134,23 @@ def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_
 
 def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
+    prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
+    for removed in ("max_context_images", "human debugging", "policy self-checks",
+                    "np.linalg.lstsq", "Scene facts / unresolved questions", "Boundary of this call",
+                    "Plan follows planning principles", "Action follows motion rules", "Module 2"):
+        assert removed not in prompt
+    for camera, meta in robot.intrinsics.items():
+        assert f"{camera}  shape={meta['shape']}  K={meta['intrinsic_matrix']}" in prompt
     initial = [tmp_path / "steps/0000" / (c + ".png") for c in CAMERAS]
     calls = [("python", {"code": "robo.show('cam_right_wrist', step=0)", "image_return": "none"}),
              ("finish", {"status": "stuck", "summary": "offline check"})]
     seen = []
 
     def post(url, body, timeout_s):
+        # The opening overview is removed on turn two, but calibration stays in the text.
+        assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
+                   for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]
                      if isinstance(msg.get("content"), list) for part in msg["content"]
                      if part["type"] == "image_url"])
@@ -146,7 +159,7 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
         return 200, {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": "", "tool_calls": [call]}}]}
 
-    run_openai_agent("test", initial, tools, model="offline", base_url="http://localhost/v1",
+    run_openai_agent(prompt, initial, tools, model="offline", base_url="http://localhost/v1",
                      api_key=None, max_turns=3, budget_s=10, out_dir=tmp_path / "run",
                      transport=post, nudges=0, initial_image_cameras=list(CAMERAS),
                      history_image_cameras=["cam_head"], history_milestones_only=True)

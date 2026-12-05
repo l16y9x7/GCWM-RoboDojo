@@ -165,12 +165,14 @@ HARNESS_FILES = {
                 if not self.path.exists():
                     self.path.write_text("", encoding="utf-8")
 
+            # Both methods still accept the old observation keyword for saved scripts.
+            # Evidence is the only verification text returned to the model.
             def check(self, milestone, *, ok, evidence, observation=""):
                 if not isinstance(ok, bool):
                     raise TypeError("ok must be a verified bool")
                 record = {"milestone": milestone, "ok": ok,
                           "plan_status": "completed" if ok else "active",
-                          "evidence": str(evidence), "observation": str(observation)}
+                          "evidence": str(evidence)}
                 return self._append(record, capture=True)
 
             def check_result(self, milestone, result, *, observation=""):
@@ -189,14 +191,16 @@ HARNESS_FILES = {
                         status = "passed"
                 if status not in {"passed", "failed", "needs_verification"}:
                     raise ValueError(f"invalid primitive result status: {status!r}")
+                fallback = result
+                if isinstance(result, dict) and "observation" in result:
+                    fallback = {k: v for k, v in result.items() if k != "observation"}
                 record = {
                     "milestone": milestone, "kind": "primitive_result",
                     "primitive": str(value("primitive", type(result).__name__)), "status": status,
                     "ok": None if status == "needs_verification" else status == "passed",
                     "action_ok": value("action_ok", status == "passed"),
                     "plan_status": "active",
-                    "evidence": str(value("evidence", repr(result))),
-                    "observation": str(observation or value("observation", "")),
+                    "evidence": str(value("evidence", repr(fallback))),
                     "error": value("error"),
                 }
                 return self._append(record, capture=status == "failed")
@@ -212,8 +216,8 @@ HARNESS_FILES = {
                 elif isinstance(ref, int) or plan.get("milestones"):
                     raise KeyError(
                         f"Unknown milestone {ref!r}. Read plan.show()['milestones'] and "
-                        "repeat only the check with its integer id. Keep action labels in "
-                        "observation. Do not repeat the motion to fix this reference."
+                        "repeat only the check with its integer id. "
+                        "Do not repeat the motion to fix this reference."
                     )
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
@@ -266,17 +270,16 @@ Register each item once with `plan.add_milestone(name, target=..., evidence=...)
 Read the assigned IDs with `plan.show()["milestones"]`. Use the integer ID in
 `plan.set_next(2)`, `plan.mark(2, ...)`, `verify.check_result(2, result)` and
 `verify.check(2, ok=..., evidence=...)`. A unique registered name also works.
-Keep action labels in `observation`. Reuse the milestone ID for each action
-toward the same target, for example `verify.check_result(2, move, observation="approach")`.
+Reuse the milestone ID for each action toward the same target.
 
-In later summaries keep one short dictionary per milestone. Give actual observations
-separately from the planned evidence. Do not repeat unchanged targets.
+In later summaries give only the ID and status of each milestone. Report new
+evidence once in the turn summary.
 
 ```json
 [
-  {"id": 1, "status": "completed", "observation": "Region visible in the opening view"},
-  {"id": 2, "status": "active", "observation": "Alignment remains unclear in the wrist view"},
-  {"id": 3, "status": "pending", "observation": ""}
+  {"id": 1, "status": "completed"},
+  {"id": 2, "status": "active"},
+  {"id": 3, "status": "pending"}
 ]
 ```
 
@@ -295,8 +298,8 @@ def build_harness_prompt(base_prompt: str) -> str:
         "plan.set_next(name)\n"
         'plan.mark(name, status, *, note="")\n'
         "plan.show()\n"
-        'verify.check_result(milestone, result, *, observation="")\n'
-        'verify.check(milestone, *, ok, evidence, observation="")\n'
+        "verify.check_result(milestone, result)\n"
+        "verify.check(milestone, *, ok, evidence)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
         "Use only `pending`, `active` and `completed` for milestones. "
@@ -308,11 +311,10 @@ def build_harness_prompt(base_prompt: str) -> str:
         "`verify.check`, a failed `verify.check_result`, and "
         "`plan.mark(name, 'completed')` capture the current three-view "
         "overview. Each caption describes the image immediately below it. Milestone images "
-        "show the scene at the labeled step and reflect your own assessment. Check the "
+        "show the scene at the labeled step. Check the "
         "step before treating one as current. Matching action and milestone views share one image. "
         "History keeps the latest checkpoint per milestone. New image batches replace "
-        "ordinary previews and requested originals. Use robo.show only for a camera and "
-        "frame you have seen. Context images are capped by `max_context_images` (default 40). "
-        "Command success alone is not physical success.\n\n"
+        "ordinary previews and requested originals. Use `robo.show` to revisit a previously "
+        "shown camera, step and frame even after its image leaves context.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

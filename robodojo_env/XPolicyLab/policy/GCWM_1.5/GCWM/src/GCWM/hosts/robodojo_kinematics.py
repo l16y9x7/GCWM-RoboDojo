@@ -118,9 +118,19 @@ def _homogeneous(rot: np.ndarray, pos: Sequence[float]) -> np.ndarray:
     return out
 
 
-_ORIGINS = tuple(
-    _homogeneous(_rot_z(rpy[2]) @ _rot_y(rpy[1]) @ _rot_x(rpy[0]), xyz) for xyz, rpy, _ in _CHAIN
-)
+def urdf_origin(xyz: Sequence[float], rpy: Sequence[float]) -> np.ndarray:
+    """URDF joint origin in metres and fixed-axis roll, pitch, yaw in radians."""
+    roll, pitch, yaw = rpy
+    return _homogeneous(_rot_z(yaw) @ _rot_y(pitch) @ _rot_x(roll), xyz)
+
+
+def camera_transform(pos: Sequence[float], ori: Sequence[float]) -> np.ndarray:
+    """RoboDojo camera config uses intrinsic XYZ in degrees (utils/rotations.py)."""
+    x, y, z = map(math.radians, ori)
+    return _homogeneous(_rot_x(x) @ _rot_y(y) @ _rot_z(z), pos)
+
+
+_ORIGINS = tuple(urdf_origin(xyz, rpy) for xyz, rpy, _ in _CHAIN)
 _AXES = tuple(np.asarray(axis) for _, _, axis in _CHAIN)
 _BASE_T = {arm: _homogeneous(_rot_z(yaw), xyz) for arm, (xyz, yaw) in BASES.items()}
 
@@ -437,6 +447,7 @@ __all__ = [
     "TIP_OFFSET",
     "angles",
     "best_solution",
+    "camera_transform",
     "clearance_violations",
     "fk",
     "frames",
@@ -449,4 +460,5 @@ __all__ = [
     "slerp",
     "solve",
     "tcp",
+    "urdf_origin",
 ]

@@ -173,7 +173,6 @@ def _milestone_caption(context: dict[str, Any]) -> str:
         ("Target", milestone.get("target")),
         ("Evidence" if verification else "Criterion",
          verification.get("evidence") or milestone.get("evidence")),
-        ("Observation", verification.get("observation")),
         ("Note", milestone.get("note")),
     ):
         text = " ".join(str(value or "").split())

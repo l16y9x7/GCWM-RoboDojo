@@ -570,7 +570,7 @@ class ArmToolkit:
 
 
 INTERACTION_PROTOCOL = """\
-## Module 1: Planning and Summary Pattern
+## Planning and summaries
 
 Use an observe-plan-act-review loop. Decide what to do next from the actual
 images and robot state; do not treat a successful action command as task
@@ -583,56 +583,33 @@ a pick-and-place plan should include:
 
 1. Locate the target object.
 2. Reach and confirm alignment at the pre-grasp position.
-3. Grasp the object and confirm the grasp.
-4. Plan the carry height, lift until the entire load clears the route and
-   destination, then move above the placement point and confirm alignment.
+3. Grasp the object and check that it follows the lift without slipping.
+4. Lift clear of the route and destination. Recheck the hold and clearance
+   during risky transfers. Confirm alignment above the placement point.
 5. Place the object and confirm placement.
 6. Bring the robot to the final state the task description requires (for
    example, grippers open and both arms back at their initial poses, or the
    object still held) and confirm it.
 
-The complete plan must state the final goal, known scene facts, and unresolved
-questions. For every milestone, specify its target state and observable
-completion evidence. If a prerequisite is
-missing (for example, a demonstration still needs to be observed), plan and
-complete that prerequisite first; write the complete task plan before the
-first task action.
+Write the complete plan before the first task action. Give observable evidence
+for each target. Update the plan when observations change. If evidence is
+missing, inspect before acting on the result. Keep reports brief.
 
-After every tool result and before the next call, briefly report the result and
-evidence, unresolved questions, and the status and evidence for every
-milestone. Use `pending` for work awaiting its turn, `active` for work underway
-or awaiting correction, and `completed` only after verifying the target state.
-Describe obstacles in the evidence or note. Also judge whether the current plan follows Module 2 and
-whether the action just taken followed Module 3; for each, answer `yes`, `no`,
-or `not applicable` and give a brief reason. Confirm a milestone only when its
-planned completion evidence is present; command success or script completion
-alone is not evidence. When evidence is insufficient or unexpected, observe
-and adjust before taking an action that depends on an unconfirmed result.
-Keep the plan current as new evidence arrives. Keep summaries useful and do
-not reveal hidden reasoning.
-
-Use these formats, omitting fields that do not apply to the task:
-
-Plan (before the first tool call; give the complete plan when prerequisites are
-available):
+Plan (before the first tool call)
 - Goal: ...
-- Scene facts / unresolved questions: ...
 - Complete milestone plan: use the numbered dictionary format above. List every
   stage in dependency order with id, name, target, evidence and status.
-- If prerequisites are missing: steps to complete them first; then the full
-  task plan once they are met
-- Boundary of this call: only ...; inspect ... when it returns
+- If prerequisites are missing, describe how to obtain them first and give
+  the full plan once they are met.
 
-Summary (after every tool result):
+Summary (after every tool result)
 - Action and result this turn: ...
 - Evidence / unresolved questions: ...
-- Status of every milestone: use the compact dictionaries above with the same
-  id, current status (`pending` / `active` / `completed`) and actual observation
-- Plan follows planning principles: yes / no / not applicable; reason: ...
-- Action follows motion rules: yes / no / not applicable; reason: ...
-- Next step and call boundary: ...
+- Status of every milestone: give only `id` and `status` in each dictionary
+  (`pending` / `active` / `completed`).
+- Next step and where to stop for observation: ...
 
-## Module 2: Planning Principles
+## Planning principles
 
 When one hand performs the task and the other is idle, first inspect the
 initial images and both arm states. Make establishing an observer pose for the
@@ -665,51 +642,62 @@ Inspect the images and robot state and confirm the required final state before
 submitting the task. Do not submit while the task result or any part of the
 required final state is unconfirmed.
 
-## Module 3: Motion Rules
+## Motion rules
 
 ### Grasping
 
-Follow this procedure to grasp an object:
+Choose a grasp point and approach that give both finger pads solid contact,
+limit rotation under the object's weight and leave room for release. Check
+that the arm can reach the required carry height and placement pose.
 
 1. Move to a pre-grasp position near the target and stop before closing the
    gripper.
-2. Check whether the position is accurate: closing the gripper from the
-   current position should grasp the object. Reposition or make a small
-   correction if needed.
-3. Close the gripper, then use gripper feedback and visual information to
-   confirm a stable grasp.
+2. Approach the chosen contact point. Check alignment before closing. Verify
+   that closing the gripper from the current position should grasp the object.
+   Correct the position if needed.
+3. Close the gripper. Note its opening and where the object meets the pads
+   in the wrist view. Use these as a reference during lifting and transport.
 
 ### Picking Up
 
 Warning: Do not pick up irregular objects that are prone to slipping with the
 gripper oriented vertically downward.
 
-Before carrying an object sideways, plan how high to lift it. Check that
-the intended grasp can reach this height over the destination.
-
-1. Estimate the highest world z under the full width of the load along the
-   route, including the destination support, container rim, existing stack
-   and nearby obstacles. Update this estimate after each placement.
-2. Allow for how far the lowest point of the object or fingers extends
-   below the grasp point. Use the largest offset over any planned rotation.
-   Set `carry_z >= highest_z + offset_below_grasp + margin`. Aim for 5 cm
-   of free space (0.05 m) and allow more for uncertain heights, tilt or swing.
-3. With the gripper closed, lift straight up first. Check the actual grasp
-   point height and the images to confirm a secure hold and enough clearance.
-   A small test lift may confirm the grasp but still leave the load too low.
-4. Only then move sideways at the verified height. If clearance is uncertain
-   or unreachable, inspect again, route around the obstacle or replan the
-   grasp. Avoid diagonal shortcuts that cross a rim while rising or descending.
+1. Lift straight up with the gripper closed. For an uncertain grasp, start
+   with a short test lift. Check that the object follows and stays seated
+   between the pads. Use another view to judge tilt and the underside.
+2. Before moving sideways, estimate `highest_z` across the full swept width
+   of the load, including the current destination, rims, stacks and obstacles.
+   Refresh this estimate when the scene changes.
+3. Plan `carry_z >= highest_z + offset_below_grasp + margin`. Use the largest
+   plausible drop from the grasp point to any part of the load or fingers,
+   including the far edge as the load tilts, swings or rotates. Even at a
+   constant gripper height the load can sink. Aim for 0.05 m of free space
+   after allowing for this motion. Increase the margin for uncertain geometry.
+   In the lift milestone evidence, give the estimated clearance and its
+   assumptions. If the lowest point is hidden, bound it conservatively or
+   inspect another view before confirming clearance.
+4. With a stable hold, lift to the planned height and check actual clearance
+   before moving sideways. If space is tight, lift higher within reach, take
+   a clearer route or change the grasp. Avoid crossing an edge while rising
+   or descending.
+5. For long moves or grasps prone to slipping, use short level segments in separate calls.
+   Check after each segment and before crossing an obstacle. Compare wrist views
+   and gripper opening with the last secure hold. If the object slides, tilts
+   unexpectedly or the fingers close further, pause lateral travel and inspect.
+   If slipping, lower onto a reachable clear support and regrasp when possible.
+   If already lost, locate the object again before moving.
 
 ### Placement
 
 Follow this procedure to place an object:
 
 1. Keep the gripper closed at carry height until the object is over the target.
-2. Check horizontal alignment and the descent path. Correct lateral errors
-   while still clear of the rim, stack and surrounding objects.
-3. Lower the arm until the object is stably resting on the supporting surface
-   or inside the container.
+2. Recheck the object's current pose relative to the fingers. Align the object
+   with the target while the whole load is still clear. Allow room for the
+   fingers to open and withdraw.
+3. Lower along a clear path. Check that the intended support takes the weight
+   and that the object is stable before releasing.
 4. Open the gripper, then inspect the images and state to confirm that the
    object is stably placed.
 
@@ -764,9 +752,7 @@ Normal Python imports work, including other installed libraries and workspace
 modules. Use the documented signatures or `inspect.signature(fn)` for public
 APIs. Use only permitted episode inputs. Keep files inside the workspace and
 avoid private state, shell commands, network access and package installation.
-If an import is missing, switch methods. NumPy supports image operations and
-linear least squares (`np.linalg.lstsq`). For nonlinear fits without a solver,
-consider a bounded search.
+If an import is missing, switch methods.
 
 # How the episode is scored
 
@@ -823,20 +809,6 @@ IMAGE_NOTES = {
     ),
     "none": ("Camera images are never attached; rely on the returned state and results."),
 }
-
-IMAGE_CONTEXT_NOTE = (
-    "Use the structured `harness.Plan` and `harness.Verify` workspace APIs to record task "
-    "milestones and evidence. Explicit `verify.check(...)`, failed `verify.check_result(...)`, "
-    "and `plan.mark(name, 'completed')` capture a synchronized three-view "
-    "overview. With the default OpenAI history settings, a new image "
-    "batch removes ordinary historical views and keeps only the latest overview "
-    "for each milestone with evidence. The latest batch can still contain every available camera "
-    "and displayed image, subject to `max_context_images` (default 40). "
-    "Camera lookup is restricted to the exact step, frame and camera already shown to you. "
-    "These views remain available after leaving context. Filtered views in the host archive "
-    "are for human debugging only. Do not read the archive directly. These statuses are policy "
-    "self-checks, not the benchmark's success verdict."
-)
 
 #: What a tool result holds besides images, per feedback mode.
 FEEDBACK_NOTES = {
@@ -951,11 +923,7 @@ def _arm_contract(
     robot: dict[str, str] | None = None,
 ) -> str:
     words = dict(DEFAULT_ROBOT, **(robot or {}))
-    image_note = (
-        IMAGE_NOTES[images].format(show_examples=words["show_examples"])
-        + " "
-        + IMAGE_CONTEXT_NOTE
-    )
+    image_note = IMAGE_NOTES[images].format(show_examples=words["show_examples"])
     feedback_note = FEEDBACK_NOTES[feedback]
     ending_note = ENDING_NOTES[budget_mode].format(
         budget_s=budget_s,
