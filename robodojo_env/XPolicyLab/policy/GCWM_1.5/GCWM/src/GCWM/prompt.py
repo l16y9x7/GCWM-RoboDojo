@@ -41,7 +41,7 @@ def _annotation(value: Any) -> str:
     return str(value).replace("typing.", "")
 
 
-def _format_parameters(sig: inspect.Signature) -> list[str]:
+def _format_parameters(sig: inspect.Signature, *, compact: bool = False) -> list[str]:
     parts: list[str] = []
     seen_kw_only = False
     for name, param in sig.parameters.items():
@@ -51,7 +51,7 @@ def _format_parameters(sig: inspect.Signature) -> list[str]:
             parts.append("*")
             seen_kw_only = True
         text = name
-        annotation = _annotation(param.annotation)
+        annotation = "" if compact else _annotation(param.annotation)
         if annotation:
             text += f": {annotation}"
         if param.default is not inspect.Parameter.empty:
@@ -68,10 +68,12 @@ def _doc(obj: Any, compact: bool) -> str:
 
 def _render_callable(owner: str, name: str, fn: Any, *, compact: bool) -> str:
     sig = inspect.signature(fn)
-    params = _format_parameters(sig)
+    params = _format_parameters(sig, compact=compact)
     ret = _annotation(sig.return_annotation)
     suffix = f" -> {ret}" if ret else ""
     head = f"{owner}.{name}({', '.join(params)}){suffix}"
+    if compact:
+        return head
     if not compact and len(head) > _LINE:
         joined = ",\n    ".join(params)
         head = f"{owner}.{name}(\n    {joined},\n){suffix}"
@@ -85,6 +87,8 @@ def _render_property(owner: str, name: str, prop: property, *, compact: bool) ->
     if fn is not None:
         ret = _annotation(inspect.signature(fn).return_annotation)
     head = f"{owner}.{name}" + (f" -> {ret}" if ret else "") + "  (read-only attribute)"
+    if compact:
+        return head
     doc = _doc(fn, compact) if fn is not None else ""
     return head + ("\n" + textwrap.indent(doc, "    ") if doc else "")
 
@@ -92,7 +96,7 @@ def _render_property(owner: str, name: str, prop: property, *, compact: bool) ->
 def _render_result_type(cls: type, *, compact: bool) -> str:
     parts = []
     for item in fields(cls):
-        parts.append(f"{item.name}: {_annotation(item.type)}")
+        parts.append(item.name if compact else f"{item.name}: {_annotation(item.type)}")
     head = f"class {cls.__name__}({', '.join(parts)})"
     if not compact and len(head) > _LINE:
         head = f"class {cls.__name__}(\n    " + ",\n    ".join(parts) + ",\n)"
@@ -145,10 +149,7 @@ def api_reference(
     sections: list[str] = []
     if compact:
         sections.append(
-            "Use these signatures directly. For details, run `import inspect` and "
-            f"`print(inspect.getdoc({var}.move_to))`, substituting the relevant method. "
-            "For a returned dataclass use `print(inspect.getdoc(type(result)))`. "
-            "These lookups leave the robot stationary."
+            "For details use `import inspect` and `print(inspect.getdoc(method_or_type))`."
         )
     else:
         class_doc = inspect.getdoc(robot_cls) or ""
@@ -175,17 +176,26 @@ def api_reference(
     ]
     if constants:
         sections.append("Constants:\n" + "\n".join(f"    {c}" for c in constants))
+    public = _public_members(robot_cls)
+    skills = [name for name in ("transfer", "insert", "home") if name in public]
+    if skills:
+        sections.append("Executable skills (preview=True checks without moving):\n" +
+                        "\n".join(_render_callable(var, name, public.pop(name), compact=compact)
+                                  for name in skills))
     members: list[str] = []
-    for name, member in _public_members(robot_cls).items():
+    for name, member in public.items():
+        if name in {"handoff", "preview_home"}:
+            continue  # Compatibility names used by saved cells.
         if isinstance(member, property):
             members.append(_render_property(var, name, member, compact=compact))
         else:
             members.append(_render_callable(var, name, member, compact=compact))
-    sections.append(f"Methods and attributes of `{var}`:\n\n" + "\n\n".join(members))
+    sep = "\n" if compact else "\n\n"
+    sections.append("Motion, sensing and state:\n" + sep.join(members))
     result_types = tuple(getattr(robot_cls, "RESULT_TYPES", ()))
     results = [_render_result_type(cls, compact=compact) for cls in result_types if is_dataclass(cls)]
     sections.append(
-        "Read frozen dataclass fields as attributes.\n\n" + "\n\n".join(results)
+        "Read result fields as attributes:\n" + sep.join(results)
     )
     # A robot without ``done`` never ends an episode as "terminated".
     absent = frozenset(getattr(robot_cls, "ABSENT_MEMBERS", ()))

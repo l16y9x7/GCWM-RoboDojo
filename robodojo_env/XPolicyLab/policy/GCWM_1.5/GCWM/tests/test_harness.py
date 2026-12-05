@@ -53,12 +53,13 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
             params = [p for p in sig.parameters.values() if p.name != "observation"]
             signature = str(sig.replace(parameters=params)).replace("'", '"')
             assert f"{prefix}.{name}{signature}" in prompt
-    plan.set_goal("move the object")
-    plan.add_milestone("grasp", target="held", evidence="visual confirmation")
+    assert plan.set_goal("move the object") == {"goal": "move the object"}
+    assert plan.add_milestone("grasp", target="held", evidence="visual confirmation") == {
+        "id": 1, "name": "grasp", "status": "pending"}
     assert plan.show()["milestones"][0]["id"] == 1
     assert plan.show()["milestones"][0]["status"] == "pending"
     assert events == []
-    assert plan.set_next(1)["next"] == "grasp"
+    assert plan.set_next(1) == {"next": "grasp", "next_id": 1, "status": "active"}
     assert plan.show()["milestones"][0]["status"] == "active"
     progress = harness.Verify().check_result(
         "grasp", {"status": "passed", "observation": "old label"}, observation="old label"
@@ -72,6 +73,12 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     assert "observation" not in check and check["evidence"] == "object lifted with gripper"
     assert (check["milestone_id"], check["milestone"]) == (1, "grasp")
     assert plan.show()["milestones"][0]["status"] == "completed"
+    for preview in (dict(feasible=False, reason="collision"), dict(feasible=True),
+                    dict(preview=True, feasible=False, steps_used=0, reached=False)):
+        report = harness.Verify().check_result(1, preview)
+        assert report["status"] == "preview" and report["feasible"] == preview["feasible"]
+        assert report["ok"] is None and report["action_ok"] is None
+        assert report["plan_status"] == plan.show()["milestones"][0]["status"] == "completed"
     # Existing callers can still mark a verified milestone with the old spelling.
     plan.mark("grasp", "confirmed")
 
@@ -87,6 +94,14 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     assert plan.show()["milestones"][1]["status"] == "active"
     plan.add_milestone("lift", target="a separate lift")
     assert plan.set_next(3)["next_id"] == 3
+    uncertain = SimpleNamespace(holding=None, opening=0)
+    for action in (uncertain, SimpleNamespace(left=uncertain, right=None, reached=True)):
+        report = harness.Verify().check_result(3, action)
+        assert report["status"] == "needs_verification" and report["ok"] is None
+    refused = harness.Verify().check_result(3, dict(preview=False, feasible=False, steps_used=0))
+    assert refused["status"] == "failed"
+    moved = harness.Verify().check_result(3, dict(reached=True))
+    assert moved["status"] == "passed" and moved["plan_status"] == "active"
     plan.mark(3, "completed")
     assert events[-1][1]["milestone"]["id"] == 3
     assert [m["status"] for m in plan.show()["milestones"]] == ["completed", "active", "completed"]

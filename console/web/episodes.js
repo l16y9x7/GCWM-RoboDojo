@@ -95,6 +95,37 @@ function refreshEpisodeLive() {
   });
 }
 
+function stepUsageText(row) {
+  const notes = [];
+  if (row.sim_step_source === 'frame') notes.push('最后记录帧');
+  if (row.sim_step_source === 'policy') notes.push('策略记录');
+  if (row.step_limit_source === 'task') notes.push('上限取自任务配置');
+  return `${row.sim_step ?? '—'} / ${row.step_limit ?? '—'}` + (notes.length ? `（${notes.join('，')}）` : '');
+}
+
+function withRunBudget(row, item) {
+  return row.step_limit_source !== 'runtime' && item?.step_limit > 0
+    ? {...row, step_limit: item.step_limit, step_limit_source: 'runtime'} : row;
+}
+
+function pythonUsageText(row) {
+  if (row.python_calls == null || !row.python_call_limit) return '';
+  return `${row.python_calls} / ${row.python_call_limit}` + (row.python_budget_exhausted ? '（已耗尽）' : '');
+}
+
+function pythonUsageLine(row) {
+  const value = pythonUsageText(row);
+  return value ? `<span class="sub">Python 调用 ${escapeHtml(value)}</span>` : '';
+}
+
+function episodeStepUsage(row) {
+  // Older results may have a runtime limit only on the matching scheduler item.
+  const id = row.identity || {};
+  const batch = state.batches.find(b => b.batch_id === id.batch_id);
+  const item = batch?.items?.find(i => i.simulation_run_id && i.simulation_run_id === id.simulation_run_id);
+  return stepUsageText(withRunBudget(row, item));
+}
+
 function renderEpisodeLive() {
   const panel = document.querySelector('[data-slot="episode-live"]');
   const rows = episodeLiveItems().filter(row => !state.selectedEpisodeTask || row.task_name === state.selectedEpisodeTask);
@@ -150,7 +181,7 @@ function renderEpisodePicker() {
     const key = episodeKey(row);
     const selected = key === state.selectedEpisodeKey;
     const verdict = resultVerdict(row.result);
-    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><small class="episode-command-badge" data-snapshot-badge="${escapeHtml(key)}">正在检查命令记录…</small></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
+    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><span class="episode-record-meta">仿真步 / 上限 ${escapeHtml(episodeStepUsage(row))}</span>${pythonUsageLine(row)}<small class="episode-command-badge" data-snapshot-badge="${escapeHtml(key)}">正在检查命令记录…</small></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
   }).join('') || `<div class="episode-empty">${!state.selectedEpisodeBatchId ? '选择批次后，在这里选择任务。' : !state.selectedEpisodeTask ? '选择任务后查看已有记录。' : '这个任务在所选批次中暂无结果记录。'}</div>`;
   if (list._html !== html) { list.innerHTML = html; list._html = html; }
   updateCommandBadges(list);
@@ -171,6 +202,23 @@ function renderEpisodePicker() {
     : '暂无记录';
   document.querySelector('[data-episode-page="-1"]').disabled = state.episodePage <= 1;
   document.querySelector('[data-episode-page="1"]').disabled = state.episodePage >= pageCount;
+}
+
+async function loadOlderEpisodes(batchId) {
+  // The global index only contains the newest 500 runs. Fetch all attempts
+  // for the selected batch, including retries that fell outside that window.
+  if (!batchId || !state.resultsTruncated || state.fullResultBatch === batchId) return;
+  const index = state.results;
+  state.fullResultBatch = batchId;
+  try {
+    const data = await api(`/batches/${encodeURIComponent(batchId)}/results`);
+    if (state.results !== index || state.fullResultBatch !== batchId) return;
+    state.results = index.filter(r => r.identity?.batch_id !== batchId)
+      .concat((data.results || []).filter(r => !isOptimisticallyDeleted(r)));
+    if (state.selectedEpisodeBatchId === batchId) renderEpisodePage();
+  } catch {
+    if (state.results === index && state.fullResultBatch === batchId) state.fullResultBatch = null;
+  }
 }
 
 function renderEpisodePage() {
@@ -195,6 +243,7 @@ function renderEpisodePage() {
     state.selectedEpisodeBatchId = state.batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id
       || firstBatchRecord?.identity?.batch_id || state.batches[0]?.batch_id || null;
   }
+  loadOlderEpisodes(state.selectedEpisodeBatchId);
   refreshEpisodeLive();
   renderEpisodePicker();
   renderEpisodeLive();
@@ -279,7 +328,7 @@ async function openEpisode(key, pushHistory = true) {
     if (state.episodeRequest !== request) return;
     state.selectedEpisodeReplay = replay;
     state.episodeReplayLoading = false;
-    if (!replay.load_error) {
+    if (!replay.load_error && replay.events?.[0]?.type === 'user' && replay.events[0].source !== 'prompt.txt') {
       state.episodeCache.set(key, {result, replay, at: Date.now()});
       while (state.episodeCache.size > 4) state.episodeCache.delete(state.episodeCache.keys().next().value);
     }
@@ -443,6 +492,8 @@ function renderEpisodeDetail(result, replay, main, info) {
     ['任务', result.task_name || '未记录'], ['Seed', result.seed ?? '—'], ['布局', result.layout_id ?? '未记录'],
     ['批次', episodeBatchName(identity.batch_id)], ['策略服务', result.policy_id || '未记录'],
     ['GPU / 工位', identity.workstation_id ? workstationLabel(identity) : '未记录'],
+    ['仿真步 / 上限', episodeStepUsage(result)],
+    ...(pythonUsageText(result) ? [['Python 调用 / 上限', pythonUsageText(result)]] : []),
     ['运行时长', result.duration_seconds == null ? '未记录' : `${Number(result.duration_seconds).toFixed(1)} 秒`],
     ['开始时间', result.episode_started_at || result.started_at ? fmtTime(result.episode_started_at || result.started_at) : '未记录'], ['完成时间', result.finished_at ? fmtTime(result.finished_at) : '未记录'],
   ];

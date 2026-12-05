@@ -300,6 +300,49 @@ class HistoryTests(unittest.TestCase):
         row, = history.live_items('batch', [dict(item, state='preparing', task_name='deposit_coin')])
         self.assertEqual(row['step_limit'], 300)
 
+    def test_steps_survive_finalization_and_backfill_old_manifests(self):
+        agents = self.base / 'agents'
+        run = agents / 'deposit_coin_l0_s0-1795607757'
+        (run / 'steps/0001').mkdir(parents=True)
+        identity = dict(batch_id='batch', item_id='item', execution_id='exec', simulation_run_id='sim')
+        (run / 'batch_runtime.json').write_text(json.dumps(identity))
+        (run / 'steps/0001/frames.json').write_text('[{"sim_step": 172}]')
+        store = ResultStore(self.base / 'uploads', agent_results_root=agents)
+        row = store.create(dict(identity=identity, task_name='deposit_coin', policy_id='test', seed=0,
+                                result={'success': False}))
+        self.assertEqual((row['sim_step'], row['sim_step_source'], row['step_limit']), (172, 'frame', 300))
+        path = store.record_dir('batch', 'sim') / 'manifest.json'
+        old = json.loads(path.read_text())
+        for key in ('sim_step', 'sim_step_source', 'step_limit', 'step_limit_source'):
+            old.pop(key)
+        path.write_text(json.dumps(old))
+        result = run / 'result.json'
+        (run / 'workspace').mkdir()
+        (run / 'workspace/cell_100.py').touch()
+        result.write_text(json.dumps(dict(env_steps_total=217, env_steps=102, max_episode_steps=700,
+                                          budget_mode='calls', max_turns=100, tool_turns=102, status='call_budget')))
+        row, = store.list_all()['results']
+        self.assertEqual((row['sim_step'], row['step_limit'], row['step_limit_source']), (217, 300, 'task'))
+        self.assertEqual(row['sim_step_source'], 'policy')
+        self.assertEqual((row['python_calls'], row['python_call_limit']), (100, 100))
+        self.assertTrue(row['python_budget_exhausted'])
+        store.finalize('batch', 'sim', {})
+        result.unlink()
+        with patch('result_store.history.configured_step_limit', return_value=999):
+            row, = store.list_batch('batch')['results']
+            self.assertEqual((row['sim_step'], row['step_limit']), (217, 300))
+            self.assertEqual(row['python_calls'], 100)
+
+    def test_terminal_station_counters_override_last_observation_and_config(self):
+        store = ResultStore(self.base / 'uploads')
+        identity = dict(batch_id='batch', item_id='item', execution_id='exec', simulation_run_id='sim')
+        store.create(dict(identity=identity, task_name='deposit_coin', policy_id='test', seed=0))
+        result = dict(success=False, env_steps_total=319, details={'0': dict(sim_step=320, step_limit=320)})
+        store.finalize('batch', 'sim', {'result': result})
+        row = store.get('batch', 'sim')
+        self.assertEqual((row['sim_step'], row['step_limit']), (320, 320))
+        self.assertEqual((row['sim_step_source'], row['step_limit_source']), ('runtime', 'runtime'))
+
     def test_agent_interaction_artifacts_match_manifest_by_batch_and_simulation_run(self):
         agent_root = self.base / 'agent-results'
         agent_run = agent_root / 'stack_blocks_l0_s1-1795607757'
@@ -352,6 +395,39 @@ class HistoryTests(unittest.TestCase):
         )[0].read_bytes().decode())
         self.assertTrue(any(event.get('images') for event in replay['events']))
         self.assertEqual(store.simulation_frames('batch-new', 'sim-new', 1)['frames'][0]['sim_step'], 17)
+
+    def test_finished_replay_recovers_prompt_and_picks_up_late_transcript(self):
+        agents = self.base / "agents"
+        run = agents / "run"
+        (run / "images").mkdir(parents=True)
+        identity = dict(batch_id="batch-new", item_id="item-new", execution_id="exec-new",
+                        simulation_run_id="sim-new")
+        (run / "batch_runtime.json").write_text(json.dumps(identity))
+        (run / "prompt.txt").write_text("saved opening")
+        (run / "images" / "001_step_0000_overview.jpg").write_bytes(b"overview")
+        (run / "openai_events.jsonl").write_text(json.dumps(
+            {"type": "assistant", "content": "first plan"}))
+        store = ResultStore(self.base / "uploads", agent_results_root=agents)
+        store.create(dict(identity=identity, task_name="example", policy_id="p", seed=0,
+                          result={"success": True}))
+        with patch.object(store.history, "_refresh", side_effect=AssertionError("global scan")):
+            events = store.replay("batch-new", "sim-new")["events"]
+            self.assertEqual([e["type"] for e in events], ["user", "assistant", "episode_result"])
+            self.assertEqual(events[0]["source"], "prompt.txt")
+            self.assertEqual(events[0]["text"], "saved opening")
+            self.assertEqual(len(events[0]["images"]), 1)
+            path = run / "messages.json"
+            path.write_text("[")
+            self.assertEqual(store.replay("batch-new", "sim-new")["events"][0]["text"], "saved opening")
+            path.write_text(json.dumps([{"role": "user", "content": "original message"},
+                                        {"role": "assistant", "content": "first plan"}]))
+            events = store.replay("batch-new", "sim-new")["events"]
+            self.assertEqual([e["type"] for e in events], ["user", "assistant", "episode_result"])
+            self.assertEqual(events[0]["text"], "original message")
+            self.assertNotIn("source", events[0])
+            self.assertEqual(store.artifact_path("batch-new", "sim-new", "messages.json")[0], path)
+            (run / "batch_runtime.json").write_text(json.dumps({**identity, "execution_id": "other"}))
+            self.assertFalse(store.replay("batch-new", "sim-new")["available"])
 
     def test_agent_artifacts_require_exact_batch_and_simulation_run(self):
         agent_root = self.base / 'agent-results'

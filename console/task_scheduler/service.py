@@ -2265,6 +2265,19 @@ class SchedulerService:
             return False
         return time.time() - parsed.astimezone(timezone.utc).timestamp() <= self.node_timeout_s
 
+    def execution_step_limit(self, identity):
+        if not isinstance(identity, dict) or not all(isinstance(identity.get(k), str) and identity[k]
+                for k in ("batch_id", "item_id", "execution_id", "simulation_run_id")):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT item_json FROM items WHERE batch_id=? AND item_id=?",
+                                   (identity["batch_id"], identity["item_id"])).fetchone()
+            if row:
+                item = json.loads(row["item_json"])
+                if all(item.get(k) == identity[k] for k in ("execution_id", "simulation_run_id")):
+                    return item.get("step_limit")
+        return None
+
     def get_batch(self, batch_id: str) -> dict[str, Any]:
         with self._lock:
             row = self._batch_row(batch_id)

@@ -92,4 +92,17 @@ expect(['failed', 'queued'], 'queued', '失败', 'failed', 'running');
 expect([{state: 'failed', result: {success: false, source: 'robodojo_runtime'}}], 'completed', '异常', 'error', 'completed');
 expect(['succeeded', 'succeeded'], 'completed', '已完成', 'completed', 'completed');
 expect(['unrecognized'], 'queued', '未知', 'queued', 'running');
+vm.runInContext(`
+  state.batchMetrics['batch-status'] = {items: {'item-0': {
+    simulation_run_id: 'sim1', sim_step: 217, step_limit: 300, step_limit_source: 'task',
+    python_calls: 100, python_call_limit: 100, python_budget_exhausted: true,
+  }}};
+`, context);
+render([{state: 'failed', simulation_run_id: 'sim1'}], 'completed');
+assert.match(element('[data-slot="selected-batch"]').innerHTML, /217 \/ 300（上限取自任务配置）/);
+assert.match(element('[data-slot="current-items"]').innerHTML, /217 \/ 300/);
+assert.match(element('[data-slot="selected-batch"]').innerHTML, /Python 调用 100 \/ 100（已耗尽）/);
+render([{state: 'running', simulation_run_id: 'sim2'}], 'running');
+assert.doesNotMatch(element('[data-slot="selected-batch"]').innerHTML, /217 \/ 300/);
+assert.equal(vm.runInContext("stepUsageText({sim_step: 0, sim_step_source: 'frame'})", context), '0 / —（最后记录帧）');
 console.log(`${checks} batch task status render checks passed.`);

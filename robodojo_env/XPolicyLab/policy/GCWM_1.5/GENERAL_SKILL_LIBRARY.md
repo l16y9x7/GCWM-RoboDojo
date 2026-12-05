@@ -13,6 +13,20 @@ three calibrated RGB cameras. The library does not use depth images, simulator o
 poses, task success flags during the episode, or a trained vision-language-action
 policy. SAM3 is used for text-conditioned image segmentation.
 
+## Choosing a skill
+
+The prompt asks for a short dictionary before motion. One milestone may need
+several skills. Approach, transport and retreat are phases of the current skill.
+For example, Pick names the contact and grip, Place names the destination and
+release condition, and Transfer changes which hand supports the object. Use
+live world coordinates or Python variables. The agent implements each intent
+using the methods below. These dictionaries require no separate tool call.
+
+Transfer, Insert and Home each have one executable method with an optional
+`preview=True` path check. Other intents use arm primitives. This robot has
+a fixed base. `move_to` positions an arm and does not move the base.
+Saved scripts may still use the old names `handoff` and `preview_home`.
+
 ## Skill catalog
 
 | Skill | `robo` interface | Capability and result |
@@ -22,10 +36,13 @@ policy. SAM3 is used for text-conditioned image segmentation.
 | Find objects by description | `robo.segment(text_prompt, camera, min_score=0.2)` | Run SAM3 text-conditioned segmentation and return whether a match was found, its score, pixel centroid, area, and bounding box. A match is a best textual match, not identity verification. |
 | Estimate object geometry in 3D | `robo.locate(text_prompt, camera, min_score=0.2)` | Measure a segmented object in the table/world frame, returning its center, top height, height, footprint dimensions, long-axis direction, and top-grasp yaw when measurable. Multiple camera views can constrain the estimate; one-view height is explicitly uncertain. |
 | Ground an image pixel in the world | `robo.back_project(row, col, camera)` | Map a selected pixel ray to the visible world surface and return its 3D point. Thin parts, edges, or occlusion can make a pixel ambiguous; a segmentation centroid is usually a better target. |
-| Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path)` | Solve inverse kinematics for the requested grasp-point pose and execute a straight-line, automatic, or joint-space path. The other arm is held stationary. Results report reach, blocking, distance, and action-step information. |
+| Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path, speed=1, opening=None)` | Set speed from 0.05 to 1. Lower values subdivide the same joint path. A fractional opening requires OPEN and applies from the first action. Each moving side of `move_both` accepts the same options. |
+| Observe settling | `robo.wait(steps)` | Advance the simulation while holding both arms and repeating their grip commands. Returns steps used and whether the episode ended. |
+| Insert along an axis | `robo.insert(target, direction, depth, arm=arm, tip_offset=offset, preview=True)` | Name an entrance for SAM3 or supply its world position. Use two views or project onto a known entrance plane with `plane_point`. Orient and align the held tip first. Execute with `preview=False` and inspect seating before releasing. |
 | Consult an official example | `robo.demo()`, `robo.demo(frames=[...])`, `robo.demo(start=30, end=60, count=6)` | Inspect a head-camera grid and estimated gripper events. Request selected three-view frames as needed. Measure poses in the live scene. |
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read the measured opening and estimated width when available. |
-| Return arms to their start configuration | `robo.home(arm="both")` | Return one or both arms to their episode-start joint configuration while retaining gripper state. The result reports whether the target was reached. |
+| Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
+| Home | `robo.home(arm="both", avoid=None, preview=False)` | Check the lift and joint swing against the table, both arms and optional world boxes supplied as pairs of minimum and maximum corners. Use the same boxes for preview and execution. Inspect carried loads and unlisted objects separately. |
 | Inspect motion-time simulator views | `robo.sim_frames(step=-1, sim_step=None)` | Read ordered RGB frames captured by the RoboDojo bridge during a primitive, optionally selecting a frame within that primitive. This is available when the backend records simulator frames. |
 
 ## Shared operating rules
@@ -42,7 +59,7 @@ policy. SAM3 is used for text-conditioned image segmentation.
 - Check pad contact and whether the object moves with the gripper. After closing,
   `holding=True` suggests contact and `holding=None` means uncertain.
   In the latter case, inspect the receiver before calling
-  `robo.handoff(giver, "release", evidence=..., confirmed=True)` in a later turn.
+  `robo.transfer(giver, "release", evidence=..., confirmed=True)` in a later turn.
 - Judge task progress from the images and robot state. RoboDojo does not expose an
   in-episode task-success flag through this API.
 - Every native motion step consumes the episode action budget. Stop issuing motion when

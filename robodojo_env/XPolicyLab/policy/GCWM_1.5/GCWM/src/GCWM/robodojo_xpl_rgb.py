@@ -36,7 +36,10 @@ from .robodojo import (
     Segment,
     State,
     WorldPoint,
+    _arm,
     _camera,
+    _floats,
+    _speed,
     _tuple3,
 )
 from .robots import RobotAdapter
@@ -66,6 +69,8 @@ class ObjectSight(ObjectPose):
         ``locate``); ``note`` says which guess.
     score: SAM3 confidence.
     centroid: (row, col) of the mask in the image, as ``Segment.centroid``.
+    bbox: visible mask bounds (x0, y0, x1, y1) in original camera pixels,
+        usable as image[y0:y1, x0:x1], or None without a mask.
     area_px: mask pixels.
     camera: the camera measured from.
     note: what limits the measurement (one camera only; two that agree only
@@ -242,6 +247,89 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         image = self.image(camera, step=step) if overlay else None
         return geometry.check_projection(view, xyz, observed, image)
 
+    def insert(
+        self, target, direction, depth: float, *, arm: str = "right",
+        tip_offset=(0., 0., 0.), plane_point=None, camera: str = "cam_head",
+        min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003,
+        preview: bool = False,
+    ) -> dict:
+        """Advance an already oriented, aligned tip along an inward world vector.
+
+        All lengths are metres. target is an entrance xyz or a SAM3 description
+        of the opening itself. For text, give a point on its plane perpendicular
+        to direction to project the mask centre from camera. Otherwise match mask
+        centres across views. Inspect detections before trusting their identity.
+        Reuse a checked entry_xyz if the stationary opening becomes occluded.
+
+        tip_offset is the current world vector from TCP to the leading tip.
+        depth is measured inward from the entrance. Both grips and wrist attitude
+        are held. preview=True checks geometry without motion. If misaligned,
+        first move to align_xyz on a clear path. Recompute offsets after turning.
+        tolerance bounds lateral error and tracking error. speed is as in move_to.
+        reached describes estimated tip travel assuming a rigid grasp. Inspect
+        images for slip, obstructions and seating before releasing separately.
+        """
+        arm = _arm(arm)
+        vector = _floats(direction, 3, "direction")
+        length = math.hypot(*vector)
+        if not 0 < length < math.inf:
+            raise ValueError("direction must be a nonzero inward world vector")
+        axis = [v / length for v in vector]
+        tip = _floats(tip_offset, 3, "tip_offset")
+        depth, tolerance, min_score = _floats((depth, tolerance, min_score), 3,
+                                               "depth, tolerance and min_score")
+        if depth <= 0 or tolerance <= 0 or not 0 <= min_score <= 1:
+            raise ValueError("positive depth and tolerance required, min_score in [0, 1]")
+        if type(preview) is not bool:
+            raise ValueError("preview must be a bool")
+        speed = _speed(speed)
+        detections = {}
+        if isinstance(target, str):
+            camera = _camera(camera, self.CAMERAS)
+            try:
+                entry = self._entrance(target, camera, min_score, plane_point, axis, detections)
+            except ValueError as exc:
+                return dict(primitive="insert", preview=preview, status="needs_verification", feasible=False,
+                            reached=False, steps_used=0, reason=str(exc), detections=detections)
+        else:
+            if plane_point is not None:
+                raise ValueError("plane_point applies only to a SAM text target")
+            entry = target
+        args = dict(arm=arm, entry_xyz=list(_floats(entry, 3, "entry_xyz")),
+                    direction=axis, depth=depth, tip_offset=list(tip),
+                    speed=speed, tolerance=tolerance)
+        if preview:
+            result = self._readonly("preview_insert", args)
+        else:
+            result = self._stateful("insert", args, dict)
+            result["truncated"] = bool(result.get("truncated") or self._latest_state().truncated)
+        # Verify.check_result otherwise treats reaching the TCP target as task evidence.
+        status = "failed" if result.get("truncated") or result.get("blocked") else "needs_verification"
+        return {**result, "primitive": "insert", "preview": preview,
+                "status": status, "detections": detections}
+
+    def _entrance(self, target, camera, min_score, plane, axis, detections):
+        cameras = [camera]
+        if plane is None:
+            cameras.extend(c for c in self.CAMERAS if c != camera)
+        for name in cameras:
+            mask = self.segment(target, name, min_score)
+            if mask.found and mask.centroid is not None:
+                detections[name] = dict(rc=mask.centroid, score=mask.score)
+        if plane is not None:
+            if camera not in detections:
+                raise ValueError("No entrance detected in the selected camera")
+            return self.intersect_plane(detections[camera]["rc"], camera=camera,
+                                        point=_floats(plane, 3, "plane_point"), normal=axis)
+        if len(detections) < 2:
+            raise ValueError("Need two views of the same entrance, a plane_point or measured xyz")
+        fit = self.triangulate([(name, d["rc"]) for name, d in detections.items()])
+        for d, error in zip(detections.values(), fit["error_px"], strict=True):
+            d["error_px"] = round(float(error), 2)
+        if not fit["consistent"]:
+            raise ValueError("Entrance rays disagree or have too little parallax")
+        return fit["xyz"]
+
     def back_project(self, row: int, col: int, camera: str = "cam_head") -> SeenPoint:
         """Return the world point seen at one pixel of the current image of ``camera``.
 
@@ -352,6 +440,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             camera=str(p.get("camera", camera)),
             note=str(note) if note else None,
             views=int(p.get("views") or 1),
+            bbox=tuple(p["bbox"]) if p.get("bbox") is not None else None,
         )
 
 

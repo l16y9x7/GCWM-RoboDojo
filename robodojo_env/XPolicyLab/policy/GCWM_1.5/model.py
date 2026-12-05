@@ -248,7 +248,7 @@ class Model(ModelTemplate):
                 robot=robot,
                 images=str(self.cfg.get("images") or "on-motion"),
                 feedback=str(self.cfg.get("feedback") or "pure"),
-                max_turns=int(self.cfg.get("max_turns") or 100),
+                max_turns=int(self.cfg.get("max_turns") or 300),
                 budget_s=float(self.cfg.get("budget_s") or 5400.0),
                 base_url=os.environ.get("GCWM_BASE_URL"),
                 api_key_env=os.environ.get("GCWM_API_KEY_ENV"),

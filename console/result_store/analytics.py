@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from threading import RLock
 
+from .history import step_usage
+
 
 _OFFICIAL_OPENAI_PRICES = {
     # USD per million tokens, from https://openai.com/api/pricing/.
@@ -82,6 +84,7 @@ def batch_metrics(result_store, batch_id, batch):
             latest_execution[item_id] = str(attempts[-1].get("execution_id") or "")
 
     directories = {}
+    snapshots = {}
     for directory in _metric_sources(result_store, batch_id):
         if any((directory / name).is_symlink() for name in (
             "batch_runtime.json", "openai_events.jsonl", "result.json", "robodojo.json",
@@ -91,10 +94,16 @@ def batch_metrics(result_store, batch_id, batch):
         item_id = str(runtime.get("item_id") or "")
         if runtime.get("batch_id") != batch_id or item_id not in by_id:
             continue
-        expected_execution = latest_execution.get(item_id)
+        item = by_id[item_id]
+        expected_execution = item.get("execution_id") or latest_execution.get(item_id)
         actual_execution = str(runtime.get("execution_id") or "")
         if expected_execution and actual_execution and expected_execution != actual_execution:
             continue
+        if item.get("simulation_run_id") and runtime.get("simulation_run_id") not in (None, item["simulation_run_id"]):
+            continue
+        manifest = directory / "manifest.json"
+        if manifest.is_file() and not manifest.is_symlink():
+            snapshots[item_id] = _read_json(manifest)
         previous = directories.get(item_id)
         event_path = directory / "openai_events.jsonl"
         previous_event_path = previous / "openai_events.jsonl" if previous else None
@@ -156,6 +165,9 @@ def batch_metrics(result_store, batch_id, batch):
                         cached_tokens * rates.get("cached", rates["input"]) +
                         output_tokens * rates["output"]) / 1_000_000
         metrics[item_id] = {
+            "simulation_run_id": runtime.get("simulation_run_id"),
+            **step_usage(by_id[item_id].get("task_name"), saved=snapshots.get(item_id),
+                         runtime_limit=by_id[item_id].get("step_limit"), result=result, directory=directory),
             "input_tokens": input_tokens if has_usage else None,
             "output_tokens": output_tokens if has_usage else None,
             "inference_seconds": inference_seconds if request_count else None,

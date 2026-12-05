@@ -113,8 +113,7 @@ def _with_provider_error(result, directory, execution_id):
     return {**result, "status": "exception", "error": error, "reason": error["message"]}
 
 
-def _live_trace(directory: Path) -> dict:
-    progress = {}
+def _last_frame(directory: Path) -> dict:
     steps = directory / "steps"
     if steps.is_dir() and contained(steps, directory):
         folders = sorted((p for p in steps.iterdir() if p.name.isdecimal()),
@@ -129,10 +128,14 @@ def _live_trace(directory: Path) -> dict:
                 continue
             if isinstance(frames, list):
                 last = next((f for f in reversed(frames) if isinstance(f, dict)
-                             and isinstance(f.get("sim_step"), int)), None)
+                             and type(f.get("sim_step")) is int and f["sim_step"] >= 0), None)
                 if last:
-                    progress.update(sim_step=last["sim_step"], tool=last.get("tool"))
-                    break
+                    return {"sim_step": last["sim_step"], "tool": last.get("tool")}
+    return {}
+
+
+def _live_trace(directory: Path) -> dict:
+    progress = _last_frame(directory)
     calls = directory / "calls.live.jsonl"
     if contained(calls, directory) and calls.is_file():
         with calls.open("rb") as stream:
@@ -147,6 +150,86 @@ def _live_trace(directory: Path) -> dict:
                     progress.update(tool=call["tool"], tool_phase=call.get("phase"))
                     break
     return progress
+
+
+def _step_count(result):
+    for key in ("env_steps_total", "env_steps", "sim_step"):
+        value = result.get(key)
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+@lru_cache(maxsize=4096)
+def _policy_usage(path, mtime_ns):
+    """Cache counters only. tool_turns includes rejected calls and finish."""
+    result = read_json(path)
+    budget = {}
+    limit = result.get("max_turns")
+    if result.get("budget_mode") == "calls" and type(limit) is int and limit > 0:
+        # GCWM writes one numbered cell for each admitted Python call.
+        workspace = path.parent / "workspace"
+        if workspace.is_dir() and contained(workspace, path.parent):
+            used = max((int(p.stem[5:]) for p in workspace.glob("cell_*.py")
+                        if p.stem[5:].isdecimal()), default=None)
+            if used is not None:
+                budget = {"python_calls": used, "python_call_limit": limit,
+                          "python_budget_exhausted": result.get("status") == "call_budget"}
+    return _step_count(result), budget
+
+
+def step_budget(task_name, runtime_limit=None, saved=None):
+    # max_episode_steps belongs to the policy and can differ from the simulator.
+    if type(runtime_limit) is int and runtime_limit > 0:
+        return {"step_limit": runtime_limit, "step_limit_source": "runtime"}
+    limit = (saved or {}).get("step_limit")
+    if type(limit) is int and limit > 0:
+        return {"step_limit": limit, "step_limit_source": saved.get("step_limit_source") or "runtime"}
+    limit = configured_step_limit(task_name)
+    return {"step_limit": limit, "step_limit_source": "task" if limit else None}
+
+
+def step_usage(task_name, *, saved=None, runtime_limit=None, result=None, directory=None):
+    """Keep each run's final counter. A crash may leave only a lower bound."""
+    saved = saved or {}
+    result = result or {}
+    # The runtime splits multi-slot reports before publication. Never attribute
+    # the first slot's counters to a whole, unsplit legacy report.
+    details = result.get("details")
+    detail = next(iter(details.values())) if isinstance(details, dict) and len(details) == 1 else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    usage = step_budget(task_name, detail.get("step_limit") or runtime_limit, saved)
+    usage.update({key: saved[key] for key in ("python_calls", "python_call_limit", "python_budget_exhausted")
+                  if key in saved})
+    recorded = None
+    if directory is not None and ("python_calls" not in usage or saved.get("sim_step_source") in (None, "frame")):
+        path = directory / "result.json"
+        try:
+            if not path.is_symlink() and path.is_file():
+                recorded, budget = _policy_usage(path, path.stat().st_mtime_ns)
+                usage.update(budget)
+        except OSError:
+            pass
+    final = _step_count(detail)
+    if final is not None:
+        return {**usage, "sim_step": final, "sim_step_source": "runtime"}
+    previous = _step_count(saved)
+    if previous is not None and saved.get("sim_step_source") != "frame":
+        return {**usage, "sim_step": previous, "sim_step_source": saved.get("sim_step_source")}
+    count = _step_count(result)
+    if count is None:
+        count = recorded
+    if count is not None:
+        return {**usage, "sim_step": count, "sim_step_source": "policy"}
+    if directory is not None:
+        try:
+            frame = _last_frame(directory).get("sim_step")
+            if frame is not None:
+                previous = max(previous or 0, frame)
+        except OSError:
+            pass  # Files may move during finalization.
+    return {**usage, "sim_step": previous, "sim_step_source": "frame" if previous is not None else None}
 
 
 class HistoryCatalog:
@@ -253,6 +336,8 @@ class HistoryCatalog:
                 agent_directory = agent_index.get((batch, str(run))) if run else None
                 if agent_directory is not None:
                     self._attach_agent_run(row, files, agent_directory)
+                    if self.same_execution(row["identity"], read_json(agent_directory / "batch_runtime.json")):
+                        row.update(step_usage(row["task_name"], saved=row, directory=agent_directory))
                     row["result"] = _with_provider_error(
                         row.get("result"), agent_directory, row["identity"].get("execution_id"))
                 key = (batch, directory.name)
@@ -308,12 +393,7 @@ class HistoryCatalog:
         active = [{key: item.get(key) for key in fields} for item in items
                   if item.get("state") in {"assigned", "preparing", "scene_ready", "running"}]
         for row in active:
-            limit = row["step_limit"]
-            if type(limit) is int and limit > 0:
-                row["step_limit_source"] = "runtime"
-            else:
-                row["step_limit"] = configured_step_limit(row["task_name"])
-                row["step_limit_source"] = "task" if row["step_limit"] else None
+            row.update(step_budget(row["task_name"], row["step_limit"]))
         tracing = [row for row in active if row["simulation_run_id"] and row["state"] in {"running", "scene_ready"}]
         if not tracing:
             return active
@@ -330,7 +410,12 @@ class HistoryCatalog:
                 continue  # Artifacts can move while a run is being finalized.
         return active
 
-    def live_directory(self, batch_id, run_id):
+    @staticmethod
+    def same_execution(identity, runtime):
+        return all(not identity.get(key) or not runtime.get(key) or identity[key] == runtime[key]
+                   for key in ("item_id", "execution_id", "simulation_run_id"))
+
+    def live_directory(self, batch_id, run_id, *, identity=None):
         key = (batch_id, run_id)
         with self._lock:
             if (key not in self._live_dirs or not self._live_dirs[key].is_dir()) and time.monotonic() - self._live_index_at >= 2:
@@ -339,7 +424,8 @@ class HistoryCatalog:
             directory = self._live_dirs.get(key)
         if directory and self.agent_results_root and contained(directory, self.agent_results_root):
             metadata = read_json(directory / "batch_runtime.json")
-            if metadata.get("batch_id") == batch_id and metadata.get("simulation_run_id") == run_id:
+            if (metadata.get("batch_id") == batch_id and metadata.get("simulation_run_id") == run_id
+                    and (identity is None or self.same_execution(identity, metadata))):
                 return directory
         return None
 
@@ -465,6 +551,7 @@ class HistoryCatalog:
         return {
             "schema_version": "v1", "source": "legacy_batch", "read_only": True,
             "result_id": directory.name, "identity": identity, "task_name": task,
+            **step_usage(task, result=raw, directory=directory, runtime_limit=runtime.get("step_limit")),
             "policy_id": runtime.get("policy_id") or raw.get("system") or "unknown",
             "seed": seed, "created_at": created, "updated_at": finish or created,
             "started_at": start, "finished_at": finish, "duration_seconds": duration,
@@ -496,14 +583,28 @@ class HistoryCatalog:
             row = self._records.get((batch_id, result_id))
             return dict(row) if row else None
 
-    def agent_artifacts(self, batch_id, simulation_run_id):
-        self._refresh()
-        with self._lock:
-            found = self._agent_runs.get((batch_id, str(simulation_run_id)))
-            if found is None:
-                return {}, {}
-            artifacts, files = found
-            return dict(artifacts), dict(files)
+    def agent_artifacts(self, batch_id, simulation_run_id, *, identity=None):
+        # A run can finish while the global history scan still has its live file list.
+        # Check the selected run directly so the final transcript is visible immediately.
+        directory = self.live_directory(batch_id, str(simulation_run_id), identity=identity)
+        if directory is None or not self._valid_agent_directory(directory):
+            return {}, {}
+        def stamp(path):
+            try:
+                stat = path.stat()
+                return stat.st_ino, stat.st_mtime_ns, stat.st_size
+            except OSError:
+                return None
+        revision = tuple(stamp(directory / name) for name in (
+            ".", "messages.json", "prompt.txt", "result.json", "workspace", "images", "card", "steps"
+        ))
+        artifacts, files = self._run_files(directory, revision)
+        return dict(artifacts), dict(files)
+
+    @lru_cache(maxsize=16)
+    def _run_files(self, directory, revision):
+        artifacts, files = self.live_artifacts(directory)
+        return {a["filename"]: a for a in artifacts}, files
 
     def agent_result_directory(self, batch_id, simulation_run_id):
         directory = self.live_directory(batch_id, simulation_run_id)

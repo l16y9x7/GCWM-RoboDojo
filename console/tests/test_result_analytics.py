@@ -62,6 +62,7 @@ class BatchMetricsTest(unittest.TestCase):
         _write(report / "batch_runtime.json", runtime)
         run = folder / "0001_stack_bowls_l0_s0__sim_new"
         _write(run / "batch_runtime.json", runtime)
+        _write(run / "result.json", {"env_steps_total": 0, "max_episode_steps": 700})
         (run / "openai_events.jsonl").write_text("\n".join([
             json.dumps({"type": "request", "ok": True, "latency_s": 2.5}),
             json.dumps({"type": "assistant", "usage": {"prompt": 100, "cached": 40, "completion": 20}}),
@@ -69,13 +70,17 @@ class BatchMetricsTest(unittest.TestCase):
         old = folder / "0001_stack_bowls_l0_s0__sim_old"
         _write(old / "batch_runtime.json", dict(runtime, execution_id="old", simulation_run_id="sim_old"))
         _write(old / "openai_events.jsonl", {"usage": {"prompt": 999}})
+        _write(old / "result.json", {"env_steps_total": 999})
         store = ResultStore(self.result_root, agent_results_root=self.agent_root)
         result = store.batch_metrics(batch_id, {"items": [{
             "item_id": "item", "state": "succeeded", "duration_seconds": 10,
             "attempts": [{"execution_id": "old"}, {"execution_id": "current"}],
+            "task_name": "deposit_coin",
         }]})
         self.assertTrue(result["cost_available"])
         self.assertEqual(result["items"]["item"]["request_count"], 1)
+        self.assertEqual(result["items"]["item"]["sim_step"], 0)
+        self.assertEqual(result["items"]["item"]["step_limit"], 300)
         self.assertEqual(result["average_inference_seconds"], 2.5)
         self.assertEqual(result["input_tokens"], 100)
         self.assertAlmostEqual(result["total_estimated_cost_usd"], 0.000324)

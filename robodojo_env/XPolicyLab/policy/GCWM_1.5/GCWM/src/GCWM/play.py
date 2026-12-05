@@ -29,6 +29,7 @@ from typing import Any
 
 from ._backend import Ledger
 from .arms import ArmToolkit, arm_contract, robot_words
+from .demonstrations import opening_overview
 from .evidence import MilestoneRecorder
 from .harness import build_harness_prompt, seed_workspace
 from .hosts.common import RESULT_SCHEMA, stop_all
@@ -253,11 +254,18 @@ def play_episode(
             adapter=adapter,
         )
         prompt = build_harness_prompt(prompt)
+        # Decode only once, including when the first provider request needs a retry.
+        # With one image slot, keep the live scene.
+        opening_demo = (None if (openai_options or {}).get("max_context_images") == 1
+                        else opening_overview(demonstrations))
+        if opening_demo is None:
+            prompt += "\n\nNo opening demo is attached. Plan from live observations."
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
             "chars": len(prompt),
             "sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
             "images": list(card.images.values()),
+            "opening_demo": opening_demo[0] if opening_demo else None,
             "harness": True,
         }
         events_path = out_dir / "openai_events.jsonl"
@@ -291,6 +299,7 @@ def play_episode(
                 out_dir=out_dir,
                 on_timeout=lambda: robo._stop_episode("timeout"),
                 initial_image_cameras=list(card.images),
+                opening_demo=opening_demo,
                 # a backend whose environment somebody else owns says when that owner has
                 # ended the episode
                 should_stop=getattr(backend, "episode_over", None),

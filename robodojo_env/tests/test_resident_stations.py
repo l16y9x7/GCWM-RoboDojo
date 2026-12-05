@@ -131,6 +131,7 @@ class ResidentStationTests(unittest.TestCase):
                          seed=0, env_cfg="arx_x5", policy_name="test")
             other = {**first, "simulation_run_id": "b"}
             env = SimpleNamespace(station_items=[first, other], station_tasks=[None, None], success=[True, False],
+                                  take_action_cnt=[283, 91], step_limit_for=lambda slot: [800, 300][slot],
                                   runtime_incomplete_episodes={}, unstable_envs=set(), video_writers={0: {"head": object()}},
                                   save_video_writers=Mock())
             worker = Mock(pid=123)
@@ -142,6 +143,8 @@ class ResidentStationTests(unittest.TestCase):
             self.assertEqual(ticket.wait_result(terminal), 0)
             self.assertTrue(terminal("a")["success"])
             self.assertEqual(terminal("a")["step_limit"], 800)
+            detail = read_json(inbox.report_dir(first) / "_result.json")["details"]["0"]
+            self.assertEqual((detail["sim_step"], detail["step_limit"]), (283, 800))
             self.assertIsNone(terminal("b"))
             self.assertIsNone(ticket.poll())
             env.save_video_writers.assert_not_called()

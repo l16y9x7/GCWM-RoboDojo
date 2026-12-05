@@ -94,7 +94,8 @@ class _Handler(BaseHTTPRequestHandler):
             parsed = urlsplit(self.path)
             parts = [part for part in parsed.path.split("/") if part]
             if parts == ["v1", "results"]:
-                self._json(201, self._result_store().create(body))
+                limit = self.server.service.execution_step_limit(body.get("identity"))
+                self._json(201, self._result_store().create(body, runtime_limit=limit))
             elif parts == ["v1", "workstation-pool", "profiles"]:
                 self._json(200, self.server.service.save_workstation_profile(body.get("name")))
             elif parts == ["v1", "workstation-pool"]:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import logging
 import os
 from pathlib import Path
@@ -9,6 +10,22 @@ import subprocess
 import sys
 
 from . import demo_reader, views
+
+
+def opening_overview(source) -> tuple[str, bytes] | None:
+    """Read example 1 once before planning, outside the live observation ledger."""
+    if source is None:
+        return None
+    try:
+        info, images = source.query()
+        if info.get("available") and images:
+            name, _, sheet = images[0]
+            if sheet:
+                return name, sheet
+    except Exception as exc:
+        # A damaged optional recording must not abort a live episode.
+        logging.getLogger(__name__).warning("Skipping opening demo (%s)", type(exc).__name__)
+    return None
 
 
 def task_for_episode(runtime, configured_task):
@@ -23,6 +40,7 @@ class Demonstrations:
     def __init__(self, directory, task):
         self.root = Path(directory).expanduser().resolve() if directory else None
         self.task = task
+        self._last_grid = None
         self.python = os.environ.get("GCWM_DEMO_PYTHON") or sys.executable
 
     def _frame(self, clip, number):
@@ -60,6 +78,8 @@ class Demonstrations:
             raise ValueError("frames must contain 1 to 8 nonnegative integer frame numbers")
         if not self.root or not self.root.is_dir() or not self.task:
             return {"available": False, "reason": "No reference available. Use current observations."}, []
+        if frames is None and self._last_grid and self._last_grid[0] == example:
+            return deepcopy(self._last_grid[1])
         try:
             proc = subprocess.run(
                 [self.python, "-I", "-B", str(Path(demo_reader.__file__).resolve()), str(self.root)],
@@ -74,7 +94,9 @@ class Demonstrations:
                 heads = (self._frame(clips["cam_head"], i) for i in info["frames"])
                 sheet = views.demo_overview(heads, example, info["frames"], info["openings"],
                                             info["gripper_events"])
-                return info, [(f"official_demo_{example:03}_overview.jpg", None, sheet)]
+                result = info, [(f"official_demo_{example:03}_overview.jpg", None, sheet)]
+                self._last_grid = example, deepcopy(result)
+                return result
             images = []
             for number, (left, right) in zip(info["frames"], info["openings"], strict=True):
                 rgb = {cam: self._frame(clip, number) for cam, clip in clips.items()}

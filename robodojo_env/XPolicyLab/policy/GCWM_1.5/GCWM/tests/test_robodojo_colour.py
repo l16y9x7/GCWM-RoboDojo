@@ -222,6 +222,121 @@ def test_the_toolkit_records_steps_and_wraps_what_changes_the_scene(world, tmp_p
     assert stopped["log"]["result"]["interrupted"] is True
 
 
+def test_home_preview_and_execution_protect_a_box_on_the_swing(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    assert robot.move_to([.25, -.15, .89], pitch=90, gripper=robot.OPEN, opening=.4).reached
+    before = scene.step_count
+    preview = robot.preview_home("right")
+    assert robot.home("right", preview=True) == preview
+    assert preview["feasible"] and preview["planned_steps"] > 1
+    xyz = np.asarray(preview["tcp_samples"]["right"][3])
+    boxes = [(xyz - .035, xyz + .035)]
+    assert not robot.preview_home("right", avoid=boxes)["feasible"]
+    blocked = robot.home("right", avoid=boxes)
+    assert blocked.blocked and not blocked.reached and "protected object" in blocked.reason
+    with pytest.raises(ValueError):
+        robot.home(avoid=[([0, 0, 1], [1, 1, 0])])
+    assert scene.step_count == before
+    clear = robot.home("right", avoid=[([1., 1., 1.], [1.1, 1.1, 1.1])])
+    assert clear.reached and not clear.blocked and clear.steps_used == preview["planned_steps"]
+    assert scene.grip["right"] == pytest.approx(.4)
+
+
+def test_speed_opening_and_wait_via_policy(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    for bad in (0, -1, 1.5, True, float("nan")):
+        with pytest.raises(ValueError):
+            robot.move_to([.25, 0, .9], speed=bad)
+        with pytest.raises(ValueError):
+            robot.wait(bad)
+    with pytest.raises(ValueError, match="opening"):
+        robot.move_to([.25, 0, .9], gripper=robot.CLOSE, opening=.3)
+    assert scene.step_count == 0
+    left = dict(xyz=[-.25, -.15, .90], pitch=90, gripper=robot.OPEN, opening=.4)
+    right = dict(hold=True)
+    fast = robot.preview_both(left, right)
+    left["speed"] = .5
+    slow = robot.preview_both(left, right)
+    assert slow["paired_targets"] == 2 * fast["paired_targets"]
+    assert robot.move_both(left, right).steps_used == slow["paired_targets"]
+    assert scene.grip["left"] == pytest.approx(.4)
+    assert robot.move_to([.25, -.15, .9], pitch=90, gripper=robot.OPEN, opening=.5).reached
+    assert scene.grip["right"] == pytest.approx(.5)
+    scene.grip["left"] = .7  # displaced by contact, keep the commanded opening
+    before = robot.state()
+    assert robot.wait(2) == dict(steps_used=2, truncated=False)
+    assert robot.state().step == before.step + 1 and robot.state().left.tcp_pos == before.left.tcp_pos
+    assert scene.grip["left"] == pytest.approx(.4)
+    scene.step_limit = scene.step_count + 2
+    assert robot.wait(5) == dict(steps_used=2, truncated=True)
+
+
+def test_insert_sam_plane_multiview_and_refusals(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    args = dict(direction=[0, 0, -2], depth=.01)
+    with pytest.raises(ValueError, match="direction"):
+        robot.insert("the cube", [0, 0, 0], .01)
+    missing = robot.insert("absent", **args)
+    assert not missing["feasible"] and not missing["detections"]
+    plane = robot.insert("the cube", plane_point=[0, 0, .8], **args)
+    assert list(plane["detections"]) == ["cam_head"]
+    assert plane["entry_xyz"][2] == pytest.approx(.8)
+    assert not plane["reached"] and "Align" in plane["reason"]
+    multi = robot.insert("the cube", preview=True, **args)
+    assert len(multi["detections"]) >= 2
+    assert "entry_xyz" in multi or "disagree" in multi["reason"]
+    scene.blind.update(CAMERAS[1:])
+    assert "two views" in robot.insert("the cube", **args)["reason"]
+    assert scene.step_count == 0
+
+
+def test_insert_from_two_sam_views_checks_tip_without_claiming_seating(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    assert robot.move_to([.25, -.15, .93], pitch=90, gripper=robot.CLOSE).reached
+    entry = np.array(robot.state().right.tcp_pos) - [0, 0, .07]
+
+    def aperture(image, *, text_prompt, min_score):
+        assert text_prompt == "opening"
+        camera = CAMERAS[int(image[0, 0, 0])]
+        view = scene.view(camera)
+        row, col, depth = view.project(entry)
+        r, c = round(float(row)), round(float(col))
+        if depth <= 0 or not (2 <= r < 478 and 2 <= c < 638):
+            return Segmented(False)
+        mask = np.zeros(view.shape, bool)
+        mask[r-2:r+3, c-2:c+3] = True
+        return Segmented(True, score=.99, box=None, mask=mask)
+
+    sam.segment = aperture
+    args = dict(direction=[0, 0, -1], depth=.015, tip_offset=[0, 0, -.04])
+    plan = robot.insert("opening", preview=True, **args)
+    assert plan["feasible"] and len(plan["detections"]) >= 2, plan
+    assert plan["entry_xyz"] == pytest.approx(entry, abs=.003)
+    result = robot.insert(plan["entry_xyz"], **args)
+    assert result["reached"] and result["status"] == "needs_verification"
+    assert result["estimated_depth"] == pytest.approx(.015, abs=.003)
+    assert scene.grip["right"] == 0
+
+
+def test_insert_preserves_grip_and_stops_at_episode_end(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    assert robot.move_to([.25, -.15, .93], pitch=90, gripper=robot.CLOSE).reached
+    entry = np.array(robot.state().right.tcp_pos) - [0, 0, .04]
+    args = dict(target=entry, direction=[0, 0, -3], depth=.02, tip_offset=[0, 0, -.02])
+    before = robot.state().step
+    check = robot.insert(**args, preview=True)
+    assert check["feasible"] and robot.state().step == before
+    scene.step_limit = scene.step_count + 2
+    result = robot.insert(**args)
+    assert result["truncated"] and result["steps_used"] == 2 and not result["reached"]
+    assert scene.grip["right"] == 0 and robot.state().step == before + 1
+
+
 def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
     scene, sam3, _prim = world
     backend = native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path))
@@ -230,6 +345,14 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
     seen = robo.locate("the cube")
     assert isinstance(seen, ObjectSight) and seen.views == 2 and seen.note is None
     assert _off(seen.center_xyz, CUBE) < 0.003
+    # The synthetic segmenter provides no box. The returned crop must still
+    # enclose exactly the visible mask, in original camera pixels.
+    mask = render(scene.view(seen.camera), scene.shapes) == NAMES["the cube"]
+    x0, y0, x1, y1 = seen.bbox
+    crop = mask[y0:y1, x0:x1]
+    assert crop.sum() == mask.sum() == seen.area_px
+    assert all(edge.any() for edge in (crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    assert robo.locate("absent").bbox is None
     point = robo.back_project(300, 320)
     assert isinstance(point, SeenPoint) and point.surface == "table"
     fixed = robo.intrinsics
@@ -615,12 +738,27 @@ def test_the_adapters_model_runs_an_episode_for_each_reset(monkeypatch, tmp_path
 
 @pytest.mark.parametrize("paired", [False, True])
 def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, paired):
-    """model.py with GCWM.play as it is: only the provider and SAM3 are stood in for."""
+    """Exercise model.py through the first real request assembly, with and without a demo."""
 
+    import base64
+    import io
+    from PIL import Image
     from GCWM import openai_runtime as orun
+    from GCWM.demonstrations import Demonstrations
     from GCWM.hosts import sam3_local
 
     scene = DepthScene([CUBE])
+    demo = io.BytesIO()
+    Image.new("RGB", (24, 16), "purple").save(demo, format="JPEG")
+    lookups = []
+
+    def query(self):
+        lookups.append(self.task)
+        if len(lookups) > 1:
+            return {"available": False}, []
+        return {"available": True}, [("official_demo_001_overview.jpg", None, demo.getvalue())]
+
+    monkeypatch.setattr(Demonstrations, "query", query)
 
     def reply(name: str, arguments: dict[str, Any], call_id: str) -> dict[str, Any]:
         call = {"name": name, "arguments": json.dumps(arguments)}
@@ -647,9 +785,11 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
         reply("finish", {"status": "success", "summary": "moved"}, "c2"),
     ]
     sent: list[dict[str, Any]] = []
+    openings = []
 
     def transport(api_key):
         def post(url, body, timeout_s):
+            openings.append(list(body["messages"][0]["content"]))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
             return 200, replies.pop(0)
 
@@ -689,6 +829,17 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     (out,) = (p.parent for p in (tmp_path / "results").glob("*/*/result.json"))
     result = json.loads((out / "result.json").read_text())
     assert result["robot"] == "robodojo_xpl_rgb" and result["finish"]["status"] == "success"
+    assert len(lookups) == 1
+    assert result["prompt"]["opening_demo"] == "official_demo_001_overview.jpg"
+    prompt, live_label, live, demo_label, reference = openings[0]
+    assert "before writing milestones" in prompt["text"]
+    assert "LIVE opening" in live_label["text"] and "OFFICIAL DEMO" in demo_label["text"]
+    assert live["type"] == reference["type"] == "image_url"
+    assert live != reference and openings[1] == openings[0]
+    assert base64.b64decode(reference["image_url"]["url"].split(",")[1]) == demo.getvalue()
+    saved = json.loads((out / "messages.json").read_text())[0]["content"]
+    assert saved[3] == demo_label
+    assert Path(saved[4]["image_ref"]).read_bytes() == demo.getvalue()
     assert result["host"]["boot_options"] == {"bridge": "<Bridge>"}
     assert result["environment_success"] is False and result["status"] == "completed"
     assert result["env_steps"] == task_env.take_action_cnt[0] > 0
@@ -701,6 +852,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model))
     model._episode.join(30.0)
     assert len(model.results) == 2 and len(loaded) == 1
+    assert len(lookups) == 2
+    assert "No opening demo" in openings[-1][0]["text"]
+    assert sum(p["type"] == "image_url" for p in openings[-1]) == 1
     assert len(list((tmp_path / "results").glob("*/*/result.json"))) == 2
 
 
@@ -1267,6 +1421,8 @@ def test_demo_through_agent_tool_is_read_only(world, tmp_path, monkeypatch):
     overview = tools.execute_tool("python", {"code": "robo.demo()"})
     assert "close 7" in str(overview.result)
     assert overview.result["images"] == ["official_demo_001_overview.jpg"]
+    monkeypatch.setattr(robo._demonstrations, "_frame", lambda *_: pytest.fail("decoded twice"))
+    assert tools.execute_tool("python", {"code": "robo.demo()"}).images == overview.images
     assert len(overview.images) == 1 and scene.step_count == 0
     grid = Image.open(io.BytesIO(overview.images[0]))
     assert grid.format == "JPEG" and grid.size == (1536, 1320)
@@ -1279,7 +1435,7 @@ def test_handoff_zero_gap_needs_later_visual_confirmation(world, tmp_path):
     scene, sam3, _ = world
     toolkit = native.NativeToolkit(scene, sam3, tmp_path)
     robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
-    assert "robo.handoff(" in api_reference(type(robo), compact=True)
+    assert "robo.transfer(" in api_reference(type(robo), compact=True)
     assert robo.handoff("left", "release", preview=True)["feasible"]
     assert scene.step_count == 0
     robo._ledger.set_context(cell=1)
@@ -1321,8 +1477,8 @@ def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiv
     scene.step = contact
     robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
     robo.set_gripper(giver, robo.CLOSE)
-    assert robo.handoff(giver, "open", opening=.5).reached
-    assert robo.handoff(giver, "close").reached
+    assert robo.transfer(giver, "open", opening=.5).reached
+    assert robo.transfer(giver, "close").reached
     with pytest.raises(ValueError, match="evidence"):
         robo.handoff(giver, "release")
     robo.set_gripper(receiver, robo.OPEN)
@@ -1331,7 +1487,7 @@ def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiv
     assert robo.handoff(giver, "close").reached
     assert all(c[f"{giver}_ee_joint_state"] == [0.] for c in commands)
     commands.clear()
-    assert robo.handoff(giver, "release", opening=.5, evidence="pads contact opposite faces").reached
+    assert robo.transfer(giver, "release", opening=.5, evidence="pads contact opposite faces").reached
     x = -.25 if giver == "left" else .25
     assert robo.handoff(giver, "withdraw", dict(xyz=[x, -.15, .90], pitch=90, path="joint")).reached
     assert all(c[f"{receiver}_ee_joint_state"] == [0.] for c in commands)

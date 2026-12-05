@@ -390,12 +390,16 @@ def _hand_hits_table(pose, boxes):
 _REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1])])[::-1]
 
 
-def _hand_path_issue(poses, boxes, q, delta, travel):
+def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
     # Bound all motion from the start of this interval. Subdivide only
     # where a swept box might hit, down to sub-millimetre uncertainty.
     padded = {a: (boxes[a][0], boxes[a][1] + travel[a]) for a in ARMS}
     reason = None
     for a in ARMS:
+        if protected is not None and _hands_overlap(poses[a], padded[a], np.eye(4), protected):
+            reason = f"{a} hand may intersect a protected object"
+            if _hands_overlap(poses[a], boxes[a], np.eye(4), protected):
+                return reason
         if _hand_hits_table(poses[a], padded[a]):
             reason = f"{a} hand may intersect the table"
             if _hand_hits_table(poses[a], boxes[a]):
@@ -409,15 +413,19 @@ def _hand_path_issue(poses, boxes, q, delta, travel):
         return reason
     half = {a: travel[a] / 2 for a in ARMS}
     step = {a: delta[a] / 2 for a in ARMS}
-    issue = _hand_path_issue(poses, boxes, q, step, half)
+    issue = _hand_path_issue(poses, boxes, q, step, half, protected)
     if issue:
         return issue
     mid = {a: q[a] + step[a] for a in ARMS}
-    return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half)
+    return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half, protected)
 
 
-def pair_path_issue(start: dict, end: dict, spans=None) -> str | None:
+def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=()) -> str | None:
     """Check both arms along a joint segment, including the swept jaw openings."""
+    protected = None
+    if avoid:
+        lo, hi = np.asarray(avoid, dtype=float).transpose(1, 0, 2)
+        protected = ((lo + hi) / 2, (hi - lo) / 2)
     boxes = {a: _hand_boxes(spans[a] if spans is not None else (0., 1.)) for a in ARMS}
     delta = {a: np.subtract(end[a], start[a]) for a in ARMS}
     n = max(1, math.ceil(max(float(np.max(np.abs(d))) for d in delta.values()) / 0.04))
@@ -431,13 +439,17 @@ def pair_path_issue(start: dict, end: dict, spans=None) -> str | None:
                 return f"{a} arm may intersect the table"
         left, right = (chain[a][-1] for a in ARMS)
         la, ra = (_arm_envelope(a, chain[a]) for a in ARMS)
+        if protected is not None:
+            for a, envelope in zip(ARMS, (la, ra), strict=True):
+                if _arm_hits_hand(envelope, np.eye(4), protected):
+                    return f"{a} arm may intersect a protected object"
         diff = la[0][:, None] - ra[0]
         if np.any(np.sum(diff * diff, axis=2) <= (la[1][:, None] + ra[1]) ** 2):
             return "arms may come too close at the links or wrists"
         if _arm_hits_hand(la, right, boxes["right"]) or _arm_hits_hand(ra, left, boxes["left"]):
             return "arms may come too close between a link and the other hand"
         if i < n:
-            issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel)
+            issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel, protected)
             if issue:
                 return issue
     return None

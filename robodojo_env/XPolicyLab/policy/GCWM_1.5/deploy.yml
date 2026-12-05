@@ -20,7 +20,8 @@ demo_directory: null
 # The agent that writes the programs: an OpenAI-compatible chat endpoint (OPENAI_BASE_URL,
 # OPENAI_API_KEY) and a model name (here, or GCWM_MODEL).
 model: null
-max_turns: 100
+# Maximum admitted Python calls per episode. The simulator and wall clock have independent limits.
+max_turns: 300
 budget_s: 5400
 images: on-sim-step
 feedback: pure

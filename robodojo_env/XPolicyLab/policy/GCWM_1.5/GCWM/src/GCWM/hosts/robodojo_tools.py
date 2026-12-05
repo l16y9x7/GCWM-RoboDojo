@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD
+from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD, _grip_args, _speed, _wait_steps
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 
@@ -200,9 +200,10 @@ def _act(
             g = _keep(primitives, state, arm)
         _remember(primitives, arm, g)
         action[f"{arm}_ee_joint_state"] = [float(g)]
-    _obs_step, _reward, _done, info = primitives.env.step(action)
+    _obs_step, _reward, done, info = primitives.env.step(action)
     obs = _obs(primitives)
-    return obs["state"], (info.get("status") or {}) if isinstance(info, dict) else {}
+    status = (info.get("status") or {}) if isinstance(info, dict) else {}
+    return obs["state"], {**status, "over": True} if done else status
 
 
 def _remember(primitives: Any, arm: str, command: float) -> None:
@@ -238,6 +239,8 @@ def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
 
 
 def _spent(status: dict[str, Any]) -> bool:
+    if status.get("over"):
+        return True
     try:
         return int(status.get("step", 0)) >= int(status.get("step_limit", 1 << 30))
     except (TypeError, ValueError):
@@ -377,6 +380,134 @@ def _followable(q: Sequence[float], ways: Sequence[Sequence[float]]) -> list[lis
     return out
 
 
+def _timed_path(q, ways, speed):
+    """Keep every checked waypoint, distributing fractional extra steps across segments."""
+    speed = _speed(speed)
+    if speed == 1:
+        return ways
+    out = []
+    a = np.asarray(q, float)
+    for i, way in enumerate(ways, 1):
+        b = np.asarray(way, float)
+        count = math.ceil(i / speed) - len(out)
+        out.extend((a + (b - a) * (j / count)).tolist() for j in range(1, count))
+        out.append(way)
+        a = b
+    return out
+
+
+def _hold_targets(primitives, state):
+    joints = {arm: _joints(state, arm) for arm in ARMS}
+    last = getattr(primitives, "_grip_commands", {}) or {}
+    grips = {arm: last.get(arm, _opening(state, arm)) for arm in ARMS}
+    return joints, grips
+
+
+def wait(primitives, steps=1):
+    steps = _wait_steps(steps)
+    state = _obs(primitives)["state"]
+    joints, grips = _hold_targets(primitives, state)
+    status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    used = 0
+    while used < steps and not _spent(status):
+        primitives._check_cancelled()
+        state, status = _act(primitives, state, joints, grips)
+        used += 1
+    return dict(steps_used=used, truncated=_spent(status))
+
+
+def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, tolerance,
+           preview=False):
+    """Track a rigid tip along the supplied unit axis, with no joint swing or jaw release."""
+    state = _obs(primitives)["state"]
+    start, grips = _hold_targets(primitives, state)
+    pose = _pose_of(arm, start[arm])
+    entry, axis, offset = (np.asarray(v, float) for v in (entry_xyz, direction, tip_offset))
+    local_tip = pose[:3, :3].T @ offset
+
+    def measure(q):
+        actual = _pose_of(arm, q)
+        tip = actual[:3, 3] + actual[:3, :3] @ local_tip
+        delta = tip - entry
+        progress = float(delta @ axis)
+        lateral = float(np.linalg.norm(delta - progress * axis))
+        return tip, progress, lateral
+
+    initial_tip, initial_depth, lateral = measure(start[arm])
+    travel = depth - initial_depth
+    # Suggest a staging point outside the entrance. Never move sideways automatically.
+    align = entry - offset + min(initial_depth, -0.01) * axis
+    out = dict(entry_xyz=entry.tolist(), align_xyz=align.tolist(), direction=axis.tolist(),
+               depth=depth, estimated_depth=initial_depth, estimated_tip_xyz=initial_tip.tolist(),
+               lateral_error=lateral,
+               feasible=False, reached=False, blocked=False, steps_used=0, truncated=False)
+
+    def stop(reason):
+        return {**out, "blocked": out["steps_used"] > 0 and not out["truncated"], "reason": reason}
+
+    if lateral > tolerance:
+        return stop("Align the tip and verify orientation outside the entrance first")
+    if travel <= 0:
+        return stop("Estimated tip is already at or past the requested depth")
+    depth_tol = min(tolerance, depth / 2, travel / 2)
+    goal = pose.copy()
+    goal[:3, 3] += travel * axis
+    ways, why = kin.line_path(arm, start[arm], goal)
+    if why:
+        return stop(why)
+    path = _timed_path(start[arm], _followable(start[arm], ways), speed)
+    spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
+    previous = start
+    plan = []
+    last_depth = initial_depth
+    for q in path:
+        primitives._check_cancelled()
+        target = {**start, arm: q}
+        issue = kin.pair_path_issue(previous, target, spans)
+        if issue:
+            return stop(issue)
+        tip, progress, lateral = measure(q)
+        if lateral > tolerance or progress > depth + tolerance or progress < last_depth - depth_tol:
+            return stop("Planned tip would leave the insertion corridor")
+        plan.append((target, tip))
+        last_depth = progress
+        previous = target
+    if not plan or abs(last_depth - depth) > depth_tol:
+        return stop("IK cannot reach the requested depth within tolerance")
+    out.update(feasible=True, planned_steps=len(plan), target_xyz=goal[:3, 3].tolist())
+    if preview:
+        return out
+
+    status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    for index, (target, expected) in enumerate(plan, 1):
+        for _ in range(SETTLE_ACTIONS + 1):
+            primitives._check_cancelled()
+            if _spent(status):
+                out["truncated"] = True
+                return stop("episode ended")
+            actual = {a: _joints(state, a) for a in ARMS}
+            spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
+            issue = kin.pair_path_issue(actual, target, spans)
+            if issue:
+                return stop(issue)
+            state, status = _act(primitives, state, target, grips)
+            tip, progress, lateral = measure(_joints(state, arm))
+            out.update(steps_used=out["steps_used"] + 1, estimated_depth=progress,
+                       estimated_tip_xyz=tip.tolist(),
+                       lateral_error=lateral, truncated=_spent(status))
+            if lateral > tolerance or progress > depth + tolerance:
+                return stop("Estimated tip left the insertion corridor")
+            if np.linalg.norm(tip - expected) <= tolerance and (
+                index < len(plan) or abs(progress - depth) <= depth_tol
+            ):
+                break
+            if out["truncated"]:
+                return stop("episode ended")
+        else:
+            return stop("Tip tracking stalled. Inspect contact before continuing")
+    return {**out, "reached": True}
+
+
 def move_pose(
     primitives: Any,
     start_joints: dict[str, list[float]],
@@ -387,6 +518,9 @@ def move_pose(
     yaw: float | None = None,
     roll: float | None = None,
     path: str = "auto",
+    *,
+    speed: float = 1.0,
+    opening: float | None = None,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
 
@@ -394,7 +528,7 @@ def move_pose(
     keeps its current value, so a plain position move no longer turns the wrist.  The two
     fingers are interchangeable, so the target turned half a turn about the pointing axis is
     tried too and the one needing less joint travel is taken.  ``path``: ``"line"`` moves the
-    grasp point along a straight line (waypoints every 2.5 cm or 8 degrees, each solved from the
+    grasp point along a straight line (waypoints every 2 cm or 8 degrees, each solved from the
     last), ``"joint"`` swings the joints straight to the solution, ``"auto"`` takes the line and
     falls back to the swing when the line cannot be followed.  Nothing moves when the target is
     out of reach or the motion would take the arm into the table: the result says why.
@@ -412,7 +546,7 @@ def move_pose(
         return {"error": "xyz must be three finite numbers"}
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
-        state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path
+        state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening
     )
     if not ways:
         return result
@@ -438,10 +572,11 @@ def move_pose(
 
 
 def _prepare_move(
-    state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto"
+    state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
+    *, speed=1.0, opening=None
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
-    grip = _command(gripper)
+    grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
     target, want = _target(arm, q, xyz, pitch, yaw, roll)
@@ -449,7 +584,9 @@ def _prepare_move(
     # The fingers are interchangeable only while they hold nothing: with an object in the hand
     # the half-turned pose turns the object (172 of 3373 moves made holding something arrived
     # turned 180 degrees: pours tipped the wrong way, a laptop stood up upside down).
-    empty = _opening(state, arm) >= OPEN_FOR_HALF_TURN and grip != 0.0
+    empty = _opening(state, arm) >= OPEN_FOR_HALF_TURN and (
+        grip is None or grip >= OPEN_FOR_HALF_TURN
+    )
     options = []
     first_why: str | None = None
     for t in (target, flipped) if empty else (target,):
@@ -502,7 +639,7 @@ def _prepare_move(
         note = f"{note}; {half}" if note else half
     if note:
         result["note"] = note
-    return ways, goal, grip, result
+    return _timed_path(q, ways, speed), goal, grip, result
 
 
 def _finish_move(state, result, xyz, goal, final_q, steps, *, check_lag):
@@ -750,81 +887,112 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
     }
 
 
+def _home_path(primitives, start, initial, arms, tol, lift):
+    """Build explicit joint targets so preview and execution follow the same swing."""
+    path, lifted = [], {}
+    current = dict(start)
+    for arm in arms if lift else ():
+        q = current[arm]
+        if np.max(np.abs(np.subtract(q, initial[arm]))) <= tol:
+            continue
+        pose = _pose_of(arm, q)
+        if pose[2, 3] >= HOME_LIFT_BELOW:
+            continue
+        for dz in (HOME_LIFT_M, HOME_LIFT_M * 2 / 3, HOME_LIFT_M / 3):
+            primitives._check_cancelled()
+            up = pose.copy()
+            up[2, 3] += dz
+            ways, why = kin.line_path(arm, q, up)
+            if why is None:
+                for way in _followable(q, ways):
+                    current = {**current, arm: way}
+                    path.append(current)
+                lifted[arm] = round(dz, 3)
+                break
+        else:
+            return [], {}, f"{arm} cannot lift clear before return. Withdraw manually"
+
+    delta = {a: np.subtract(initial[a], current[a]) for a in arms}
+    distance = max(float(np.max(np.abs(d))) for d in delta.values())
+    if distance > tol:
+        count = math.ceil(distance / JOINT_STEP_RAD)
+        for i in range(1, count + 1):
+            path.append({**current, **{
+                a: (current[a] + delta[a] * (i / count)).tolist() for a in arms
+            }})
+    return path, lifted, None
+
+
 def home(
     primitives: Any,
     start_joints: dict[str, list[float]],
     arm: str = "both",
     tol: float = HOME_TOL_RAD,
-    max_steps: int = HOME_MAX_ACTIONS,
+    max_steps: int | None = None,
     lift: bool = True,
+    *,
+    avoid=(),
+    preview: bool = False,
 ) -> dict[str, Any]:
-    """Drive one arm or both back to ``start_joints``: the tool behind ``robo.home``.
-
-    With ``lift``, an arm away from its start whose grasp point is below HOME_LIFT_BELOW first
-    goes straight up by HOME_LIFT_M (or less, where the line ends sooner), orientation kept.
-
-    The same joint action as ``move_pose``, the other arm held where it is and each gripper
-    commanded its measured opening, with the joint target given instead of solved for.  The
-    simulator moves a joint about 0.2 rad in one action: a return from a short reach took 5,
-    and of 135 returns in one sweep half were still under way after 10 (the limit then).
-    """
-
+    """Check the complete return before moving, then check tracking on each action."""
     if arm not in (*ARMS, "both"):
         return {"error": "arm must be 'left', 'right' or 'both'"}
     arms = ARMS if arm == "both" else (arm,)
-
-    def error_of(state: dict[str, Any]) -> float:
-        gaps = [0.0]
-        for name in arms:
-            gaps += [
-                abs(a - b) for a, b in zip(_joints(state, name), start_joints[name], strict=True)
-            ]
-        return max(gaps)
-
     state = _obs(primitives)["state"]
-    error = error_of(state)
-    steps_used = 0
-    status: dict[str, Any] = {}
-    lifted: dict[str, float] = {}
-    for name in arms if lift and error > tol else ():
-        q = _joints(state, name)
-        if max(abs(a - b) for a, b in zip(q, start_joints[name], strict=True)) <= tol:
-            continue
-        pose = _pose_of(name, q)
-        if pose[2, 3] >= HOME_LIFT_BELOW:
-            continue
-        for dz in (HOME_LIFT_M, HOME_LIFT_M * 2 / 3, HOME_LIFT_M / 3):
-            up = pose.copy()
-            up[2, 3] += dz
-            ways, why = kin.line_path(name, q, up)
-            if why is None:
-                for way in _followable(q, ways):
-                    primitives._check_cancelled()
-                    state, status = _act(primitives, state, {name: way}, {})
-                    steps_used += 1
-                    if _spent(status):
-                        break
-                lifted[name] = round(dz, 3)
-                break
-        if _spent(status):
-            break
-    error = error_of(state)
-    swing = 0
-    while error > tol and swing < max_steps and not _spent(status):
+    start, grips = _hold_targets(primitives, state)
+    path, lifted, issue = _home_path(primitives, start, start_joints, arms, tol, lift)
+    steps = 0
+
+    def result(reason=None, *, ended=False):
+        error = max(float(np.max(np.abs(np.subtract(_joints(state, a), start_joints[a]))))
+                    for a in arms)
+        return dict(arm=arm, reached=reason is None and error <= tol,
+                    max_joint_error_rad=round(error, 4), steps_used=steps,
+                    blocked=bool(reason and not ended), reason=reason,
+                    lifted_m=lifted if reason is None else {})
+
+    def check(previous, target):
+        spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
+        return kin.pair_path_issue(previous, target, spans, avoid=avoid)
+
+    previous = start
+    for i, target in enumerate(path, 1):
         primitives._check_cancelled()
-        state, status = _act(primitives, state, {name: start_joints[name] for name in arms}, {})
-        steps_used += 1
-        swing += 1
-        error = error_of(state)
-    out = {
-        "arm": arm,
-        "reached": error <= tol,
-        "max_joint_error_rad": round(error, 4),
-        "steps_used": steps_used,
-    }
-    if lifted:
-        out["lifted_m"] = lifted
-    return out
+        issue = check(previous, target)
+        if issue:
+            issue = f"return step {i}: {issue}"
+            break
+        previous = target
+    if preview:
+        poses = [start, *path]
+        indices = np.linspace(0, len(path), min(7, len(poses)), dtype=int)
+        return dict(feasible=issue is None, reason=issue, planned_steps=len(path),
+                    tcp_samples={a: [_tcp(a, poses[i][a]) for i in indices] for a in arms})
+    if issue:
+        return result(issue)
+
+    limit = max(HOME_MAX_ACTIONS, len(path) + SETTLE_ACTIONS) if max_steps is None else max_steps
+    status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    for i, target in enumerate(path, 1):
+        for _ in range(SETTLE_ACTIONS + 1):
+            primitives._check_cancelled()
+            if _spent(status):
+                return result("episode ended", ended=True)
+            if steps >= limit:
+                return result("return did not settle in time")
+            actual = {a: _joints(state, a) for a in ARMS}
+            issue = check(actual, target)
+            if issue:
+                return result(f"return step {i}: {issue}")
+            state, status = _act(primitives, state, target, grips)
+            steps += 1
+            lag = max(float(np.max(np.abs(np.subtract(_joints(state, a), target[a]))))
+                      for a in arms)
+            if lag <= (tol if i == len(path) else .05):
+                break
+        else:
+            return result("return stalled. Inspect clearance before retrying")
+    return result()
 
 
 # ---------------------------------------------------------------------------
@@ -1318,6 +1486,10 @@ def locate(
         "score": round(float(res.score), 3),
         "area_px": int(mask.sum()),
         "centroid_rc": [int(rows.mean()), int(cols.mean())] if len(rows) else None,
+        # Tight bounds on the same visible mask used for geometry, even when
+        # SAM supplies no detector box. Right and bottom are slice endpoints.
+        "bbox": [int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1]
+        if len(rows) else None,
     }
     view = _view(camera, _shown(obs))
     if view is not None:
@@ -1362,10 +1534,12 @@ __all__ = [
     "extrinsic_of",
     "grip",
     "home",
+    "insert",
     "locate",
     "move_pose",
     "move_both",
     "preview_both",
+    "wait",
     "object_geometry",
     "probe",
 ]

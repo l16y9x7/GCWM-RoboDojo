@@ -389,7 +389,7 @@ class ResultStoreTests(unittest.TestCase):
             })
             for event_type, extras in (
                 ("execution_preparing", {}),
-                ("execution_started", {"started_at": "2026-11-20T01:00:00.000Z"}),
+                ("execution_started", {"started_at": "2026-11-20T01:00:00.000Z", "step_limit": 923}),
             ):
                 request("POST", "/v1/nodes/node-1/events", {
                     "event_id": f"evt-{event_type}", "event_type": event_type,
@@ -402,6 +402,8 @@ class ResultStoreTests(unittest.TestCase):
                 "task_name": "stack_blocks", "policy_id": "thin-agent", "seed": 7,
                 "result": result, "report_path": "/sim/eval_result/_result.json",
             })
+            self.assertEqual((record["step_limit"], record["step_limit_source"]), (923, "runtime"))
+            self.assertIsNone(service.execution_step_limit(dict(identity, execution_id="previous")))
             request("POST", "/v1/nodes/node-1/events", {
                 "event_id": "evt-result-registered", "event_type": "result_registered",
                 **identity, "result_id": record["result_id"], "record_path": record["record_path"],

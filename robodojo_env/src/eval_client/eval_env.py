@@ -1112,6 +1112,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     "layout_id": int(self.env_seeds[env_idx]),
                     "success": bool(self.success[env_idx]),
                     "score": episode_score,
+                    "sim_step": int(self.take_action_cnt[env_idx]),
+                    "step_limit": int(self.step_limit_for(env_idx)),
                 }
                 video_path = os.path.join(self.save_dir, f"episode_{index:07d}.mp4")
                 self.save_video(env_idx, video_path, tag)

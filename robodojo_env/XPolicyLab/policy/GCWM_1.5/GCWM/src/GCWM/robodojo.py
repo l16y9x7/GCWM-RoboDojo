@@ -11,8 +11,8 @@
 Motion and grasping are this library's own (``hosts/robodojo_tools.py``): ``move_to`` solves a
 full-pose IK in the host (``hosts/robodojo_kinematics.py``, the benchmark's URDF fitted to the
 reported poses exactly) and moves the grasp point along a straight line, so a program can
-orient the fingers for a grasp and bring an arm back to its starting pose; ``set_gripper`` (a
-full stroke that reports what it holds) and ``home`` complete the motion set.  Perception is
+orient the fingers for a grasp and bring an arm back to its starting pose. The robot can
+also coordinate both arms, adjust its grip and hold still while physics advances. Perception is
 ``segment``, ``back_project`` and ``locate`` (an object's 3D extent from its mask).  Only what
 a program cannot compose from the others is a primitive: pushing down on a point is a ``move_to`` past
 the surface, a twist is a ``move_to`` with another ``roll``.  The calling convention is the
@@ -35,9 +35,10 @@ from them (see :mod:`GCWM.prompt`), so keep them accurate.
 from __future__ import annotations
 
 import math
+import operator
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from ._robot import RobotBase
@@ -49,7 +50,7 @@ MOVE_TOL_DEG = 5.0
 #: The grasp point, between the finger pads, on the pointing axis: metres from the
 #: end-effector link (RoboDojo's ``gripper_bias``).
 TCP_OFFSET = 0.145
-#: Native actions one ``home`` can execute before it returns.
+#: Minimum default action allowance for ``home``. Longer plans include settling time.
 HOME_MAX_ACTIONS = 25
 #: ``home`` stops once every joint is this close to its starting angle (radians).
 HOME_TOL_RAD = 0.01
@@ -172,6 +173,7 @@ class Home:
     max_joint_error_rad: the largest difference that remains.
     steps_used: native actions consumed.
     truncated: the episode has ended.
+    blocked / reason: a rejected or stalled return and the reason for stopping.
     """
 
     arm: str
@@ -179,6 +181,8 @@ class Home:
     max_joint_error_rad: float
     steps_used: int
     truncated: bool
+    blocked: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -280,6 +284,8 @@ class ObjectPose:
         (a cube's: across two faces).
     score: SAM3 confidence.
     centroid: (row, col) of the mask in the image, as ``Segment.centroid``.
+    bbox: visible mask bounds (x0, y0, x1, y1) in original camera pixels,
+        usable as image[y0:y1, x0:x1], or None without a mask.
     area_px: mask pixels.
     camera: the camera measured from.
     note: why there is no 3D measurement (a flat object), else None.
@@ -305,9 +311,10 @@ class ObjectPose:
     area_px: int
     camera: str
     note: str | None
+    bbox: tuple[int, int, int, int] | None = field(default=None, kw_only=True)
 
 
-STATEFUL_TOOLS = frozenset({"move_pose", "move_both", "grip", "home"})
+STATEFUL_TOOLS = frozenset({"move_pose", "move_both", "grip", "home", "wait", "insert"})
 
 
 def _floats(value: Any, n: int, name: str) -> tuple[float, ...]:
@@ -355,11 +362,37 @@ def _command(value: Any, *, allow_keep: bool) -> int:
     return int(number)
 
 
-def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto") -> dict:
+def _speed(value) -> float:
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        speed = math.nan
+    if isinstance(value, bool) or not 0.05 <= speed <= 1:
+        raise ValueError("speed must be a fraction from 0.05 to 1")
+    return speed
+
+
+def _wait_steps(value) -> int:
+    try:
+        n = operator.index(value)
+    except TypeError:
+        n = 0
+    if isinstance(value, bool) or n < 1:
+        raise ValueError("steps must be a positive integer")
+    return n
+
+
+def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
+               speed=1.0, opening=None) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
     spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
             "gripper": _command(gripper, allow_keep=True)}
+    speed = _speed(speed)
+    if speed != 1.0:
+        spec["speed"] = speed
+    if opening is not None:
+        spec.update(_grip_args(gripper, opening))
     for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
         angle = _angle(value, name)
         if angle is not None:
@@ -375,10 +408,25 @@ def _grip_args(gripper, opening=None) -> dict:
             fraction = float(opening)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"opening must be a number in (0, 1], got {opening!r}") from exc
-        if command != -1 or not 0.0 < fraction <= 1.0:
+        if isinstance(opening, bool) or command != -1 or not 0.0 < fraction <= 1.0:
             raise ValueError("opening goes with robo.OPEN and must be in (0, 1]")
         spec["opening"] = fraction
     return spec
+
+
+def _home_args(arm, avoid):
+    if arm not in ("left", "right", "both"):
+        raise ValueError(f"arm must be 'left', 'right' or 'both', got {arm!r}")
+    boxes = []
+    for box in (() if avoid is None else avoid):
+        try:
+            lo, hi = (_floats(point, 3, "box corner") for point in box)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("avoid must contain (min_xyz, max_xyz) pairs") from exc
+        if any(a >= b for a, b in zip(lo, hi)):
+            raise ValueError("each lower box coordinate must be below its upper coordinate")
+        boxes.append([list(lo), list(hi)])
+    return {"arm": arm, **({"avoid": boxes} if boxes else {})}
 
 
 def _side_args(arm, spec) -> dict:
@@ -575,6 +623,9 @@ class RobodojoRobot(RobotBase):
         "success",
         "reached",
         "dist_to_target_m",
+        "estimated_depth",
+        "lateral_error",
+        "feasible",
         "orientation_error_deg",
         "final_xyz",
         "path",
@@ -589,6 +640,7 @@ class RobodojoRobot(RobotBase):
         "found",
         "score",
         "centroid_rc",
+        "bbox",
         "center_xyz",
         "top_z",
         "grasp_yaw",
@@ -851,6 +903,7 @@ class RobodojoRobot(RobotBase):
             area_px=int(p.get("area_px") or 0),
             camera=str(p.get("camera", camera)),
             note=str(p["geometry_error"]) if p.get("geometry_error") else None,
+            bbox=tuple(p["bbox"]) if p.get("bbox") is not None else None,
         )
 
     # -- motion -------------------------------------------------------------
@@ -864,13 +917,16 @@ class RobodojoRobot(RobotBase):
         yaw: float | None = None,
         roll: float | None = None,
         path: str = "auto",
+        *,
+        speed: float = 1.0,
+        opening: float | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
         The grasp point is the middle of the finger pads (``tcp_pos``).  The
         library solves the arm's inverse kinematics for the full pose and,
         with ``path="auto"``, moves the grasp point along a straight line to
-        it, about 2.5 cm or 8 degrees per native action; when the line leaves
+        it, up to about 2 cm or 8 degrees per native action. When the line leaves
         the arm's reach it swings the joints straight to the solution instead.
         Nothing moves when the pose is out of reach or every way there takes
         the arm into the table: ``ik_error`` says why.
@@ -894,6 +950,9 @@ class RobodojoRobot(RobotBase):
             path: ``"auto"`` (default), ``"line"`` (straight line or nothing)
                 or ``"joint"`` (swing the joints: fewer actions, but the grasp
                 point does not follow a line: not near objects).
+            speed: 0.05 to 1 (normal). Half speed uses about twice as many
+                motion steps along the same path. Gripper timing is unchanged.
+            opening: optional fraction in (0, 1] with gripper=robo.OPEN.
         Returns:
             Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
             means the arm was stopped by something on the way.
@@ -901,7 +960,8 @@ class RobodojoRobot(RobotBase):
             ValueError: a malformed argument (nothing is sent).
         """
         arm = _arm(arm)
-        kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path))
+        kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path,
+                                            speed=speed, opening=opening))
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
@@ -914,8 +974,9 @@ class RobodojoRobot(RobotBase):
         return self._readonly("preview_both", specs)
 
     def move_both(self, left: dict, right: dict) -> DualMove:
-        """Run two commands together. Use move_to arguments without arm, gripper
-        and optional opening, or dict(hold=True) to preserve joints and squeeze
+        """Run two commands together. Each side takes move_to arguments (including
+        its own speed, omit arm), a gripper command with optional opening,
+        or dict(hold=True) to preserve joints and squeeze
         (that side returns None).
         Both start together. A gripper command on a move applies from the
         first frame. Omit it to keep the previous command. The shorter path holds.
@@ -947,7 +1008,7 @@ class RobodojoRobot(RobotBase):
 
         return self._stateful("move_both", specs, build)
 
-    def handoff(
+    def transfer(
         self, giver: str, stage: str, pose: dict | None = None, *,
         opening: float | None = None, evidence: str = "", confirmed: bool = False,
         preview: bool = False,
@@ -990,7 +1051,7 @@ class RobodojoRobot(RobotBase):
             state = self.state()
             contact = getattr(self, "_handoff_contact", None)
             if contact is None or contact[:2] != (giver, state.step):
-                raise ValueError("release requires a fresh handoff close")
+                raise ValueError("release requires a fresh transfer close")
             _, _, cell, uncertain = contact
             if cell is not None and cell == self._ledger.current_cell:
                 raise ValueError("end this call and inspect the receiver before release")
@@ -1029,6 +1090,9 @@ class RobodojoRobot(RobotBase):
         elif stage == "release" and result.reached:
             self._handoff_release = (giver, self._latest_state().step)
         return result
+
+    # Keep saved Python cells working without advertising a second skill.
+    handoff = transfer
 
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
@@ -1070,36 +1134,52 @@ class RobodojoRobot(RobotBase):
             truncated=state.truncated,
         )
 
-    def home(self, arm: str = "both") -> Home:
-        """Return an arm to the joint angles it had when the episode started.
-
-        A grasp point lower than 1.0 m first goes straight up by up to 6 cm;
-        then each native action commands the starting angles directly, so the
-        arm swings straight back: no IK and no path planning beyond that lift
-        (clear tall things yourself).  The call returns when every joint is
-        within 0.01 rad or after 25 actions of the swing.  The gripper keeps
-        the opening it has; an arm that is not named holds its joints.  Most
-        tasks count as done only with both arms back where they started.
-
-        Args:
-            arm: ``"left"``, ``"right"`` or ``"both"`` (default).
-        Returns:
-            Home; test ``reached`` and call again when it is False.
+    def wait(self, steps: int = 1) -> dict:
+        """Hold both arms and their grip commands for positive integer simulation
+        steps. Use briefly to observe settling. Returns steps_used and truncated.
         """
-        if arm not in (*self.ARMS, "both"):
-            raise ValueError(f"arm must be 'left', 'right' or 'both', got {arm!r}")
-        which = str(arm)
+        def build(p):
+            return dict(steps_used=p["steps_used"],
+                        truncated=bool(p.get("truncated") or self._latest_state().truncated))
+
+        return self._stateful("wait", {"steps": _wait_steps(steps)}, build)
+
+    def preview_home(self, arm: str = "both", *, avoid=None) -> dict:
+        """Check the return path without moving. Same inputs as home.
+
+        Returns feasible, reason, planned_steps and sampled TCP positions in
+        world metres. Check nearby objects and loads visually as well.
+        """
+        return self.home(arm, avoid=avoid, preview=True)
+
+    def home(self, arm: str = "both", *, avoid=None, preview: bool = False) -> Home | dict:
+        """Return left, right or both arms to initial joints while retaining grip commands.
+
+        With preview=True check the path without moving. The returned dict
+        gives feasible, reason, planned_steps and sampled TCP positions.
+        A low hand may lift up to 6 cm before the joint swing. The path is checked
+        against the table, both arms and optional avoid=[(min_xyz, max_xyz), ...]
+        world boxes in metres. Include uncertainty in each box. Other objects and
+        carried loads are unmodelled. On refusal, inspect reason and clear the path.
+        """
+        args = _home_args(arm, avoid)
+        if type(preview) is not bool:
+            raise ValueError("preview must be a bool")
+        if preview:
+            return self._readonly("preview_home", args)
 
         def build(p: dict[str, Any]) -> Home:
             return Home(
-                arm=str(p.get("arm", which)),
+                arm=str(p.get("arm", arm)),
                 reached=bool(p.get("reached")),
                 max_joint_error_rad=float(p.get("max_joint_error_rad", math.inf)),
                 steps_used=int(p.get("steps_used", 0)),
                 truncated=self._latest_state().truncated,
+                blocked=bool(p.get("blocked")),
+                reason=p.get("reason"),
             )
 
-        return self._stateful("home", {"arm": which}, build)
+        return self._stateful("home", args, build)
 
     # -- internals ----------------------------------------------------------
 

@@ -157,12 +157,15 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-once">全任务 1 次</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项前 N 个布局）</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
       <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint" aria-live="polite"></span></div>
-      <label class="task-plan-settings hidden" id="once-options"><input type="checkbox" id="include-random"> 同时评测 12 个 random 变体</label>
+      <div class="task-plan-settings hidden" id="sample-options">
+        <label>每项布局数 <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
+        <label><input type="checkbox" id="include-random"> 同时评测 12 个 random 变体</label>
+      </div>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
     </div></section><div class="stack batch-control-stack"><section class="section batch-control"><div class="section-head"><div class="batch-control-title"><h2>批次详情与控制</h2><select class="batch-selector" data-slot="batch-selector" aria-label="选择已创建批次"></select></div></div><div class="section-body" data-slot="selected-batch"></div></section></div></div>`;
@@ -185,8 +188,9 @@ function syncTaskPlanMode() {
   if (!form) return;
   const scope = form.querySelector('[name="task-scope"]').value;
   const selected = scope === 'selected';
-  const once = scope === 'non-open-once';
-  form.querySelector('#once-options').classList.toggle('hidden', !once);
+  const sample = scope === 'non-open-sample';
+  form.querySelector('#sample-options').classList.toggle('hidden', !sample);
+  form.querySelector('#sample-count').disabled = !sample;
   form.querySelector('[data-slot="task-rows"]').classList.toggle('hidden', !selected);
   form.querySelector('[data-action="add-task"]')?.classList.toggle('hidden', !selected);
   form.querySelectorAll('[data-slot="task-rows"] input, [data-slot="task-rows"] select').forEach(input => {
@@ -196,15 +200,16 @@ function syncTaskPlanMode() {
   if (selected) {
     hint.textContent = '为所选 Seed 选择布局编号或取前 N 个布局';
     form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
-  } else if (once) {
+  } else if (sample) {
     if (!state.taskCatalogLoaded) {
       hint.textContent = '正在加载任务和布局…';
       return;
     }
     const seed = Number(form.querySelector('#evaluation-seed').value);
     try {
-      const plan = buildNonOpenLayoutPlan(seed, true, form.querySelector('#include-random').checked);
-      hint.textContent = `不含 Open，每项取 Seed ${seed} 的首个可用布局，共 ${plan.length} 次`;
+      const count = form.querySelector('#sample-count').valueAsNumber;
+      const plan = buildNonOpenLayoutPlan(seed, count, form.querySelector('#include-random').checked);
+      hint.textContent = `不含 Open，${plan.length / count} 项任务，每项取 Seed ${seed} 的前 ${count} 个可用布局，共 ${plan.length} 次`;
     } catch (error) {
       hint.textContent = error.message;
     }
@@ -248,7 +253,7 @@ function buildLayoutPlan({task, seeds, catalog, text, count}) {
   return plans;
 }
 
-function buildNonOpenLayoutPlan(seed, once = false, includeRandom = false) {
+function buildNonOpenLayoutPlan(seed, sampleCount = null, includeRandom = false) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择可用的评测 Seed');
   const generalizationTasks = (state.taskGroups.generalization || []).filter(name => !name.endsWith('_random'));
   const standaloneTasks = Object.entries(state.taskGroups)
@@ -259,15 +264,15 @@ function buildNonOpenLayoutPlan(seed, once = false, includeRandom = false) {
   }
   const plans = [];
   for (const task of standaloneTasks) {
-    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: once ? 1 : 50}));
+    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: sampleCount ?? 50}));
   }
   for (const task of generalizationTasks) {
-    const variants = once && !includeRandom ? [task] : [task, `${task}_random`];
+    const variants = sampleCount !== null && !includeRandom ? [task] : [task, `${task}_random`];
     for (const pairedTask of variants) {
       if (!(state.taskGroups.generalization || []).includes(pairedTask)) {
         throw new Error(`评测任务缺少 random 变体：${pairedTask}`);
       }
-      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: once ? 1 : 25}));
+      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: sampleCount ?? 25}));
     }
   }
   return plans;
@@ -692,6 +697,16 @@ function renderBatches() {
   const batches = [...state.batches].sort(latestFirst);
   const previousBatchId = state.selectedBatchId;
   const selected = selectedBatch();
+  const taskMetrics = state.batchMetrics[selected?.batch_id]?.items || {};
+  const runs = new Map(state.results.filter(r => r.identity?.batch_id === selected?.batch_id)
+    .map(r => [r.identity?.simulation_run_id, r]));
+  function itemSteps(item) {
+    const run = item.simulation_run_id;
+    if (!run || item.retry_pending || item.state === 'queued') return '—';
+    const metrics = taskMetrics[item.item_id];
+    const usage = runs.get(run) || (metrics?.simulation_run_id === run ? metrics : {});
+    return '仿真步 ' + escapeHtml(stepUsageText(withRunBudget(usage, item))) + pythonUsageLine(usage);
+  }
   if (selected) {
     state.selectedBatchId = selected.batch_id;
     if (selected.batch_id !== previousBatchId) {
@@ -733,14 +748,14 @@ function renderBatches() {
         ? `<button class="text-link" data-retry="${escapeHtml(item.item_id)}" data-batch-id="${escapeHtml(selected.batch_id)}">重试</button>`
         : ['failed', 'exception'].includes(item.state) && Number(item.attempt_number || 0) >= MAX_ITEM_ATTEMPT_COUNT
           ? '<span class="status-text" title="已达到 3 次重试上限">重试耗尽</span>' : '—';
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${status}</td><td>${retry}</td></tr>`;
+      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${itemSteps(item)}</td><td>${status}</td><td>${retry}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
     const taskRows = !state.batchDataFresh
-      ? '<tr><td colspan="6" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
-      : itemRows || '<tr><td colspan="6" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>启动时 GPU 配置</span><strong>${escapeHtml(selected.workstation_profile?.name || '沿用当前全局配置')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+      ? '<tr><td colspan="7" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
+      : itemRows || '<tr><td colspan="7" class="empty">该批次暂无任务</td></tr>';
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>启动时 GPU 配置</span><strong>${escapeHtml(selected.workstation_profile?.name || '沿用当前全局配置')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>用量 / 上限</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -752,7 +767,6 @@ function renderBatches() {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(item);
   }
-  const taskMetrics = state.batchMetrics[current?.batch_id]?.items || {};
   const groupedRows = [...groups.entries()].map(([taskName, items]) => {
     const terminalItems = items.filter(itemTerminal);
     const completedItems = items.filter(item => item.state === 'succeeded');
@@ -777,8 +791,9 @@ function renderBatches() {
     const costs = terminalMetrics.map(row => row.cost_usd).filter(value => value != null).map(Number);
     const cost = tokenRows.length && costs.length === tokenRows.length
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
-    const hasRecords = active || state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
-    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}${active ? ` · ${activeCount} 进行中` : ''}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span></td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
+    const hasRecords = active || items.some(item => item.result_id) ||
+      state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
+    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}${active ? ` · ${activeCount} 进行中` : ''}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span>${items.length === 1 && items[0].simulation_run_id ? `<span class="sub">${itemSteps(items[0])}</span>` : ''}</td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
   });
   const itemPageSize = 10;
   const itemPageCount = Math.max(1, Math.ceil(groups.size / itemPageSize));
@@ -902,7 +917,7 @@ function renderResults() {
     const artifacts = result.artifacts || [];
     const report = artifacts.some(item => item.kind === 'result' || ['_result.json', 'result.json'].includes(item.filename)) ? '已登记' : '未收集';
     const video = result.video_status || (artifacts.some(item => item.kind === 'video') ? 'uploaded' : 'unknown');
-    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}</td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
+    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}</td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}<span class="sub">仿真步 / 上限 ${escapeHtml(episodeStepUsage(result))}</span>${pythonUsageLine(result)}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
   }).join('') || '<tr><td colspan="10" class="empty">当前筛选下没有结果</td></tr>';
   const pageWindow = new Set([1, pageCount, ...Array.from({length: Math.min(5, pageCount)}, (_, i) =>
     Math.max(1, Math.min(pageCount, state.resultsPage - 2 + i)))]);
@@ -927,14 +942,20 @@ function isOptimisticallyDeleted(result) {
   return state.optimisticDeletedBatches.has(batchId) || state.optimisticDeletedRecords.has(episodeKey(result));
 }
 
+function setResultIndex(response) {
+  state.results = (response.results || []).filter(result => !isOptimisticallyDeleted(result));
+  state.resultsTruncated = Boolean(response.has_more);
+  state.fullResultBatch = null;
+  state.resultsAt = Date.now();
+  state.refreshAt.results = state.resultsAt;
+}
+
 async function refreshResultIndex() {
   if (state.resultsLoading) return;
   state.resultsLoading = true;
   try {
     const response = await api('/results?limit=500');
-    state.results = (response.results || []).filter(result => !isOptimisticallyDeleted(result));
-    state.resultsAt = Date.now();
-    state.refreshAt.results = state.resultsAt;
+    setResultIndex(response);
     const view = document.querySelector('.view.active')?.id;
     if (view === 'view-overview') renderBatches();
     if (view === 'view-results') renderResults();
@@ -1270,7 +1291,7 @@ function renderReplayEntry(row, index, initialPrompt) {
     && /^Images returned by tool call .+; they are not part of the text result\.$/s.test(String(body || '').trim());
   const text = imageNotice ? '' : String(body || '');
   const bodyHtml = initialPrompt
-    ? `<details class="episode-prompt-fold"><summary>任务输入与策略提示词</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(text)}</div></details>`
+    ? `<details class="episode-prompt-fold"><summary>任务输入与策略提示词${row.source === 'prompt.txt' ? ' · 从 prompt.txt 恢复，配图取自开场记录' : ''}</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(text)}</div></details>`
     : text.length > 1600 && type === 'tool_output'
       ? `<details class="episode-long-text"><summary>工具输出 · ${text.length.toLocaleString()} 字符<span>展开全文</span></summary><pre>${escapeHtml(text)}</pre></details>`
     : text ? ['assistant', 'user'].includes(type) ? `<div class="episode-markdown">${replayMarkdown(text)}</div>` : `<pre>${escapeHtml(text)}</pre>` : type === 'function_call' || eventImages.length ? '' : '<span class="muted">无文本内容</span>';
@@ -1351,9 +1372,7 @@ async function refreshAll(showMessage = false) {
       errors.push(`批次: ${batchesResult.reason.message}`);
     }
     if (needsResults && resultsResult.status === 'fulfilled' && resultsResult.value) {
-      state.results = (resultsResult.value.results || []).filter(result => !isOptimisticallyDeleted(result));
-      state.resultsAt = Date.now();
-      state.refreshAt.results = state.resultsAt;
+      setResultIndex(resultsResult.value);
     } else if (needsResults && resultsResult.status === 'rejected') {
       errors.push(`结果: ${resultsResult.reason.message}`);
     }
@@ -1480,9 +1499,10 @@ async function submitBatch(button) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) {
     toast('请选择可用的评测 Seed', true); return;
   }
-  if (scope === 'non-open' || scope === 'non-open-once') {
+  if (scope === 'non-open' || scope === 'non-open-sample') {
     try {
-      taskPlan = buildNonOpenLayoutPlan(seed, scope === 'non-open-once', form.querySelector('#include-random').checked);
+      const count = scope === 'non-open-sample' ? form.querySelector('#sample-count').valueAsNumber : null;
+      taskPlan = buildNonOpenLayoutPlan(seed, count, form.querySelector('#include-random').checked);
     } catch (error) {
       toast(error.message, true);
       return;
@@ -1830,6 +1850,7 @@ document.addEventListener('toggle', event => {
 }, true);
 
 document.addEventListener('input', event => {
+  if (event.target.id === 'sample-count') { syncTaskPlanMode(); return; }
   if (event.target.form?.id === 'save-workstation-profile') { renderWorkstationProfiles(); return; }
   const row = event.target.closest('.task-item');
   if (row) { updateTaskLayouts(row); return; }

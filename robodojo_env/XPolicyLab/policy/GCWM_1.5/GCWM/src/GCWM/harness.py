@@ -84,7 +84,7 @@ HARNESS_FILES = {
                 data = self._read()
                 data["goal"] = str(goal)
                 self._write(data)
-                return data
+                return {"goal": data["goal"]}
 
             def add_milestone(self, name, *, target="", evidence="", status="pending"):
                 data = self._read()
@@ -97,10 +97,15 @@ HARNESS_FILES = {
                     data["next"] = str(name)
                     data["next_id"] = number
                 self._write(data)
-                return data
+                return {"id": number, "name": str(name), "status": data["milestones"][-1]["status"]}
 
             def mark(self, name, status, *, note=""):
-                return self._update(name, status, note=note, capture=True)
+                data = self._update(name, status, note=note, capture=True)
+                item = find_milestone(data, name)
+                change = {"id": item["id"], "status": item["status"], "next_id": data["next_id"]}
+                if "checkpoint" in data:
+                    change["checkpoint"] = data["checkpoint"]
+                return change
 
             def _update(self, name, status, *, note="", capture=False):
                 data = self._read()
@@ -140,7 +145,8 @@ HARNESS_FILES = {
                 data["next"] = item["name"] if item else None
                 data["next_id"] = item["id"] if item else None
                 self._write(data)
-                return data
+                return {"next": data["next"], "next_id": data["next_id"],
+                        "status": item["status"] if item else None}
 
             def show(self):
                 return self._read()
@@ -181,26 +187,42 @@ HARNESS_FILES = {
                         return result.get(key, default)
                     return getattr(result, key, default)
 
+                # A preview never moved the robot. Even a refused preview must
+                # leave the active milestone, evidence images and grasp review alone.
+                feasible = value("feasible")
+                if value("preview", feasible is not None and value("steps_used") is None):
+                    return self._append({
+                        "milestone": milestone, "kind": "preview", "status": "preview",
+                        "feasible": feasible, "reason": value("reason"), "ok": None,
+                        "action_ok": None,
+                    }, capture=False)
                 status = value("status")
-                if status is None:
-                    if value("blocked") or value("truncated"):
-                        status = "failed"
-                    elif not value("reached", True):
-                        status = "needs_verification"
-                    else:
-                        status = "passed"
+                if (value("blocked") or value("truncated") or feasible is False
+                        or value("error") or value("ik_error") or value("success") is False):
+                    status = "failed"
+                elif status is None:
+                    status = "passed" if value("reached") is True else "needs_verification"
+                # Reaching a pose or closing the fingers cannot verify a grasp,
+                # including a grip on one side of a paired move.
+                def grip(item):
+                    return "holding" in item if isinstance(item, dict) else hasattr(item, "holding")
+
+                if status == "passed" and any(grip(x) for x in (result, value("left"), value("right"))):
+                    status = "needs_verification"
                 if status not in {"passed", "failed", "needs_verification"}:
                     raise ValueError(f"invalid primitive result status: {status!r}")
-                fallback = result
-                if isinstance(result, dict) and "observation" in result:
-                    fallback = {k: v for k, v in result.items() if k != "observation"}
+                details = {k: value(k) for k in (
+                    "reached", "blocked", "truncated", "steps_used", "holding", "opening",
+                    "reason", "ik_error", "error"
+                ) if value(k) is not None}
+                ok = None if status == "needs_verification" else status == "passed"
                 record = {
                     "milestone": milestone, "kind": "primitive_result",
                     "primitive": str(value("primitive", type(result).__name__)), "status": status,
-                    "ok": None if status == "needs_verification" else status == "passed",
-                    "action_ok": value("action_ok", status == "passed"),
+                    "ok": ok,
+                    "action_ok": value("action_ok", ok),
                     "plan_status": "active",
-                    "evidence": str(value("evidence", repr(fallback))),
+                    "evidence": str(value("evidence") or (details if details else status)),
                     "error": value("error"),
                 }
                 return self._append(record, capture=status == "failed")
@@ -212,7 +234,10 @@ HARNESS_FILES = {
                 if item is not None:
                     record["milestone_id"] = item["id"]
                     record["milestone"] = item["name"]
-                    plan = Plan()._update(item["id"], record["plan_status"])
+                    if record.get("kind") == "preview":
+                        record["plan_status"] = item["status"]
+                    else:
+                        plan = Plan()._update(item["id"], record["plan_status"])
                 elif isinstance(ref, int) or plan.get("milestones"):
                     raise KeyError(
                         f"Unknown milestone {ref!r}. Read plan.show()['milestones'] and "
@@ -251,12 +276,8 @@ def seed_workspace(workspace: Path) -> list[str]:
 MILESTONE_EXAMPLE = """\
 ## Milestone format
 
-Use a list of dictionaries, one per milestone. The harness assigns integer IDs
-starting at 1 in registration order. Keep each ID for the whole episode, even
-when retrying. A milestone ID is independent of the action step and sim frame.
-
-Example of a plan partway through execution. Choose the actual milestones,
-their count and their evidence from this episode.
+Register outcomes once in dependency order. Use stable IDs (assigned from 1)
+or unique names. Example during execution
 
 ```json
 [
@@ -266,9 +287,7 @@ their count and their evidence from this episode.
 ]
 ```
 
-Register each item once. Read IDs from `plan.show()["milestones"]`.
-Pass the ID or unique name to plan and verify methods. After the initial
-plan report only changed milestones. Omit the list when none changed.
+Report only changed milestones, e.g.
 
 ```json
 [
@@ -283,9 +302,9 @@ plan report only changed milestones. Omit the list when none changed.
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "Before motion, run `import harness`, `plan = harness.Plan()` and "
-        "`verify = harness.Verify()` once. Record the complete ordered plan. "
-        "Use these signatures directly. Pass arguments after * by keyword.\n\n"
+        "Study live views and any demo before writing milestones. Inspect details first if needed. "
+        "Before motion register the whole plan, including the final state. "
+        "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
         'plan.add_milestone(name, *, target="", evidence="", status="pending")\n'
@@ -296,12 +315,9 @@ def build_harness_prompt(base_prompt: str) -> str:
         "verify.check(milestone, *, ok, evidence)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
-        "Start milestones pending. Activate with `plan.set_next`. "
-        "`verify.check_result` records action progress and keeps the milestone active. "
-        "Inspect evidence, then use `verify.check` with a Python bool. True sets completed, "
-        "False keeps active. No separate mark is needed. "
-        "Checks, failed action records and completion marks capture a three-view checkpoint. "
-        "On completion older action views may leave context. Use the opening and milestone "
-        "views for history and the newest step for current state.\n\n"
+        "Start pending. set_next activates. Edits return changes. show() returns the full plan. "
+        "check_result records feedback. Preview feasibility and motion success cannot complete "
+        "a milestone. Verify live evidence with check(ok=bool, evidence=...). True completes, "
+        "False keeps active. This saves a checkpoint. Skip redundant marks.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

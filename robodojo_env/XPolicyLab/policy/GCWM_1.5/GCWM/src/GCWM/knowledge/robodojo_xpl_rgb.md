@@ -36,10 +36,13 @@ approximate, especially near contact.
   at the start. Use a separate command for a release that depends on arrival.
 - Measured `.gripper` and `Gripper.opening` range from 0 closed to 1 open.
   The gap is roughly `0.002 + 0.109 * opening` metres. For a narrower approach
-  use `robo.set_gripper(arm, robo.OPEN, opening=f)` with `0 < f <= 1`.
+  use `gripper=robo.OPEN, opening=f` with `0 < f <= 1` on a move or set_gripper.
   After closing, `holding=True` suggests contact and `holding=None` means
   uncertain. When available, compare `width_m` with the intended contact span.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
+  Set `speed` on move_to or each moving side of move_both (0.05–1,
+  default 1). Slow down for precision. Use `robo.wait(steps)` briefly when
+  settling matters. It advances simulation while holding both arms and grips.
   `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space.
   A reachable endpoint alone gives no guarantee about intervening obstacles.
   Reach depends on orientation and height. If a downward pose cannot reach
@@ -48,10 +51,16 @@ approximate, especially near contact.
   `blocked`, check actual contact, `final_xyz` and orientation before
   closing or continuing. A push may still have worked. For `ik_error`
   with zero steps, use suggested alternatives or revise the path.
-- `home` keeps the gripper command. It can lift briefly then swing joints
-  toward their initial angles without planning around objects. Clear the
-  path first. Check `Home.reached` and the final state. Home only when useful
-  or required by the instruction.
+- Home retains grip and checks both arms and the table. Protect objects with
+  padded world bounds `avoid=[(min_xyz, max_xyz), ...]`. Preview with
+  `robo.home(arm, avoid=boxes, preview=True)`. Execute with the same boxes.
+  Check other objects and loads visually.
+- For insertion, orient first. Preview `robo.insert(target, direction, depth,
+  tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
+  the opening for SAM (two views, or supply plane_point). In world metres,
+  offset runs from TCP to the leading tip. Direction points inward. Check
+  the match, align outside at align_xyz if needed, then insert. Verify seating
+  visually before releasing. The skill estimates tip travel assuming no slip.
 - `steps_used` counts native actions, shared for paired moves. A rejected
   pair can have a reason and no side results. If `truncated` is true, motion
   has ended. There is one episode, so recover in place while it is active.
@@ -78,9 +87,11 @@ approximate, especially near contact.
 
 - `locate`, `segment` and `back_project` use the current observation. Describe
   one visible object by appearance. Check score, centroid and identity.
-  Similar descriptions can select the same instance. Use the image and box
-  to disambiguate. Occlusion can produce a confident match elsewhere. Change
-  the view if the estimate jumps or disagrees with the image.
+  Similar descriptions can select the same instance. When a box is needed,
+  use `s = robo.locate(description, camera)` and check `s.bbox` against that
+  camera's original image. It bounds the visible mask as (x0,y0,x1,y1) for
+  `image[y0:y1, x0:x1]`, or is None. Refer to the variable in skill arguments.
+  Change views if occlusion makes the match doubtful.
 - In a `locate` result, `found` indicates a mask match. Check that `center_xyz`
   and other needed fields are present. The estimated centre is halfway up a bounding
   footprint that includes protrusions. A hollow object's `top_z` may be its

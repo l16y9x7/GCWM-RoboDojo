@@ -285,6 +285,9 @@ class ResultLayoutTests(unittest.TestCase):
 
                 scope = dict(
                     PolicyFeatures=SimpleNamespace(from_mapping=lambda value: value),
+                    # _play imports these lazily. This fixture strips imports and stops before inference.
+                    Demonstrations=lambda directory, task: None,
+                    task_for_episode=lambda runtime, task: task,
                     Any=object,
                     Bridge=object,
                     host=SimpleNamespace(Cell=lambda **kw: SimpleNamespace(**kw)),

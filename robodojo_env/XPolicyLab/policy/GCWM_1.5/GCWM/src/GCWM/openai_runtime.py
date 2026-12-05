@@ -206,6 +206,7 @@ class _ContextImage:
     annotation: dict[str, Any] | None = None
     on_sent: Callable[[], None] | None = None
     opening: bool = False
+    action_frame: tuple[int, str] | None = None
 
     def milestone_key(self) -> int | str | None:
         context = self.context or {}
@@ -285,6 +286,8 @@ class _Transcript:
         *, image_cameras: list[str | None] | None = None,
         image_contexts: list[dict[str, Any] | None] | None = None,
         caption_views: bool = False,
+        captions: dict[str, str] | None = None,
+        overview_sources: dict[tuple[int, str], str] | None = None,
         on_sent: dict[str, Callable[[], None]] | None = None,
         opening: bool = False,
         image_limit: int | None = None,
@@ -309,6 +312,12 @@ class _Transcript:
             if any(len(values) != len(images) for values in (cameras, contexts)):
                 raise ValueError("image metadata must match the number of images")
             previous_count = len(self._image_parts)
+            frames = {name: key for key, name in (overview_sources or {}).items()}
+            # Only point back to an earlier picture when this request cannot
+            # evict it for capacity. Keep the original wire prefix unchanged.
+            reuse = self._history_milestones_only and (
+                image_limit is None or previous_count + len(images) <= image_limit
+            )
             latest = {}
             history = self._latest_checkpoints() if self._history_milestones_only else {}
             completion = None
@@ -325,10 +334,16 @@ class _Transcript:
                 batch, key=lambda item: 2 if (item[2] or {}).get("grasp_review") else int(item[2] is None)
             ):
                 sent_part = image_part(data)
-                image_ref = self._save_image(data, name)
-                recorded_part = {"type": "image_ref", "image_ref": image_ref}
+                if (reuse and name.startswith("official_demo_") and
+                        any(p.opening and p.sent == sent_part for p in self._image_parts)):
+                    note = {"type": "text", "text": "Same official demo grid as in the opening message."}
+                    parts_sent.append(note)
+                    parts_recorded.append(note)
+                    continue
+                recorded_part = {"type": "image_ref"}
                 entry = _ContextImage(sent_part, recorded_part, camera, context,
-                                      on_sent=(on_sent or {}).get(name), opening=opening)
+                                      on_sent=(on_sent or {}).get(name), opening=opening,
+                                      action_frame=frames.get(name))
                 key = entry.milestone_key()
                 if key is not None:
                     if key in latest and entry.merge_same_frame(latest[key]):
@@ -340,14 +355,35 @@ class _Transcript:
                     latest[key] = entry
                     if milestone_status(context["milestone"]["status"]) == "completed":
                         completion = context
+                    source = context.get("source") or {}
+                    frame = (source.get("native_step"), source.get("frame_sha256"))
+                    if reuse and frame[1] and (key not in history or history[key].action_frame == frame):
+                        prior = next((p for p in reversed(self._image_parts[:previous_count])
+                                      if p.action_frame == frame and p.milestone_key() in (None, key)
+                                      and p.on_sent is None), None)
+                        if prior is not None:
+                            # Same observed pixels, even if the JPEG step labels
+                            # differ. Retain that view as the milestone picture.
+                            prior.context = entry.context
+                            prior.camera = camera
+                            prior.on_sent = entry.on_sent
+                            latest[key] = prior
+                            caption = _milestone_caption(entry.context)
+                            note = {"type": "text", "text": caption + "\nView above at step " + str(frame[0]) + "."}
+                            parts_sent.append(note)
+                            parts_recorded.append(note)
+                            continue
+                recorded_part["image_ref"] = self._save_image(data, name)
                 if context is not None:
                     recorded_part["context"] = entry.context
                     recorded_part["camera"] = camera
                 review = (context or {}).get("grasp_review")
-                if key is not None or caption_views or review:
+                label = (captions or {}).get(name)
+                if key is not None or caption_views or review or label:
                     caption = (
                         _milestone_caption(entry.context)
-                        if key is not None and entry.context is not None else review or _view_caption(name)
+                        if key is not None and entry.context is not None
+                        else review or label or _view_caption(name)
                     )
                     entry.annotation = {"type": "text", "text": caption}
                     parts_sent.append(entry.annotation)
@@ -599,6 +635,7 @@ def run_openai_agent(
     history_image_cameras: list[str] | tuple[str, ...] | None = None,
     history_milestones_only: bool = False,
     initial_image_cameras: list[str | None] | None = None,
+    opening_demo: tuple[str, bytes] | None = None,
     nudges: int = DEFAULT_NUDGES,
     retries: int = DEFAULT_RETRIES,
     request_timeout_s: float = DEFAULT_TIMEOUT_S,
@@ -702,13 +739,25 @@ def run_openai_agent(
     if any(s != 1.0 for s in scales):
         factor = min(scales)
         text += (
-            f"\n\nNote: every image you receive is downscaled by {factor:.3f} "
+            f"\n\nNote: live opening images are downscaled by {factor:.3f} "
             "(multiply pixel coordinates you read off an image by "
             f"{1 / factor:.3f} before using them as 1024x1024 coordinates)."
         )
+    captions = {}
+    if opening_demo and len(card_images) < max_context_images:
+        # The reference has its own timeline. Only live cameras get a delivery
+        # callback for step 0, even when both images persist through cleanup.
+        captions = {name: "LIVE opening scene (step 0)." for name, _ in card_images}
+        captions[opening_demo[0]] = (
+            "OFFICIAL DEMO (example 1). Study this sequence before writing milestones. "
+            "Its frames and poses belong to a separate episode."
+        )
+        card_images.append(opening_demo)
+        if initial_image_cameras is not None:
+            initial_image_cameras = [*initial_image_cameras, None]
     transcript.add(
         {"role": "user", "content": text}, card_images,
-        image_cameras=initial_image_cameras, on_sent=opening_sent, opening=True,
+        image_cameras=initial_image_cameras, captions=captions, on_sent=opening_sent, opening=True,
     )
     transcript.enforce_image_limit(max_context_images)
 
@@ -910,6 +959,7 @@ def run_openai_agent(
             pending_cameras: list[str | None] = []
             pending_contexts: list[dict[str, Any] | None] = []
             pending_callbacks = {}
+            pending_overviews = {}
             malformed = 0
             for index, call in enumerate(calls):
                 function = call.get("function") or {}
@@ -953,6 +1003,7 @@ def run_openai_agent(
                     call_contexts.append(contexts[position])
                 if call_images:
                     pending_callbacks.update(result.on_sent)
+                    pending_overviews.update(result.overview_sources)
                     result.on_sent.clear()
                     pending_images.extend(call_images)
                     pending_cameras.extend(call_cameras)
@@ -991,6 +1042,7 @@ def run_openai_agent(
                     image_contexts=pending_contexts,
                     caption_views=True,
                     on_sent=pending_callbacks,
+                    overview_sources=pending_overviews,
                     image_limit=max_context_images,
                 )
                 pending_callbacks.clear()

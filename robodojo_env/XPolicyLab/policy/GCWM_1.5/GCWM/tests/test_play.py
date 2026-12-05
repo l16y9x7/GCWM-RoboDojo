@@ -81,18 +81,25 @@ def test_import_audit_and_workspace_guard_remain_active(tmp_path):
 def test_the_contract_includes_planning_motion_and_image_context_rules():
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
     flat = " ".join(contract.split())
-    assert "## Planning and summaries" in contract
-    assert "## Planning principles" in contract
-    assert "## Motion rules" in contract
+    assert "## Plan and act" in contract
+    assert "partial credit" in flat and "highest attainable tier" in flat
+    assert "all-or-nothing" in flat and "full goal" in flat
+    assert "Combine independent queries" in flat and "Reuse stable measurements" in flat
+    assert "Recheck disturbed milestones" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
-    assert "log the drift in verify.check with the bracing hand" in flat
-    assert "Verify stability before continuing" in flat
+    assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
     assert "at most four total before reassessing" in flat
     assert "Stop at the first suitable path" in flat and "Avoid Cartesian grids" in flat
-    assert "A gripper-only side takes OPEN or CLOSE" in flat
-    assert "Plan (before the first tool call" in contract
-    assert "Summary (after every tool result)" in contract
-    assert "Next step and where to stop for observation" in contract
+    assert "gripper-only side takes dict(gripper=robo.OPEN) or CLOSE" in flat
+    assert "before the first tool call" not in contract
+    assert "inspect it first and wait for the result" in flat
+    assert '"skill":"Pick","phase":"approach"' in flat and '"check":' in flat
+    assert '"grasp_xyz":"p"' in flat and "point_2d" not in flat
+    assert "within the parent skill" in flat
+    assert "MoveTo" not in flat and "fixed base" in flat
+    assert "Transfer, Insert and Home" in flat and "robo.transfer(giver, stage" in flat
+    assert "robo.handoff" not in flat and "robo.preview_home" not in flat
+    assert "only new evidence" in flat and "changed args" in flat
     assert "offset_below_grasp" in contract and "stop lifting or carrying" in flat
     assert "from opposite sides" in contract
     assert "Plan back from release" in flat and "reach both poses" in flat
@@ -103,21 +110,21 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Separate release from the next approach" in flat
     assert "End the call to inspect the review" in flat
     assert "first sign of trouble by step and frame" in flat
-    assert "Move the other hand to a suitable observation position" in contract
-    assert "robo.handoff(giver, stage" in flat and "'close' keeps the giver gripping" in flat
+    assert "another wrist view only when needed" in flat
+    assert "'close' keeps the giver gripping" in flat
     assert "robo.demo()" in flat and "reference scenes" in flat
     assert "robo.demo(start=30, end=60, count=6)" in flat and "gripper events" in flat
     assert "Opening alone is inconclusive" in flat and "confirmed=True" in flat
     assert "Zero opening can still hold" not in flat
-    assert "'release' with evidence describing its secure grasp" in flat
+    assert "'release' with evidence describing the secure grasp" in flat
     assert "Verify the object follows the receiver" in flat
     assert "## Additional Robot-specific Guidance" not in contract
     assert "Keep actions that require inspecting a result" not in contract
     # the final state comes from the task description, not from a fixed rule
-    assert "read the task description for the final state it requires" in flat
+    assert "Follow the requested final state" in flat
     assert "do not open, withdraw or home" in flat
     assert "both arms are home" not in flat and "fully open" not in flat
-    assert "### Insertion" in contract
+    assert "### Insert, Transfer and Home" in contract
     assert "Insert only after alignment is confirmed" in contract
     assert "max_context_images" not in contract
     assert "head view and both wrist views" not in contract

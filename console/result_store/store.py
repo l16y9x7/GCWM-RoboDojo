@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 from core.task_catalog import TASK_GROUPS
 
-from .history import HistoryCatalog, contained, read_json
+from .history import HistoryCatalog, contained, read_json, step_usage
 
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -69,7 +69,16 @@ class ResultStore:
         result = self._component(result_id, "result_id")
         return self.root / batch / "results" / result
 
-    def create(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _record_steps(self, record, runtime_limit=None):
+        identity = record["identity"]
+        agent = None
+        if self.history:
+            agent = self.history.live_directory(identity["batch_id"], identity["simulation_run_id"], identity=identity)
+        record.update(step_usage(record.get("task_name"), saved=record, runtime_limit=runtime_limit,
+                                 result=record.get("result"), directory=agent))
+        return agent
+
+    def create(self, body: dict[str, Any], *, runtime_limit=None) -> dict[str, Any]:
         identity = body.get("identity")
         if not isinstance(identity, dict):
             raise ResultStoreError("invalid_result", "identity object is required")
@@ -149,6 +158,7 @@ class ResultStore:
                 current["source_report_path"] = str(body.get("report_path") or current.get("source_report_path", ""))
                 current["simulation_status"] = "finished" if current["result"] is not None else "unknown"
                 metadata = current
+            self._record_steps(metadata, runtime_limit)
             self._write_json(manifest_path, metadata)
             self._write_json(directory / "robodojo.json", {
                 **metadata["identity"], "evaluation_id": result_id, "run_id": result_id,
@@ -298,6 +308,7 @@ class ResultStore:
             manifest["finished_at"] = body.get("finished_at") or manifest.get("finished_at") or utc_now()
             manifest["duration_seconds"] = body.get("duration_seconds")
             manifest["updated_at"] = utc_now()
+            self._record_steps(manifest)
             self._write_json(manifest_path, manifest)
             if manifest.get("result") is not None:
                 self._write_json(directory / "result.json", manifest["result"])
@@ -330,29 +341,35 @@ class ResultStore:
             return self._public(manifest, directory)
 
     def get(self, batch_id: str, result_id: str, *, include_all_artifacts: bool = False) -> dict[str, Any]:
+        record, _ = self._get_record(batch_id, result_id, include_all_artifacts)
+        return record
+
+    def _get_record(self, batch_id, result_id, include_all_artifacts):
         directory = self.record_dir(batch_id, result_id)
         manifest = self._read_json(directory / "manifest.json")
         if not manifest:
             historical = self.history.get(batch_id, result_id) if self.history else None
             if historical is not None:
                 if include_all_artifacts:
-                    return self.history.get_all(batch_id, result_id) or historical
-                return historical
+                    return self.history.get_all(batch_id, result_id) or historical, {}
+                return historical, {}
             raise ResultStoreError("result_not_found", "result record does not exist", 404)
         result = self._public(manifest, directory)
+        files = {}
         if include_all_artifacts:
             if self.history:
                 identity = result.get("identity") or {}
                 run = identity.get("simulation_run_id")
                 if run:
-                    agent_artifacts, _ = self.history.agent_artifacts(batch_id, run)
+                    agent_artifacts, paths = self.history.agent_artifacts(batch_id, run, identity=identity)
                     existing = {row.get("filename") for row in result.get("artifacts", [])}
+                    files = {name: path for name, path in paths.items() if name not in existing}
                     result["artifacts"].extend(
                         artifact for name, artifact in agent_artifacts.items() if name not in existing
                     )
         else:
             result = self._summary(result)
-        return result
+        return result, files
 
     def list_batch(self, batch_id: str) -> dict[str, Any]:
         batch = self._component(batch_id, "batch_id")
@@ -484,10 +501,10 @@ class ResultStore:
                 identity = manifest.get("identity") or {}
                 run = identity.get("simulation_run_id")
                 if run:
-                    agent_artifacts, agent_files = self.history.agent_artifacts(batch_id, run)
+                    agent_artifacts, agent_files = self.history.agent_artifacts(batch_id, run, identity=identity)
                     artifact = agent_artifacts.get(filename)
                     path = agent_files.get(filename)
-                    if artifact and path and path.is_file():
+                    if artifact and path and path.is_file() and contained(path, self.history.agent_results_root):
                         return path, artifact
             raise ResultStoreError("artifact_not_found", "artifact is not registered", 404)
         root = self.history.video_root if artifact.get("kind") == "video" and self.history else directory
@@ -501,9 +518,15 @@ class ResultStore:
         return path, artifact
 
     def replay(self, batch_id: str, result_id: str) -> dict[str, Any]:
-        manifest = self.get(batch_id, result_id, include_all_artifacts=True)
-        return self._build_replay(batch_id, result_id, manifest,
-                                  lambda name: self.artifact_path(batch_id, result_id, name)[0],
+        manifest, files = self._get_record(batch_id, result_id, True)
+
+        def resolve(name):
+            path = files.get(name)
+            if path and contained(path, self.history.agent_results_root):
+                return path
+            return self.artifact_path(batch_id, result_id, name)[0]
+
+        return self._build_replay(batch_id, result_id, manifest, resolve,
                                   lambda name: f"/api/results/{batch_id}/{result_id}/artifacts/{name}")
 
     def live_replay(self, batch_id, item, since=""):
@@ -748,6 +771,21 @@ class ResultStore:
                 output.append(row)
             return output
 
+        first = next((m for m in messages if isinstance(m, dict)
+                      and m.get("role") in {"user", "assistant", "tool"}), {})
+        if first.get("role") != "user" and "prompt.txt" in registered:
+            try:
+                prompt = artifact_path("prompt.txt").read_text(encoding="utf-8")
+            except (OSError, UnicodeError, ResultStoreError):
+                prompt = ""
+            if prompt.strip():
+                paths = [a.get("source_relative_path", "") for a in manifest["artifacts"]
+                         if a.get("kind") == "image"]
+                overview = [p for p in paths if re.fullmatch(r"images/\d+_step_0000_overview\.jpg", p or "")]
+                opening = sorted(overview)[:1] or [p for p in paths if (p or "").startswith("steps/0000/")]
+                events.append({"type": "user", "text": prompt, "images": image_refs(opening),
+                               "source": "prompt.txt"})
+
         for message in messages:
             if not isinstance(message, dict):
                 continue
@@ -812,11 +850,6 @@ class ResultStore:
                                "images": image_refs(payload)})
 
         if not messages:
-            if live and "prompt.txt" in registered:
-                prompt = artifact_path("prompt.txt").read_text(encoding="utf-8")
-                events.append({"type": "user", "text": prompt, "images": image_refs(
-                    [a.get("source_relative_path") for a in manifest["artifacts"]
-                     if a.get("kind") == "image" and str(a.get("source_relative_path")).startswith("steps/0000/")])})
             fallback_call_index = 0
             result_call_ids = {row.get('call_id') for row in runtime_events
                                if row.get('type') == 'tool_result' and row.get('call_id')}
@@ -900,7 +933,7 @@ class ResultStore:
         return {
             "task": manifest.get("task_name"),
             "available": any(event['type'] != 'episode_result' for event in events),
-            "reason": "" if messages or runtime_events else "结果目录尚未登记策略交互记录；当前运行日志和已登记产物仍可查看。",
+            "reason": "" if any(event["type"] != "episode_result" for event in events) else "结果目录尚未登记策略交互记录；当前运行日志和已登记产物仍可查看。",
             "events": events, "turns": turns,
         }
 
@@ -1117,13 +1150,11 @@ class ResultStore:
         value = dict(manifest)
         identity = value.get("identity") or {}
         run_id = identity.get("simulation_run_id")
+        agent = self._record_steps(value) if run_id else None
         if self.history and run_id:
             value["result"] = self.history.with_provider_error(identity.get("batch_id"), identity, value.get("result"))
-            agent_result_dir = self.history.agent_result_directory(
-                str(identity.get("batch_id") or ""), str(run_id),
-            )
-            if agent_result_dir:
-                value["agent_result_dir"] = agent_result_dir
+            if agent:
+                value["agent_result_dir"] = agent.relative_to(self.history.agent_results_root).as_posix()
         public_artifacts = []
         for artifact in value.get("artifacts", []):
             filename = artifact.get("filename")

@@ -154,13 +154,19 @@ def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp
     prompt = build_prompt(SimpleNamespace(render=lambda: "Offline task"),
                           images="on-sim-step", feedback="pure")
     assert compact in prompt and len(compact) < len(full) / 2
-    assert "robo.move_both(left: dict, right: dict) -> DualMove" in compact
-    assert "*, step: int = -1, sim_step: int | None = None" in compact
+    skills, primitives = compact.split("Motion, sensing and state:")
+    for name in ("transfer", "insert", "home"):
+        assert f"robo.{name}(" in skills and f"robo.{name}(" not in primitives
+    assert "robo.handoff(" not in compact and "robo.preview_home(" not in compact
+    assert "robo.move_to(" in primitives
+    assert "robo.move_both(left, right) -> DualMove" in compact
+    assert "robo.wait(" in compact and "speed=" in compact
+    assert "*, step=-1, sim_step=None" in compact
     assert "robo.intrinsics ->" in compact and "robo.KEEP = 0" in compact
     assert "robo.world_map(" not in compact and "robo.backend" not in compact
     for cls in robot.RESULT_TYPES:
         line = next(s for s in compact.splitlines() if s.startswith(f"class {cls.__name__}("))
-        assert all(f"{field.name}:" in line for field in fields(cls))
+        assert line == f"class {cls.__name__}(" + ", ".join(f.name for f in fields(cls)) + ")"
 
     # Exercise the actual Python tool, including the import guard and output path.
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
@@ -172,6 +178,19 @@ def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp
     assert lookup.result["stdout"].strip() == detail
     assert not tools.turns[-1]["moved"] and not tools.turns[-1]["sandbox_flags"]
     assert "terminated=true" not in str(tools.get_tools_spec())
+
+
+def test_python_call_limit_allows_long_runs_and_stops_at_configured_boundary(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", max_turns=300)
+    for used in (100, 299):
+        tools._cell_index = used
+        result = tools.execute_tool("python", {"code": "x = 42"})
+        assert result.result["cell"] == used + 1
+        assert not tools.turn_budget_exhausted
+    refused = tools.execute_tool("python", {"code": "x = 43"})
+    assert "call budget exhausted" in refused.result["error"]
+    assert tools.turn_budget_exhausted
+    assert not (tmp_path / "work" / "cell_301.py").exists()
 
 
 def test_real_request_layout_and_explicit_lookup(robot, tmp_path):

@@ -210,7 +210,8 @@ class WorkerInbox:
         task = env.station_tasks[slot]
         score = 1.0 if succeeded else (float(task.reward_manager.get_score()[0]) / 100.0
                                       if hasattr(task, "get_score") else 0.0)
-        detail = {"layout_id": item["layout_id"], "success": succeeded, "score": score}
+        detail = {"layout_id": item["layout_id"], "success": succeeded, "score": score,
+                  "sim_step": int(env.take_action_cnt[slot]), "step_limit": int(env.step_limit_for(slot))}
         directory = self.report_dir(item)
         write_json(directory / "_result.json", {"eval_time": 1, "success_rate": float(succeeded),
                                                "score": score * 100, "details": {"0": detail}})

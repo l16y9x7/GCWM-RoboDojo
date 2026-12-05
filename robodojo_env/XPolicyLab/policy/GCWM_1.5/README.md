@@ -6,8 +6,11 @@ version at the dot when importing the model and deployment modules.
 
 ### Optional official demonstrations
 
-During an episode, `robo.demo()` shows one chronological head-camera grid from
-the first public example. Up to 16 frames span the clip evenly, including
+When available, the first request includes the live opening followed by a
+labelled head-camera grid from public example 1. The agent can inspect details
+before registering milestones. Missing footage or a single image slot leaves
+the live opening alone. `robo.demo()` can retrieve the grid again during execution.
+Up to 16 frames span the clip evenly, including
 both endpoints. Each tile shows its frame number and both measured openings.
 The footer estimates opening and closing events from the full recording.
 It marks the first frame of each change of at least 0.15 over six frames.
@@ -125,7 +128,7 @@ Extra `deploy.yml` keys beyond the shared set:
 | --- | --- |
 | `robot` | `robodojo_xpl_rgb`: the robot the programs are written against, RoboDojo's default observation (three colour images and the robot's state) |
 | `model` | the model that writes the programs, by its name at the OpenAI-compatible chat-completions endpoint (or `GCWM_MODEL`) |
-| `max_turns`, `budget_s` | an episode's decision budget (model replies that call a tool) and its wall-clock limit in seconds |
+| `max_turns`, `budget_s` | Independent episode limits of 300 admitted Python calls and 5,400 seconds by default. The simulator also enforces its own step limit. |
 | `images`, `feedback` | `on-motion`: final camera images attach after movement; `on-primitive`: each state-changing primitive's final view attaches; `on-sim-step`: every Bridge frame received during each primitive attaches in receive order; `on-demand` attaches requested views; `none` disables automatic return. Each `python` call can override this with `image_return=all|final|none`; `display(image)` always attaches explicitly displayed processed images. `pure`: a tool call returns what the program printed and nothing else |
 | `openai_options` | `max_context_images` defaults to 40. In milestone mode, exceeding the limit trims older previews in one pass toward 60% of capacity (24 by default). The newest view, opening, latest checkpoints and current batch take priority, in that order, subject to the hard limit. `nudges` sets the number of text-only replies tolerated before the episode ends. |
 | `poll_s` | the longest the policy server holds one `get_action` before answering "wait" |
@@ -153,4 +156,4 @@ The archive stores all received frames under `steps/NNNN/sim_NNN/`, final snapsh
 - **What is built in.** Camera calibration follows the public files listed above. Other fixed assumptions include the arm bases, link geometry, joint limits, tabletop dimensions and gripper opening-to-width relation. These come from public configuration or prior simulator measurements and are shared across tasks.
 - **What the model is told.** One text for every task (`GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md`): how the tools behave and how to judge progress from images. It holds no task recipes and no scoring details: the only task-conditioned text is the task's official description, passed verbatim, and the final state an episode has to end in is read from that description.
 - **`deploy.py` differs from `demo_policy`'s in three places**, each because the policy is a program a model writes while the episode runs: `get_action` is asked again while it answers "wait" (a model thinks for minutes; no request is held longer than `poll_s`); an empty answer means the program has finished (see below for how the episode then ends); every observation carries the episode's step count and limit (`additional_info["robodojo"]`), which the program budgets its motions by, and the verdict is reported back through the protocol's `trial_end` once the episode is over (it is recorded, the model never sees it). A task the program completes ends on its own: RoboDojo checks the scene after every action and ends the episode as soon as its checks pass. If the program finishes and the episode is still running, the scene did not meet the checks, so `deploy.py` marks the episode failed (it clears the environment's success flag and calls `is_episode_end()` once more), and RoboDojo scores it by the progress stages it reached. The flag has to be cleared: RoboDojo starts every episode with it set and counts an episode that returns with it still set as a success. Clearing it can only lower a score, never raise one. `policy/JoyAI_VL` and `policy/GPT_6_Astra_Direct_EEF/inspect` in XPolicyLab end early episodes the same way. `deploy.py` reads the step count and the step limit from the environment object, and nothing else; the task's name, the eval seed and the layout are not sent to the policy server, and the task card the model reads names neither the task nor the seed (RoboDojo Agent Track rule, sections 1 and 6).
-- **Cost.** One episode is up to `max_turns` model calls with images; a rate-limited endpoint (HTTP 429) is waited out, not failed.
+- **Cost.** `max_turns` counts Python calls. Model requests, retries and the final response can have different counts.

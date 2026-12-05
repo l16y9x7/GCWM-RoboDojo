@@ -588,69 +588,65 @@ class ArmToolkit:
 
 
 INTERACTION_PROTOCOL = """\
-## Planning and summaries
+## Plan and act
 
-Plan (before the first tool call)
-- Give the goal and a numbered plan in dependency order with observable completion criteria.
-  Include useful overlaps and any required final robot state. If facts are
-  missing, identify the measurement and refine the plan before motion.
-- Use the first Python call for planning and any needed measurements.
-  Register the plan before motion. Keep the full plan in the harness.
+Before committing to milestones compare the live scene with any demo. Look for
+order, hand roles, support changes and release cues. Only live evidence counts.
+If a detail could change the plan, inspect it first and wait for the result.
+Skip unavailable examples. Never replay poses from these reference scenes.
+Use approximate gripper events to find contacts. At any time request three
+views with `robo.demo(frames=[35,40])` or `robo.demo(start=30, end=60, count=6)`
+(inclusive, zero-based, up to 8). `robo.demo()` recalls the grid. Keep the same
+example for details or select another with example=2.
 
-Summary (after every tool result)
-- State what changed, the evidence and any uncertainty. Report only changed
-  milestone IDs and statuses.
-- If contact moved a part that should stay fixed, pause. Before another
-  motion, log the drift in verify.check with the bracing hand, contact and
-  opposing direction, or explain how you will secure the part another way.
-- Next step and where to stop for observation. If both hands have work, name
-  the pair or the dependency that prevents overlap. Keep this brief.
+Each turn, put these in the same reply.
+1. Result (only new evidence, uncertainty or changed milestone status). Compare
+   with the last check. Omit if nothing changed.
+2. Skill for motion. Give one compact dictionary per independent role, e.g.
+   `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","grasp_xyz":"p","entry":"down","closing_axis":"across rim"},"check":"pads straddle rim"}`
+   On continuation give ID, skill, phase, changed args and next check. Use live
+   world metres or Python variables. For queries alone just state the purpose.
+3. Call Python using those choices. Combine independent queries, plan updates,
+   checks and safe motions. Stop where new evidence matters. Reuse stable measurements.
+   Print only useful changes. Do not repeat the plan or code in prose.
+
+## Skills
+
+Keep approach, lift, transport, turning and retreat within the parent skill.
+Choose contact, direction, support and an observable effect. Use relevant args.
+- Grasp secures contact. Pick adds lift and clearance. Place specifies destination,
+  relation, orientation, carry_z and release condition.
+- Push, Pull, Press, Open, Close need contact, stroke or stop cue and any brace.
+  Pour needs opening, tilt and stop cue. Adapt other intents as needed.
+- Transfer, Insert and Home have matching executable skills below. Use their
+  Python argument names. preview=True only checks feasibility.
+- Implement other skills with documented primitives. `robo.move_to` moves an
+  arm on this fixed base. Use it directly for a viewpoint or pose adjustment.
+  Sensing, preview and waiting need no milestone of their own.
 
 ## Planning principles
 
-When a grasp, transfer or sequence is unclear, consult `robo.demo()` before
-committing or repeating a miss. Read the head grid in time order. Use the
-approximate gripper events below it to find contacts between sampled frames.
-If needed, inspect all three views with `robo.demo(frames=[35, 40])` or
-`robo.demo(start=30, end=60, count=6)` (inclusive, up to 8 frames). Use demo
-frame numbers starting at 0. Keep the same example when following up, or
-try `example=2` for another. These are reference scenes. Measure and plan
-in the live scene. Never replay a trajectory. If unavailable, proceed unaided.
+Before motion look one milestone ahead for useful parallel work. Prefer
+`robo.move_both` when paths, visibility and loads stay clear in either finish
+order. Separate calls run serially. Pair approach with observation, transport
+with preparation or retreat with the next approach. For dependencies try a
+shorter independent segment. Reassess after contact, lift, release or transfer.
+Keep an idle hand still unless it adds support, a needed view or useful work.
 
-Batch cheap measurements on an unchanged scene. Path checks can be slow.
-For `robo.preview_both`, rank candidates by geometry, clearance and previous
-results. Test at most four total before reassessing, best first. Stop at the
-first suitable path. Avoid Cartesian grids and nested sweeps. If none works,
-use the refusal to change the approach, contact or hand. Reuse checks only
-while the starting state and commands match.
-
-In paired commands use dict(hold=True) for a stationary hand maintaining
-its grip. A gripper-only side takes OPEN or CLOSE. KEEP is valid only with xyz.
-
-Reuse variables. Print only useful results. Assign plan updates to a variable
-to avoid echoing the plan. End the call whenever the next decision needs
-new evidence. Use one motion at a time at such boundaries, including a paired
-motion when both hands can act independently.
-
-Before each motion, look one milestone ahead for useful work for both hands.
-Prefer `robo.move_both` when both can start now and their paths, loads and
-views remain clear even if one finishes early. Separate calls run serially.
-Reconsider pairing after every lift, release, withdrawal or change of hand.
-
-- Overlap a clear approach with wrist positioning, transport with preparation,
-  or withdrawal after release with the next approach or reset. Leave an idle
-  arm still if moving adds no value.
-- If one action depends on the other, look for a shorter independent segment
-  up to the first observation or contact. Keep uncertain contact, slip
-  recovery and transfers of support sequential.
-- If reach or arm separation is uncertain, use `robo.preview_both`. Execute
-  a feasible pair in the same call when the scene is clear. Check obstacles,
-  loads and visibility yourself. Both grip commands start immediately.
-  Pass the paired result to `verify.check_result` and inspect both outcomes.
+For uncertain reach or separation use `robo.preview_both`. Rank by clearance
+and prior results. Test at most four total before reassessing. Stop at the
+first suitable path and execute if safe. Avoid Cartesian grids. On refusal
+change contact, route or hand. Reuse checks only from unchanged starts.
+Inspect both outcomes. Both grips act immediately. Use dict(hold=True) to
+hold still. Each moving side takes move_to arguments without arm. A gripper-only
+side takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz. Record paired
+progress with verify.check_result and verify the outcome visually.
 
 ## Motion rules
 
-Apply the relevant guidance to the scene. Adapt the sequence to the task.
+Use normal speed in free space. For sensitive contact, shorten the stroke,
+reduce `speed` and observe displacement before continuing. Allow for sliding
+after contact ends. Use a short `robo.wait` only when settling affects a decision.
 
 ### Support during contact
 
@@ -661,13 +657,15 @@ or tip, use the free hand to brace a firm surface against the expected drift.
 Keep clear of moving parts, pinch points and the other arm's path.
 
 Establish support first. Hold it while the other hand makes a small test
-motion. If the base shifts, stop and revise the support before retrying.
+motion. If the base shifts, stop. Log drift and a revised brace (hand, contact
+and opposing direction) or another way to secure the base in verify.check.
 Verify stability before continuing. Release only when the result holds.
 
 ### Grasp and test
 
-- Plan back from release. Prefer one hand that can reach both poses with
-  little reorientation and room to withdraw. Check reach if uncertain.
+- Plan back from release and withdrawal. Choose a hand that can reach both
+  poses with little reorientation. Track the object relative to the pads.
+  Keep a viable wrist orientation across waypoints and avoid reversing turns.
 - For difficult grasps, briefly compare contacts. Treat friction as uncertain.
   Choose the closing axis across opposing faces. Consider a wider rigid span
   or a load-bearing feature. For thin or obstructed parts, compare top,
@@ -677,10 +675,9 @@ Verify stability before continuing. Release only when the result holds.
   could eject the part, reposition. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
-- Before carrying a risky load, test just clear of support at fixed wrist
-  orientation. Compare wrist views before and after. Check that the load
-  stays fixed relative to both pads. Watch for rotation, sliding and changes
-  in opening in either direction. Opening alone is inconclusive.
+- For uncertain holds, test just clear of support at fixed wrist orientation.
+  Compare wrist views to check the load stays fixed relative to both pads.
+  Recheck after turning or changing support. Opening alone is inconclusive.
 
 ### Lift and transport
 
@@ -715,45 +712,30 @@ what to change and how to test it. If access is lost, restore it first.
 
 Align the held object over the destination while clear. Recheck the offset
 from the pads to its bottom. For a supported placement, descend toward
-support height plus that offset at the grasp point. Allow room for opening
-and withdrawal. Confirm support before releasing, withdraw clear before
-moving sideways and verify stability afterward.
+support height plus that offset at the grasp point. Check the sweep of both
+opening fingers, the wrist and the retreat against completed placements.
+Confirm support before release. Withdraw along a clear exit, then verify
+stability before crossing the scene.
 
-### Insertion
+### Insert, Transfer and Home
 
-Align outside the opening. Move the other hand to a suitable observation position
-if needed. Insert only after alignment is confirmed. Recheck before advancing
-if resistance or occlusion makes the fit uncertain.
-
-### Handoff and finish
-
-If a transfer is needed, plan both contacts before picking. Leave enough
-exposed surface for both receiving pads to seat past a rounded or tapered
-edge. If closing pushes the object back, change the contact or regrasp.
-Present it in shared reach. Consider approaching from opposite sides.
-Allow room for both pads, their opening strokes, cameras and withdrawal.
-If blocked, change the presentation. Check obstacles and the carried load
-visually. The paired check approximates arm and hand geometry only.
-
-Use `robo.handoff(giver, stage, ...)` one stage per observation. For example,
-with the left hand holding, stage the right using 'open' (optional opening)
-and 'approach' (pose=dict(xyz=..., pitch=..., yaw=..., roll=...)). Use
-preview=True to check a stage. 'close' keeps the giver gripping. Inspect
-both wrists and openings for opposing contact on the object. If the receiver
-misses, reopen it and adjust. Otherwise call 'release' with evidence describing
-its secure grasp. If holding=None, add confirmed=True only after visual
-confirmation. Keep the giver closed while uncertain. Check retention,
-then 'withdraw' the giver along a clear
-path. Verify the object follows the receiver on a small test move.
-
-If staging on a support, first verify the next grasp, including clearance
-under the intended contacts. Avoid laying a thin object flush when that
-would hide its only graspable edges. Prefer a stable tilt or exposed edge.
-
-At the end, read the task description for the final state it requires.
-If the object must stay held or engaged, do not open, withdraw or home in
-a way that undoes it. If both hands must open and return, pair independent
-actions where clear. Confirm the object and robot state before reporting success.
+- Insert only after alignment is confirmed. Brace the receiver if it may move.
+  Use another wrist view only when needed. Stop on slip and verify seating.
+- Transfer in shared reach. Plan both contacts before picking. Leave space for
+  pads to seat, open and retreat, often from opposite sides. Check object and
+  scene clearance. If blocked change presentation. If staging on a support
+  leave the next contact exposed.
+  Use `robo.transfer(giver, stage, ...)` one stage per observation. The other
+  hand receives. 'open' sets its gap. 'approach' takes pose=dict(xyz=..., ...).
+  'close' keeps the giver gripping. Inspect both wrists for opposing contact.
+  If uncertain keep the giver closed and adjust. Use 'release' with evidence
+  describing the secure grasp. For holding=None add confirmed=True only after
+  visual confirmation. Verify retention, then 'withdraw' the giver with pose.
+  Verify the object follows the receiver on a small test move.
+- Follow the requested final state. For a required hold do not open, withdraw
+  or home that hand. Otherwise clear obstacles before returning, one arm at a
+  time if needed. Recheck disturbed milestones and final conditions. Get
+  independent evidence when uncertainty exceeds tolerance.
 """
 
 
@@ -833,8 +815,12 @@ FEEDBACK_NOTES = {
 #: The scoring bullets. RoboDojo judges the scene the episode
 #: leaves behind and reports nothing meanwhile.
 SCORING_NOTES = (
-    "The benchmark scores after the episode. Judge progress from images and robot state.",
-    "Call `finish` with success once verified, or failure or stuck if unable to proceed.",
+    """Aim for the full goal. Follow the task's scoring conditions. For partial credit,
+secure compatible tiers early and protect progress while pursuing the highest attainable tier.
+If stuck, change approach or advance an independent milestone. For all-or-nothing tasks
+keep pursuing the full goal.""",
+    """Call `finish` with success only after verifying all conditions together.
+Otherwise report failure or stuck, what holds and what remains uncertain.""",
 )
 
 

@@ -263,6 +263,31 @@ def test_opening_checkpoint_reuses_picture_and_preserves_evidence(tmp_path):
     assert len(t._image_parts) == 1
 
 
+def test_reuse_visible_demo_and_identical_action_without_rewriting_prefix(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    demo = ("official_demo_001_overview.jpg", b"grid")
+    t.add({"role": "user"}, [("live", b"opening"), demo], opening=True)
+    t.add({"role": "user"}, [demo], image_limit=40)
+    assert len(t._image_parts) == 2 and "opening message" in str(t.messages[-1])
+    name = "step_0002_sim_007_overview.jpg"
+    t.add({"role": "user"}, [(name, b"original")], caption_views=True,
+          overview_sources={(2, "pixels"): name})
+    prefix = deepcopy(t.messages)
+    cp = _checkpoint(1, 2)
+    cp["source"]["frame_sha256"] = "pixels"
+    delivered = []
+    t.add({"role": "user"}, [("checkpoint", b"different step label")],
+          image_cameras=["overview"], image_contexts=[cp], image_limit=40,
+          on_sent={"checkpoint": lambda: delivered.append(2)})
+    assert t.messages[:-1] == prefix and "View above at step 2" in str(t.messages[-1])
+    assert len(t._image_parts) == 3 and not delivered
+    t.publish()
+    assert delivered == [2]
+    t.add({"role": "user"}, [("other", b"new")], image_cameras=["overview"],
+          image_contexts=[_checkpoint(2, 3)])
+    assert t._image_parts[2].milestone_key() == 1
+
+
 def test_tail_preserves_prefix_only_with_room_and_still_enforces_limit(tmp_path):
     for remaining, limit, keep in [(2, 3, True), (1, 3, True), (3, 3, False), (2, 2, False)]:
         t = _Transcript(tmp_path, history_milestones_only=True)

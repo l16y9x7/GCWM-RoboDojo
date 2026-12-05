@@ -187,6 +187,54 @@ def _now(env: _SimArms, arm: str) -> np.ndarray:
     return kin.fk(arm, env.joints[arm])
 
 
+@pytest.mark.parametrize("path", ["line", "joint"])
+def test_speed_preserves_waypoints_and_partial_opening(sim, path):
+    env, prims, start = sim
+    # Start away from the straight-arm singularity.
+    spec = dict(xyz=[.25, -.15, .93], pitch=90)
+    assert tools.move_pose(prims, start, **spec)["reached"]
+    q = env.joints["right"].copy()
+    env.actions.clear()
+    spec = dict(xyz=[.25, -.15, .87], path=path, gripper=-1, opening=.45)
+    assert tools.move_pose(prims, start, **spec)["reached"]
+    normal = env.actions.copy()
+    env.actions.clear()
+    env.joints["right"] = q
+    assert tools.move_pose(prims, start, speed=.5, **spec)["reached"]
+    assert len(env.actions) == 2 * len(normal)
+    assert env.actions[1::2] == normal
+    assert all(a["right_ee_joint_state"] == [.45] for a in env.actions)
+
+
+def test_insert_tracks_sideways_tip_and_stops_on_stall(sim):
+    env, prims, start = sim
+    assert tools.move_pose(prims, start, [.25, -.15, .93], pitch=90)["reached"]
+    tcp = kin.tcp(_now(env, "right"))
+    offset = np.array([.01, .02, -.03])
+    entry = tcp + offset + [0., .015, 0.]
+    args = dict(arm="right", entry_xyz=entry, direction=[0., 1., 0.], depth=.02,
+                tip_offset=offset, speed=.25, tolerance=.003)
+    before = len(env.actions)
+    preview = tools.insert(prims, **args, preview=True)
+    assert preview["feasible"] and len(env.actions) == before
+    actual = tools.insert(prims, **args)
+    assert actual["reached"] and actual["steps_used"] == preview["planned_steps"]
+    assert actual["estimated_depth"] == pytest.approx(.02, abs=.003)
+    assert kin.tcp(_now(env, "right")) == pytest.approx(tcp + [0., .035, 0.], abs=.003)
+    env.joints["right"] = list(kin.best_solution("right", _pose(tcp, 90, 0), start["right"]).q)
+    frozen = env.joints["right"].copy()
+    step = env.step
+
+    def stalled(action):
+        result = step(action)
+        env.joints["right"] = frozen.copy()
+        return result
+
+    env.step = stalled
+    outcome = tools.insert(prims, **args)
+    assert not outcome["reached"] and "stalled" in outcome["reason"]
+
+
 def test_move_both_overlaps_paths_and_holds_shorter_arm(sim):
     env, prims, start = sim
     specs = {"left": dict(xyz=[-0.25, -0.15, 0.90], pitch=90, yaw=0),
@@ -448,6 +496,15 @@ def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     thin = tools.grip(prims, "right", 1)
     assert thin["holding"] and thin["width_m"] == pytest.approx(0.0056, abs=0.0005)
     assert "error" in tools.grip(prims, "right", 0)
+
+
+def test_home_stops_at_episode_limit_and_reports_interruption(sim):
+    env, prims, start = sim
+    assert tools.move_pose(prims, start, [.25, -.15, .90], pitch=90)["reached"]
+    env.step_limit = env.step_count + 2
+    back = tools.home(prims, start)
+    assert back["steps_used"] == 2 and env.step_count == env.step_limit
+    assert not back["reached"] and not back["blocked"] and back["reason"] == "episode ended"
 
 
 def test_home_lifts_first_then_brings_both_arms_back(sim):
