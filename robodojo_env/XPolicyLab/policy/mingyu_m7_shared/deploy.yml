@@ -1,0 +1,46 @@
+policy_name: mingyu_m7_shared
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+ckpt_name: null
+env_cfg_type: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+robot: robodojo_xpl_rgb
+model: null
+max_turns: 100
+budget_s: 5400
+images: on-motion
+require_detailed_instruction: true
+review_method: flow6
+review_trigger: on_error
+independent_review: true
+allow_review_reader: false
+policy_features:
+  opening_images: false
+  same_cell_checks: true
+  other_wrist: true
+  move_both: false
+  step_budget: true
+  observer_arm: true
+  image_manager: true
+  auto_end: false
+  demo_brief: false
+feedback: pure
+openai_options:
+  max_tokens: 8192
+  max_context_images: 40
+  image_manager_settings:
+    low_water: 24
+    duplicate_threshold: 1.0
+    thumbnail_side: 32
+    half_life: 6.0
+    wrist_after: null
+  nudges: 20
+  extra_body:
+    reasoning_effort: high
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: ./results

@@ -1,0 +1,7 @@
+{
+  "source": "v/M7",
+  "commit": "a46921e2f9ff23656583d46fbebd9c026ec96eac",
+  "runtime_sha256": "5a562dc59498c4c72e78074b7fe8b3df4c90a337cca0758fe9dc3c6d5f5b0822",
+  "model_route": "team",
+  "sam3": "shared"
+}
