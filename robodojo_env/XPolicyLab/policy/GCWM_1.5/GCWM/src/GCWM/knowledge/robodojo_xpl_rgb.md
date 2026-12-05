@@ -72,9 +72,11 @@ asset.
   hold it at `pitch` 30-60 or level: pointing straight down
   cannot get that high.  Beyond that reach use the other arm, or push or hand
   the object closer first.
-- Carrying past things: lift first (straight up, `path="line"`), travel
-  above everything in the way, come down over the destination.  A container
-  or fixture may move if an arm bumps it.
+- For a carry, use separate `path="line"` moves to lift, travel level and
+  descend. Estimate the required height from the current scene. After
+  lifting, check the actual `tcp_pos[2]` and confirm that the lowest point
+  of the load and fingers clears the route and destination with room to
+  spare. Recheck reach and clearance if the pose changes.
 - `blocked` set means the arm stopped short of its waypoints: something is in
   the way (an object, the other arm).  Look before trying again.
 - The other arm holds its joints during a motion.  Move one arm at a time and
@@ -142,9 +144,10 @@ asset.
   passing on either side of it, to about half its height.  An approach from
   short of the object, towards the robot, is often out of reach this close to
   the base.
-- To put something down, lower it with `path="line"` until its bottom is just
-  above the surface (support top + object height, plus a few mm), open, and
-  lift straight up before moving sideways.
+- Once aligned, lower with `path="line"`. For a simple set-down, target
+  grasp-point z = support top + distance from grasp point down to the object
+  bottom + a few mm. Check that the fingers clear the support. Release near
+  the support and lift straight up before moving sideways.
 
 ## Perception
 - Three colour cameras, 640x480, and no depth image.  `cam_head` is the

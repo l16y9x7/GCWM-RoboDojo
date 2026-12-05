@@ -53,6 +53,33 @@ class BatchMetricsTest(unittest.TestCase):
         self.assertTrue(result["cost_available"])
         self.assertEqual(result["items"][item_id]["output_tokens"], 20)
 
+    def test_nested_agent_usage_wins_over_simulation_report_and_excludes_old_attempt(self):
+        batch_id = "batch_0123456789abcdef"
+        folder = self.agent_root / f"trial_1__{batch_id}"
+        runtime = {"batch_id": batch_id, "item_id": "item", "execution_id": "current",
+                   "simulation_run_id": "sim_new", "model": "gpt-6.2-sol"}
+        report = self.result_root / batch_id / "results" / "sim_new"
+        _write(report / "batch_runtime.json", runtime)
+        run = folder / "0001_stack_bowls_l0_s0__sim_new"
+        _write(run / "batch_runtime.json", runtime)
+        (run / "openai_events.jsonl").write_text("\n".join([
+            json.dumps({"type": "request", "ok": True, "latency_s": 2.5}),
+            json.dumps({"type": "assistant", "usage": {"prompt": 100, "cached": 40, "completion": 20}}),
+        ]), encoding="utf-8")
+        old = folder / "0001_stack_bowls_l0_s0__sim_old"
+        _write(old / "batch_runtime.json", dict(runtime, execution_id="old", simulation_run_id="sim_old"))
+        _write(old / "openai_events.jsonl", {"usage": {"prompt": 999}})
+        store = ResultStore(self.result_root, agent_results_root=self.agent_root)
+        result = store.batch_metrics(batch_id, {"items": [{
+            "item_id": "item", "state": "succeeded", "duration_seconds": 10,
+            "attempts": [{"execution_id": "old"}, {"execution_id": "current"}],
+        }]})
+        self.assertTrue(result["cost_available"])
+        self.assertEqual(result["items"]["item"]["request_count"], 1)
+        self.assertEqual(result["average_inference_seconds"], 2.5)
+        self.assertEqual(result["input_tokens"], 100)
+        self.assertAlmostEqual(result["total_estimated_cost_usd"], 0.000324)
+
     def test_unknown_model_price_remains_unavailable(self):
         batch_id, item_id = "batch_2", "item_2"
         run_dir = self.agent_root / "run_2"

@@ -233,6 +233,13 @@ class ResultLayoutTests(unittest.TestCase):
             self.root / "uploads", history_root=self.root / "archive", agent_results_root=root
         )
         self.assertEqual(store.history._agent_run_index(), {("batch_abc", "sim_one"): alias})
+        (physical / "openai_events.jsonl").write_text(json.dumps({
+            "type": "assistant", "usage": {"prompt": 100, "completion": 20},
+        }))
+        metrics = store.batch_metrics("batch_abc", {"items": [{
+            "item_id": self.runtime["item_id"], "state": "succeeded", "duration_seconds": 1,
+        }]})
+        self.assertEqual(metrics["input_tokens"], 100)
         artifacts, files = store.history.agent_artifacts("batch_abc", "sim_one")
         self.assertEqual(files["prompt.txt"].read_text(), "private workspace")
         self.assertIn("prompt.txt", artifacts)
@@ -289,6 +296,7 @@ class ResultLayoutTests(unittest.TestCase):
                 exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope)
                 model = SimpleNamespace(
                     cfg={"task_name": "unknown", "model": "test"},
+                    features=SimpleNamespace(demo_brief=False),
                     result_dir=self.root / path.parent.name,
                     results=[],
                 )

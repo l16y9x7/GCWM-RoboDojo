@@ -58,6 +58,19 @@ def _pricing(model):
         return dict(_OFFICIAL_OPENAI_PRICES.get(model, {}))
 
 
+def _metric_sources(result_store, batch_id):
+    history = result_store.history
+    roots = [result_store.root]
+    if history and history.root != result_store.root:
+        roots.append(history.root)
+    for root in roots:
+        for directory in root.glob(f"{batch_id}/results/*"):
+            if directory.is_dir() and not directory.is_symlink():
+                yield directory
+    if history:
+        yield from history.agent_run_directories(batch_id)
+
+
 def batch_metrics(result_store, batch_id, batch):
     """Summarize usage by scheduler item, using only that item's latest attempt."""
     items = batch.get("items") or []
@@ -69,40 +82,29 @@ def batch_metrics(result_store, batch_id, batch):
             latest_execution[item_id] = str(attempts[-1].get("execution_id") or "")
 
     directories = {}
-    roots = []
-    history = result_store.history
-    if history:
-        roots.extend((history.root, history.agent_results_root))
-    for root in (result_store.root, *[root for root in roots if root]):
-        if not root or not root.is_dir():
+    for directory in _metric_sources(result_store, batch_id):
+        if any((directory / name).is_symlink() for name in (
+            "batch_runtime.json", "openai_events.jsonl", "result.json", "robodojo.json",
+        )):
             continue
-        if root == result_store.root:
-            candidates = root.glob(f"{batch_id}/results/*")
-        elif root == history.root:
-            candidates = root.glob(f"{batch_id}/results/*")
-        else:
-            candidates = root.glob("*/")
-        for directory in candidates:
-            if not directory.is_dir() or directory.is_symlink():
-                continue
-            runtime = _read_json(directory / "batch_runtime.json")
-            item_id = str(runtime.get("item_id") or "")
-            if runtime.get("batch_id") != batch_id or item_id not in by_id:
-                continue
-            expected_execution = latest_execution.get(item_id)
-            actual_execution = str(runtime.get("execution_id") or "")
-            if expected_execution and actual_execution and expected_execution != actual_execution:
-                continue
-            previous = directories.get(item_id)
-            event_path = directory / "openai_events.jsonl"
-            previous_event_path = previous / "openai_events.jsonl" if previous else None
-            has_events = event_path.is_file() and event_path.stat().st_size > 0
-            previous_has_events = bool(
-                previous_event_path and previous_event_path.is_file() and previous_event_path.stat().st_size > 0
-            )
-            if (previous is None or has_events > previous_has_events or
-                    (has_events == previous_has_events and directory.stat().st_mtime > previous.stat().st_mtime)):
-                directories[item_id] = directory
+        runtime = _read_json(directory / "batch_runtime.json")
+        item_id = str(runtime.get("item_id") or "")
+        if runtime.get("batch_id") != batch_id or item_id not in by_id:
+            continue
+        expected_execution = latest_execution.get(item_id)
+        actual_execution = str(runtime.get("execution_id") or "")
+        if expected_execution and actual_execution and expected_execution != actual_execution:
+            continue
+        previous = directories.get(item_id)
+        event_path = directory / "openai_events.jsonl"
+        previous_event_path = previous / "openai_events.jsonl" if previous else None
+        has_events = event_path.is_file() and event_path.stat().st_size > 0
+        previous_has_events = bool(
+            previous_event_path and previous_event_path.is_file() and previous_event_path.stat().st_size > 0
+        )
+        if (previous is None or has_events > previous_has_events or
+                (has_events == previous_has_events and directory.stat().st_mtime > previous.stat().st_mtime)):
+            directories[item_id] = directory
 
     metrics = {}
     models = set()

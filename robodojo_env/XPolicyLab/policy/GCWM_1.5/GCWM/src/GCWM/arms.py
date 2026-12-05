@@ -554,8 +554,8 @@ a pick-and-place plan should include:
 1. Locate the target object.
 2. Reach and confirm alignment at the pre-grasp position.
 3. Grasp the object and confirm the grasp.
-4. Move while holding the object to a position near the destination and
-   confirm arrival.
+4. Plan the carry height, lift until the entire load clears the route and
+   destination, then move above the placement point and confirm alignment.
 5. Place the object and confirm placement.
 6. Bring the robot to the final state the task description requires (for
    example, grippers open and both arms back at their initial poses, or the
@@ -654,20 +654,30 @@ Follow this procedure to grasp an object:
 Warning: Do not pick up irregular objects that are prone to slipping with the
 gripper oriented vertically downward.
 
-Follow this procedure to pick up an object:
+Before carrying an object sideways, plan how high to lift it. Check that
+the intended grasp can reach this height over the destination.
 
-1. Confirm a stable grasp on the object; adjust the gripper orientation if
-   needed.
-2. Lift the object high enough and confirm that it is held securely.
-3. Move the arm above the target location.
+1. Estimate the highest world z under the full width of the load along the
+   route, including the destination support, container rim, existing stack
+   and nearby obstacles. Update this estimate after each placement.
+2. Allow for how far the lowest point of the object or fingers extends
+   below the grasp point. Use the largest offset over any planned rotation.
+   Set `carry_z >= highest_z + offset_below_grasp + margin`. Aim for 5 cm
+   of free space (0.05 m) and allow more for uncertain heights, tilt or swing.
+3. With the gripper closed, lift straight up first. Check the actual grasp
+   point height and the images to confirm a secure hold and enough clearance.
+   A small test lift may confirm the grasp but still leave the load too low.
+4. Only then move sideways at the verified height. If clearance is uncertain
+   or unreachable, inspect again, route around the obstacle or replan the
+   grasp. Avoid diagonal shortcuts that cross a rim while rising or descending.
 
 ### Placement
 
 Follow this procedure to place an object:
 
-1. Keep the gripper closed and move above the target location.
-2. Stop and check whether the position is correct in the vertical plane;
-   correct it if needed.
+1. Keep the gripper closed at carry height until the object is over the target.
+2. Check horizontal alignment and the descent path. Correct lateral errors
+   while still clear of the rim, stack and surrounding objects.
 3. Lower the arm until the object is stably resting on the supporting surface
    or inside the container.
 4. Open the gripper, then inspect the images and state to confirm that the

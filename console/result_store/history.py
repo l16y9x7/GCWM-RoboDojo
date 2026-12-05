@@ -281,20 +281,24 @@ class HistoryCatalog:
                     and re.fullmatch(r"[a-f0-9]{32}", target.name) is not None)
         return True
 
-    def _agent_run_index(self):
-        index = {}
+    def agent_run_directories(self, batch_id=None):
+        """Find legacy flat runs and nested runs without walking image artifacts."""
         root = self.agent_results_root
         if not root or not root.is_dir():
-            return index
-        # Bounded depth avoids traversing potentially huge model/frame artifacts.
-        paths = list(root.glob("*/batch_runtime.json"))
-        paths.extend(root.glob("*/*/batch_runtime.json"))
-        # Imported legacy copies must not shadow the canonical batch/instance directory.
-        for metadata_path in sorted(paths, key=lambda path: (len(path.relative_to(root).parts), str(path))):
-            directory = metadata_path.parent
-            if metadata_path.is_symlink() or not self._valid_agent_directory(directory):
-                continue
-            metadata = read_json(metadata_path)
+            return
+        # The dashboard polls frequently. For scheduler-generated IDs only scan
+        # the matching v2 batch folders. Callers still check the metadata.
+        parent = f"*__{batch_id}" if re.fullmatch(r"batch_[0-9a-f]{16}", batch_id or "") else "*"
+        for pattern in ("*/batch_runtime.json", f"{parent}/*/batch_runtime.json"):
+            for path in sorted(root.glob(pattern)):
+                if not path.is_symlink() and self._valid_agent_directory(path.parent):
+                    yield path.parent
+
+    def _agent_run_index(self):
+        index = {}
+        # Nested runs come last so imported legacy copies cannot shadow them.
+        for directory in self.agent_run_directories():
+            metadata = read_json(directory / "batch_runtime.json")
             batch = metadata.get("batch_id")
             run = metadata.get("simulation_run_id")
             if batch and run and _SAFE.fullmatch(str(batch)) and _SAFE.fullmatch(str(run)):
