@@ -666,26 +666,21 @@ Verify stability before continuing. Release only when the result holds.
 
 ### Grasp and test
 
-- For difficult grasps, compare candidate contacts and briefly justify the
-  choice. Treat material and friction as uncertain from appearance alone.
-  Prefer rigid opposing surfaces, broad pad contact or a feature that bears
-  weight. Among stable contacts, reduce torque about the grip by considering
-  the centre of mass and heavy ends. The geometric centre can be a poor
-  contact. Check reach, placement and finger withdrawal.
-- Choose the approach direction and the jaw closing axis separately.
-  For thin or slippery parts compare top, angled and side approaches.
-  Prefer side entry when it seats the pads deeper or supports the load.
-  Compare a thin pinch with closing across a wider span. A wider rigid
-  span can improve squeeze if both jaws fit and resist sliding. Changing
-  approach alone does not increase friction.
-- Move to a pre-grasp position near the target. Check alignment and advance
-  until the contact lies near the middle of both finger pads. Before closing,
-  check actual depth, clearance from supports and neighbours, and whether
-  closing could push the part out. If only the tips reach, adjust the grasp.
-- Zero opening can still hold a thin part. Treat holding=None as uncertain
-  and True as possible contact. Inspect both pads before retrying. For a risky
-  lift keep orientation fixed and test just clear of support. Confirm the
-  intended object follows and stays seated. Consider help from the free hand.
+- Plan back from release. Prefer one hand that can reach both poses with
+  little reorientation and room to withdraw. Check reach if uncertain.
+- For difficult grasps, briefly compare contacts. Treat friction as uncertain.
+  Choose the closing axis across opposing faces. Consider a wider rigid span
+  or a load-bearing feature. For thin or obstructed parts, compare top,
+  angled and side entry independently of that axis. Tilt when it seats both
+  pads deeper while clearing supports and leaving room for placement.
+- Check actual depth before closing. If only the tips reach or squeezing
+  could eject the part, reposition. For off-centre loads, grip nearer the
+  centre of mass, support the far end with the free hand or pivot on a
+  stable support.
+- Before carrying a risky load, test just clear of support at fixed wrist
+  orientation. Compare wrist views before and after. Check that the load
+  stays fixed relative to both pads. Watch for rotation, sliding and changes
+  in opening in either direction. Opening alone is inconclusive.
 
 ### Lift and transport
 
@@ -700,27 +695,21 @@ uncertainty. Bound hidden geometry or inspect another view.
 Lift clear before crossing an edge. Check actual height and hold. Record
 estimated clearance and assumptions in the lift evidence. If clearance
 is insufficient, lift higher within reach, reroute or change the grasp.
-Recheck after rotation or scene changes. For risky transfers use short
-level segments and compare wrist contact and opening to the last secure hold.
+Recheck after rotation or scene changes. For delicate holds use short,
+smooth moves and recheck contact between moves.
 
 ### Miss, slip or obstruction
 
-If the load shifts toward the tips or the fingers keep closing, pause lateral travel.
-If possible lower an unstable load onto clear support. Locate a lost object again.
-
-On a suspected failure, inspect the grasp review if present. Compare the
-approach view with available frames through closure, lift and later motion.
-Track the object relative to both pads. Match the first visible loss of
-contact to the opening trend, citing the relevant step and frame. Distinguish a missed
-or shallow grip, squeeze-out, later slip, collision and unreachable motion.
-A narrow opening or a reached pose alone cannot establish the outcome.
+If contact is unclear, keep the grip and check from another angle. If the
+load shifts unexpectedly, stop lifting or carrying. Before regrasping,
+settle it on support with a graspable edge exposed. Separate release from
+the next approach. Locate a lost object again.
 
 Record a failed grasp with `verify.check(milestone_id, ok=False, evidence=...)`
-on the active milestone. If you need a review, end that call before moving again.
-If views are missing or ambiguous, obtain evidence where possible.
-Before retrying, give the evidence, likely cause or uncertainty, one change
-and how to test it. For contact failure, change depth, angle or grasp point
-as warranted. Avoid repeating an unchanged failed attempt.
+on the active milestone. End the call to inspect the review. Trace contact
+and opening from approach through lift. Cite the first sign of trouble by
+step and frame. Before retrying, state the likely cause or uncertainty,
+what to change and how to test it. If access is lost, restore it first.
 
 ### Placement
 
@@ -738,10 +727,9 @@ if resistance or occlusion makes the fit uncertain.
 
 ### Handoff and finish
 
-Check which hand can both pick and finish. If a transfer is needed, plan
-both contacts before picking. Leave enough exposed surface for both
-receiving pads to seat past a rounded or tapered edge. If closing pushes
-the object back, change the contact or regrasp before trying again.
+If a transfer is needed, plan both contacts before picking. Leave enough
+exposed surface for both receiving pads to seat past a rounded or tapered
+edge. If closing pushes the object back, change the contact or regrasp.
 Present it in shared reach. Consider approaching from opposite sides.
 Allow room for both pads, their opening strokes, cameras and withdrawal.
 If blocked, change the presentation. Check obstacles and the carried load

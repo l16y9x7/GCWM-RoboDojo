@@ -40,8 +40,8 @@ policy. SAM3 is used for text-conditioned image segmentation.
   does not preserve a collision-free Cartesian path. Check `reached`, `blocked`, and
   `ik_error` after motion.
 - Check pad contact and whether the object moves with the gripper. After closing,
-  `holding=True` suggests contact. At near-zero opening, `holding=None` leaves the grasp
-  uncertain. For a handoff in this case, inspect the receiver before calling
+  `holding=True` suggests contact and `holding=None` means uncertain.
+  In the latter case, inspect the receiver before calling
   `robo.handoff(giver, "release", evidence=..., confirmed=True)` in a later turn.
 - Judge task progress from the images and robot state. RoboDojo does not expose an
   in-episode task-success flag through this API.

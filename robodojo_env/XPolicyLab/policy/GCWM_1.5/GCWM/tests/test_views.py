@@ -332,6 +332,18 @@ def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_pat
     assert tools._error_review(4, {}, {}) is None
 
 
+def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.3, .12])
+    move = _motion(robot, "move_pose", dict(arm="left", gripper=0), [.09, .04],
+                   reached=True, blocked="arm stopped short")
+    result = tools._attach_images({}, True, {}, [move])
+    caption = result.image_contexts[-1]["grasp_review"]
+    assert "blocked within pose tolerance (arm stopped short)" in caption
+    assert "target reached" not in caption
+    assert "keep the grip and change viewpoint" in caption
+
+
 def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     _motion(robot, "move_both", dict(left=dict(gripper=1), right=dict(gripper=-1)), [.6, .2])

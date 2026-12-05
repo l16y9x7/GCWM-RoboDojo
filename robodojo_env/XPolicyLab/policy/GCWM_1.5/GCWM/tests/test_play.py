@@ -93,22 +93,22 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Plan (before the first tool call" in contract
     assert "Summary (after every tool result)" in contract
     assert "Next step and where to stop for observation" in contract
-    assert "offset_below_grasp" in contract and "pause lateral travel" in contract
+    assert "offset_below_grasp" in contract and "stop lifting or carrying" in flat
     assert "from opposite sides" in contract
-    assert "Move to a pre-grasp position near the target" in contract
-    assert "material and friction as uncertain from appearance alone" in flat
-    assert "middle of both finger pads" in flat and "check actual depth" in flat
-    assert "test just clear of support" in flat and "change depth, angle or grasp point" in flat
-    assert "approach direction and the jaw closing axis separately" in flat
-    assert "Prefer side entry when it seats the pads deeper" in flat
-    assert "closing across a wider span" in flat
-    assert "end that call before moving again" in flat
-    assert "Before retrying, give the evidence, likely cause or uncertainty" in flat
+    assert "Plan back from release" in flat and "reach both poses" in flat
+    assert "compare top, angled and side entry" in flat and "closing axis" in flat
+    assert "seats both pads deeper" in flat and "support the far end with the free hand" in flat
+    assert "test just clear of support" in flat and "fixed relative to both pads" in flat
+    assert "keep the grip and check from another angle" in flat
+    assert "Separate release from the next approach" in flat
+    assert "End the call to inspect the review" in flat
+    assert "first sign of trouble by step and frame" in flat
     assert "Move the other hand to a suitable observation position" in contract
     assert "robo.handoff(giver, stage" in flat and "'close' keeps the giver gripping" in flat
     assert "robo.demo()" in flat and "reference scenes" in flat
     assert "robo.demo(start=30, end=60, count=6)" in flat and "gripper events" in flat
-    assert "Zero opening can still hold" in flat and "confirmed=True" in flat
+    assert "Opening alone is inconclusive" in flat and "confirmed=True" in flat
+    assert "Zero opening can still hold" not in flat
     assert "'release' with evidence describing its secure grasp" in flat
     assert "Verify the object follows the receiver" in flat
     assert "## Additional Robot-specific Guidance" not in contract

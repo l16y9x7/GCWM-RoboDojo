@@ -76,7 +76,7 @@ class ArmState:
     eef_pos: position of the end-effector link (the wrist flange), metres.
     eef_quat: end-effector orientation as a unit quaternion [w, x, y, z].
     gripper: measured opening from 0 (minimum) to 1 (open). The approximate
-        gap in metres is 0.002 + 0.109 x this reading. Zero can still grip.
+        gap in metres is 0.002 + 0.109 x this reading.
         (Gripper COMMANDS use the opposite sign convention: see ``set_gripper``.)
     joints: the six arm joint angles, radians (the last turns the fingers about
         the pointing direction).
@@ -187,8 +187,8 @@ class Gripper:
 
     commanded: ``"closed"`` or ``"open"``.
     opening: measured opening from 0 (minimum) to 1 (open).
-    holding: True suggests contact after closing. None means uncertain,
-        including zero opening. False denotes an opening command.
+    holding: True suggests contact after closing. None means uncertain.
+        False denotes an opening command.
     width_m: estimated contact span when measurable, otherwise None.
     steps_used: native actions consumed.
     step: native actions executed so far, if reported.
@@ -1034,8 +1034,8 @@ class RobodojoRobot(RobotBase):
         """Close or open one gripper, without moving the arms.
 
         The command is repeated until the fingers stop (2 to 10 native
-        actions). After a close, holding=None means uncertain even at zero
-        opening. Check the views and object motion. Later motions with
+        actions). After a close, check contact and object motion in the
+        views to assess the grasp. Later motions with
         ``robo.KEEP`` keep commanding what was commanded last, so a held
         object stays squeezed and a partial opening stays as it is.
 

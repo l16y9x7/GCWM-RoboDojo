@@ -37,19 +37,17 @@ approximate, especially near contact.
 - Measured `.gripper` and `Gripper.opening` range from 0 closed to 1 open.
   The gap is roughly `0.002 + 0.109 * opening` metres. For a narrower approach
   use `robo.set_gripper(arm, robo.OPEN, opening=f)` with `0 < f <= 1`.
-  Compare measured `width_m` after closure with the intended contact span.
-  At near-zero opening, `holding=None` leaves contact uncertain. A thin object
-  may still be held. Even `True` may reflect an obstruction. Verify visually.
+  After closing, `holding=True` suggests contact and `holding=None` means
+  uncertain. When available, compare `width_m` with the intended contact span.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space.
   A reachable endpoint alone gives no guarantee about intervening obstacles.
   Reach depends on orientation and height. If a downward pose cannot reach
   the desired height, consider a shallower pitch, another route or hand.
-- `reached` for a move allows about 0.01 m and 5 degrees of error. Inspect
-  `final_xyz`, orientation and `note` for precise alignment. With `ik_error`
-  and zero steps, use the suggested alternatives or revise the path. With
-  `blocked`, check contact and the actual scene before moving. An intended
-  push can have worked even when the arm stopped short.
+- `reached=True` allows about 0.01 m and 5 degrees of error. If also
+  `blocked`, check actual contact, `final_xyz` and orientation before
+  closing or continuing. A push may still have worked. For `ik_error`
+  with zero steps, use suggested alternatives or revise the path.
 - `home` keeps the gripper command. It can lift briefly then swing joints
   toward their initial angles without planning around objects. Clear the
   path first. Check `Home.reached` and the final state. Home only when useful

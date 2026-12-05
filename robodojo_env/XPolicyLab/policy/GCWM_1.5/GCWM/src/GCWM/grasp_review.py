@@ -60,7 +60,7 @@ def _warning(initial, current):
     if current is None:
         return None
     if current <= HOLD_MIN_OPENING:
-        return "nearly closed, contact uncertain even at zero"
+        return "nearly closed"
     if initial is not None and initial - current >= max(0.005, initial * 0.25):
         return "opening narrowed"
     return None
@@ -146,11 +146,15 @@ def grasp_review(capture, records, step, failed, reviewed):
             continue
         summary = record.summary
         reason = summary.get("ik_error") or summary.get("reason") or summary.get("blocked")
-        outcome = "no motion" if not _moved(record) else (
-            "target missed" if summary.get("reached") is False else
-            "target reached" if summary.get("reached") is True else "executed"
-        )
-        if reason:
+        if not _moved(record):
+            outcome = "no motion"
+        elif summary.get("blocked"):
+            outcome = "blocked within pose tolerance" if summary.get("reached") is True else "blocked"
+        elif summary.get("reached") is not None:
+            outcome = "target reached" if summary["reached"] else "target missed"
+        else:
+            outcome = "executed"
+        if reason and reason is not True:
             outcome += f" ({str(reason)[:110]})"
         if index in starts.values() or index in (end, step) or reason or summary.get("reached") is False:
             outcomes.append(f"step {index} {record.tool} {outcome}")
@@ -177,9 +181,9 @@ def grasp_review(capture, records, step, failed, reviewed):
     if len(outcomes) > 5:
         outcomes = outcomes[:3] + ["..."] + outcomes[-2:]
     lines.append(". ".join(outcomes))
-    lines.append("Before retrying, compare pad contact and object motion with the openings. "
-                 "State the likely cause, evidence or uncertainty, one adjustment and how to test it. "
-                 "If the hold is stable, say why. If unclear, inspect before moving.")
+    lines.append("Track the object against both pads and its support. "
+                 "If unclear, keep the grip and change viewpoint. "
+                 "For a miss or slip, give the likely cause or uncertainty and how to test a change.")
     selected = _select(capture, frames, starts)
     sheet = views.review_sheet(selected, step=step)
     for arm, start in starts.items():
