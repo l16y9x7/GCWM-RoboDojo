@@ -22,7 +22,8 @@ def _load(name: str, path: Path, monkeypatch):
     return module
 
 
-def test_transported_cameras_keep_geometry_and_robot_images(monkeypatch, tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_transported_cameras_keep_geometry_and_robot_images(monkeypatch, tmp_path, compact):
     pytest.importorskip("cv2", reason="Camera transport requires XPolicyLab's image dependencies")
     pytest.importorskip("h5py", reason="XPolicyLab's shared codec imports its HDF5 file helpers")
     monkeypatch.syspath_prepend(str(ROOT / "robodojo_env"))
@@ -53,9 +54,16 @@ def test_transported_cameras_keep_geometry_and_robot_images(monkeypatch, tmp_pat
             [0, 0, 1],
         ]
 
-    sent = sender._policy_observation(original)
+    sent = sender._policy_observation(original, compact=compact)
     wire = json.loads(json.dumps(sender._json_value(sent)))
-    decoded = decode_obs_images(receiver._normalize_observation_images(wire))
+    restored = receiver._normalize_observation_images(wire)
+    if compact:
+        legacy = sender._policy_observation(original)
+        for name in colour.CAMERAS:
+            assert restored["vision"][name]["color"] == bytes(legacy["vision"][name]["color"])
+            compact_color = json.dumps(sent["vision"][name]["color"])
+            assert len(compact_color) < len(json.dumps(legacy["vision"][name]["color"]))
+    decoded = decode_obs_images(restored)
     assert set(decoded["vision"]) == set(colour.CAMERAS)
     for index, camera in enumerate(colour.CAMERAS):
         image = decoded["vision"][camera]["color"]

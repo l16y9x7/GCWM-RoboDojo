@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -41,8 +42,8 @@ def _normalize_observation_images(observation: dict[str, Any]) -> dict[str, Any]
 
     XPolicyLab's image decoder accepts decoded numeric ndarrays, but interprets
     nested JSON lists as encoded image sequences. Convert HxWx3 numeric camera
-    colors to uint8 arrays and encoded-byte lists (including a list of encoded
-    frames) back to bytes; other observation data remains unchanged.
+    colors to uint8 arrays. Restore tagged base64 and legacy encoded-byte lists
+    to bytes, preserving the original XPolicyLab camera payload.
     """
     vision = observation.get("vision")
     if not isinstance(vision, Mapping):
@@ -56,6 +57,13 @@ def _normalize_observation_images(observation: dict[str, Any]) -> dict[str, Any]
         if not isinstance(camera, dict) or "color" not in camera:
             continue
         color = camera["color"]
+        if isinstance(color, dict) and "xpl_image_base64" in color:
+            encoded = color["xpl_image_base64"]
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("xpl_image_base64 must be a nonempty base64 string")
+            # Preserve the XPL RGB marker and JPEG bytes for the official decoder.
+            camera["color"] = base64.b64decode(encoded, validate=True)
+            continue
         if not isinstance(color, list):
             continue
         encoded = _byte_buffer(color)

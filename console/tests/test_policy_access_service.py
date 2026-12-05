@@ -697,6 +697,7 @@ class PolicyAccessHTTPTests(unittest.TestCase):
             "GET", f"/v1/policy-sessions/{session['policy_session_id']}"
         )
         session_details = json.loads(session_response.read())
+        self.assertIn("xpl_image_base64", session_details["observation_encodings"])
         self.assertEqual(
             session_details["control_protocol"],
             {"wait": {"key": "GCWM", "value": "wait"}},

@@ -263,6 +263,22 @@ def test_opening_checkpoint_reuses_picture_and_preserves_evidence(tmp_path):
     assert len(t._image_parts) == 1
 
 
+def test_tail_preserves_prefix_only_with_room_and_still_enforces_limit(tmp_path):
+    for remaining, limit, keep in [(2, 3, True), (1, 3, True), (3, 3, False), (2, 2, False)]:
+        t = _Transcript(tmp_path, history_milestones_only=True)
+        t.add({"role": "user"}, [("start", b"opening")], opening=True)
+        t.add({"role": "user"}, [("action", b"old")])
+        prefix = deepcopy(t.messages)
+        cp = dict(_checkpoint(4, 12), plan_total=6, plan_remaining=remaining)
+        t.add({"role": "user"}, [("stage", b"done")], image_cameras=["overview"],
+              image_contexts=[cp], image_limit=limit)
+        assert (t.messages[:2] == prefix) == keep
+        t.add({"role": "user"}, [("next", b"new")])
+        t.enforce_image_limit(limit)
+        assert len(t._image_parts) <= limit and t._image_parts[0].opening
+        assert len(t.messages) == len(t.recorded)
+
+
 def test_stage_limit_trims_in_bulk_and_only_publishes_surviving_views(tmp_path):
     t = _Transcript(tmp_path, history_milestones_only=True)
     t.add({"role": "user"}, [("start", b"opening")], opening=True)

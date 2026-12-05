@@ -166,6 +166,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 session = self.server.service.get_session(session_id)
                 response = session.to_dict()
                 response["control_protocol"] = self.server.service.get_session_control_protocol(session_id)
+                response["observation_encodings"] = ["xpl_image_base64"]
                 self._json_response(HTTPStatus.OK, response)
                 return
         except PolicyAccessError as exc:

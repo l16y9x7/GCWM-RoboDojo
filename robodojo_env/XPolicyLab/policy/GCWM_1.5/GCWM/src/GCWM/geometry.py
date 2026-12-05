@@ -1,0 +1,95 @@
+"""Read-only geometry on calibrated RGB views, in world metres and original pixels."""
+
+import numpy as np
+
+
+def _points(value, size):
+    a = np.asarray(value, dtype=float)
+    if a.ndim not in (1, 2) or a.shape[-1] != size or not a.size or not np.isfinite(a).all():
+        raise ValueError(f"Expected one finite {size}-vector or a nonempty N×{size} array")
+    return a
+
+
+def _rays(view, rc):
+    rc = _points(rc, 2)
+    if np.any((rc < 0) | (rc >= view.shape)):
+        raise ValueError("Use (row, col) in the original camera image, not overview pixels")
+    return view.rays(rc[..., 0], rc[..., 1])
+
+
+def project(view, xyz):
+    row, col, depth = view.project(_points(xyz, 3))
+    if np.any(depth <= 1e-9):
+        raise ValueError("Point at or behind the camera")
+    return np.stack((row, col), axis=-1)
+
+
+def intersect_plane(view, rc, z, point, normal):
+    if z is not None:
+        if point is not None or normal is not None:
+            raise ValueError("Supply either z or point and normal")
+        point, normal = [0, 0, float(z)], [0, 0, 1]
+    p, n = _points(point, 3), _points(normal, 3)
+    if p.ndim != 1 or n.ndim != 1 or np.linalg.norm(n) == 0:
+        raise ValueError("Supply one plane point and a nonzero normal")
+    n = n / np.linalg.norm(n)
+    rays = _rays(view, rc)
+    denom = rays @ n
+    if np.any(np.abs(denom) < 1e-6):
+        raise ValueError("Ray parallel to plane")
+    depth = ((p - view.pos) @ n) / denom
+    if np.any(depth <= 0):
+        raise ValueError("Plane intersection at or behind the camera")
+    return view.pos + rays * depth[..., None]
+
+
+def triangulate(observations):
+    if len(observations) < 2:
+        raise ValueError("Supply at least two views of the same point(s)")
+    rays = [_rays(view, rc) for view, rc in observations]
+    if len({r.shape for r in rays}) != 1:
+        raise ValueError("Match the number and order of points in all views")
+    # (..., views, 3). Minimise summed squared perpendicular distances to rays.
+    d = np.stack(rays, axis=-2)
+    d /= np.linalg.norm(d, axis=-1, keepdims=True)
+    origins = np.stack([view.pos for view, _ in observations])
+    cosine = np.min(np.abs(d @ d.swapaxes(-1, -2)), axis=(-2, -1))
+    angle = np.degrees(np.arccos(np.clip(cosine, 0, 1)))
+    if np.any(angle < 1) or np.max(np.linalg.norm(origins - origins[0], axis=1)) < 1e-6:
+        raise ValueError("Insufficient parallax. Use a more separated camera position")
+    planes = np.eye(3) - d[..., :, None] * d[..., None, :]
+    rhs = (planes @ origins[..., None]).sum(axis=-3)
+    xyz = np.linalg.solve(planes.sum(axis=-3), rhs)[..., 0]
+    errors = np.stack([
+        np.linalg.norm(project(view, xyz) - rc, axis=-1) for view, rc in observations
+    ], axis=-1)
+    # A coarse diagnostic only. Similar rays or wrong correspondences can still fit.
+    return dict(xyz=xyz, error_px=errors, angle_deg=angle,
+                consistent=(angle >= 5) & (errors.max(axis=-1) <= 5))
+
+
+def check_projection(view, xyz, observed, image):
+    rc = project(view, xyz)
+    result = dict(rc=rc, in_frame=np.all((rc >= 0) & (rc < view.shape), axis=-1))
+    if observed is not None:
+        observed = _points(observed, 2)
+        if observed.shape != rc.shape:
+            raise ValueError("Supply one observed (row, col) per projected point")
+        result["error_px"] = np.linalg.norm(rc - observed, axis=-1)
+    if image is not None:
+        from PIL import Image, ImageDraw
+
+        canvas = Image.fromarray(image).copy()
+        if canvas.size != tuple(reversed(view.shape)):
+            raise ValueError("Overlay requires the original camera resolution")
+        draw = ImageDraw.Draw(canvas)
+        if observed is not None:
+            for r, c in np.atleast_2d(observed):
+                draw.ellipse((c - 6, r - 6, c + 6, r + 6), outline="yellow", width=2)
+        for i, (r, c) in enumerate(np.atleast_2d(rc)):
+            if 0 <= r < canvas.height and 0 <= c < canvas.width:
+                draw.line((c - 4, r, c + 4, r), fill="cyan", width=2)
+                draw.line((c, r - 4, c, r + 4), fill="cyan", width=2)
+                draw.text((c + 6, r + 3), str(i), fill="cyan", stroke_width=1, stroke_fill="black")
+        result["image"] = np.asarray(canvas)
+    return result

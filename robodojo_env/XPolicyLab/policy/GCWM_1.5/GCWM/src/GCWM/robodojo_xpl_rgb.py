@@ -183,20 +183,64 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         on the arm state. Match step to the image's action endpoint (0 for
         opening, -1 for latest). Intermediate sim frames have no pose lookup.
         """
-        from .hosts import robodojo_sight as sight
-
-        camera = _camera(camera, self.CAMERAS)
-        if camera == "cam_head":
-            view = sight.head_view()
-        else:
-            arm = self.state(step).arm("left" if camera == "cam_left_wrist" else "right")
-            view = sight.wrist_view([*arm.eef_pos, *arm.eef_quat])
+        view = self._view(camera, step)
         k = [[view.fx, 0.0, view.cx], [0.0, view.fy, view.cy], [0.0, 0.0, 1.0]]
         return {
             "shape": [view.shape[0], view.shape[1], 3],
             "intrinsic_matrix": k,
             "extrinsic_matrix": [[float(v) for v in row] for row in view.pose],
         }
+
+    def _view(self, camera, step):
+        from .hosts import robodojo_sight as sight
+
+        camera = _camera(camera, self.CAMERAS)
+        if camera == "cam_head":
+            return sight.head_view()
+        arm = self.state(step).arm("left" if camera == "cam_left_wrist" else "right")
+        return sight.wrist_view([*arm.eef_pos, *arm.eef_quat])
+
+    def project(self, xyz, camera="cam_head", *, step=-1):
+        """World metres to original (row, col) pixels. Accepts one point or an N×3 batch.
+        Returns a NumPy array. Off-screen coordinates are unclipped. Use the matching
+        action endpoint for wrist views (0 opening, -1 latest) in all geometry calls.
+        """
+        from . import geometry
+
+        return geometry.project(self._view(camera, step), xyz)
+
+    def intersect_plane(self, rc, z=None, camera="cam_head", *, step=-1, point=None, normal=None):
+        """Original pixel(s) to world xyz on an assumed plane. Supply z in metres or
+        point and normal for a tilted plane. Parallel or backward hits raise ValueError.
+        """
+        from . import geometry
+
+        return geometry.intersect_plane(self._view(camera, step), rc, z, point, normal)
+
+    def triangulate(self, observations):
+        """Match the same stationary point(s) across [(camera, rc[, step]), ...].
+        rc is (row, col) or matching N×2 rows per view. Returns xyz, error_px per
+        view, angle_deg (best ray separation) and consistent. Check correspondence
+        visually. Consistent means separation ≥5° and every error ≤5 px.
+        Below 1° the geometry is too weak and raises ValueError.
+        """
+        from . import geometry
+
+        def observation(camera, rc, step=-1):
+            return self._view(camera, step), rc
+
+        return geometry.triangulate([observation(*item) for item in observations])
+
+    def check_projection(self, xyz, camera="cam_head", *, step=-1, observed=None, overlay=False):
+        """Return rc and in_frame, plus error_px against optional observed pixel(s).
+        With overlay=True, display(result["image"]) shows numbered cyan predictions
+        and optional yellow observations on the accessible original at this step.
+        """
+        from . import geometry
+
+        view = self._view(camera, step)
+        image = self.image(camera, step=step) if overlay else None
+        return geometry.check_projection(view, xyz, observed, image)
 
     def back_project(self, row: int, col: int, camera: str = "cam_head") -> SeenPoint:
         """Return the world point seen at one pixel of the current image of ``camera``.

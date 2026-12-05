@@ -256,9 +256,37 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
         robo.move_to([0.25, 0.0, 0.95], arm="right")
 
 
+def test_geometry_batches_historical_wrists_and_rejects_weak_rays(world, tmp_path):
+    scene, sam3, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    xyz = np.array([[-.18, 0, .80], [-.09, 0, .80]])
+    head = robo.project(xyz)
+    wrist = robo.project(xyz, "cam_left_wrist")
+    np.testing.assert_allclose(robo.intersect_plane(head, z=.80), xyz, atol=1e-8)
+    assert np.allclose(robo.intersect_plane(head[0], point=xyz[0], normal=[1, 0, 1]), xyz[0])
+    assert robo.move_to([-.25, -.15, .90], arm="left", pitch=90).reached
+    result = robo.triangulate([("cam_head", head), ("cam_left_wrist", wrist, 0)])
+    np.testing.assert_allclose(result["xyz"], xyz, atol=1e-8)
+    assert result["consistent"].all() and result["error_px"].max() < 1e-6
+    one = robo.triangulate([("cam_head", head[0]), ("cam_left_wrist", wrist[0], 0)])
+    assert one["xyz"].shape == (3,) and one["consistent"]
+    check = robo.check_projection(xyz, "cam_left_wrist", step=0, observed=wrist + [3, 4])
+    assert check["in_frame"].all() and np.allclose(check["error_px"], 5)
+    with pytest.raises(ValueError, match="parallax"):
+        robo.triangulate([("cam_head", head), ("cam_head", head)])
+    with pytest.raises(ValueError, match="behind"):
+        robo.intersect_plane(head, z=10)
+    with pytest.raises(ValueError, match="original"):
+        robo.intersect_plane([600, 50], z=.8)
+    with pytest.raises(ValueError, match="unavailable"):
+        robo.check_projection(xyz, "cam_left_wrist", overlay=True)
+
+
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
     reference = api_reference(adapter.robot_cls)
+    for method in ("project", "intersect_plane", "triangulate", "check_projection", "preview_both"):
+        assert f"robo.{method}(" in reference
     assert "there is no depth image" in reference and "views" in reference
     assert "sim_frames(step: int = -1, *, sim_step: int | None = None)" in reference
     assert "through the depth image" not in reference
@@ -1138,6 +1166,12 @@ def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):
     scene, sam3, _ = world
     toolkit = native.NativeToolkit(scene, sam3, tmp_path)
     robo = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    pair = robo.preview_both(left=dict(xyz=[-.25, -.15, .90], pitch=90),
+                             right=dict(xyz=[.25, 0, .95], pitch=45))
+    assert pair["feasible"] and pair["paired_targets"] == max(pair["joint_targets"].values())
+    bad = robo.preview_both(left=dict(gripper=robo.CLOSE), right=dict(xyz=[10, 0, 1]))
+    assert not bad["feasible"] and "right" in bad["reason"]
+    assert scene.step_count == 0 and len(toolkit.state.records) == 1
     with pytest.raises(ValueError, match="right"):
         robo.move_both(left=dict(gripper=robo.CLOSE), right=dict(xyz=[1, 2]))
     assert scene.step_count == 0

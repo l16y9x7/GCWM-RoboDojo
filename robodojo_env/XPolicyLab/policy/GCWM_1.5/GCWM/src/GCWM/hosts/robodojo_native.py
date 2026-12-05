@@ -315,6 +315,7 @@ class NativeToolkit:
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
             "move_pose": partial(tools.move_pose, self._primitives, start),
             "move_both": partial(tools.move_both, self._primitives, start),
+            "preview_both": partial(tools.preview_both, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
             "home": partial(tools.home, self._primitives, start),
             "locate": partial(tools.locate, self._primitives),

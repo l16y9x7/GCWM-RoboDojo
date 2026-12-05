@@ -107,8 +107,11 @@ def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_
         SimpleNamespace(state=lambda: SimpleNamespace(step=1), _backend=robot._backend),
         tmp_path, tmp_path / "result",
     )
-    recorder("verify.check", {"record": {"milestone": "hold", "ok": True, "evidence": "lifted"}})
-    recorder("plan.mark", {"name": "hold", "status": "completed"})
+    plan = {"milestones": [{"name": "hold", "status": "completed"},
+                           {"name": "place", "status": "pending"}]}
+    recorder("verify.check", {"record": {"milestone": "hold", "ok": True, "evidence": "lifted"},
+                              "plan": plan})
+    recorder("plan.mark", {"name": "hold", "status": "completed", "plan": plan})
     tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
     tools.image_context_provider = recorder.drain
     record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1})
@@ -119,12 +122,22 @@ def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_
                    image_contexts=result.image_contexts, image_cameras=result.image_cameras,
                    on_sent=result.on_sent)
     caption, picture = transcript.messages[0]["content"]
+    assert transcript._image_parts[0].context["plan_remaining"] == 1
+    assert transcript._image_parts[0].context["plan_total"] == 2
     assert "lifted" in caption["text"] and "sim frame 8" in caption["text"]
-    assert caption["text"].startswith("Milestone | hold | completed\nstep 1 | sim frame 8")
+    assert caption["text"].startswith("Milestone 1 | hold | completed\nstep 1 | sim frame 8")
     assert picture["image_url"]["url"].startswith("data:image/jpeg;base64,")
     with pytest.raises(ValueError, match="unavailable"):
         robot.show("cam_right_wrist", step=1)
+    # A default lookup immediately after motion points to the new, unsent step.
+    with pytest.raises(ValueError, match="unavailable at step=1"):
+        robot.image("cam_right_wrist")
     transcript.publish()
+    assert robot.image("cam_right_wrist").shape == (480, 640, 3)
+    original = robot.image("cam_head").copy()
+    overlay = robot.check_projection([-.18, 0, .8], observed=[195, 240], overlay=True)
+    assert overlay["in_frame"] and not np.array_equal(overlay["image"], original)
+    np.testing.assert_array_equal(robot.image("cam_head"), original)
     for camera in CAMERAS:
         robot.show(camera, step=1)
         robot.show(camera, step=1, sim_step=8)
@@ -136,6 +149,11 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
     prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
+    flat = " ".join(prompt.split())
+    assert "look one milestone ahead" in flat
+    assert "shorter independent segment" in flat
+    assert "Once its overview arrives, read the original in a later call" in flat
+    assert "move the hands out of the handoff area one at a time" not in flat
     for removed in ("max_context_images", "human debugging", "policy self-checks",
                     "np.linalg.lstsq", "Scene facts / unresolved questions", "Boundary of this call",
                     "Plan follows planning principles", "Action follows motion rules", "Module 2"):

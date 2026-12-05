@@ -94,6 +94,15 @@ class MilestoneRecorder:
                 "source": {"camera": "overview", "cameras": [], "native_step": None,
                            "image_sha256": None, "image_ref": None},
             }
+            # Keep plan progress in the archive for retention decisions, outside the caption.
+            plan = payload.get("plan") or self._plan()
+            stages = plan.get("milestones") if isinstance(plan, dict) else None
+            if stages:
+                checkpoint["plan_total"] = len(stages)
+                checkpoint["plan_remaining"] = sum(
+                    milestone_status(stage.get("status", "pending")) != "completed"
+                    for stage in stages
+                )
             preview: bytes | None = None
             try:
                 state = self.robo.state()

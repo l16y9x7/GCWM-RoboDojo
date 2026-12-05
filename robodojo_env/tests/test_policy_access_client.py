@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+import json
+import threading
 import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
@@ -50,6 +54,55 @@ class PolicyAccessModelClientTests(unittest.TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "different policy_session_id"):
                 client.call("get_action")
+
+    def test_negotiated_transport_and_action_poll(self):
+        received = []
+        identity = self.client().identity
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def reply(self, status, body=b""):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if "/actions?" in self.path:
+                    received.append((self.client_address, None))
+                    self.reply(204)
+                else:
+                    self.reply(200, json.dumps(dict(identity=identity,
+                        observation_encodings=self.server.encodings)).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                received.append((self.client_address, body))
+                self.reply(202, b'{"accepted":true}')
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+                for compact in (False, True):
+                    server.encodings = ["xpl_image_base64"] if compact else []
+                    client = PolicyAccessModelClient(
+                        f"http://127.0.0.1:{server.server_port}", "session-1", timeout_s=2)
+                    try:
+                        client.call("update_obs", obs={"vision": {"cam_head": {"color": rgb}}})
+                        self.assertEqual(client.call("get_action"), [{"__robodojo_control__": "wait"}])
+                        if client._http is not None:
+                            self.assertEqual(received[-1][0], received[-2][0])
+                        color = received[-2][1]["observation"]["vision"]["cam_head"]["color"]
+                        data = base64.b64decode(color["xpl_image_base64"]) if compact else bytes(color)
+                        self.assertEqual(data, bytes(encode_image_bit(rgb, quality=85)))
+                    finally:
+                        client.close()
+            finally:
+                server.shutdown()
+                thread.join(3)
 
     def test_get_action_returns_action_when_identity_matches(self):
         client = self.client()

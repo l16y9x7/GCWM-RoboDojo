@@ -590,12 +590,21 @@ def _grip_result(state, arm, command, before, steps, status):
     }
 
 
+def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> dict[str, Any]:
+    """Run the same path checks as move_both without sending any actions."""
+    return _pair(primitives, start_joints, left, right, preview=True)
+
+
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> dict[str, Any]:
     """Execute two independent commands in one stream of joint actions.
 
     Both paths must pass preflight before the first action, including any grip
     command. The shorter path holds its last target while the other finishes.
     """
+    return _pair(primitives, start_joints, left, right, preview=False)
+
+
+def _pair(primitives, start_joints, left, right, *, preview):
     state = _obs(primitives)["state"]
     specs = {"left": left, "right": right}
     start = {a: _joints(state, a) for a in ARMS}
@@ -603,6 +612,8 @@ def move_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> d
     paths, goals, grips, details = {}, {}, {}, {}
 
     def refused(reason):
+        if preview:
+            return dict(feasible=False, reason=reason)
         return dict(reached=False, blocked=True, reason=reason, steps_used=0)
 
     for a, spec in specs.items():
@@ -626,6 +637,10 @@ def move_both(primitives: Any, start_joints: dict, left: dict, right: dict) -> d
         if issue:
             return refused(f"planned step {i}: {issue}")
         previous = target
+
+    if preview:
+        return dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
+                    paired_targets=len(targets))
 
     status: dict[str, Any] = {}
     steps = index = retries = 0
@@ -1319,6 +1334,7 @@ __all__ = [
     "locate",
     "move_pose",
     "move_both",
+    "preview_both",
     "object_geometry",
     "probe",
 ]

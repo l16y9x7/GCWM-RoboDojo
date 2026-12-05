@@ -9,12 +9,21 @@ labeled JPEG. The head view is 640×480 and each wrist is 320×240. Failed
 motions can add a chronological sheet of up to six smaller three-view frames.
 During a milestone, new views are appended. A completed checkpoint clears earlier
 action previews while retaining the opening view, the latest checkpoint for each
-milestone and the current tool reply. A checkpoint identical to the opening view
+milestone and the current tool reply. To preserve the cached prefix near the end
+of a multi-stage plan, cleanup is deferred while at most two stages and at most
+one third of the plan remain, provided the images fit. The hard cap still applies.
+A checkpoint identical to the opening view
 at step zero refers back to it. Original camera PNGs and
 geometry remain in native coordinates. The full archive is available for human
 debugging. The policy can retrieve only the original views included in successful
 model requests, even after those views leave context. Missing panels are labeled.
 Frame numbers can have gaps.
+
+The RGB adapter exposes `project`, `intersect_plane`, `triangulate` and
+`check_projection` on original camera coordinates. Match wrist measurements
+to their action endpoint. `preview_both` runs the same kinematic checks as
+`move_both` without advancing the simulator. Scene and load clearance still
+require visual assessment.
 
 ```python
 robo.show("cam_left_wrist")                      # Latest original

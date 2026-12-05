@@ -287,6 +287,7 @@ class _Transcript:
         caption_views: bool = False,
         on_sent: dict[str, Callable[[], None]] | None = None,
         opening: bool = False,
+        image_limit: int | None = None,
     ) -> None:
         """Append ``message``; ``images`` (name, png) become content parts of a user message."""
 
@@ -310,7 +311,7 @@ class _Transcript:
             previous_count = len(self._image_parts)
             latest = {}
             history = self._latest_checkpoints() if self._history_milestones_only else {}
-            completed = False
+            completion = None
             if not self._history_milestones_only:
                 for part in self._image_parts:
                     if (self._history_image_cameras is not None
@@ -336,7 +337,7 @@ class _Transcript:
                         entry.merge_same_frame(history[key])
                     latest[key] = entry
                     if milestone_status(context["milestone"]["status"]) == "completed":
-                        completed = True
+                        completion = context
                 if context is not None:
                     recorded_part["context"] = entry.context
                     recorded_part["camera"] = camera
@@ -351,8 +352,14 @@ class _Transcript:
                 parts_recorded.append(recorded_part)
                 parts_sent.append(sent_part)
                 self._image_parts.append(entry)
-            if self._history_milestones_only and completed:
-                superseded.extend(self._finished_stage_images(previous_count))
+            if self._history_milestones_only and completion is not None:
+                # Near the end, rewriting earlier messages can lose the cached prefix
+                # for the last few calls. Only defer with a known multi-stage plan.
+                total = completion.get("plan_total", 0)
+                remaining = completion.get("plan_remaining", total)
+                defer = (total >= 2 and remaining <= 2 and remaining * 3 <= total
+                         and image_limit is not None and len(self._image_parts) <= image_limit)
+                superseded.extend(self._finished_stage_images(previous_count, defer=defer))
             sent["content"] = parts_sent
             recorded["content"] = parts_recorded
         self.messages.append(sent)
@@ -365,12 +372,14 @@ class _Transcript:
             key: part for part in self._image_parts if (key := part.milestone_key()) is not None
         }
 
-    def _finished_stage_images(self, previous_count: int) -> list[_ContextImage]:
+    def _finished_stage_images(self, previous_count: int, *, defer: bool = False) -> list[_ContextImage]:
         """Discard old previews while keeping this call's new action feedback."""
         latest = self._latest_checkpoints()
         opening = [part.sent for part in self._image_parts if part.opening]
         discard = []
         for index, part in enumerate(self._image_parts):
+            if defer and index < previous_count:
+                continue
             key = part.milestone_key()
             if key is None:
                 if index < previous_count and not part.opening:
@@ -610,6 +619,7 @@ def run_openai_agent(
     native 1024 px that the prompt's pixel coordinates refer to).
     ``max_context_images`` bounds images retained in each request. In milestone
     mode, append within a stage and prune on completion or capacity overflow.
+    Near the end of a known plan, preserve the existing prefix up to the limit.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
@@ -978,6 +988,7 @@ def run_openai_agent(
                     image_contexts=pending_contexts,
                     caption_views=True,
                     on_sent=pending_callbacks,
+                    image_limit=max_context_images,
                 )
                 pending_callbacks.clear()
                 transcript.enforce_image_limit(max_context_images)

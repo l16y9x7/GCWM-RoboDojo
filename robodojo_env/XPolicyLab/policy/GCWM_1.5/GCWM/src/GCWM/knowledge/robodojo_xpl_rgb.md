@@ -218,6 +218,14 @@ asset.
   another object, inside a container or in a gripper is not measured
   correctly (it comes out further away and larger): work out where it is from
   where you put it and from the images.
+- For manual geometry use the original 640×480 (row, col), with the step
+  of that view. Overview tiles have different scales and offsets. Batch
+  candidate points in the same order across views. For example, given pixels
+  `head_rc` and `wrist_rc` of the same stationary features, use
+  `fit = robo.triangulate([("cam_head", head_rc), ("cam_left_wrist", wrist_rc, step)])`.
+  Inspect `fit["error_px"]` and ray angles. Small errors alone cannot establish
+  a correct match. For a known surface use `robo.intersect_plane(rc, z=height)`.
+  Reuse these estimates until the object moves or new evidence contradicts them.
 - `segment` + `back_project` give one mask and one point.
   `back_project(row, col, camera)` segments whatever is under that pixel,
   measures it as `locate` does and returns where the pixel's ray meets it
@@ -236,8 +244,9 @@ asset.
   apart in the image (or with `segment`'s box) instead.  What the robot's own
   arm hides of an object is not measured: it comes out smaller and
   off-centre (move the arm away first).
-- `robo.image(camera)` returns the recorded picture as an array for your own
-  analysis.
+- `robo.image(camera, step=s)` returns an array for an endpoint already shown
+  at action step `s`. After moving, inspect the returned overview first.
+  Request original pixels in the next call only if needed.
 
 ## Judging progress
 - Nothing reports task success while the episode runs: no result carries a

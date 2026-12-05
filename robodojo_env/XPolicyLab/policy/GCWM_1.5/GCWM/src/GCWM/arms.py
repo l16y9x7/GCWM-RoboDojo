@@ -254,8 +254,10 @@ class ArmToolkit:
                 "Returns stdout, stderr, the exception if any, the value of a "
                 "trailing expression, the robot state, and camera images "
                 "according to the configured policy. Set `image_return` to "
-                "`all`, `final` or `none` for new actions. Historical lookups only "
-                "allow the exact frames and cameras already shown to you."
+                "`all`, `final` or `none` for new actions. Never query a new image "
+                "in the same Python call as its motion, even with `final`. Inspect "
+                "the returned preview first. Use robo.image or robo.show in a later "
+                "call for a camera and frame you saw."
             ),
             "input_schema": {
                 "type": "object",
@@ -590,32 +592,52 @@ Plan (before the first tool call)
 - Use the first reply for planning only.
 - Give the goal and the complete numbered milestone plan in dependency order.
   Include observable evidence for each target.
+- Mention useful overlaps in the relevant milestones. Keep one shared plan.
 - If information is missing, describe how to obtain it. Complete the plan
   before the first motion.
 
 Summary (after every tool result)
 - Briefly state the outcome and any new evidence or uncertainty.
 - Include only changed milestone IDs and statuses. Keep the full plan in the harness.
-- Next step and where to stop for observation.
+- Next step and where to stop for observation. When both hands have work,
+  name their next actions together. If they must wait on each other, briefly
+  name the dependency. Keep this in the existing next-step line.
 
 ## Planning principles
 
-Choose single or paired motion from the latest views and both arm states.
-Before moving, consider whether the other hand has useful independent work.
-Prefer `robo.move_both(left=..., right=...)` when both targets are known,
-their swept paths (including loads) stay clear and neither action needs
-feedback from the other. Two consecutive single-arm calls still run serially.
+On an unchanged scene, batch independent measurements, candidate comparisons
+and reprojection checks in one Python call. Reuse saved variables and geometry
+helpers. Print the decision, uncertainty and short residuals. Request a crop
+only if it resolves a question. Stop for new visual evidence when it affects
+the next choice. Assign plan updates (e.g. `_ = plan.set_next(i)`) to avoid
+echoing the full plan. Keep large arrays in Python.
 
-- For example, move a wrist camera into position while the working hand
-  approaches a clear pre-grasp, or withdraw one hand while the other stages
-  its next approach. Leave an idle hand still if the current view is adequate.
-- If a new view is needed to choose the approach, move the observer first.
-  Keep it steady during delicate contact. Use separate actions for uncertain
-  clearance, crossing paths, unstable grasps and any transfer of support.
-- After a paired move check both outcomes and the shared images. Pass the
-  combined result to `verify.check_result` for the active milestone. If blocked,
-  stop and replan from the measured poses. Never assume either side finished.
-  Keep the same observation and verification points as in a single-arm plan.
+Before each motion, look one milestone ahead. Identify the next useful action
+for each hand, including preparation, observation and cleanup. Reconsider
+pairing after every lift, release, withdrawal or change of working hand.
+
+Use `robo.move_both(left=..., right=...)` by default when both actions can
+start now, their paths and loads stay clear even if one finishes first, and
+neither needs the other's result. Two single-arm calls run serially. Skip
+unnecessary motion. Leave an idle hand still if its current view is adequate.
+
+- After a verified release, pair retraction with the other hand's approach
+  to a clear staging pose or opening its empty gripper.
+- If unsure about reach or arm separation, compare candidates with
+  `robo.preview_both` and execute a visually clear feasible pair in the same
+  cell. Skip the preview for obvious pairs. `move_both` checks both paths.
+- Pair a clear approach with positioning the other wrist for observation.
+  If that view determines the approach, get the view first.
+- During a clear transfer, let a free hand prepare for its next use or return
+  toward its initial pose. A stationary hand can operate its gripper.
+- Look for a shorter independent segment even when the full actions depend
+  on each other. Stage both hands up to the first point that needs feedback,
+  then inspect. Keep delicate contact, uncertain clearance, slip recovery and
+  transfers of support sequential. Preserve any view needed for verification.
+- Both commands start immediately, including grip changes. Keep holding a
+  load until release is justified. Pass the paired result to `verify.check_result`
+  for the active milestone. Check both outcomes and the shared views. If
+  blocked, replan from the measured poses before continuing.
 
 After the task result is confirmed, read the task description for the final
 state it requires and make reaching that state the final execution milestone.
@@ -623,8 +645,8 @@ If the description asks for open grippers and both arms back at their initial
 poses, open only the grippers that need it. If both are free and clear, use
 `robo.move_both(left=dict(gripper=robo.OPEN), right=dict(gripper=robo.OPEN))`.
 Check clearance before `robo.home(arm="both")`. If the task asks for an
-object to stay held, inserted or in place, keep
-it so and do not open, withdraw or home. Do only what the description asks.
+object to stay held, inserted or in place, keep it so and do not open, withdraw or home.
+Do only what the description asks.
 Inspect the images and robot state and confirm the required final state before
 submitting the task. Do not submit while the task result or any part of the
 required final state is unconfirmed.
@@ -706,7 +728,8 @@ Follow this procedure to insert an object:
 When handing off an object, approach it from opposite sides, with the two
 hands facing each other.
 
-Perform a handoff in stages, using a separate tool call for each stage:
+The hands may approach separate staging poses together if their paths are
+clear. Once they share the handoff area, use a separate call for each stage.
 
 1. Keep the holding hand's gripper closed until the receiving hand is confirmed
    to have a secure grasp.
@@ -714,8 +737,9 @@ Perform a handoff in stages, using a separate tool call for each stage:
    available state to confirm that it has actually grasped the object.
 3. The holding hand may release only after the receiving hand's secure grasp
    is confirmed.
-4. After the holding hand releases, confirm the receiving hand still holds the
-   object, then move the hands out of the handoff area one at a time.
+4. After release, confirm the receiving hand still holds the object. Separate
+   the hands one at a time until their paths are clear. Immediately reconsider
+   pairing the rest of the withdrawal with the next independent motion.
 
 If any stage is uncertain, keep both grippers closed and observe or adjust
 before proceeding. A successful gripper command does not prove that the
@@ -778,11 +802,12 @@ IMAGE_NOTES = {
         "use current observations only. A failed action may include a chronological "
         "three-view review with up to six frames. Similar intermediate frames are skipped. "
         "The first and last available frames are kept. Pass the displayed sim frame as sim_step. "
-        "Only shown cameras can be retrieved. Missing panels and skipped frames are unavailable. "
-        "For arrays use robo.image(camera, step=...) or robo.sim_frames(step). "
+        "To inspect a new action, end the Python call and read the returned overview. "
+        "In a later call use robo.image(camera, step=...) for a shown endpoint or "
+        "robo.sim_frames(step) for shown frames. Only displayed cameras are available. "
         "For a new action, image_return='all' requests every frame as an overview, 'final' the final "
-        "snapshot, and 'none' suppresses automatic images. Explicit show and display "
-        "requests still work. A lookup alone does not advance the simulation."
+        "snapshot, and 'none' suppresses automatic images. If a lookup fails after motion, "
+        "check the returned view and state before retrying. The motion may already have run."
     ),
     "on-demand": (
         "Images are NOT attached automatically. Call {show_examples} "

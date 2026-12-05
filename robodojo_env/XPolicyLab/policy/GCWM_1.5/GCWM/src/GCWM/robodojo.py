@@ -647,9 +647,10 @@ class RobodojoRobot(RobotBase):
             resolution: there is one resolution per camera, ``"high"``.  Pixel
                 coordinates are (row, col) with row 0 at the top and col 0 at
                 the left.
-            step: recorded step, ``-1`` = latest.  ``segment`` and
-                ``back_project`` always read the CURRENT observation, which is
-                the latest recorded step.
+            step: action step. The default -1 selects the latest recorded step,
+                even when its image is still pending. End the motion call first.
+                Once its overview arrives, read the original in a later call.
+                For an earlier view pass its displayed step explicitly.
         """
         return super().image(camera, resolution=resolution, step=step)
 
@@ -872,14 +873,23 @@ class RobodojoRobot(RobotBase):
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
+    def preview_both(self, left: dict, right: dict) -> dict:
+        """Optional read-only check with the same inputs as move_both. Returns feasible
+        and either a refusal reason or joint_targets per arm and paired_targets.
+        Counts exclude settling and retries. Check objects, loads and views yourself.
+        """
+        specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        return self._readonly("preview_both", specs)
+
     def move_both(self, left: dict, right: dict) -> DualMove:
         """Run two independent commands together. Each dict takes move_to arguments
         without arm, or just gripper and optional opening as in set_gripper.
         Both start together. A gripper command on a move applies from the
         first frame. Omit it to keep the previous command. The shorter path holds.
 
-        Example: robo.move_both(left=dict(xyz=approach, path="line"),
-                                right=dict(xyz=view, pitch=pitch_to_target))
+        Example for a clear withdrawal and an independent approach
+        robo.move_both(left=dict(xyz=withdraw, path="line"),
+                       right=dict(xyz=approach, path="line"))
         Both paths are checked for reach, table and approximate arm separation.
         Check scene obstacles and carried objects yourself. On refusal revise
         the paths. After partial motion inspect both hands before continuing.

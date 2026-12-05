@@ -1,6 +1,7 @@
 """XPolicyLab model-client adapter over the 211 policy action-queue API."""
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime
 import json
 import math
@@ -15,7 +16,7 @@ import urllib.request
 CONTROL_KEY = "__robodojo_control__"
 
 
-def _policy_observation(observation: Any) -> Any:
+def _policy_observation(observation: Any, *, compact: bool = False) -> Any:
     """Compress camera RGB images without changing their geometry or availability."""
     if not isinstance(observation, dict):
         return observation
@@ -28,14 +29,18 @@ def _policy_observation(observation: Any) -> Any:
         if isinstance(camera, dict):
             encoded_camera = dict(camera)
             if camera.get("color") is not None:
-                encoded_camera["color"] = _policy_image(camera["color"], name, "color")
+                jpeg = _policy_image(camera["color"], name, "color")
+                encoded_camera["color"] = (
+                    {"xpl_image_base64": base64.b64encode(jpeg).decode("ascii")}
+                    if compact else list(jpeg)
+                )
             encoded_vision[name] = encoded_camera
         else:
             encoded_vision[name] = camera
     return {**observation, "vision": encoded_vision}
 
 
-def _policy_image(value: Any, camera: str, field: str) -> list[int]:
+def _policy_image(value: Any, camera: str, field: str) -> bytes:
     """Use XPolicyLab's RGB codec for raw frames and existing encoded buffers."""
     import numpy as np
     from XPolicyLab.utils.process_data import decode_image_bit, encode_image_bit
@@ -61,7 +66,7 @@ def _policy_image(value: Any, camera: str, field: str) -> list[int]:
         image = decode_image_bit(value)
         if not isinstance(image, np.ndarray) or image.ndim != 3:
             raise ValueError("camera image must contain one (H, W, 3) RGB frame")
-        return list(encode_image_bit(image, quality=85))
+        return bytes(encode_image_bit(image, quality=85))
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Cannot encode vision[{camera!r}][{field!r}]: {exc}") from exc
 
@@ -100,6 +105,9 @@ def _json_value(value: Any) -> Any:
 class PolicyAccessModelClient:
     """Preserve XPolicyLab's ``call(func_name=..., obs=...)`` interface."""
 
+    _http = None
+    _compact = False
+
     def __init__(self, base_url: str, session_id: str, token: str = "", timeout_s: float = 300.0):
         if not base_url or not session_id:
             raise ValueError("policy access URL and session ID are required")
@@ -125,6 +133,18 @@ class PolicyAccessModelClient:
             raise RuntimeError("policy access API returned a session without identity")
         if self.identity.get("policy_session_id") != session_id:
             raise RuntimeError("policy access API returned an identity for a different session")
+        self._compact = "xpl_image_base64" in (session.get("observation_encodings") or [])
+        # Reuse connections across observations and long polls. Minimal deployments
+        # without requests can still use the compact format over the stdlib client.
+        try:
+            import requests
+        except ImportError:
+            pass
+        else:
+            self._http = requests.Session()
+        _timing_event("policy_transport", policy_session_id=session_id,
+                      encoding="base64" if self._compact else "byte_list",
+                      connection_pool=self._http is not None)
 
     def call(self, func_name: str, *args: Any, **kwargs: Any) -> Any:
         if self.closed:
@@ -135,7 +155,8 @@ class PolicyAccessModelClient:
             observation = kwargs.get("obs", args[0] if args else None)
             if observation is None:
                 raise ValueError("update_obs requires obs")
-            observation = _policy_observation(observation)
+            encode_started = time.perf_counter()
+            observation = _policy_observation(observation, compact=self._compact)
             conversion_started = time.perf_counter()
             self.sequence += 1
             body = {
@@ -153,6 +174,7 @@ class PolicyAccessModelClient:
                 execution_id=(self.identity or {}).get("execution_id"),
                 workstation_id=(self.identity or {}).get("workstation_id"),
                 observation_sequence=self.sequence,
+                image_encode_ms=round((conversion_started - encode_started) * 1000, 3),
                 conversion_ms=conversion_ms,
             )
             response = self._request(
@@ -204,6 +226,9 @@ class PolicyAccessModelClient:
 
     def close(self) -> None:
         self.closed = True
+        if self._http is not None:
+            self._http.close()
+            self._http = None
 
     def _request(
         self,
@@ -220,19 +245,34 @@ class PolicyAccessModelClient:
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        request = urllib.request.Request(self.base_url + path, data=raw, headers=headers, method=method)
+        url = self.base_url + path
+        timeout = request_timeout_s or self.timeout_s
         started = time.perf_counter()
         status = 0
         response_bytes = 0
         outcome = "ok"
         try:
-            with urllib.request.urlopen(request, timeout=request_timeout_s or self.timeout_s) as response:
-                status = response.status
-                if response.status == 204 and allow_empty:
-                    return None
-                response_body = response.read()
-                response_bytes = len(response_body)
-                payload = json.loads(response_body.decode("utf-8"))
+            if self._http is None:
+                request = urllib.request.Request(url, data=raw, headers=headers, method=method)
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    status = response.status
+                    response_body = response.read()
+            else:
+                # Neither an observation POST nor a consuming action poll can be
+                # safely replayed after an ambiguous disconnect. No retries/redirects.
+                with self._http.request(method, url, data=raw, headers=headers,
+                                        timeout=timeout, allow_redirects=False) as response:
+                    status = response.status_code
+                    response_body = response.content
+                    if not 200 <= status < 300:
+                        detail = response_body.decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(
+                            f"policy access {method} {path} returned HTTP {status}: {detail or response.reason}"
+                        )
+            response_bytes = len(response_body)
+            if status == 204 and allow_empty:
+                return None
+            payload = json.loads(response_body.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             status = exc.code
             outcome = "http_error"
@@ -241,7 +281,7 @@ class PolicyAccessModelClient:
                 f"policy access {method} {path} returned HTTP {exc.code}: {detail or exc.reason}"
             ) from exc
         except Exception as exc:
-            outcome = type(exc).__name__
+            outcome = "http_error" if status >= 300 else type(exc).__name__
             raise
         finally:
             session_identity = self.identity if isinstance(self.identity, dict) else {}
