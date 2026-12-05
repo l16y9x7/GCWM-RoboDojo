@@ -103,10 +103,11 @@ class SchedulerRecoveryTests(unittest.TestCase):
         episode_started_at = "2026-11-24T08:40:00.000Z"
         self._event("execution_started", event_id="episode-start-for-scene-ready-test",
                     execution_id=self.context["execution_id"],
-                    started_at=episode_started_at)
+                    started_at=episode_started_at, step_limit=800)
         item = self.service.get_batch(self.batch_id)["items"][0]
         self.assertEqual(item["state"], "running")
         self.assertEqual(item["started_at"], episode_started_at)
+        self.assertEqual(item["step_limit"], 800)
 
     def test_execution_failed_is_an_exception_and_can_be_retried_after_release(self):
         error = {"code": "policy_exchange_failed", "message": "policy request disconnected"}
@@ -1129,6 +1130,56 @@ class SceneRoutingTests(unittest.TestCase):
         batch = self.service.create_batch({"policy_id": "policy", "task_plan": [
             {"task_name": "stack_bowls", "seed": 0, "layout_id": lid} for lid in layouts]})
         return self.service.start_batch(batch["batch_id"])
+
+    def start_tasks(self, *tasks):
+        batch = self.service.create_batch({"policy_id": "policy", "task_plan": [
+            {"task_name": task, "seed": 0, "layout_id": 0} for task in tasks]})
+        return self.service.start_batch(batch["batch_id"])
+
+    def test_render_interval_splits_initial_wave_but_allows_compatible_tasks(self):
+        snapshot = self.snapshot([False, False])
+        # GPU 0 has room for all three. Capacity alone must not decide placement.
+        self.service.workstation_pool(3)
+        snapshot["workstations"].append({
+            "resource_pool_id": "node-gpu-0", "workstation_id": "node-gpu-0-ws-03", "state": "idle",
+        })
+        snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
+        self.service.register_node(snapshot)
+        batch = self.start_tasks("stack_bowls_random", "store_laptop_and_headphones", "deposit_coin")
+        self.assertEqual([i["resource_pool_id"] for i in batch["items"]],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-0"])
+        sizes = {c["payload"]["task_name"]: c["payload"]["target_wave_size"]
+                 for c in self.service.poll_commands("node", 0)}
+        self.assertEqual(sizes, {"stack_bowls_random": 2, "deposit_coin": 2,
+                                 "store_laptop_and_headphones": 1})
+
+    def test_single_gpu_keeps_incompatible_item_queued_until_release(self):
+        self.service.register_node(self.snapshot([False]))
+        batch = self.start_tasks("deposit_coin", "store_laptop_and_headphones")
+        waiting = batch["items"][1]
+        self.assertEqual((waiting["state"], waiting["blocked_reason"]),
+                         ("queued", "waiting_for_scene_drain"))
+        self.assertIsNone(waiting["execution_id"])
+        commands = self.service.poll_commands("node", 0)
+        self.assertEqual(len(commands), 1)
+        payload = commands[0]["payload"]
+        self.assertEqual(payload["target_wave_size"], 1)
+        for event, extra in [
+            ("command_accepted", {"command_id": commands[0]["command_id"]}),
+            ("execution_preparing", {}),
+            ("execution_started", {"started_at": utc_now()}),
+            ("execution_finished", {"result": {"success": True}}),
+            ("execution_released", {"memory_free_mib": 24000, "observed_at": utc_now()}),
+        ]:
+            self.service.node_event("node", {**payload, "event_id": event, "event_type": event, **extra})
+        resumed = self.service.get_batch(batch["batch_id"])["items"][1]
+        self.assertEqual((resumed["state"], resumed["resource_pool_id"]), ("assigned", "node-gpu-0"))
+
+    def test_different_robot_and_scene_use_separate_gpus(self):
+        self.service.register_node(self.snapshot([False, False, False]))
+        batch = self.start_tasks("deposit_coin", "imitate_sorting_sequence", "match_and_pick_from_conveyor")
+        self.assertEqual([i["resource_pool_id"] for i in batch["items"]],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-2"])
 
     def test_compatible_station_preferred_over_rebuilding_idle_gpu(self):
         self.service.register_node(self.snapshot([False, True]))

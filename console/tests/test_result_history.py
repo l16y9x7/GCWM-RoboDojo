@@ -280,6 +280,26 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(step['observation_images']), 1)
         self.assertEqual(self.store.simulation_frames(self.batch, self.record, 1)['frames'], [])
 
+    def test_live_limit_prefers_station_then_task_and_never_nominal_policy_card(self):
+        directory = self.base / 'live'
+        directory.mkdir()
+        (directory / 'card.json').write_text(json.dumps({'max_env_steps': 700}))
+        (directory / 'steps/0001').mkdir(parents=True)
+        (directory / 'steps/0001/frames.json').write_text(json.dumps([{'sim_step': 492}]))
+        item = dict(state='running', task_name='store_laptop_and_headphones',
+                    item_id='item', execution_id='exec', simulation_run_id='sim')
+        (directory / 'batch_runtime.json').write_text(json.dumps(item))
+        history = self.store.history
+        with patch.object(history, 'live_directory', return_value=directory):
+            row, = history.live_items('batch', [item])
+            self.assertEqual((row['sim_step'], row['step_limit'], row['step_limit_source']), (492, 800, 'task'))
+            row, = history.live_items('batch', [dict(item, step_limit=900)])
+            self.assertEqual((row['step_limit'], row['step_limit_source']), (900, 'runtime'))
+            row, = history.live_items('batch', [dict(item, task_name='unknown')])
+            self.assertIsNone(row['step_limit'])
+        row, = history.live_items('batch', [dict(item, state='preparing', task_name='deposit_coin')])
+        self.assertEqual(row['step_limit'], 300)
+
     def test_agent_interaction_artifacts_match_manifest_by_batch_and_simulation_run(self):
         agent_root = self.base / 'agent-results'
         agent_run = agent_root / 'stack_blocks_l0_s1-1795607757'

@@ -83,7 +83,7 @@ def build_prompt(
         budget_mode=budget_mode,
         robot=robot_words(adapter),
     )
-    reference = api_reference(adapter.robot_cls)
+    reference = api_reference(adapter.robot_cls, compact=True)
     calibration = getattr(adapter.robot_cls, "_camera_intrinsics", None)
     camera_section = []
     if calibration is not None:

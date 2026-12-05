@@ -36,6 +36,7 @@ from typing import Any
 import numpy as np
 
 from ..robodojo import STATEFUL_TOOLS as STATEFUL
+from ..grasp_review import openings
 from . import robodojo_tools as tools
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
@@ -175,6 +176,7 @@ class Steps:
                 "sim_step": event.get("step"),
                 "tool": tool,
                 "cameras": list(images),
+                "openings": openings(event.get("gripper_state") or {}),
             }
         )
         temporary = frames_path.with_suffix(".json.tmp")
@@ -229,20 +231,27 @@ class Steps:
             raise ValueError(f"{name} unavailable at step={index}. Only views already sent to the model can be queried.")
         return self._defaults[index, camera].read_bytes()
 
-    def candidates(self, step: int, *, last_only=False, only_camera=None) -> list[dict]:
+    def frame_info(self, step: int) -> list[dict]:
+        path = self.root / f"{self.index(step):04d}" / "frames.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def candidates(self, step: int, *, last_only=False, only_camera=None, numbers=None) -> list[dict]:
         """Host only. Read the full archive to compose new action and review images."""
-        return self._read_frames(step, only_camera=only_camera, last_only=last_only, shown_only=False)
+        return self._read_frames(step, only_camera=only_camera, last_only=last_only, shown_only=False,
+                                 numbers=numbers)
 
     def sim_frames(self, step: int = -1, *, sim_step=None, only_camera=None) -> list[dict]:
         """Public lookup checks the exact frame and camera before reading any pixels."""
         return self._read_frames(step, sim_step=sim_step, only_camera=only_camera, shown_only=True)
 
-    def _read_frames(self, step, *, shown_only, sim_step=None, only_camera=None, last_only=False):
+    def _read_frames(self, step, *, shown_only, sim_step=None, only_camera=None, last_only=False, numbers=None):
         index = self.index(step)
         folder = self.root / f"{index:04d}"
-        frames = json.loads((folder / "frames.json").read_text(encoding="utf-8"))
+        frames = self.frame_info(index)
         result = []
         for number, frame in enumerate(frames, 1):
+            if numbers is not None and number not in numbers:
+                continue
             if last_only and number != len(frames):
                 continue
             if sim_step is not None and number != sim_step:

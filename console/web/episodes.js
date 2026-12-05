@@ -102,7 +102,10 @@ function renderEpisodeLive() {
   panel.hidden = !rows.length && !error;
   if (panel.hidden) return;
   const body = rows.map(row => {
-    const step = row.sim_step == null ? '—' : `${escapeHtml(row.sim_step)}${row.step_limit ? ' / ' + escapeHtml(row.step_limit) : ''}`;
+    const source = row.step_limit_source === 'runtime' ? '仿真工位上报的步数上限'
+      : row.step_limit_source === 'task' ? '工位尚未上报，暂用任务代码中的步数上限' : '暂无仿真步数上限';
+    const step = `<span title="${source}">${escapeHtml(row.sim_step ?? '—')} / ${escapeHtml(row.step_limit ?? '—')}</span>`
+      + (row.step_limit_source === 'task' ? ' <small>任务配置</small>' : '');
     const phase = {start: '执行中', end: '已结束'}[row.tool_phase];
     const open = row.simulation_run_id ? `<button class="text-link" data-live-run="${escapeHtml(row.simulation_run_id)}">查看记录</button>` : '—';
     return `<tr><td>${escapeHtml(row.task_name)}</td><td>${escapeHtml(row.layout_id ?? '—')} / ${escapeHtml(row.seed ?? '—')}</td><td>${escapeHtml(workstationLabel(row))}</td><td>${tag(row.state)}</td><td>${step}</td><td>${escapeHtml(row.tool || '—')}${phase ? ' · ' + phase : ''}</td><td>${open}</td></tr>`;

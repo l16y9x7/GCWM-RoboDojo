@@ -452,7 +452,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 slots = range(self.num_envs) if env_idx is None else [env_idx]
                 for slot in slots:
                     if self.station_items[slot] is not None and not (event_type == "scene_ready" and self.end_flag[slot]):
-                        self.inbox.marker(self.station_items[slot], event_type)
+                        fields = {"step_limit": int(self.step_limit_for(slot))} if event_type == "episode_started" else {}
+                        self.inbox.marker(self.station_items[slot], event_type, **fields)
                 return
             marker_path = os.environ.get("ROBODOJO_LIFECYCLE_PATH")
             payload = {
@@ -460,6 +461,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 "occurred_at": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             }
             scene_marker_path = os.environ.get("ROBODOJO_SCENE_READY_PATH")
+            if event_type in {"episode_started", "episode_finished"}:
+                payload["step_limit"] = int(self.step_limit_for(env_idx or 0))
             if event_type == "scene_ready" and scene_marker_path:
                 marker_path = scene_marker_path
             paths = [(marker_path, payload)] if marker_path else []

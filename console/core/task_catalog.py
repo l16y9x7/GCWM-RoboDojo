@@ -2,6 +2,40 @@
 
 from __future__ import annotations
 
+import ast
+import logging
+from functools import lru_cache
+from pathlib import Path
+
+
+@lru_cache(maxsize=1)
+def _resident_config():
+    path = Path(__file__).resolve().parents[2] / "robodojo_env/task/RoboDojo/config/_task.yml"
+    try:
+        import yaml
+
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (ImportError, OSError) as exc:
+        # A standalone console may lack the simulator checkout. Avoid mixing
+        # unknown profiles, but still allow parallel layouts of the same task.
+        logging.getLogger(__name__).warning(
+            "Cannot load resident task profiles (%s). Grouping by task name.", exc
+        )
+        return None
+
+
+def resident_profile(task_name: str) -> tuple:
+    """Match WorkerInbox.profile for the initial group sharing an Isaac world."""
+    config = _resident_config()
+    if config is None:
+        return (task_name,)
+    settings = {**config["common"], **config["tasks"].get(task_name, {})}
+    # Per-station collision and stabilization settings can differ at creation.
+    # The worker's scene routing still decides whether an existing slot is reusable.
+    return tuple(settings.get(key) for key in (
+        "robot_config", "camera_config", "scene_config", "render_interval",
+    ))
+
 
 TASK_GROUPS: dict[str, tuple[str, ...]] = {
     "generalization": (
@@ -34,6 +68,26 @@ TASK_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 TASK_NAMES = frozenset(task for group in TASK_GROUPS.values() for task in group)
+
+
+@lru_cache(maxsize=256)
+def configured_step_limit(task_name: str) -> int | None:
+    """Fallback for older nodes. Read the task without importing Isaac on the scheduler."""
+    if task_name not in TASK_NAMES:
+        return None
+    path = Path(__file__).resolve().parents[2] / "robodojo_env/task/RoboDojo/tasks" / f"{task_name}.py"
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, SyntaxError):
+        return None
+    limits = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Attribute) and t.attr == "step_lim"
+                      and isinstance(t.value, ast.Name) and t.value.id == "self" for t in node.targets)]
+    if len(limits) == 1 and isinstance(limits[0], ast.Constant):
+        limit = limits[0].value
+        if type(limit) is int and limit > 0:
+            return limit
+    return None
 
 
 def official_standard_plan() -> list[dict[str, int | str]]:

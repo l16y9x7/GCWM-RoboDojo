@@ -81,9 +81,10 @@ def frame_digest(images):
     return digest.hexdigest()
 
 
-def _draw_views(canvas, x, y, images, footer, *, compact=False):
+def _draw_views(canvas, x, y, images, footer, *, compact=False, openings=None):
     w, h = (320, 240) if compact else (640, 480)
-    _panel(canvas, x, y, w, h, "HEAD", images.get("cam_head"))
+    title = "HEAD" + "".join(f"   {arm[0].upper()} {value:.3f}" for arm, value in (openings or {}).items())
+    _panel(canvas, x, y, w, h, title, images.get("cam_head"))
     _panel(canvas, x + w, y, w // 2, h // 2, "LEFT WRIST", images.get("cam_left_wrist"))
     _panel(canvas, x + w, y + h // 2 + BAR, w // 2, h // 2,
            "RIGHT WRIST", images.get("cam_right_wrist"))
@@ -108,6 +109,11 @@ def _review_candidates(frames):
     if n <= 6:
         return list(range(n))
     selected = {0, n - 1}
+    for i, frame in enumerate(frames):
+        if frame.get("keep"):
+            selected.add(i)
+            if len(selected) == 6:
+                return sorted(selected)
     try:
         import cv2
         import numpy as np
@@ -158,7 +164,7 @@ def _review_indices(frames):
     previous = thumbnail(kept[0])
     for index in candidates[1:-1]:
         current = thumbnail(index)
-        if previous.keys() != current.keys() or any(
+        if frames[index].get("keep") or previous.keys() != current.keys() or any(
             sum(abs(a - b) for a, b in zip(previous[c], current[c])) / len(current[c])
             >= REVIEW_DUPLICATE_THRESHOLD for c in current
         ):
@@ -189,7 +195,8 @@ def review_sheet(frames, *, step):
     canvas = Image.new("RGB", (480 * cols, height * rows), BG)
     for slot, frame in enumerate(frames):
         _draw_views(canvas, slot % cols * 480, slot // cols * height, frame["images"],
-                    frame_label(step, frame["sim_step"]), compact=True)
+                    frame_label(frame.get("step", step), frame.get("sim_step")), compact=True,
+                    openings=frame.get("openings"))
     return _jpeg(canvas)
 
 

@@ -22,7 +22,7 @@ from core.scheduling import (
     TaskPlanItem,
 )
 from core.models import WorkstationState
-from core.task_catalog import TASK_NAMES
+from core.task_catalog import TASK_NAMES, resident_profile
 
 
 class SchedulerError(RuntimeError):
@@ -1703,6 +1703,8 @@ class SchedulerService:
                 raise SchedulerError("invalid_transition", f"cannot start item in {item['state']}", 409)
             item["state"] = ItemState.RUNNING.value
             item["started_at"] = payload.get("started_at") or now
+            limit = payload.get("step_limit")
+            item["step_limit"] = limit if type(limit) is int and limit > 0 else None
             self._db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
                              (item["started_at"], execution_id))
             self._db.execute("UPDATE workstations SET state='running' WHERE workstation_id=? AND current_execution_id=?",
@@ -1977,6 +1979,7 @@ class SchedulerService:
                     "policy_id": config["policy_id"],
                     "policy_instance_id": None,
                     "policy_session_id": None,
+                    "step_limit": None,
                     "started_at": None, "finished_at": None, "duration_seconds": None,
                     "result": None, "blocked_reason": None, "retry_pending": False,
                     "last_error": None,
@@ -2121,6 +2124,7 @@ class SchedulerService:
             blocker = "gpu_safety_reserve"
         candidates = []
         pool_assignments = {}
+        pool_profiles = {}
         node_runtimes = {}
         for station in rows:
             if requested_station and station["workstation_id"] != requested_station:
@@ -2147,6 +2151,13 @@ class SchedulerService:
                 node_runtimes[station["node_id"]] = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
             runtime = node_runtimes[station["node_id"]]
             resident = runtime.get("resident_stations") is True
+            if resident and pool_id not in pool_profiles:
+                # Include reservations made earlier in this dispatch, before the
+                # next heartbeat can advertise the worker's actual scene.
+                pool_profiles[pool_id] = {
+                    resident_profile(json.loads(a["item_json"])["task_name"])
+                    for a in active_assignments
+                }
             pending_wave = False
             if active_assignments:
                 station_capacity = self._db.execute(
@@ -2176,6 +2187,7 @@ class SchedulerService:
         for item in items:
             item_value = json.loads(item["item_json"])
             task = item_value["task_name"]
+            profile = resident_profile(task) if pool_profiles else None
             seed = item_value.get("seed", 0)
             layout = f"{task}:{seed}:{item_value.get('layout_id', seed)}"
             best = None
@@ -2191,7 +2203,13 @@ class SchedulerService:
                 if station["memory_free_mib"] - startups * GPU_STARTUP_BUDGET_MIB < config["gpu_safety_reserve_mib"]:
                     reason = "gpu_safety_reserve"
                     continue
-                rank = 1
+                if resident and pool_profiles[pool_id] - {profile}:
+                    wait.append((busy, pool_id))
+                    reason = "waiting_for_scene_drain"
+                    continue
+                # Reuse a matching live slot first, then fill a compatible
+                # group being opened this pass before starting another GPU.
+                rank = 1 if pool_id in opening_pools else 2
                 if resident and "scene_routing" in runtime:
                     owner = self._scene_drains.get(pool_id)
                     if owner and owner != item["item_id"]:
@@ -2225,7 +2243,7 @@ class SchedulerService:
             rank, station, busy, routing = best
             drain_requests.pop(item["item_id"], None)
             self._scene_drains = {pool: owner for pool, owner in self._scene_drains.items() if owner != item["item_id"]}
-            if routing and rank == 1 and not busy:
+            if routing and rank != 0 and not busy:
                 opening_pools.add(station["resource_pool_id"])
             if request:
                 self._db.execute("UPDATE manual_requests SET state='reserved',message=NULL WHERE request_id=?", (request["request_id"],))

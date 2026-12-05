@@ -16,6 +16,8 @@ import shutil
 import threading
 import time
 
+from core.task_catalog import configured_step_limit
+
 _RECORD = re.compile(r"(.+)_l(\d+)_s(-?\d+)-(\d+)(?:-([A-Za-z0-9_.-]+))?$")
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _RUN_FIELDS = ("simulation_run_id", "evaluation_id", "robodojo_run_id", "run_id")
@@ -113,11 +115,6 @@ def _with_provider_error(result, directory, execution_id):
 
 def _live_trace(directory: Path) -> dict:
     progress = {}
-    card = directory / "card.json"
-    if contained(card, directory):
-        limit = read_json(card).get("max_env_steps")
-        if isinstance(limit, int) and limit > 0:
-            progress["step_limit"] = limit
     steps = directory / "steps"
     if steps.is_dir() and contained(steps, directory):
         folders = sorted((p for p in steps.iterdir() if p.name.isdecimal()),
@@ -307,9 +304,16 @@ class HistoryCatalog:
 
     def live_items(self, batch_id, items):
         fields = ("item_id", "task_name", "layout_id", "seed", "state", "workstation_id",
-                  "simulation_run_id", "execution_id")
+                  "simulation_run_id", "execution_id", "step_limit")
         active = [{key: item.get(key) for key in fields} for item in items
                   if item.get("state") in {"assigned", "preparing", "scene_ready", "running"}]
+        for row in active:
+            limit = row["step_limit"]
+            if type(limit) is int and limit > 0:
+                row["step_limit_source"] = "runtime"
+            else:
+                row["step_limit"] = configured_step_limit(row["task_name"])
+                row["step_limit_source"] = "task" if row["step_limit"] else None
         tracing = [row for row in active if row["simulation_run_id"] and row["state"] in {"running", "scene_ready"}]
         if not tracing:
             return active

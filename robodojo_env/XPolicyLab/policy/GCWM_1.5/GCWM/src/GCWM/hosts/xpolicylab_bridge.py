@@ -88,6 +88,10 @@ class Bridge:
                         "seq": self._serial,
                         "step": self._status.get("step"),
                         "images": images,
+                        "gripper_state": {
+                            key: copy.deepcopy(value) for key, value in (obs.get("state") or {}).items()
+                            if key in ("left_ee_joint_state", "right_ee_joint_state")
+                        },
                     }
             if frame_event is not None:
                 for callback in callbacks:

@@ -1,7 +1,9 @@
 """Exercise the native archive, the Python tool and actual request assembly offline."""
 import base64
+import inspect
 import io
 import json
+from dataclasses import fields
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +16,7 @@ from GCWM.harness import build_harness_prompt
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
 from GCWM.play import build_prompt
+from GCWM.prompt import api_reference
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 from GCWM.views import CAMERAS, _review_indices
 
@@ -145,6 +148,32 @@ def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_
     assert transcript.messages[0]["content"] == [caption, picture]
 
 
+def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp_path):
+    full = api_reference(type(robot))
+    compact = api_reference(type(robot), compact=True)
+    prompt = build_prompt(SimpleNamespace(render=lambda: "Offline task"),
+                          images="on-sim-step", feedback="pure")
+    assert compact in prompt and len(compact) < len(full) / 2
+    assert "robo.move_both(left: dict, right: dict) -> DualMove" in compact
+    assert "*, step: int = -1, sim_step: int | None = None" in compact
+    assert "robo.intrinsics ->" in compact and "robo.KEEP = 0" in compact
+    assert "robo.world_map(" not in compact and "robo.backend" not in compact
+    for cls in robot.RESULT_TYPES:
+        line = next(s for s in compact.splitlines() if s.startswith(f"class {cls.__name__}("))
+        assert all(f"{field.name}:" in line for field in fields(cls))
+
+    # Exercise the actual Python tool, including the import guard and output path.
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    detail = inspect.getdoc(robot.move_to)
+    assert detail.splitlines()[-1] in full and detail.splitlines()[-1] not in prompt
+    lookup = tools.execute_tool("python", {
+        "code": "import inspect\nprint(inspect.getdoc(robo.move_to))"
+    })
+    assert lookup.result["stdout"].strip() == detail
+    assert not tools.turns[-1]["moved"] and not tools.turns[-1]["sandbox_flags"]
+    assert "terminated=true" not in str(tools.get_tools_spec())
+
+
 def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
@@ -259,3 +288,80 @@ def test_failed_verification_reviews_once_without_motion(robot, tmp_path):
     assert [f["sim_step"] for f in robot.sim_frames(1)] == [1, 8]
     again = tools.execute_tool("python", {"code": "pass"})
     assert again.result["images"] == ["check.png"]
+
+
+def _motion(robot, name, kwargs, samples, **summary):
+    capture = robot._backend._capture
+    state = dict(capture.records[-1]["state"])
+    step = len(capture.records)
+    for index, opening in enumerate(samples):
+        state["left_ee_joint_state"] = [opening]
+        images = {camera: np.full((12, 16, 3), index * 8, dtype=np.uint8) for camera in CAMERAS}
+        capture.record_sim_frame(step, dict(seq=index, images=images, gripper_state=state), tool=name)
+    capture.record({"state": state}, {})
+    record = robot._ledger.open(name, kwargs, stateful=True)
+    record.summary.update(step=step, steps_used=len(samples), **summary)
+    return record
+
+
+def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    close = _motion(robot, "grip", dict(arm="left", gripper=1), [.9, .6, .3, .12, .027])
+    assert len(tools._attach_images({}, True, {}, [close]).images) == 1
+    lift = _motion(robot, "move_pose", dict(arm="left", gripper=1, xyz=[0, 0, 1]),
+                   [.027, .026, .025, 0, 0, 0, 0], reached=True)
+    result = tools._attach_images({}, True, {}, [lift])
+    assert result.result["images"][-1] == "grasp_0002_0003_review.jpg"
+    assert len(result.images) == 2
+    assert Image.open(io.BytesIO(result.images[-1])).size == (960, 864)
+    transcript = _Transcript(tmp_path)
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   image_contexts=result.image_contexts, on_sent=result.on_sent, caption_views=True)
+    parts = transcript.messages[-1]["content"]
+    assert parts[-1]["type"] == "image_url"
+    caption = parts[-2]["text"]
+    assert "step 2 0.027 -> step 3 0.000" in caption and "target reached" in caption
+    assert "likely cause" in caption and "how to test" in caption
+    assert robot.sim_frames(2) == []
+    transcript.publish()
+    assert [f["sim_step"] for f in robot.sim_frames(2)] == [1, 5]
+    assert [f["sim_step"] for f in robot.sim_frames(3)] == [1, 3, 4, 7]
+    assert all(set(f["images"]) == set(CAMERAS) for f in robot.sim_frames(3))
+    blocked = _motion(robot, "move_pose", dict(arm="left", gripper=1), [], reached=False)
+    assert not tools._attach_images({}, True, {}, [blocked]).images
+    assert tools._error_review(4, {}, {}) is None
+
+
+def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "move_both", dict(left=dict(gripper=1), right=dict(gripper=-1)), [.6, .2])
+    lift = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.2, .2], reached=True)
+    assert len(tools._attach_images({}, True, {}, [lift]).images) == 1
+    _motion(robot, "move_pose", dict(arm="left", gripper=-1), [], reached=False, ik_error="unreachable")
+    checkpoint = {"checkpoint_id": "check_1", "source": {"native_step": 4},
+                  "milestone": {"name": "lift", "status": "active", "verification": {"ok": False}}}
+    tools.image_context_provider = lambda: [("check.png", b"checkpoint", "overview", checkpoint)]
+    result = tools.execute_tool("python", {"code": "pass"})
+    assert result.result["images"] == ["check.png", "grasp_0002_0003_review.jpg"]
+    text = result.image_contexts[-1]["grasp_review"]
+    assert "Left close command at step 2" in text and "step 4 move_pose no motion (unreachable)" in text
+    assert "Right close command" not in text
+    release = _motion(robot, "grip", dict(arm="left", gripper=-1), [.4, 1])
+    assert len(tools._attach_images({}, True, {}, [release]).images) == 1
+    assert tools._error_review(5, {}, {})[0] == "step_0005_error_review.jpg"
+
+
+def test_regrasp_resets_history_and_narrowing_during_other_arm_motion_triggers_review(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.04, 0])
+    _motion(robot, "grip", dict(arm="left", gripper=-1), [.5, 1])
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.5, .24])
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.19, .15], reached=True)
+    result = tools._attach_images({}, True, {}, [move])
+    assert result.result["images"][-1] == "grasp_0004_0005_review.jpg"
+    assert "opening narrowed" in result.image_contexts[-1]["grasp_review"]
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.15, .14], reached=True)
+    assert len(tools._attach_images({}, True, {}, [move]).images) == 1
+    tools._image_return_override = "none"
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.12, 0], reached=True)
+    assert tools._attach_images({}, True, {}, [move]).images == []

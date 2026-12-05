@@ -143,6 +143,18 @@ class ActionValidationTests(unittest.TestCase):
 
 
 class EpisodeEndTests(unittest.TestCase):
+    def test_station_start_reports_each_slots_enforced_limit(self):
+        env = make_eval_env()
+        env.inbox = Mock()
+        env.station_items = [{"simulation_run_id": "a"}, {"simulation_run_id": "b"}]
+        env.station_step_limit = (800, 300).__getitem__
+        env._notify_runtime_episode_started(0)
+        env._notify_runtime_episode_started(1)
+        self.assertEqual(env.inbox.marker.call_args_list, [
+            call(env.station_items[0], "episode_started", step_limit=800),
+            call(env.station_items[1], "episode_started", step_limit=300),
+        ])
+
     def test_api_session_dispatch_does_not_import_a_policy_package(self):
         env = make_eval_env()
         env.deploy_cfg["policy_name"] = "cloud_only_policy_without_local_files"

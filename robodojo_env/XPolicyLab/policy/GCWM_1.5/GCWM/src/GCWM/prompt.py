@@ -60,43 +60,49 @@ def _format_parameters(sig: inspect.Signature) -> list[str]:
     return parts
 
 
-def _render_callable(owner: str, name: str, fn: Any) -> str:
+def _doc(obj: Any, compact: bool) -> str:
+    """Use the public summary in the prompt. Full docs remain available via inspect."""
+    doc = inspect.getdoc(obj) or ""
+    return doc.partition("\n\n")[0] if compact else doc
+
+
+def _render_callable(owner: str, name: str, fn: Any, *, compact: bool) -> str:
     sig = inspect.signature(fn)
     params = _format_parameters(sig)
     ret = _annotation(sig.return_annotation)
     suffix = f" -> {ret}" if ret else ""
     head = f"{owner}.{name}({', '.join(params)}){suffix}"
-    if len(head) > _LINE:
+    if not compact and len(head) > _LINE:
         joined = ",\n    ".join(params)
         head = f"{owner}.{name}(\n    {joined},\n){suffix}"
-    doc = inspect.getdoc(fn) or ""
+    doc = _doc(fn, compact)
     return head + "\n" + textwrap.indent(doc, "    ") if doc else head
 
 
-def _render_property(owner: str, name: str, prop: property) -> str:
+def _render_property(owner: str, name: str, prop: property, *, compact: bool) -> str:
     fn = prop.fget
     ret = ""
     if fn is not None:
         ret = _annotation(inspect.signature(fn).return_annotation)
     head = f"{owner}.{name}" + (f" -> {ret}" if ret else "") + "  (read-only attribute)"
-    doc = inspect.getdoc(fn) if fn is not None else ""
+    doc = _doc(fn, compact) if fn is not None else ""
     return head + ("\n" + textwrap.indent(doc, "    ") if doc else "")
 
 
-def _render_result_type(cls: type) -> str:
+def _render_result_type(cls: type, *, compact: bool) -> str:
     parts = []
     for item in fields(cls):
         parts.append(f"{item.name}: {_annotation(item.type)}")
     head = f"class {cls.__name__}({', '.join(parts)})"
-    if len(head) > _LINE:
+    if not compact and len(head) > _LINE:
         head = f"class {cls.__name__}(\n    " + ",\n    ".join(parts) + ",\n)"
     extra = []
     for name, member in vars(cls).items():
         if isinstance(member, property) and not name.startswith("_"):
             ret = _annotation(inspect.signature(member.fget).return_annotation)
-            doc = inspect.getdoc(member.fget) or ""
+            doc = _doc(member.fget, compact)
             extra.append(f"    .{name} -> {ret}: {doc}")
-    doc = inspect.getdoc(cls) or ""
+    doc = "" if compact else (inspect.getdoc(cls) or "")
     body = textwrap.indent(doc, "    ") if doc else ""
     return "\n".join(part for part in [head, body, *extra] if part)
 
@@ -123,10 +129,13 @@ def _public_members(robot_cls: type) -> dict[str, Any]:
     return members
 
 
-def api_reference(robot_cls: type | None = None, *, var: str = "robo") -> str:
+def api_reference(
+    robot_cls: type | None = None, *, var: str = "robo", compact: bool = False
+) -> str:
     """Render the policy-facing API of ``robot_cls`` from its live definition.
 
-    With no class, the reference is ``robodojo_xpl_rgb``.
+    The CLI keeps the full reference. The agent gets signatures, short
+    descriptions and result fields, with detailed docstrings on demand.
     """
 
     if robot_cls is None:
@@ -134,8 +143,16 @@ def api_reference(robot_cls: type | None = None, *, var: str = "robo") -> str:
 
         robot_cls = get_adapter("robodojo_xpl_rgb").robot_cls
     sections: list[str] = []
-    class_doc = inspect.getdoc(robot_cls) or ""
-    sections.append(f"class {robot_cls.__name__}\n{textwrap.indent(class_doc, '    ')}")
+    if compact:
+        sections.append(
+            "Use these signatures directly. For details, run `import inspect` and "
+            f"`print(inspect.getdoc({var}.move_to))`, substituting the relevant method. "
+            "For a returned dataclass use `print(inspect.getdoc(type(result)))`. "
+            "These lookups leave the robot stationary."
+        )
+    else:
+        class_doc = inspect.getdoc(robot_cls) or ""
+        sections.append(f"class {robot_cls.__name__}\n{textwrap.indent(class_doc, '    ')}")
     # Base-class configuration, ``RESULT_TYPES`` (rendered as the result-type
     # section below) and ``ClassVar``-annotated configuration are not
     # constants the policy needs.
@@ -161,14 +178,14 @@ def api_reference(robot_cls: type | None = None, *, var: str = "robo") -> str:
     members: list[str] = []
     for name, member in _public_members(robot_cls).items():
         if isinstance(member, property):
-            members.append(_render_property(var, name, member))
+            members.append(_render_property(var, name, member, compact=compact))
         else:
-            members.append(_render_callable(var, name, member))
-    sections.append("Methods and attributes of `robo`:\n\n" + "\n\n".join(members))
+            members.append(_render_callable(var, name, member, compact=compact))
+    sections.append(f"Methods and attributes of `{var}`:\n\n" + "\n\n".join(members))
     result_types = tuple(getattr(robot_cls, "RESULT_TYPES", ()))
-    results = [_render_result_type(cls) for cls in result_types if is_dataclass(cls)]
+    results = [_render_result_type(cls, compact=compact) for cls in result_types if is_dataclass(cls)]
     sections.append(
-        "Result types (frozen dataclasses; access fields as attributes):\n\n" + "\n\n".join(results)
+        "Read frozen dataclass fields as attributes.\n\n" + "\n\n".join(results)
     )
     # A robot without ``done`` never ends an episode as "terminated".
     absent = frozenset(getattr(robot_cls, "ABSENT_MEMBERS", ()))
@@ -177,12 +194,10 @@ def api_reference(robot_cls: type | None = None, *, var: str = "robo") -> str:
         reasons = "terminated | " + reasons
     sections.append(
         "Exceptions:\n"
-        "    ToolError(RuntimeError): a call was rejected or a service failed; "
-        "catch it if you have a fallback.\n"
-        "    ValueError: an argument was invalid (e.g. a planar move over "
-        "0.30 m) - nothing was executed.\n"
+        "    ToolError(RuntimeError) indicates rejection or service failure.\n"
+        "    ValueError indicates an invalid argument. Check state before retrying.\n"
         "    EpisodeFinished(BaseException): the episode is over "
-        f"(reason: {reasons}); return."
+        f"({reasons}). Stop."
     )
     return "\n\n".join(sections)
 

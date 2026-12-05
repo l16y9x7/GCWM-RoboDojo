@@ -195,6 +195,7 @@ class ArmToolkit:
         self.images = images
         self._image_return_override: str | None = None
         self._reviewed_steps: set[int] = set()
+        self._reviewed_grasps: dict[tuple[str, int], tuple[int, str | None]] = {}
         self.finish: dict[str, Any] | None = None
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -232,9 +233,8 @@ class ArmToolkit:
         finish = {
             "name": "finish",
             "description": (
-                "End the episode. Call it once the task predicate has fired "
-                "(a tool result showed terminated=true) or when you cannot make "
-                "progress, then stop."
+                "End the episode. Report success when observations confirm the requested "
+                "outcome and final state. Report failure or stuck if you cannot proceed."
             ),
             "input_schema": {
                 "type": "object",
@@ -248,16 +248,8 @@ class ArmToolkit:
         main = {
             "name": "python",
             "description": (
-                "Execute Python code in a persistent session where `robo` "
-                "(the robot), `np`, `math` and `time` are defined. "
-                "Variables, functions and imports persist between calls. "
-                "Returns stdout, stderr, the exception if any, the value of a "
-                "trailing expression, the robot state, and camera images "
-                "according to the configured policy. Set `image_return` to "
-                "`all`, `final` or `none` for new actions. Never query a new image "
-                "in the same Python call as its motion, even with `final`. Inspect "
-                "the returned preview first. Use robo.image or robo.show in a later "
-                "call for a camera and frame you saw."
+                "Run Python in the persistent session with robo. End the call to receive "
+                "new motion images. Inspect the preview before querying originals in a later call."
             ),
             "input_schema": {
                 "type": "object",
@@ -266,7 +258,8 @@ class ArmToolkit:
                     "image_return": {
                         "type": "string",
                         "enum": list(IMAGE_RETURN_MODES),
-                        "description": "override this call's configured image policy",
+                        "description": "Usually omit for automatic feedback. Use all for available frames, "
+                        "final for the last view or none to suppress automatic motion images.",
                     },
                 },
                 "required": ["code"],
@@ -326,11 +319,11 @@ class ArmToolkit:
                                     and self.images == "on-sim-step"):
                                 review = self._error_review(step, result.result, result.on_sent)
                                 if review:
-                                    review_label, strip = review
+                                    review_label, strip, review_context = review
                                     labels.append(review_label)
                                     result.images.append(strip)
                                     result.image_cameras.append(None)
-                                    result.image_contexts.append(None)
+                                    result.image_contexts.append(review_context)
                         result.combine_matching_overviews(labels)
                         result.result["images"] = labels
                 except Exception as exc:  # noqa: BLE001 - report evidence failure to policy
@@ -403,14 +396,30 @@ class ArmToolkit:
         result["state"] = _state_dict(self.robo)
         return self._attach_images(result, moved, result, records)
 
-    def _error_review(self, step, result, on_sent):
+    def _error_review(self, step, result, on_sent, *, failed=True):
         """A failed verification may arrive in a later, motion-free Python call."""
+        from .grasp_review import grasp_review
         from .views import review_frames, review_sheet
 
-        if step in self._reviewed_steps:
+        capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
+        if capture is not None and self.images == "on-sim-step":
+            try:
+                review = grasp_review(capture, self.robo._ledger.records, step, failed, self._reviewed_grasps)
+                if review is not None:
+                    if not review:
+                        return None
+                    first, end, selected, sheet, caption = review
+                    if not sheet:
+                        result["grasp_review"] = caption
+                        return None
+                    label = f"grasp_{first:04d}_{end:04d}_review.jpg"
+                    on_sent[label] = capture.on_delivery(selected)
+                    return label, sheet, {"grasp_review": caption}
+            except Exception as exc:
+                result.setdefault("image_warnings", []).append(f"Grasp review step {step}: {exc}")
+        if not failed or step in self._reviewed_steps:
             return None
         try:
-            capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
             frames = (capture.candidates(step) if capture
                       else self.robo.sim_frames(step=step))
             selected = review_frames(frames)
@@ -420,7 +429,7 @@ class ArmToolkit:
                 label = f"step_{step:04d}_error_review.jpg"
                 if capture is not None:
                     on_sent[label] = capture.on_delivery(selected)
-                return label, strip
+                return label, strip, None
         except Exception as exc:  # Review is optional and must preserve the action result.
             result.setdefault("image_warnings", []).append(f"Review step {step}: {exc}")
         return None
@@ -446,6 +455,7 @@ class ArmToolkit:
         capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
         on_sent = {}
         overview_sources = {}
+        review_contexts = {}
 
         def attach(label, data, camera=None):
             attached.append(label)
@@ -491,10 +501,13 @@ class ArmToolkit:
                                 on_sent[label] = capture.on_delivery([frame])
                         except (OSError, ValueError, TypeError) as exc:
                             result.setdefault("image_warnings", []).append(str(exc))
-                if failed and image_return is None:
-                    review = self._error_review(step, result, on_sent)
+                if image_return is None and (failed or policy == "on-sim-step"):
+                    review = self._error_review(step, result, on_sent, failed=failed)
                     if review:
-                        attach(*review)
+                        label, strip, context = review
+                        attach(label, strip)
+                        if context:
+                            review_contexts[label] = context
         for label, camera, data in requested:
             attach(label, data, camera)
         displayed, self._displayed = self._displayed, []
@@ -507,7 +520,8 @@ class ArmToolkit:
                 result.setdefault("display_errors", []).append(f"{type(exc).__name__}: {exc}")
         if attached:
             result["images"] = attached
-        return ArmResult(result, images, image_cameras, on_sent=on_sent,
+        contexts = [review_contexts.get(label) for label in attached] if review_contexts else []
+        return ArmResult(result, images, image_cameras, image_contexts=contexts, on_sent=on_sent,
                          overview_sources=overview_sources)
 
     def _budget_left(self, used: int) -> bool:
@@ -574,196 +588,146 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Planning and summaries
 
-Use images and robot state to check the physical outcome of each action.
-Update the plan as evidence changes. A pick-and-place plan might include
-the following stages.
-
-1. Locate the target object.
-2. Reach and confirm alignment at the pre-grasp position.
-3. Grasp the object and check that it follows the lift without slipping.
-4. Lift clear of the route and destination. Recheck the hold and clearance
-   during risky transfers. Confirm alignment above the placement point.
-5. Place the object and confirm placement.
-6. Bring the robot to the final state the task description requires (for
-   example, grippers open and both arms back at their initial poses, or the
-   object still held) and confirm it.
-
 Plan (before the first tool call)
-- Use the first reply for planning only.
-- Give the goal and the complete numbered milestone plan in dependency order.
-  Include observable evidence for each target.
-- Mention useful overlaps in the relevant milestones. Keep one shared plan.
-- If information is missing, describe how to obtain it. Complete the plan
-  before the first motion.
+- Give the goal and a numbered plan in dependency order with observable completion criteria.
+  Include useful overlaps and any required final robot state. If facts are
+  missing, identify the measurement and refine the plan before motion.
+- Use the first Python call for planning and any needed measurements.
+  Register the plan before motion. Keep the full plan in the harness.
 
 Summary (after every tool result)
-- Briefly state the outcome and any new evidence or uncertainty.
-- Include only changed milestone IDs and statuses. Keep the full plan in the harness.
-- Next step and where to stop for observation. When both hands have work,
-  name their next actions together. If they must wait on each other, briefly
-  name the dependency. Keep this in the existing next-step line.
+- State what changed, the evidence and any uncertainty. Report only changed
+  milestone IDs and statuses.
+- Next step and where to stop for observation. If both hands have work, name
+  the pair or the dependency that prevents overlap. Keep this brief.
 
 ## Planning principles
 
-On an unchanged scene, batch independent measurements, candidate comparisons
-and reprojection checks in one Python call. Reuse saved variables and geometry
-helpers. Print the decision, uncertainty and short residuals. Request a crop
-only if it resolves a question. Stop for new visual evidence when it affects
-the next choice. Assign plan updates (e.g. `_ = plan.set_next(i)`) to avoid
-echoing the full plan. Keep large arrays in Python.
+Batch independent measurements and candidate checks on an unchanged scene.
+Reuse variables. Print only useful results. Assign plan updates to a variable
+to avoid echoing the plan. End the call whenever the next decision needs
+new evidence. Use one motion at a time at such boundaries, including a paired
+motion when both hands can act independently.
 
-Before each motion, look one milestone ahead. Identify the next useful action
-for each hand, including preparation, observation and cleanup. Reconsider
-pairing after every lift, release, withdrawal or change of working hand.
+Before each motion, look one milestone ahead for useful work for both hands.
+Prefer `robo.move_both` when both can start now and their paths, loads and
+views remain clear even if one finishes early. Separate calls run serially.
+Reconsider pairing after every lift, release, withdrawal or change of hand.
 
-Use `robo.move_both(left=..., right=...)` by default when both actions can
-start now, their paths and loads stay clear even if one finishes first, and
-neither needs the other's result. Two single-arm calls run serially. Skip
-unnecessary motion. Leave an idle hand still if its current view is adequate.
-
-- After a verified release, pair retraction with the other hand's approach
-  to a clear staging pose or opening its empty gripper.
-- If unsure about reach or arm separation, compare candidates with
-  `robo.preview_both` and execute a visually clear feasible pair in the same
-  cell. Skip the preview for obvious pairs. `move_both` checks both paths.
-- Pair a clear approach with positioning the other wrist for observation.
-  If that view determines the approach, get the view first.
-- During a clear transfer, let a free hand prepare for its next use or return
-  toward its initial pose. A stationary hand can operate its gripper.
-- Look for a shorter independent segment even when the full actions depend
-  on each other. Stage both hands up to the first point that needs feedback,
-  then inspect. Keep delicate contact, uncertain clearance, slip recovery and
-  transfers of support sequential. Preserve any view needed for verification.
-- Both commands start immediately, including grip changes. Keep holding a
-  load until release is justified. Pass the paired result to `verify.check_result`
-  for the active milestone. Check both outcomes and the shared views. If
-  blocked, replan from the measured poses before continuing.
-
-After the task result is confirmed, read the task description for the final
-state it requires and make reaching that state the final execution milestone.
-If the description asks for open grippers and both arms back at their initial
-poses, open only the grippers that need it. If both are free and clear, use
-`robo.move_both(left=dict(gripper=robo.OPEN), right=dict(gripper=robo.OPEN))`.
-Check clearance before `robo.home(arm="both")`. If the task asks for an
-object to stay held, inserted or in place, keep it so and do not open, withdraw or home.
-Do only what the description asks.
-Inspect the images and robot state and confirm the required final state before
-submitting the task. Do not submit while the task result or any part of the
-required final state is unconfirmed.
+- Overlap a clear approach with wrist positioning, transport with preparation,
+  or withdrawal after release with the next approach or reset. Leave an idle
+  arm still if moving adds no value.
+- If one action depends on the other, look for a shorter independent segment
+  up to the first observation or contact. Keep uncertain contact, slip
+  recovery and transfers of support sequential.
+- If reach or arm separation is uncertain, use `robo.preview_both`. Execute
+  a feasible pair in the same call when the scene is clear. Check obstacles,
+  loads and visibility yourself. Both grip commands start immediately.
+  Pass the paired result to `verify.check_result` and inspect both outcomes.
 
 ## Motion rules
 
-### Grasping
+Apply the relevant guidance to the scene. Adapt the sequence to the task.
 
-Choose a grasp point and approach that give both finger pads solid contact,
-limit rotation under the object's weight and leave room for release. Check
-that the arm can reach the required carry height and placement pose.
+### Grasp and test
 
-1. Move to a pre-grasp position near the target and stop before closing the
-   gripper.
-2. Approach the chosen contact point. Check alignment before closing. Verify
-   that closing the gripper from the current position should grasp the object.
-   Correct the position if needed.
-3. Close the gripper. Note its opening and where the object meets the pads
-   in the wrist view. Use these as a reference during lifting and transport.
+- For difficult grasps, compare candidate contacts and briefly justify the
+  choice. Treat material and friction as uncertain from appearance alone.
+  Prefer rigid opposing surfaces, broad pad contact or a feature that bears
+  weight. Among stable contacts, reduce torque about the grip by considering
+  the centre of mass and heavy ends. The geometric centre can be a poor
+  contact. Check reach, placement and finger withdrawal.
+- Choose the approach direction and the jaw closing axis separately.
+  For thin or slippery parts compare top, angled and side approaches.
+  Prefer side entry when it seats the pads deeper or supports the load.
+  Compare a thin pinch with closing across a wider span. A wider rigid
+  span can improve squeeze if both jaws fit and resist sliding. Changing
+  approach alone does not increase friction.
+- Move to a pre-grasp position near the target. Check alignment and advance
+  until the contact lies near the middle of both finger pads. Before closing,
+  check actual depth, clearance from supports and neighbours, and whether
+  closing could push the part out. If only the tips reach, adjust the grasp.
+- After closing, note the measured opening and wrist contact. For a risky
+  lift keep orientation fixed and test just clear of support. Confirm the
+  intended object follows and stays seated. Consider help from the free hand.
 
-### Picking Up
+### Lift and transport
 
-Warning: Do not pick up irregular objects that are prone to slipping with the
-gripper oriented vertically downward.
+Before moving sideways, estimate `highest_z` across the full swept width,
+including obstacles, the destination support and its edges. Plan
+`carry_z >= highest_z + offset_below_grasp + margin` at the grasp point.
+`offset_below_grasp` is the largest plausible vertical drop from the grasp
+point to any part of the load or fingers, allowing for tilt, swing and settling.
+Aim for about 0.05 m of free space when feasible. Increase the margin with
+uncertainty. Bound hidden geometry or inspect another view.
 
-1. Lift straight up with the gripper closed. For an uncertain grasp, start
-   with a short test lift. Check that the object follows and stays seated
-   between the pads. Use another view to judge tilt and the underside.
-2. Before moving sideways, estimate `highest_z` across the full swept width
-   of the load, including the current destination, rims, stacks and obstacles.
-   Refresh this estimate when the scene changes.
-3. Plan `carry_z >= highest_z + offset_below_grasp + margin`. Use the largest
-   plausible drop from the grasp point to any part of the load or fingers,
-   including the far edge as the load tilts, swings or rotates. Even at a
-   constant gripper height the load can sink. Aim for 0.05 m of free space
-   after allowing for this motion. Increase the margin for uncertain geometry.
-   In the lift milestone evidence, give the estimated clearance and its
-   assumptions. If the lowest point is hidden, bound it conservatively or
-   inspect another view before confirming clearance.
-4. With a stable hold, lift to the planned height and check actual clearance
-   before moving sideways. If space is tight, lift higher within reach, take
-   a clearer route or change the grasp. Avoid crossing an edge while rising
-   or descending.
-5. For long moves or grasps prone to slipping, use short level segments in separate calls.
-   Check after each segment and before crossing an obstacle. Compare wrist views
-   and gripper opening with the last secure hold. If the object slides, tilts
-   unexpectedly or the fingers close further, pause lateral travel and inspect.
-   If slipping, lower onto a reachable clear support and regrasp when possible.
-   If already lost, locate the object again before moving.
+Lift clear before crossing an edge. Check actual height and hold. Record
+estimated clearance and assumptions in the lift evidence. If clearance
+is insufficient, lift higher within reach, reroute or change the grasp.
+Recheck after rotation or scene changes. For risky transfers use short
+level segments and compare wrist contact and opening to the last secure hold.
+
+### Miss, slip or obstruction
+
+If the load shifts toward the tips or the fingers keep closing, pause lateral travel.
+If possible lower an unstable load onto clear support. Locate a lost object again.
+
+On a suspected failure, inspect the grasp review if present. Compare the
+approach view with available frames through closure, lift and later motion.
+Track the object relative to both pads. Match the first visible loss of
+contact to the opening trend, citing the relevant step and frame. Distinguish a missed
+or shallow grip, squeeze-out, later slip, collision and unreachable motion.
+A narrow opening or a reached pose alone cannot establish the outcome.
+
+Record a failed grasp with `verify.check(milestone_id, ok=False, evidence=...)`
+on the active milestone. If you need a review, end that call before moving again.
+If views are missing or ambiguous, obtain evidence where possible.
+Before retrying, give the evidence, likely cause or uncertainty, one change
+and how to test it. For contact failure, change depth, angle or grasp point
+as warranted. Avoid repeating an unchanged failed attempt.
 
 ### Placement
 
-Follow this procedure to place an object:
-
-1. Keep the gripper closed at carry height until the object is over the target.
-2. Recheck the object's current pose relative to the fingers. Align the object
-   with the target while the whole load is still clear. Allow room for the
-   fingers to open and withdraw.
-3. Lower along a clear path. Check that the intended support takes the weight
-   and that the object is stable before releasing.
-4. Open the gripper, then inspect the images and state to confirm that the
-   object is stably placed.
+Align the held object over the destination while clear. Recheck the offset
+from the pads to its bottom. For a supported placement, descend toward
+support height plus that offset at the grasp point. Allow room for opening
+and withdrawal. Confirm support before releasing, withdraw clear before
+moving sideways and verify stability afterward.
 
 ### Insertion
 
-Follow this procedure to insert an object:
+Align outside the opening. Move the other hand to a suitable observation position
+if needed. Insert only after alignment is confirmed. Recheck before advancing
+if resistance or occlusion makes the fit uncertain.
 
-1. Move the working hand to an approach position aligned with the opening and
-   stop before entering it.
-2. Move the other hand to a suitable observation position if needed. This
-   can overlap the approach when independent. Keep the opening visible.
-3. Inspect the images and robot state to confirm that the working hand and
-   object are aligned with the opening.
-4. Insert only after alignment is confirmed.
-5. If alignment is uncertain, adjust and observe again.
+### Handoff and finish
 
-### Two-arm Collaboration and Handoffs
+For a handoff, consider approaching from opposite sides. Stage independently
+where clear. Check each transfer of support before proceeding.
+The holding hand may release only after the receiving hand's secure grasp
+is confirmed. Verify retention after release and resume pairing when clear.
 
-When handing off an object, approach it from opposite sides, with the two
-hands facing each other.
-
-The hands may approach separate staging poses together if their paths are
-clear. Once they share the handoff area, use a separate call for each stage.
-
-1. Keep the holding hand's gripper closed until the receiving hand is confirmed
-   to have a secure grasp.
-2. After the receiving hand closes its gripper, inspect the images and
-   available state to confirm that it has actually grasped the object.
-3. The holding hand may release only after the receiving hand's secure grasp
-   is confirmed.
-4. After release, confirm the receiving hand still holds the object. Separate
-   the hands one at a time until their paths are clear. Immediately reconsider
-   pairing the rest of the withdrawal with the next independent motion.
-
-If any stage is uncertain, keep both grippers closed and observe or adjust
-before proceeding. A successful gripper command does not prove that the
-receiving hand has a secure grasp.
+At the end, read the task description for the final state it requires.
+If the object must stay held or engaged, do not open, withdraw or home in
+a way that undoes it. If both hands must open and return, pair independent
+actions where clear. Confirm the object and robot state before reporting success.
 """
 
 
 CELLS_CONTRACT = """\
 # How you control the robot
 
-You control {robot_blurb} through ONE tool,
-`python(code)`.  Each call executes your code in a persistent Python session
-(like a notebook): `robo` (a `{cls}` bound to the live simulator{svc_nl}), `np`, `math`, `time`,
-`log(value)` and `display(image)` are predefined, and every variable,
-function or import you create stays
-available in later calls: helpers you define once can be called directly in
-any later call, without re-defining or re-importing them.  {feedback_note}
+Use `python(code)` to control {robot_blurb} via `robo` ({cls}{svc}).
+Variables, helpers and imports persist. You have `np`, `math`, `time`,
+`log(value)` and `display(image)`. {feedback_note}
+
 {image_note}
+
 {module_note}
-Normal Python imports work, including other installed libraries and workspace
-modules. Use the documented signatures or `inspect.signature(fn)` for public
-APIs. Use only permitted episode inputs. Keep files inside the workspace and
-avoid private state, shell commands, network access and package installation.
-If an import is missing, switch methods.
+Use installed libraries and workspace modules. Check public signatures
+with `inspect.signature(fn)` if needed. Use only permitted episode inputs.
+Keep files in the workspace. Avoid private state, shell commands, network
+access and package installation.
 
 # How the episode is scored
 
@@ -772,11 +736,8 @@ If an import is missing, switch methods.
 
 # Interaction protocol
 {interaction_protocol}
-
-Your working directory is a scratch workspace: you may keep notes or helper
-files there.  Do not read files outside it and do not use the shell to reach
-the simulator; every action goes through `python`.
 """
+
 
 IMAGE_NOTES = {
     "on-motion": (
@@ -792,22 +753,13 @@ IMAGE_NOTES = {
         "This can produce several image sets for one script."
     ),
     "on-sim-step": (
-        "After motion, inspect the last action's synchronized overview. HEAD is "
-        "on the left at 640x480. LEFT WRIST is upper right and RIGHT WRIST lower "
-        "right, both reduced to 320x240. Labels give the action step and frame. "
-        "Use the overview for decisions. For precise pixels request the original "
-        "with robo.show('cam_left_wrist') or robo.show('cam_head', step=2, sim_step=3). "
-        "Use original camera-local (row, col) coordinates for geometry. Composite "
-        "pixel coordinates include borders and scaling. back_project and locate "
-        "use current observations only. A failed action may include a chronological "
-        "three-view review with up to six frames. Similar intermediate frames are skipped. "
-        "The first and last available frames are kept. Pass the displayed sim frame as sim_step. "
-        "To inspect a new action, end the Python call and read the returned overview. "
-        "In a later call use robo.image(camera, step=...) for a shown endpoint or "
-        "robo.sim_frames(step) for shown frames. Only displayed cameras are available. "
-        "For a new action, image_return='all' requests every frame as an overview, 'final' the final "
-        "snapshot, and 'none' suppresses automatic images. If a lookup fails after motion, "
-        "check the returned view and state before retrying. The motion may already have run."
+        "Normally omit image_return. Inspect the latest overview. The head view is on "
+        "the left. On the right, the left wrist is above the right wrist. A failure or suspected slip may "
+        "add up to six chronological three-view panels. Grasp reviews span closure "
+        "and later motion. L/R are measured openings. Similar frames may be skipped. "
+        "Use the labelled step and sim frame, e.g. "
+        "`robo.show('cam_left_wrist', step=2, sim_step=3)`. "
+        "Explicit image_return overrides can suppress automatic reviews."
     ),
     "on-demand": (
         "Images are NOT attached automatically. Call {show_examples} "
@@ -825,8 +777,7 @@ IMAGE_NOTES = {
 FEEDBACK_NOTES = {
     "pure": (
         "The tool returns printed output, errors and the value of a trailing expression. "
-        "Print only new measurements and relevant action results. Avoid reprinting the task, "
-        "the full plan, large arrays or unchanged state. Keep full data in Python variables."
+        "Read robo.state() when needed. Keep large arrays in Python."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "
@@ -839,12 +790,8 @@ FEEDBACK_NOTES = {
 #: The scoring bullets. RoboDojo judges the scene the episode
 #: leaves behind and reports nothing meanwhile.
 SCORING_NOTES = (
-    "- Success is judged by the benchmark from the final scene, after the episode\n"
-    "  has ended.  Nothing reports it while you work: no result carries a\n"
-    "  task-success flag, so judge progress from the images and the robot state.",
-    "- When the scene shows that the instruction is satisfied, call\n"
-    '  `finish(status="success", ...)` and stop.  If you cannot make progress, call\n'
-    "  `finish` with `failure` or `stuck`.",
+    "The benchmark scores after the episode. Judge progress from images and robot state.",
+    "Call `finish` with success once verified, or failure or stuck if unable to proceed.",
 )
 
 
@@ -855,8 +802,7 @@ BUDGET_MODES = ("wall", "calls")
 DEFAULT_ROBOT = {
     "robot_blurb": "a dual-arm ARX-X5 robot in the RoboDojo benchmark",
     "cls": "RobodojoOfficialColourRobot",
-    "svc": ", a SAM3 segmentation service",
-    "svc_nl": ", a\nSAM3 segmentation service",
+    "svc": " with a SAM3 segmentation service",
     "show_examples": (
         "`robo.show('cam_head')`, `robo.show('cam_left_wrist')` or "
         "`robo.show('cam_right_wrist')`"
@@ -898,13 +844,10 @@ def robot_words(adapter: Any) -> dict[str, str]:
     """Contract wording for a :class:`GCWM.robots.RobotAdapter`."""
 
     phrase = getattr(adapter, "services", "") or ""
-    head, _, tail = phrase.partition(" ")
     return {
         "robot_blurb": adapter.blurb,
         "cls": adapter.robot_cls.__name__,
-        "svc": f", {phrase}" if phrase else "",
-        # the cells contract breaks the line after the first word of the phrase
-        "svc_nl": f", {head}\n{tail}" if tail else (f", {phrase}" if phrase else ""),
+        "svc": f" with {phrase}" if phrase else "",
         "show_examples": adapter.show_examples,
     }
 

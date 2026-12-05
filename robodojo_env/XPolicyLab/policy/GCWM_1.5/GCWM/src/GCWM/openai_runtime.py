@@ -321,7 +321,9 @@ class _Transcript:
                         latest[key] = part
             # Keep historical evidence together, then show the action views in execution order.
             batch = zip(images, cameras, contexts, strict=True)
-            for (name, data), camera, context in sorted(batch, key=lambda item: item[2] is None):
+            for (name, data), camera, context in sorted(
+                batch, key=lambda item: 2 if (item[2] or {}).get("grasp_review") else int(item[2] is None)
+            ):
                 sent_part = image_part(data)
                 image_ref = self._save_image(data, name)
                 recorded_part = {"type": "image_ref", "image_ref": image_ref}
@@ -341,10 +343,11 @@ class _Transcript:
                 if context is not None:
                     recorded_part["context"] = entry.context
                     recorded_part["camera"] = camera
-                if key is not None or caption_views:
+                review = (context or {}).get("grasp_review")
+                if key is not None or caption_views or review:
                     caption = (
                         _milestone_caption(entry.context)
-                        if key is not None and entry.context is not None else _view_caption(name)
+                        if key is not None and entry.context is not None else review or _view_caption(name)
                     )
                     entry.annotation = {"type": "text", "text": caption}
                     parts_sent.append(entry.annotation)

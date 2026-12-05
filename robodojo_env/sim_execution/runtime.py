@@ -1969,15 +1969,17 @@ class RuntimeService:
                         (identity["execution_id"],),
                     )
 
-            episode_start = self._wait_episode_started(
+            start_info = self._wait_episode_started(
                 process, payload["simulation_run_id"], execution["cancel"],
                 on_scene_ready=emit_scene_ready,
             )
-            if episode_start:
+            if start_info:
+                episode_start, step_limit = start_info
                 started_at = episode_start
                 execution["started_wall_time"] = time.time()
                 execution["workstation_state"] = "running"
-                self.emit("execution_started", payload, command_id=execution["command_id"], started_at=started_at)
+                self.emit("execution_started", payload, command_id=execution["command_id"],
+                          started_at=started_at, step_limit=step_limit)
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
                                             (started_at, identity["execution_id"]))
@@ -2387,7 +2389,7 @@ class RuntimeService:
                 retry_delay = min(retry_delay * 2, 60.0)
 
     def _wait_episode_started(self, process: subprocess.Popen, simulation_run_id: str,
-                              cancel: threading.Event, on_scene_ready=None) -> str | None:
+                              cancel: threading.Event, on_scene_ready=None) -> tuple[str, int | None] | None:
         marker = self.settings.results_path / "_runtime" / f"{simulation_run_id}.json"
         scene_marker = self.settings.results_path / "_runtime" / f"{simulation_run_id}.scene_ready.json"
         scene_reported = False
@@ -2410,7 +2412,7 @@ class RuntimeService:
                     started_at = event.get("episode_started_at")
                 if isinstance(started_at, str):
                     LOG.info("episode_started simulation_run_id=%s occurred_at=%s", simulation_run_id, started_at)
-                    return started_at
+                    return started_at, event.get("step_limit")
                 if event.get("event_type") in {"execution_failed", "episode_incomplete", "episode_finished"}:
                     return None
             except (OSError, json.JSONDecodeError):
@@ -2441,15 +2443,16 @@ class RuntimeService:
             futures = {pool.submit(wait_for_member, member): member for member in members}
             for future in as_completed(futures):
                 member = futures[future]
-                started_at = future.result()
-                if not started_at or member["cancel"].is_set():
+                episode_start = future.result()
+                if not episode_start or member["cancel"].is_set():
                     continue
+                started_at, step_limit = episode_start
                 member["started_at"] = started_at
                 member["started_monotonic"] = time.monotonic()
                 member["started_wall_time"] = time.time()
                 member["workstation_state"] = "running"
                 self.emit("execution_started", member["payload"], command_id=member["command_id"],
-                          started_at=started_at, wave_id=wave_id)
+                          started_at=started_at, step_limit=step_limit, wave_id=wave_id)
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
                         "UPDATE executions SET state='running',started_at=? WHERE execution_id=?",

@@ -136,11 +136,12 @@ class ResidentStationTests(unittest.TestCase):
             worker = Mock(pid=123)
             worker.poll.return_value = None
             ticket = StationTicket(worker, inbox.root, "a")
-            inbox.marker(first, "episode_started")
+            inbox.marker(first, "episode_started", step_limit=800)
             finish_video = inbox.complete(env, 0)
             terminal = lambda run: read_json(inbox.runtime / (run + ".json"))
             self.assertEqual(ticket.wait_result(terminal), 0)
             self.assertTrue(terminal("a")["success"])
+            self.assertEqual(terminal("a")["step_limit"], 800)
             self.assertIsNone(terminal("b"))
             self.assertIsNone(ticket.poll())
             env.save_video_writers.assert_not_called()

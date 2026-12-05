@@ -266,14 +266,9 @@ their count and their evidence from this episode.
 ]
 ```
 
-Register each item once with `plan.add_milestone(name, target=..., evidence=...)`.
-Read the assigned IDs with `plan.show()["milestones"]`. Use the integer ID in
-`plan.set_next(2)`, `plan.mark(2, ...)`, `verify.check_result(2, result)` and
-`verify.check(2, ok=..., evidence=...)`. A unique registered name also works.
-Reuse the milestone ID for each action toward the same target.
-
-After the initial plan, report only changed milestones, for example
-when one stage finishes and the next starts. Omit this list if nothing changed.
+Register each item once. Read IDs from `plan.show()["milestones"]`.
+Pass the ID or unique name to plan and verify methods. After the initial
+plan report only changed milestones. Omit the list when none changed.
 
 ```json
 [
@@ -301,20 +296,12 @@ def build_harness_prompt(base_prompt: str) -> str:
         "verify.check(milestone, *, ok, evidence)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
-        "Use only `pending`, `active` and `completed` for milestones. "
-        "New milestones start pending. Call `plan.set_next(name)` to activate one. "
-        "`verify.check_result` records primitive progress and keeps the milestone active. "
-        "After inspecting evidence, call `verify.check` with a Python bool. "
-        "True marks the milestone completed. False keeps it active for correction. "
-        "No separate mark is needed after a check. Record obstacles in evidence or notes. "
-        "`verify.check`, a failed `verify.check_result`, and "
-        "`plan.mark(name, 'completed')` capture the current three-view "
-        "overview. Captions identify the view below them or refer to the opening image. "
-        "Matching action and milestone views share one image. "
-        "The opening view is your starting reference. Use the newest step for current state. "
-        "Views accumulate during a milestone. On completion, older action views can leave "
-        "context while the latest checkpoint for each milestone stays. "
-        "Use `robo.show` to revisit a previously shown view. For a new action, wait for "
-        "the tool reply before looking up its images.\n\n"
+        "Start milestones pending. Activate with `plan.set_next`. "
+        "`verify.check_result` records action progress and keeps the milestone active. "
+        "Inspect evidence, then use `verify.check` with a Python bool. True sets completed, "
+        "False keeps active. No separate mark is needed. "
+        "Checks, failed action records and completion marks capture a three-view checkpoint. "
+        "On completion older action views may leave context. Use the opening and milestone "
+        "views for history and the newest step for current state.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

@@ -174,6 +174,8 @@ class WorkerInbox:
             return
         if previous and previous["event_type"] == "episode_started":
             value["episode_started_at"] = previous["occurred_at"]
+            if "step_limit" in previous:
+                value["step_limit"] = previous["step_limit"]
         write_json(path, value)
         if event == "scene_ready" and not (self.root / "ready.json").exists():
             write_json(self.root / "ready.json", {"at": value["occurred_at"]})

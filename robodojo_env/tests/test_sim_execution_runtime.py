@@ -91,6 +91,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.settings.container_prefix = "test-sim"
         self.settings.startup_wait_s = 0
         self.settings.wave_collect_timeout_s = 5
+        self.settings.scene_prep_mode = "fast"
         self.docker = FakeDocker()
         self.journal = Journal(self.settings.state_path)
         self.service = RuntimeService(self.settings, docker=self.docker, journal=self.journal)
@@ -492,7 +493,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.service.active["2"] = wave
         with (
             patch.object(self.service, "_create_policy_session"),
-            patch.object(self.service, "_wait_episode_started", return_value="2026-12-01T00:00:00Z"),
+            patch.object(self.service, "_wait_episode_started", return_value=("2026-12-01T00:00:00Z", 800)),
             patch.object(self.service, "_emit_wave_resource_stable"),
             patch.object(self.service, "_episode_terminal_event", side_effect=lambda run_id: {
                 "event_type": "episode_finished",
@@ -519,6 +520,8 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertTrue(all(result["success"] for result in published))
         durations = {result["simulation_run_id"]: result["duration_seconds"] for result in published}
         self.assertEqual(durations, {"sim-0": 60.0, "sim-1": 90.0, "sim-2": 90.0})
+        self.assertEqual([event["step_limit"] for event in self.journal.pending_events()
+                          if event["event_type"] == "execution_started"], [800, 800, 800])
         self.assertNotIn("2", self.service.active)
 
     def test_wave_without_episode_finished_marker_cannot_report_success(self):
@@ -539,7 +542,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
 
         with (
             patch.object(self.service, "_create_policy_session"),
-            patch.object(self.service, "_wait_episode_started", return_value="2026-11-26T00:00:00Z"),
+            patch.object(self.service, "_wait_episode_started", return_value=("2026-11-26T00:00:00Z", None)),
             patch.object(self.service, "_emit_wave_resource_stable"),
             patch.object(self.service, "_episode_finished_at", return_value=None),
             patch.object(self.service, "_read_wave_report", return_value={"details": {"0": {"success": True}}}),
@@ -579,13 +582,14 @@ class SimExecutionRuntimeTests(unittest.TestCase):
             "event_type": "episode_finished",
             "occurred_at": "2026-11-26T00:00:02Z",
             "episode_started_at": "2026-11-26T00:00:01Z",
+            "step_limit": 300,
         }), encoding="utf-8")
         process = MagicMock()
         process.poll.return_value = 0
 
         started_at = self.service._wait_episode_started(process, "sim-fast", threading.Event())
 
-        self.assertEqual(started_at, "2026-11-26T00:00:01Z")
+        self.assertEqual(started_at, ("2026-11-26T00:00:01Z", 300))
 
     def test_scene_ready_is_emitted_while_waiting_for_first_policy_observation(self):
         runtime_dir = self.settings.results_path / "_runtime"
@@ -605,7 +609,7 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         )
 
         self.assertEqual(scene_events, ["2026-11-26T00:00:01Z"])
-        self.assertEqual(started_at, "2026-11-26T00:00:02Z")
+        self.assertEqual(started_at, ("2026-11-26T00:00:02Z", None))
 
     def test_stalled_task_group_is_not_failed_by_progress_timeout(self):
         member = {

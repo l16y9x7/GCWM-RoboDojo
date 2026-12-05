@@ -30,6 +30,24 @@ def test_prompt_keeps_limits_private_even_when_replaying_an_old_card(mode):
     assert "Do not start moving the working" not in prompt
 
 
+def test_fixed_prompt_is_shared_across_tasks_and_layouts():
+    from GCWM.harness import build_harness_prompt
+    from GCWM.play import build_prompt
+    from GCWM.prompt import TaskCard
+
+    def render(task, seed, instruction):
+        card = TaskCard("arx_x5", task, seed, instruction, [])
+        prompt = build_harness_prompt(build_prompt(card, images="on-sim-step", feedback="pure"))
+        assert task not in prompt and str(seed) not in prompt
+        fixed, description = prompt.split("# Task card")
+        assert instruction in description and instruction not in fixed
+        return fixed
+
+    assert render("private_a", 987651, "Lift the target.") == render(
+        "private_b", 987652, "Leave the target supported."
+    )
+
+
 def test_contract_reports_missing_packages_without_restricting_imports(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "scipy", None)
     monkeypatch.setitem(sys.modules, "skimage", None)
@@ -72,8 +90,14 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "offset_below_grasp" in contract and "pause lateral travel" in contract
     assert "from opposite sides" in contract
     assert "Move to a pre-grasp position near the target" in contract
-    assert "closing the gripper from the current position should grasp the object" in flat
-    assert "Do not pick up irregular objects that are prone to slipping" in contract
+    assert "material and friction as uncertain from appearance alone" in flat
+    assert "middle of both finger pads" in flat and "check actual depth" in flat
+    assert "test just clear of support" in flat and "change depth, angle or grasp point" in flat
+    assert "approach direction and the jaw closing axis separately" in flat
+    assert "Prefer side entry when it seats the pads deeper" in flat
+    assert "closing across a wider span" in flat
+    assert "end that call before moving again" in flat
+    assert "Before retrying, give the evidence, likely cause or uncertainty" in flat
     assert "Move the other hand to a suitable observation position" in contract
     assert "The holding hand may release only after the receiving hand's secure grasp" in contract
     assert "## Additional Robot-specific Guidance" not in contract

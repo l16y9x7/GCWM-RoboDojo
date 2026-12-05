@@ -464,7 +464,7 @@ def test_bridge_frames_save_any_available_camera_as_immutable_images(tmp_path):
         camera: {"color": np.full((4, 6, 3), index + 10, dtype=np.uint8)}
         for index, camera in enumerate(CAMERAS)
     }
-    bridge.update_obs({"vision": first})
+    bridge.update_obs({"vision": first, "state": {"left_ee_joint_state": np.array([[0.125]])}})
     for camera in first.values():
         camera["color"][:] = 255
     bridge.update_obs({"vision": {
@@ -481,6 +481,7 @@ def test_bridge_frames_save_any_available_camera_as_immutable_images(tmp_path):
     steps.record({}, {})
     for event in events:
         steps.record_sim_frame(0, event)
+    assert [f["openings"] for f in steps.frame_info(0)] == [{"left": 0.125}, {}]
     assert steps.sim_frames(0) == []
     steps.on_delivery(steps.candidates(0))()
     frames = steps.sim_frames(0)
