@@ -29,7 +29,29 @@ async function main() {
     await summary.getByText(/Seed 1 可用 55 个/).waitFor();
     await page.locator('#batch-name').fill('layout plan check');
 
+    await page.locator('#task-scope').selectOption('non-open-once');
+    const hint = page.locator('[data-slot="task-plan-hint"]');
+    const random = page.locator('#include-random');
+    assert.equal(await row.isVisible(), false);
+    assert.equal(await random.isChecked(), false);
+    assert.match(await hint.innerText(), /Seed 1 .*共 34 次/);
+    const once = await submit();
+    assert.equal(once.length, 34);
+    assert.equal(new Set(once.map(item => item.task_name)).size, 34);
+    assert.ok(once.every(item => item.seed === 1 && item.repeat_count === 1 && !item.task_name.endsWith('_random')));
+    await random.check();
+    await page.locator('#evaluation-seed').selectOption('2');
+    assert.match(await hint.innerText(), /Seed 2 .*共 46 次/);
+    const variants = await submit();
+    const expectedOnce = await page.evaluate(() => Object.entries(state.taskGroups)
+      .filter(([group]) => group !== 'open').flatMap(([, tasks]) => tasks)
+      .map(task_name => ({task_name, seed: 2, layout_id: Math.min(...state.layoutCatalog[task_name][2]), repeat_count: 1})));
+    const byName = (a, b) => a.task_name.localeCompare(b.task_name);
+    assert.deepEqual(variants.slice().sort(byName), expectedOnce.sort(byName));
+    await random.uncheck();
+    await page.locator('#evaluation-seed').selectOption('1');
     await page.locator('#task-scope').selectOption('non-open');
+    assert.equal(await random.isVisible(), false);
     const benchmarkPlan = await submit();
     assert.equal(benchmarkPlan.length, 1700);
     assert.ok(benchmarkPlan.every(item => item.seed === 1));
@@ -71,7 +93,7 @@ async function main() {
     await count.fill('56');
     assert.match(await summary.innerText(), /Seed 2 只有 55 个布局/);
     await page.getByRole('button', {name: '创建批次', exact: true}).click();
-    assert.equal(submitted.length, 4);
+    assert.equal(submitted.length, 6);
     await count.fill('5');
     const sparse = await page.evaluate(() => buildLayoutPlan({
       task: 'stack_blocks', seeds: [2], catalog: {2: [8, 3]}, text: '', count: 2

@@ -157,11 +157,12 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open">34 个非 Open 任务</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-once">全任务 1 次</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
       <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
-      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint"></span></div>
+      <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint" aria-live="polite"></span></div>
+      <label class="task-plan-settings hidden" id="once-options"><input type="checkbox" id="include-random"> 同时评测 12 个 random 变体</label>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
     </div></section><div class="stack batch-control-stack"><section class="section batch-control"><div class="section-head"><div class="batch-control-title"><h2>批次详情与控制</h2><select class="batch-selector" data-slot="batch-selector" aria-label="选择已创建批次"></select></div></div><div class="section-body" data-slot="selected-batch"></div></section></div></div>`;
@@ -184,15 +185,32 @@ function syncTaskPlanMode() {
   if (!form) return;
   const scope = form.querySelector('[name="task-scope"]').value;
   const selected = scope === 'selected';
+  const once = scope === 'non-open-once';
+  form.querySelector('#once-options').classList.toggle('hidden', !once);
   form.querySelector('[data-slot="task-rows"]').classList.toggle('hidden', !selected);
   form.querySelector('[data-action="add-task"]')?.classList.toggle('hidden', !selected);
   form.querySelectorAll('[data-slot="task-rows"] input, [data-slot="task-rows"] select').forEach(input => {
     input.disabled = !selected;
   });
-  form.querySelector('[data-slot="task-plan-hint"]').textContent = selected
-    ? '为所选 Seed 选择布局编号或取前 N 个布局'
-    : '34 个非 Open 任务，共 1700 个布局；Generalization 标准与 random 各取 25 个';
-  if (selected) form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
+  const hint = form.querySelector('[data-slot="task-plan-hint"]');
+  if (selected) {
+    hint.textContent = '为所选 Seed 选择布局编号或取前 N 个布局';
+    form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
+  } else if (once) {
+    if (!state.taskCatalogLoaded) {
+      hint.textContent = '正在加载任务和布局…';
+      return;
+    }
+    const seed = Number(form.querySelector('#evaluation-seed').value);
+    try {
+      const plan = buildNonOpenLayoutPlan(seed, true, form.querySelector('#include-random').checked);
+      hint.textContent = `不含 Open，每项取 Seed ${seed} 的首个可用布局，共 ${plan.length} 次`;
+    } catch (error) {
+      hint.textContent = error.message;
+    }
+  } else {
+    hint.textContent = '34 个非 Open 任务，共 1700 个布局，Generalization 标准与 random 各取 25 个';
+  }
 }
 
 function taskRow(task = {}) {
@@ -230,7 +248,7 @@ function buildLayoutPlan({task, seeds, catalog, text, count}) {
   return plans;
 }
 
-function buildNonOpenLayoutPlan(seed) {
+function buildNonOpenLayoutPlan(seed, once = false, includeRandom = false) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择可用的评测 Seed');
   const generalizationTasks = (state.taskGroups.generalization || []).filter(name => !name.endsWith('_random'));
   const standaloneTasks = Object.entries(state.taskGroups)
@@ -241,14 +259,15 @@ function buildNonOpenLayoutPlan(seed) {
   }
   const plans = [];
   for (const task of standaloneTasks) {
-    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: 50}));
+    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: once ? 1 : 50}));
   }
   for (const task of generalizationTasks) {
-    for (const pairedTask of [task, `${task}_random`]) {
+    const variants = once && !includeRandom ? [task] : [task, `${task}_random`];
+    for (const pairedTask of variants) {
       if (!(state.taskGroups.generalization || []).includes(pairedTask)) {
         throw new Error(`评测任务缺少 random 变体：${pairedTask}`);
       }
-      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: 25}));
+      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: once ? 1 : 25}));
     }
   }
   return plans;
@@ -1461,9 +1480,9 @@ async function submitBatch(button) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) {
     toast('请选择可用的评测 Seed', true); return;
   }
-  if (scope === 'non-open') {
+  if (scope === 'non-open' || scope === 'non-open-once') {
     try {
-      taskPlan = buildNonOpenLayoutPlan(seed);
+      taskPlan = buildNonOpenLayoutPlan(seed, scope === 'non-open-once', form.querySelector('#include-random').checked);
     } catch (error) {
       toast(error.message, true);
       return;
@@ -1845,7 +1864,7 @@ document.addEventListener('change', event => {
     if (frames) preloadEpisodeFrames(player, frames, index);
     return;
   }
-  if (event.target.matches('[name="task-scope"], #evaluation-seed')) syncTaskPlanMode();
+  if (event.target.matches('[name="task-scope"], #evaluation-seed, #include-random')) syncTaskPlanMode();
   if (event.target.matches('[data-filter]')) {
     state.resultsPage = 1;
     renderResults();
