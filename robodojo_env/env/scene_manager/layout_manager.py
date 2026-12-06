@@ -690,7 +690,7 @@ class LayoutManager:
                         anchor = anchors[env_idx].get(actor)
                         if anchor is None:
                             anchors[env_idx][actor] = (np.copy(pos), np.copy(rot))
-                        elif not is_stable(*anchor, pos, rot, angle=1, eps=0.002):
+                        elif not is_stable(env_idx, *anchor, pos, rot, angle=1, eps=0.002):
                             quiet = False
                     if step == 0:
                         first_pose[env_idx][actor] = (pos, rot)

@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
-from .execution_review import review_messages
+from .execution_review import FailedApproaches, parse_review, review_messages, reviewed_plan
 from .milestone_status import milestone_status, review_reason
 from .views import frame_label
 
@@ -779,6 +779,7 @@ def run_openai_agent(
     requests = 0
     review_requests = 0
     reviewed_steps: set[int] = set()
+    failures = FailedApproaches(arm_toolkit.workspace) if execution_reviewer else None
     nudges_left = max(0, nudges)
     malformed_streak = 0
     max_malformed_streak = 3
@@ -803,8 +804,17 @@ def run_openai_agent(
         request_profile.append(totals["prompt"])
         return usage
 
+    def current_plan() -> dict:
+        try:
+            return review_plan() if review_plan else {}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            event("review_plan_unavailable", error=type(exc).__name__)
+            return {}
+
+    active_plan = current_plan() if failures is not None else {}
+
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
-                 call_id: str) -> tuple[str, str] | None:
+                 call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
         nonlocal review_requests
         candidates = result.review_images.keys() - reviewed_steps
         if (not candidates or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
@@ -819,8 +829,10 @@ def run_openai_agent(
             return None
         try:
             data = dict(images)[label]
-            messages = review_messages(result, step, label, image_part(data), intent,
-                                       review_plan() if review_plan else {}, arm_toolkit.robo._ledger.records)
+            plan = reviewed_plan(result, step, before, after)
+            milestone_id = plan.get("milestone_id")
+            messages = review_messages(result, step, label, image_part(data), intent, plan,
+                                       arm_toolkit.robo._ledger.records, failures.entries(milestone_id))
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
@@ -839,6 +851,7 @@ def run_openai_agent(
               step=step, call_id=call_id, image=label)
         started_review = time.perf_counter()
         code, advice, error, usage = 0, "", None, {}
+        failure = None
         try:
             code, payload = post(url, body, timeout)
             if code == 200 and isinstance(payload, dict):
@@ -847,7 +860,7 @@ def run_openai_agent(
                 reply = choices[0].get("message", {}) if choices else {}
                 content = reply.get("content")
                 if isinstance(content, str) and not reply.get("tool_calls"):
-                    advice = content.strip()[:800]
+                    advice, failure = parse_review(content)
                 if not advice:
                     error = "no text diagnosis"
             else:
@@ -862,7 +875,15 @@ def run_openai_agent(
               ok=bool(advice), error=error, usage=usage, advice=advice)
         if not advice:
             return None
-        result.result = {"execution_review": {"step": step, "advice": advice}, **result.result}
+        feedback = {"step": step, "advice": advice}
+        if failure and type(milestone_id) is int:
+            entry = failures.remember(milestone_id, step, failure)
+            feedback.update(milestone_id=milestone_id, failed_approach=entry)
+            try:
+                failures.save()
+            except OSError as exc:
+                event("review_memory_write_failed", step=step, error=type(exc).__name__)
+        result.result = {"execution_review": feedback, **result.result}
         return label, f"Execution review | step {step}"
 
     def wait(seconds: float) -> None:
@@ -1076,10 +1097,19 @@ def run_openai_agent(
                     )
                     call_cameras.append(cameras[position])
                     call_contexts.append(contexts[position])
-                if execution_reviewer and name == "python" and result.review_images:
-                    caption = diagnose(result, call_images, content if isinstance(content, str) else "", call_id)
-                    if caption:
-                        review_captions[caption[0]] = caption[1]
+                if failures is not None and name == "python":
+                    before, active_plan = active_plan, current_plan()
+                    active_id = active_plan.get("milestone_id")
+                    if active_id != before.get("milestone_id") and (prior := failures.entries(active_id)):
+                        recent = sorted(prior, key=lambda e: e["last_step"], reverse=True)[:5]
+                        reminder = {"milestone_id": active_id, "total": len(prior),
+                                    "entries": [{k: e[k] for k in ("step", "approach", "retry_if")} for e in recent]}
+                        result.result = {"prior_failed_approaches": reminder, **result.result}
+                    if result.review_images:
+                        intent = content if isinstance(content, str) else ""
+                        caption = diagnose(result, call_images, intent, call_id, before, active_plan)
+                        if caption:
+                            review_captions[caption[0]] = caption[1]
                 transcript.add(
                     {"role": "tool", "tool_call_id": call_id, "content": _tool_result_text(result)}
                 )

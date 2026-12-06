@@ -19,12 +19,16 @@ One episode per call.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import shutil
 import sys
+import threading
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from ._backend import Ledger
@@ -38,6 +42,49 @@ from .prompt import api_reference, knowledge_text
 from .robots import RobotAdapter, get_adapter
 from .sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 from .sandbox import module_note
+
+
+_workspace_lock = threading.Lock()
+
+
+def _reset_workspace(out_dir: Path) -> tuple[Path, list[str]]:
+    workspace = out_dir.resolve() / "workspace"
+    if workspace.resolve() != workspace:
+        raise ValueError("episode workspace must be inside its own result directory")
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    workspace.mkdir()
+    return workspace, seed_workspace(workspace)
+
+
+@contextmanager
+def _use_workspace(workspace: Path):
+    previous = Path.cwd()
+    previous_path = sys.path.copy()
+    os.chdir(workspace)
+    sys.path.insert(0, str(workspace))
+    try:
+        yield
+    finally:
+        try:
+            local = []
+            for name, module in sys.modules.copy().items():
+                if isinstance(module, ModuleType):
+                    fields = vars(module)
+                    origin = fields.get("__file__")
+                    spec = fields.get("__spec__")
+                    paths = (origin,) if origin else (getattr(spec, "submodule_search_locations", None) or ())
+                    if any(isinstance(p, str) and Path(p).is_relative_to(workspace) for p in paths):
+                        local.append(name)
+            for name in local:
+                sys.modules.pop(name, None)
+        finally:
+            os.chdir(previous)
+            sys.path[:] = previous_path
+            for path in list(sys.path_importer_cache):
+                if isinstance(path, str) and Path(path).is_relative_to(workspace):
+                    sys.path_importer_cache.pop(path, None)
+            importlib.invalidate_caches()
 
 
 def _recordable(options: dict[str, Any]) -> dict[str, Any]:
@@ -146,11 +193,8 @@ def play_episode(
     adapter = get_adapter(robot)
     host = adapter.host_module()
     boot_options = dict(boot_options or {})
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    workspace = out_dir / "workspace"
-    if workspace.exists():
-        shutil.rmtree(workspace)
-    workspace.mkdir()
     started = time.perf_counter()
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA,
@@ -210,7 +254,11 @@ def play_episode(
 
     ledger = Ledger(live_hook=live_call_hook)
     arm_toolkit: ArmToolkit | None = None
+    session = ExitStack()
     try:
+        # Cwd and imports are process-wide. A reset can arrive while the old worker unwinds.
+        session.enter_context(_workspace_lock)
+        workspace, seeded = _reset_workspace(out_dir)
         toolkit, daemons = host.boot(cell, out_dir, **boot_options)
         result["host"]["boot_options"] = _recordable(boot_options)
         if result["GCWM"].get("evaluation_id"):
@@ -226,11 +274,8 @@ def play_episode(
         # The contract tells the agent its working directory is the scratch workspace; make
         # that true for code run by the `python` tool.  Everything the host touches from here
         # on uses absolute paths.
-        os.chdir(workspace)
-        seeded = seed_workspace(workspace)
+        session.enter_context(_use_workspace(workspace))
         result["harness"] = {"files": seeded, "workspace": str(workspace / "harness")}
-        if str(workspace) not in sys.path:
-            sys.path.insert(0, str(workspace))
         import harness.events as harness_events
 
         milestone_recorder = MilestoneRecorder(robo, workspace, out_dir)
@@ -374,6 +419,7 @@ def play_episode(
         else:
             result["status"] = "error"
     finally:
+        session.close()
         result["calls"] = len(ledger)
         result["stateful_calls"] = ledger.stateful_calls()
         result["env_steps"] = ledger.env_steps()

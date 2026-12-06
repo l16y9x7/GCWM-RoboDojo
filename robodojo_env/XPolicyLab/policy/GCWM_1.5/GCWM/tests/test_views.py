@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from GCWM.arms import ArmToolkit
+from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.evidence import MilestoneRecorder
+from GCWM.execution_review import reviewed_plan
 from GCWM.harness import build_harness_prompt
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
@@ -456,6 +457,71 @@ def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
     assert "blocked within pose tolerance (arm stopped short)" in caption
     assert "target reached" not in caption
     assert "Measured opening" in caption
+
+
+def test_expert_remembers_only_observed_failures_for_the_active_milestone(robot, tmp_path, monkeypatch):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    actions = iter(["first", "repeat", "unclear", "switch", "other", "return", "finish"])
+    plan = {"milestone_id": 1}
+    steps = {"first": 1, "repeat": 2, "unclear": 3, "other": 4}
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, "PNG")
+    feedback, expert_inputs = [], []
+
+    def execute(name, args):
+        if name == "finish":
+            tools.finish = {"status": "stuck"}
+            return ArmResult({})
+        action = args["code"]
+        if action in ("switch", "return"):
+            plan["milestone_id"] = 2 if action == "switch" else 1
+            return ArmResult({})
+        return ArmResult({"images": ["view.png"]}, [buffer.getvalue()],
+                         review_images={steps[action]: "view.png"})
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            previous = [m for m in body["messages"] if m["role"] == "tool"]
+            if previous:
+                feedback.append(json.loads(previous[-1]["content"]))
+            action = next(actions)
+            fn = {"name": "finish" if action == "finish" else "python",
+                  "arguments": json.dumps({"code": action})}
+            reply = {"content": "test intent", "tool_calls": [{"id": action, "type": "function", "function": fn}]}
+        else:
+            context = json.loads(body["messages"][1]["content"][0]["text"])
+            expert_inputs.append(context)
+            step = context["step"]
+            failure = {"approach": "same contact" if step != 2 else "rephrased contact",
+                       "evidence": "object stayed on support", "retry_if": "contact changes",
+                       "repeat_of": 1 if step == 2 else None}
+            reply = {"content": json.dumps({"advice": "inspect contact",
+                                             "failure": None if step == 3 else failure})}
+        return 200, {"choices": [{"message": reply}]}
+
+    monkeypatch.setattr(tools, "execute_tool", execute)
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             max_turns=12, budget_s=60, out_dir=tmp_path / "run", transport=post,
+                             execution_reviewer=True, review_plan=lambda: dict(plan))
+    assert stats["review_requests"] == 4
+    assert [len(item.get("prior_failures", [])) for item in expert_inputs] == [0, 1, 1, 0]
+    assert feedback[0]["execution_review"]["failed_approach"]["attempts"] == 1
+    assert feedback[1]["execution_review"]["failed_approach"]["attempts"] == 2
+    assert "failed_approach" not in feedback[2]["execution_review"]
+    assert "prior_failed_approaches" not in feedback[3]
+    recalled = feedback[5]["prior_failed_approaches"]
+    assert recalled["milestone_id"] == 1 and [e["step"] for e in recalled["entries"]] == [1]
+    saved = json.loads((tools.workspace / "harness/failed_approaches.json").read_text())
+    assert [e["last_step"] for e in saved["1"]] == [2]
+    assert [e["step"] for e in saved["2"]] == [4]
+
+
+def test_late_failed_check_uses_its_milestone_even_after_switch():
+    previous, current = {"milestone_id": 1}, {"milestone_id": 2}
+    result = ArmResult({}, image_contexts=[{"source": {"native_step": 9},
+                                            "milestone": {"id": 1, "issue": "failed"}}])
+    assert reviewed_plan(result, 9, previous, current)["milestone_id"] == 1
+    assert reviewed_plan(result, 10, previous, current).get("milestone_id") is None
 
 
 def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):

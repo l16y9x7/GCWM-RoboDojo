@@ -3,11 +3,55 @@
 from __future__ import annotations
 
 import sys
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from GCWM import sandbox
 from GCWM.arms import arm_contract
+
+
+def test_new_episode_starts_with_a_clean_workspace_even_in_a_reused_process(tmp_path):
+    from GCWM.play import _reset_workspace, _use_workspace
+
+    workspace, _ = _reset_workspace(tmp_path)
+    original_cwd = Path.cwd()
+    with _use_workspace(workspace):
+        Path("harness/failed_approaches.json").write_text('{"1": ["previous failure"]}')
+        Path("last_episode_helper.py").write_text("value = 42")
+        assert import_module("last_episode_helper").value == 42
+        import_module("harness.plan")
+    assert Path.cwd() == original_cwd and str(workspace) not in sys.path
+    assert "last_episode_helper" not in sys.modules
+    workspace, _ = _reset_workspace(tmp_path)
+    with _use_workspace(workspace):
+        assert Path("harness/failed_approaches.json").read_text().strip() == "{}"
+        assert not Path("harness/plan.json").exists()
+        assert not Path("last_episode_helper.py").exists()
+
+
+def test_episode_clears_only_its_own_workspace_before_boot(tmp_path, monkeypatch):
+    from GCWM.play import play_episode
+    from GCWM.robots import get_adapter
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "stale.py").touch()
+    peer = tmp_path / "another-run" / "workspace" / "active.py"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+
+    def offline_boot(*args, **kwargs):
+        assert not (workspace / "stale.py").exists()
+        assert (workspace / "harness/failed_approaches.json").read_text().strip() == "{}"
+        raise RuntimeError("offline boot")
+
+    monkeypatch.setattr(get_adapter("robodojo_xpl_rgb").host_module(), "boot", offline_boot)
+    cell = SimpleNamespace(suite="offline", task="", seed=0, max_episode_steps=1, cuda_device=0)
+    result = play_episode(cell, tmp_path, model="offline")
+    assert result["error"]["message"] == "offline boot" and peer.is_file()
 
 
 @pytest.mark.parametrize("mode", ["wall", "calls"])

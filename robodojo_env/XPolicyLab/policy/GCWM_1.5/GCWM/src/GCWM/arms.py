@@ -718,8 +718,9 @@ Omit image_return. End the call to inspect the review before moving again.
 If the montage supports the reviewer's advice, act on it. If it shows the
 check passed, continue. If uncertain, find the first sign of trouble by step
 and frame or use `robo.show` for the specific original. For grasps compare
-object motion with pad contact and measured opening. Change one relevant
-parameter and check its effect. After a repeated miss, switch contact, route or hand.
+object motion with pad contact and measured opening. Retry a failed approach only
+after a material change. State what changed and how to verify it. See `harness/failed_approaches.json`
+under the current milestone ID for earlier attempts.
 
 If contact is unclear, keep the grip and check from another angle. If the
 load shifts unexpectedly, stop lifting or carrying. Before regrasping,

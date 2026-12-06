@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 HARNESS_FILES = {
+    "harness/failed_approaches.json": "{}\n",
     "harness/status.py": Path(__file__).with_name("milestone_status.py").read_text(encoding="utf-8"),
     "harness/__init__.py": textwrap.dedent(
         '''\

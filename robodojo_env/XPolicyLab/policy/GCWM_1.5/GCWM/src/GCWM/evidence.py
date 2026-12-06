@@ -40,7 +40,7 @@ class MilestoneRecorder:
         active = find_milestone(plan, plan.get("next_id") or next_name) or {}
         return {
             "milestone_hint": next_name if isinstance(next_name, str) and next_name else None,
-            "milestone_id": plan.get("next_id"),
+            "milestone_id": active.get("id"),
             "milestone_target": active.get("target"),
             "goal": str(plan.get("goal") or ""),
         }
