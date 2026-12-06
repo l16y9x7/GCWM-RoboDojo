@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from result_store import ResultStore, ResultStoreError
+from result_store.official_summary import official_summary_zip
 from .service import SchedulerError, SchedulerService
 
 
@@ -72,6 +73,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self._batch_with_policy_errors(self.server.service.get_batch(parts[2])))
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "results":
                 self._json(200, self._result_store().list_batch(parts[2]))
+            elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "official-summary.zip":
+                batch = self.server.service.get_batch(parts[2])
+                data = official_summary_zip(batch, self._result_store())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{parts[2]}-official-summary.zip"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             elif len(parts) == 4 and parts[:2] == ["v1", "batches"] and parts[3] == "metrics":
                 batch = self._batch_with_policy_errors(self.server.service.get_batch(parts[2]))
                 self._json(200, self._result_store().batch_metrics(parts[2], batch))

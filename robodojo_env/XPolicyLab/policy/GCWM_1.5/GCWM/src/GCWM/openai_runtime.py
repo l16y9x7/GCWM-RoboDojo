@@ -638,6 +638,7 @@ def run_openai_agent(
     history_image_cameras: list[str] | tuple[str, ...] | None = None,
     history_milestones_only: bool = False,
     execution_reviewer: bool = False,
+    execution_reviewer_model: str | None = None,
     review_plan: Callable[[], dict[str, Any]] | None = None,
     initial_image_cameras: list[str | None] | None = None,
     opening_demo: tuple[str, bytes] | None = None,
@@ -683,6 +684,7 @@ def run_openai_agent(
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     post = transport or httpx_transport(api_key)
+    reviewer_model = execution_reviewer_model or model
     # The deadline can be noticed by the tool timer and again by the loop; the robot is stopped
     # once either way, so make the hook itself fire once.
     timeout_fired = False
@@ -822,7 +824,7 @@ def run_openai_agent(
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
-        body: dict[str, Any] = {"model": model, "messages": messages}
+        body: dict[str, Any] = {"model": reviewer_model, "messages": messages}
         extra = extra_body or {}
         token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
         limit = extra.get(token_field, max_tokens)
@@ -833,7 +835,8 @@ def run_openai_agent(
             body["reasoning_effort"] = "low" if effort in ("medium", "high", "xhigh") else effort
 
         review_requests += 1
-        event("execution_review_start", request_round=request_rounds, step=step, call_id=call_id, image=label)
+        event("execution_review_start", model=reviewer_model, request_round=request_rounds,
+              step=step, call_id=call_id, image=label)
         started_review = time.perf_counter()
         code, advice, error, usage = 0, "", None, {}
         try:
@@ -854,7 +857,7 @@ def run_openai_agent(
         elapsed = round(time.perf_counter() - started_review, 3)
         if code == 200:
             request_latency.append(elapsed)
-        event("request", role="execution_reviewer", request_round=request_rounds,
+        event("request", role="execution_reviewer", model=reviewer_model, request_round=request_rounds,
               call_id=call_id, step=step, image=label, latency_s=elapsed, status_code=code,
               ok=bool(advice), error=error, usage=usage, advice=advice)
         if not advice:
@@ -920,6 +923,7 @@ def run_openai_agent(
             ok = code == 200 and isinstance(payload, dict) and payload.get("choices")
             event(
                 "request",
+                model=body["model"],
                 request_round=request_rounds,
                 transport_attempt=transport_attempt,
                 attempt=attempt,
@@ -997,6 +1001,7 @@ def run_openai_agent(
                 last_text = assistant["content"]
             event(
                 "assistant",
+                model=model,
                 tool_calls=[c.get("function", {}).get("name") for c in calls],
                 tool_call_ids=[c.get("id") for c in calls],
                 text_chars=len(assistant["content"] or "")
@@ -1151,7 +1156,7 @@ def run_openai_agent(
     return {
         "runtime": "openai",
         "model": model,
-        "models": [model],
+        "models": [model, reviewer_model] if review_requests and reviewer_model != model else [model],
         "base_url": base_url,
         "input_tokens": totals["prompt"],
         "cached_input_tokens": totals["cached"],
@@ -1183,6 +1188,7 @@ def run_openai_agent(
             "extra_body": extra_body or {},
             "tool_choice": tool_choice,
             "execution_reviewer": execution_reviewer,
+            "execution_reviewer_model": reviewer_model if execution_reviewer else None,
             "image_max_side": image_max_side,
             "max_context_images": max_context_images,
             "history_image_cameras": (

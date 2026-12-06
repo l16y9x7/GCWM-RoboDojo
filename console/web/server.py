@@ -202,6 +202,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "GET", f"/v1/batches/{parts[2]}/results")
             return
         if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
+                _BATCH_ID.fullmatch(parts[2]) and parts[3] == "official-summary.zip"):
+            self._proxy_artifact(f"/v1/batches/{parts[2]}/official-summary.zip", timeout=120)
+            return
+        if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
                 _BATCH_ID.fullmatch(parts[2]) and parts[3] == "metrics"):
             self._batch_metrics(parts[2])
             return
@@ -597,14 +601,14 @@ class _Handler(BaseHTTPRequestHandler):
         except ResultStoreError as exc:
             self._json(exc.status, {"error": {"code": exc.code, "message": str(exc)}})
 
-    def _proxy_artifact(self, path: str) -> None:
+    def _proxy_artifact(self, path: str, *, timeout: int = 30) -> None:
         headers = {"Authorization": f"Bearer {self.server.scheduler_token}"}
         byte_range = self.headers.get("Range")
         if byte_range:
             headers["Range"] = byte_range
         request = Request(self.server.scheduler_url + path, headers=headers)
         try:
-            response = urlopen(request, timeout=30)
+            response = urlopen(request, timeout=timeout)
         except HTTPError as exc:
             raw = exc.read()
             try:

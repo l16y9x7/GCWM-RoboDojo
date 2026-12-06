@@ -53,6 +53,26 @@ class BatchMetricsTest(unittest.TestCase):
         self.assertTrue(result["cost_available"])
         self.assertEqual(result["items"][item_id]["output_tokens"], 20)
 
+    def test_reviewer_usage_requires_its_own_price(self):
+        run = self.agent_root / "run"
+        _write(run / "batch_runtime.json", {"batch_id": "batch", "item_id": "item", "model": "actor"})
+        events = [
+            {"type": "assistant", "usage": {"prompt": 100}},
+            {"type": "request", "role": "execution_reviewer", "model": "expert",
+             "ok": True, "usage": {"prompt": 20, "completion": 10}},
+        ]
+        (run / "openai_events.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        batch = {"items": [{"item_id": "item", "state": "succeeded", "duration_seconds": 1}]}
+        store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
+        prices = {"actor": {"input": 2, "output": 10}}
+        with patch.dict(analytics._OFFICIAL_OPENAI_PRICES, prices, clear=True):
+            metrics = store.batch_metrics("batch", batch)
+            self.assertEqual(metrics["input_tokens"], 120)
+            self.assertIsNone(metrics["total_estimated_cost_usd"])
+            analytics._OFFICIAL_OPENAI_PRICES["expert"] = {"input": 5, "output": 20}
+            priced = store.batch_metrics("batch", batch)
+            self.assertAlmostEqual(priced["total_estimated_cost_usd"], 0.0005)
+
     def test_nested_agent_usage_wins_over_simulation_report_and_excludes_old_attempt(self):
         batch_id = "batch_0123456789abcdef"
         folder = self.agent_root / f"trial_1__{batch_id}"

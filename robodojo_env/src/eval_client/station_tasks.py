@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from pathlib import Path
 import json
+import sys
 
 from env.environment.task_env import TaskEnv
 from env.global_configs import ASSETS_PATH, BENCHMARK
@@ -22,6 +23,10 @@ class StationLayout:
     @property
     def instance_type_by_env(self):
         return [self.layout.instance_type_by_env[self.slot]]
+
+    @property
+    def table_info(self):
+        return [self.layout.table_info[self.slot]]
 
     def get_layout_records(self, env_idx, object_type):
         return self.layout.get_layout_records(self.slot, object_type)
@@ -49,6 +54,31 @@ class StationLayout:
 
     def get_support_points(self, tag, type, config=None, ret="list", obj_name=None, env_idx=None, **kwargs):
         return self.layout.get_support_points(tag, type, config, ret, obj_name, self.slot, **kwargs)
+
+
+class StationScene:
+    """Expose station zero in the native task as its physical slot in the world."""
+
+    def __init__(self, manager, slot):
+        self.manager = manager
+        self.slot = slot
+        self.layout_manager = StationLayout(manager.layout_manager, slot)
+        self.layout_manager.scene_manager = self
+
+    @property
+    def env_origins(self):
+        return self.manager.env_origins[self.slot:self.slot + 1]
+
+    @property
+    def env_roots(self):
+        return [self.manager.env_roots[self.slot]]
+
+    @property
+    def _tables(self):
+        return self.manager._tables[self.slot:self.slot + 1]
+
+    def set_physics_overrides(self, overrides):
+        self.manager.station_physics_overrides[self.slot] = dict(overrides or {})
 
 
 class StationRobot:
@@ -83,8 +113,28 @@ class StationTaskBase(TaskEnv):
         self.layout_id = item["layout_id"]
         self.task_name = item["task_name"]
         self.success = [True]
-        self.scene_manager = SimpleNamespace(layout_manager=StationLayout(world.scene_manager.layout_manager, slot))
+        self.contact_monitor = self.placement_monitor = None
+        # The official monitors install a PhysX step callback. Each slot owns
+        # its callback so resetting one slot cannot detach another slot's sensor.
+        self.monitor_clock = SimpleNamespace(post_physics_step_callback=None)
+        self.scene_manager = StationScene(world.scene_manager, slot)
         self.robot_manager = StationRobot(world.robot_manager, slot)
+
+    def attach_monitors(self):
+        if self.contact_monitor is not None:
+            self.contact_monitor.start(self.monitor_clock, self.scene_manager, self.world.dt, resolve=False)
+        if self.placement_monitor is not None:
+            self.placement_monitor.start(self.monitor_clock, self.scene_manager, self.robot_manager)
+
+    def reset_monitors(self):
+        for monitor in (self.contact_monitor, self.placement_monitor):
+            if monitor is not None:
+                monitor.reset()
+
+    def stop_monitors(self):
+        for monitor in (self.placement_monitor, self.contact_monitor):
+            if monitor is not None:
+                monitor.stop()
 
     def get_env_seed(self, env_id):
         return self.layout_id
@@ -152,9 +202,20 @@ class StationWorld(TaskEnv):
         task = self.station_tasks[slot]
         if task is None:
             return
-        task.scene_manager.env_origins = self.scene_manager.env_origins[slot:slot + 1]
         task.reward_manager.initialize(task)
         task.reset()
+
+    def start_station_monitors(self, slots):
+        for slot in slots:
+            task = self.station_tasks[slot]
+            if task is not None:
+                task.reset_monitors()
+
+    def close(self):
+        for task in self.station_tasks:
+            if task is not None:
+                task.stop_monitors()
+        super().close()
 
     def register_task_checks(self, slot):
         task = self.station_tasks[slot]
@@ -167,6 +228,8 @@ class StationWorld(TaskEnv):
         super()._post_setup_scene(sim)
         for slot in range(self.num_envs):
             self.prepare_task(slot)
+            if self.station_tasks[slot] is not None:
+                self.station_tasks[slot].attach_monitors()
 
     def gen_instruction(self, env_idx):
         task = self.station_tasks[env_idx]
@@ -209,9 +272,22 @@ class StationWorld(TaskEnv):
             layout = json.load(stream)
         if item is None:
             return {k: v for k, v in layout.items() if k in {"Light", "Ground", "Room", "Table", "Background"}}
+        # Scene reuse compares the effective physics of each instance, including
+        # task-specific properties such as per-label contact reporting.
+        _, native = load_task_class(item["task_name"])
+        overrides = getattr(sys.modules[native.__module__], "PHYSICS_OVERRIDES", {})
+        if overrides:
+            for kind in ("Rigid", "Geometry", "Articulation", "Garment", "Fluid"):
+                for records in layout.get(kind, {}).values():
+                    for record in records:
+                        values = overrides.get(record.get("label"))
+                        if values:
+                            record["physics"] = {**(record.get("physics") or {}), **values}
         return layout
 
     def reuse_station(self, slot, item, layout):
+        self.station_tasks[slot].stop_monitors()
+        self.scene_manager.station_physics_overrides.pop(slot, None)
         self.station_items[slot] = item
         task = self.station_tasks[slot] = make_station_task(self, slot, item)
         self.end_flag[slot], self.success[slot], self.take_action_cnt[slot] = False, True, 0
@@ -226,6 +302,7 @@ class StationWorld(TaskEnv):
             restore_poses = reset_layout(self.scene_manager, slot, layout)
             self.robot_manager.reset_station(slot)
             self.prepare_task(slot)
+            task.attach_monitors()
             self.settle_robot(self.sim_step, [slot])
             restore_poses()
             stable, _ = self.scene_manager.layout_manager.check_layout_stability(
@@ -238,6 +315,7 @@ class StationWorld(TaskEnv):
             self.camera_manager.init_camera_pose(env_ids=[slot])
             self.obs_manager.reset_station(slot)
             self.warmup_observations([slot])
+            self.start_station_monitors([slot])
             self.robot_manager.set_origin_endpose([slot])
             self.robot_manager.set_robot_init_state([slot])
             task.reward_manager.init_state()

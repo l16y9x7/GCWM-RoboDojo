@@ -61,11 +61,13 @@ class _SceneSteps:
         self.fetched = False
 
 
-def advance_stations(interface, scenes, clocks, slots, dt):
+def advance_stations(interface, scenes, clocks, slots, dt, after_fetch=None):
     for slot in slots:
         interface.simulate_scene(scenes[slot], dt, clocks[slot] * dt)
         interface.fetch_results_scene(scenes[slot])
         clocks[slot] += 1
+        if after_fetch is not None:
+            after_fetch(slot)
 
 
 def install(env, emit):
@@ -199,11 +201,29 @@ def install(env, emit):
         ctx = env.sim.unwrapped
         interface = omni.physx.get_physx_simulation_interface()
         dt = ctx.physics_dt
+        stations = getattr(env, "station_tasks", None)
+        if stations is not None:
+            for slot in active:
+                task = stations[slot]
+                if task is not None and task.contact_monitor is not None:
+                    task.contact_monitor.capture_pre_step()
+        elif getattr(env, "contact_monitor", None) is not None:
+            env.contact_monitor.capture_pre_step()
+
+        def sample_station(slot):
+            task = stations[slot]
+            if task is not None and task.monitor_clock.post_physics_step_callback is not None:
+                task.monitor_clock.post_physics_step_callback()
+
         for _ in range(ctx.cfg.decimation):
             ctx.scene.write_data_to_sim()
-            advance_stations(interface, scenes, clocks, active, dt)
+            # PhysX contact reports belong to the scene most recently fetched.
+            # Read them before advancing a different workstation.
+            advance_stations(interface, scenes, clocks, active, dt, sample_station if stations is not None else None)
             omni.physx.get_physx_interface().update_transformations(True, True, False, False)
             ctx.scene.update(dt=dt)
+            if stations is None and ctx.post_physics_step_callback is not None:
+                ctx.post_physics_step_callback()
         if render:
             env.render()
 

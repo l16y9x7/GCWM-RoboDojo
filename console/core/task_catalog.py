@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import logging
 from functools import lru_cache
 from pathlib import Path
@@ -106,6 +107,26 @@ def official_standard_plan() -> list[dict[str, int | str]]:
 
 def official_standard_episode_count() -> int:
     return sum(int(item["repeat_count"]) for item in official_standard_plan())
+
+
+def agent_evaluation_plan(seed: int = 0) -> list[dict]:
+    """Select the first available layouts for a single Agent Track seed."""
+    if type(seed) is not int or seed not in (0, 1, 2):
+        raise ValueError("评测 Seed 必须为 0、1 或 2")
+    path = Path(__file__).resolve().parents[1] / "web/layout_catalog.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    plan = []
+    for group, tasks in TASK_GROUPS.items():
+        if group == "open":
+            continue
+        count = 25 if group == "generalization" else 50
+        for task in tasks:
+            layouts = sorted(set(catalog.get(task, {}).get(str(seed), [])))
+            if len(layouts) < count:
+                raise ValueError(f"{task} 的 Seed {seed} 只有 {len(layouts)} 个布局，需要 {count} 个")
+            plan.extend({"task_name": task, "seed": seed, "layout_id": layout, "repeat_count": 1}
+                        for layout in layouts[:count])
+    return plan
 
 
 def task_catalog() -> dict[str, list[str]]:

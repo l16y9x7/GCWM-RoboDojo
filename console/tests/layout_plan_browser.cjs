@@ -10,7 +10,8 @@ async function main() {
     await page.route('**/api/batches', async route => {
       if (route.request().method() === 'GET') return route.continue();
       assert.equal(route.request().method(), 'POST');
-      submitted.push(route.request().postDataJSON().task_plan);
+      const payload = route.request().postDataJSON();
+      submitted.push(payload.task_plan ?? payload);
       await route.fulfill({status: 400, json: {error: {message: 'test intercepted submission'}}});
     });
     async function submit() {
@@ -69,7 +70,10 @@ async function main() {
     await page.locator('#task-scope').selectOption('non-open');
     assert.equal(await sampleCount.isDisabled(), true);
     assert.equal(await random.isVisible(), false);
-    const benchmarkPlan = await submit();
+    const fullBatch = await submit();
+    assert.equal(fullBatch.preset, 'agent_full');
+    assert.equal(fullBatch.seed, 1);
+    const benchmarkPlan = await page.evaluate(() => buildNonOpenLayoutPlan(1));
     assert.equal(benchmarkPlan.length, 1700);
     assert.ok(benchmarkPlan.every(item => item.seed === 1));
     const benchmarkCounts = Object.fromEntries(

@@ -738,6 +738,9 @@ function renderBatches() {
     else if (runStatus === 'completed') controls.push(`<button class="button secondary" data-batch-action="restart" data-batch-id="${escapeHtml(selected.batch_id)}">重新运行全部</button>`);
     if (state.batchDataFresh && ['running', 'queued', 'stopping'].includes(selected.state)) controls.push(`<button class="button danger" data-batch-action="stop" data-batch-id="${escapeHtml(selected.batch_id)}">停止批次</button>`);
     const done = completedCount(selected);
+    if (selected.preset === 'agent_full' || items.length === 1700) {
+      controls.push(`<button class="button secondary" type="button" data-official-summary="${escapeHtml(selected.batch_id)}" ${runStatus === 'completed' ? '' : 'disabled'}>导出官方成绩汇总</button>`);
+    }
     const errorCount = items.filter(item => itemVerdict(item) === 'error').length;
     const failureCount = items.filter(item => itemVerdict(item) === 'failed').length;
     const successCount = items.filter(item => itemVerdict(item) === 'succeeded').length;
@@ -1530,7 +1533,7 @@ async function submitBatch(button) {
     name: document.getElementById('batch-name').value.trim(),
     allocation_mode: 'auto',
     gpu_safety_reserve_mib: Number(document.getElementById('reserve').value),
-    task_plan: taskPlan,
+    ...(scope === 'non-open' ? {preset: 'agent_full', seed} : {task_plan: taskPlan}),
   };
   const profile = form.querySelector('#batch-workstation-profile').value;
   if (profile) payload.workstation_profile_name = profile;
@@ -1567,6 +1570,26 @@ function parseLayoutIds(value) {
 }
 
 document.addEventListener('click', async event => {
+  const summary = event.target.closest('[data-official-summary]');
+  if (summary) {
+    const id = summary.dataset.officialSummary;
+    summary.disabled = true;
+    try {
+      const response = await fetch(`/api/batches/${encodeURIComponent(id)}/official-summary.zip`);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error?.message || `HTTP ${response.status}`);
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${id}-official-summary.zip`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (error) { toast(`导出失败：${error.message}`, true); }
+    finally { summary.disabled = false; }
+    return;
+  }
   if (event.target.closest('[data-action="add-task"]')) {
     const slot = document.querySelector('#batch-form [data-slot="task-rows"]');
     if (slot) {

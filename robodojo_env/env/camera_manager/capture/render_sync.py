@@ -93,7 +93,7 @@ def _truthy(value) -> bool:
     return bool(value)
 
 
-def dispatcher_time() -> Optional[float]:
+def dispatcher_time() -> float | None:
     """Reference time of the last frame the SDG pipeline dispatched."""
     try:
         import omni.graph.core as og

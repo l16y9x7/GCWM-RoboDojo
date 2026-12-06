@@ -344,7 +344,12 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     return
             elif not success or self.episode_nums <= 0:
                 raise UnStableError("All scene Unstable Error!")
-            self.warmup_observations([i for i in self.current_env_seed_map if not self.end_flag[i]])
+            active = [i for i in self.current_env_seed_map if not self.end_flag[i]]
+            self.warmup_observations(active)
+            if self.inbox is not None:
+                self.start_station_monitors(active)
+            elif self.contact_monitor is not None:
+                self.contact_monitor.clear_buffers()
 
         def warmup_observations(self, env_ids):
             fast = self.preparation_mode == "fast"
@@ -680,15 +685,33 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 queued_env_idx_list.append(env_idx)
 
             if len(control_info_list) > 0:
+                for owner, monitor, indices in self._placement_windows(queued_env_idx_list):
+                    monitor.begin_action(indices, ended_flags=getattr(owner, "end_flag", None))
                 self.robot_manager.control_manager.push(queued_env_idx_list, control_info_list)
                 for env_idx in queued_env_idx_list:
                     self._notify_runtime_progress(env_idx)
             return queued_env_idx_list
 
+        def _placement_windows(self, slots):
+            tasks = getattr(self, "station_tasks", None)
+            if tasks is None:
+                if getattr(self, "placement_monitor", None) is not None:
+                    yield self, self.placement_monitor, slots
+                return
+            for slot in slots:
+                task = tasks[slot]
+                if task is not None and task.placement_monitor is not None:
+                    yield task, task.placement_monitor, [0]
+
         def _finish_action_batch(self, env_idx_list):
             for env_idx in env_idx_list:
                 self._notify_runtime_progress(env_idx)
             self.reward_manager.step(env_idx_list=env_idx_list)
+            for owner, monitor, indices in self._placement_windows(env_idx_list):
+                try:
+                    monitor.snapshot_positions(indices, owner.reward_manager.func_parser)
+                finally:
+                    monitor.end_action()
             if getattr(self, "interact", False):
                 if hasattr(self, "query_support_arm_traj"):
                     for env_idx in env_idx_list:
@@ -708,6 +731,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
         def clear_pending_control(self, env_idx):
             self.robot_manager.control_manager.clear(env_idx)
+            for _, monitor, _ in self._placement_windows([env_idx]):
+                monitor.end_action()
 
         def advance_action_batch(self, env_idx_list):
             """Advance one interpolation frame, preserving other station queues."""

@@ -22,7 +22,7 @@ from core.scheduling import (
     TaskPlanItem,
 )
 from core.models import WorkstationState
-from core.task_catalog import TASK_NAMES, configured_step_limit, resident_profile
+from core.task_catalog import TASK_NAMES, agent_evaluation_plan, configured_step_limit, resident_profile
 
 
 class SchedulerError(RuntimeError):
@@ -841,6 +841,13 @@ class SchedulerService:
         if mode not in {item.value for item in AllocationMode}:
             raise SchedulerError("invalid_batch", "allocation_mode must be auto or manual")
         task_plan = payload.get("task_plan")
+        if "preset" in payload:
+            if payload["preset"] != "agent_full" or "task_plan" in payload:
+                raise SchedulerError("invalid_batch", "请选择 agent_full 预设或提供自定义 task_plan")
+            try:
+                task_plan = agent_evaluation_plan(payload.get("seed", 0))
+            except (OSError, ValueError) as exc:
+                raise SchedulerError("invalid_batch", str(exc)) from exc
         if not isinstance(task_plan, list) or not task_plan:
             raise SchedulerError("invalid_batch", "task_plan must be a non-empty array")
         reserve = payload.get("gpu_safety_reserve_mib", self.default_safety_reserve_mib)
@@ -924,6 +931,8 @@ class SchedulerService:
             }
             if profile is not None:
                 config["workstation_profile"] = profile
+            if "preset" in payload:
+                config["preset"] = payload["preset"]
             self._db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (
                 batch_id, BatchState.DRAFT.value, now, now, json.dumps(config),
             ))

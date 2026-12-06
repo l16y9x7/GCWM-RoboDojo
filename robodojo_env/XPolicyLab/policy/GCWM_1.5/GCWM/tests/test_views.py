@@ -397,6 +397,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
             return 200, {"choices": [{"message": {"content": advice if mode == "advice" else ""}}],
                          "usage": {"prompt_tokens": 12, "completion_tokens": 7,
                                    "prompt_tokens_details": {"cached_tokens": 2}}}
+        assert body["model"] == "offline"
         actor.append(json.loads(json.dumps(body["messages"])))
         name, args = next(actions)
         call = {"id": str(len(actor)), "type": "function",
@@ -405,14 +406,17 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
                      "usage": {"prompt_tokens": 20, "completion_tokens": 3}}
 
     run = tmp_path / "run"
+    reviewer_model = "offline-review" if mode in ("advice", "disabled") else None
     stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline", base_url="offline",
                              api_key=None, max_turns=4, budget_s=120, out_dir=run, transport=post,
+                             execution_reviewer_model=reviewer_model,
                              execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "high"},
                              review_plan=lambda: {"goal": "lift the load", "milestone_hint": "pickup",
                                                   "milestone_target": "clear the support"})
     assert len(actor) == 3 and stats["errors"] == [] and stats["status"] == "completed"
     assert len(reviewer) == stats["review_requests"] == (mode != "disabled")
     assert stats["requests"] == len(actor) + len(reviewer)
+    assert stats["models"] == (["offline", "offline-review"] if mode == "advice" else ["offline"])
     assert stats["input_tokens"] == (72 if mode in ("advice", "empty") else 60)
     assert stats["output_tokens"] == (16 if mode in ("advice", "empty") else 9)
     assert stats["cached_input_tokens"] == (2 if mode in ("advice", "empty") else 0)
@@ -426,7 +430,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
                for p in actor[2][-1]["content"])
     if reviewer:
         body, timeout, visible = reviewer[0]
-        assert visible == [] and 0 < timeout <= 30 and body["model"] == "offline"
+        assert visible == [] and 0 < timeout <= 30 and body["model"] == (reviewer_model or "offline")
         assert body["reasoning_effort"] == "low" and body["max_tokens"] < 1024
         assert [m["role"] for m in body["messages"]] == ["system", "user"]
         context, image = body["messages"][1]["content"]
@@ -438,6 +442,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
         events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
         logged = [e for e in events if e.get("role") == "execution_reviewer"]
         assert len(logged) == 1 and logged[0]["image"] == slip["label"]
+        assert logged[0]["model"] == body["model"]
         assert logged[0]["ok"] == (mode == "advice")
 
 

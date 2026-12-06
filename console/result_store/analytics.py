@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from threading import RLock
 
 from .history import step_usage
@@ -116,10 +117,10 @@ def batch_metrics(result_store, batch_id, batch):
             directories[item_id] = directory
 
     metrics = {}
-    models = set()
     for item_id, directory in directories.items():
         event_path = directory / "openai_events.jsonl"
-        input_tokens = output_tokens = cached_tokens = 0
+        usage_by_model = defaultdict(lambda: [0, 0, 0])
+        input_tokens = output_tokens = 0
         inference_seconds = 0.0
         request_count = 0
         has_usage = False
@@ -146,7 +147,11 @@ def batch_metrics(result_store, batch_id, batch):
                 prompt, completion, cached = _usage_fields(usage)
                 input_tokens += prompt
                 output_tokens += completion
-                cached_tokens += cached
+                if prompt or completion:
+                    totals = usage_by_model[str(event.get("model") or "")]
+                    totals[0] += prompt
+                    totals[1] += completion
+                    totals[2] += cached
                 has_usage = has_usage or bool(prompt or completion)
         except OSError:
             pass
@@ -155,15 +160,15 @@ def batch_metrics(result_store, batch_id, batch):
         runtime = _read_json(directory / "robodojo.json")
         runtime.update(_read_json(directory / "batch_runtime.json"))
         model = str(runtime.get("model") or result.get("model") or generation.get("model") or "")
-        cost = None
-        if has_usage and model:
-            models.add(model)
-            rates = _pricing(model)
-            if rates:
-                cached_tokens = min(cached_tokens, input_tokens)
-                cost = (max(0, input_tokens - cached_tokens) * rates["input"] +
-                        cached_tokens * rates.get("cached", rates["input"]) +
-                        output_tokens * rates["output"]) / 1_000_000
+        cost = 0.0 if has_usage else None
+        for event_model, (prompt, completion, cached) in usage_by_model.items():
+            rates = _pricing(event_model or model)
+            if not rates:
+                cost = None
+                break
+            cached = min(cached, prompt)
+            cost += ((prompt - cached) * rates["input"] + cached * rates.get("cached", rates["input"]) +
+                     completion * rates["output"]) / 1_000_000
         metrics[item_id] = {
             "simulation_run_id": runtime.get("simulation_run_id"),
             **step_usage(by_id[item_id].get("task_name"), saved=snapshots.get(item_id),
