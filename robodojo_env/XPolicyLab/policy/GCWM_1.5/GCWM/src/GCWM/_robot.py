@@ -201,22 +201,23 @@ class RobotBase:
 
     def show(self, camera: str, *, step: int = -1, sim_step: int | None = None) -> None:
         """Attach one original camera PNG to this turn's feedback."""
+        index, data = self._shown_camera(camera, step, sim_step)
+        source = f"sim_{sim_step:03d}" if sim_step is not None else ("final" if index else "initial")
+        label = f"original_step_{index:04d}_{source}_{camera}.png"
+        if not any(name == label and png == data for name, _, png in self._show_requests):
+            self._show_requests.append((label, camera, data))
+
+    def _shown_camera(self, camera: str, step: int, sim_step: int | None) -> tuple[int, bytes]:
         if camera not in self.CAMERAS:
             raise ValueError(f"camera must be one of {self.CAMERAS}")
         index = getattr(self._backend, "recorded_index", int)(step)
         if sim_step is None:
-            data = self.artifact(self._image_name(camera, "high"), step=index)
-            source = "final" if index else "initial"
-        else:
-            frames = self._backend.sim_frames(index, sim_step=sim_step, only_camera=camera)
-            if not frames or camera not in frames[0]["images"]:
-                raise ValueError(f"{camera} unavailable at step={index}, sim_step={sim_step}. "
-                                 "Only camera views already sent to the model are available.")
-            data = frames[0]["images"][camera]
-            source = f"sim_{sim_step:03d}"
-        label = f"original_step_{index:04d}_{source}_{camera}.png"
-        if not any(name == label and png == data for name, _, png in self._show_requests):
-            self._show_requests.append((label, camera, data))
+            return index, self.artifact(self._image_name(camera, "high"), step=index)
+        frames = self._backend.sim_frames(index, sim_step=sim_step, only_camera=camera)
+        if not frames or camera not in frames[0]["images"]:
+            raise ValueError(f"{camera} unavailable at step={index}, sim_step={sim_step}. "
+                             "Only camera views already sent to the model are available.")
+        return index, frames[0]["images"][camera]
 
     def artifact(self, name: str, *, step: int = -1) -> bytes:
         """Return the raw bytes of a recorded artifact by name (advanced)."""
@@ -279,6 +280,12 @@ class RobotBase:
     def _summary(self, tool: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {key: payload[key] for key in self.SUMMARY_KEYS if key in payload}
 
+    def _motion_summary(self, tool, payload, envelope) -> dict[str, Any]:
+        summary = self._summary(tool, payload)
+        if envelope is not None and envelope.get("step") is not None:
+            summary["step"] = int(envelope["step"])
+        return summary
+
     def _readonly(
         self, tool: str, kwargs: dict[str, Any], *, allow_error_key: str | None = None
     ) -> dict[str, Any]:
@@ -316,17 +323,13 @@ class RobotBase:
         try:
             payload, envelope = unwrap(self._backend.execute_tool(tool, kwargs), tool)
             self._absorb(envelope)
-            # Keep the recorded step available for review even if the action raises.
-            if envelope is not None and envelope.get("step") is not None:
-                record.summary["step"] = int(envelope["step"])
+            # Capture this endpoint before later calls can read a different step.
+            record.summary = self._motion_summary(tool, payload, envelope)
             if payload.get("interrupted") or payload.get("code") == "tool_cancelled":
                 raise EpisodeFinished(self._stop_reason or "cancelled")
             raise_for_error(tool, payload)
             result = build(payload)
             record.ok = True
-            record.summary = self._summary(tool, payload)
-            if envelope is not None and envelope.get("step") is not None:
-                record.summary["step"] = int(envelope["step"])
             return result
         except BaseException as exc:
             record.error = f"{type(exc).__name__}: {exc}"

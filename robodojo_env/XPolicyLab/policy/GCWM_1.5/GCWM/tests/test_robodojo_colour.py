@@ -789,9 +789,13 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
 
     def transport(api_key):
         def post(url, body, timeout_s):
+            if "tools" not in body:
+                assert body["model"] == "gpt-6.2-astra"
+                verdict = json.dumps({"approved": True, "reason": "The obstruction prevents further progress."})
+                return 200, {"choices": [{"message": {"content": verdict}, "finish_reason": "stop"}]}
             openings.append(list(body["messages"][0]["content"]))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
-            return 200, replies.pop(0)
+            return (200, replies.pop(0)) if replies else (400, "unexpected request")
 
         return post
 
@@ -832,7 +836,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert len(lookups) == 1
     assert result["prompt"]["opening_demo"] == "official_demo_001_overview.jpg"
     prompt, live_label, live, demo_label, reference = openings[0]
-    assert "before writing milestones" in prompt["text"]
+    assert "before writing milestones" in demo_label["text"]
     assert "LIVE opening" in live_label["text"] and "OFFICIAL DEMO" in demo_label["text"]
     assert live["type"] == reference["type"] == "image_url"
     assert live != reference and openings[1] == openings[0]
@@ -848,14 +852,18 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     ]
     assert turn["ok"] is True and turn["moved"] is True
     # the next episode of the same server: SAM3 is the one already loaded
-    replies.append(reply("finish", {"status": "stuck", "summary": "nothing to do"}, "c3"))
+    replies.append(reply("give_up", {"reason": "An obstruction blocks the remaining work."}, "c3"))
     _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model))
     model._episode.join(30.0)
     assert len(model.results) == 2 and len(loaded) == 1
     assert len(lookups) == 2
     assert "No opening demo" in openings[-1][0]["text"]
     assert sum(p["type"] == "image_url" for p in openings[-1]) == 1
-    assert len(list((tmp_path / "results").glob("*/*/result.json"))) == 2
+    second, = (path for path in (tmp_path / "results").glob("*/*/result.json") if path.parent != out)
+    abandoned = json.loads(second.read_text())
+    assert abandoned["finish"]["status"] == "abandoned" and abandoned["finish"]["home"]["reached"]
+    assert abandoned["status"] == "completed" and not abandoned["environment_success"]
+    assert abandoned["reason"] == abandoned["finish"]["give_up_review"]["reason"]
 
 
 def test_remote_sam3_client_preserves_segmentation_result(monkeypatch):
@@ -1342,6 +1350,26 @@ def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):
     refused = robo.move_both(left=dict(gripper=robo.OPEN), right=dict(xyz=[10, 0, 1]))
     assert refused.blocked and not refused.reached and refused.left is refused.right is None
     assert scene.step_count == before
+
+
+def test_pure_feedback_pairs_motion_endpoint_with_image_without_reading_state_again(world, tmp_path):
+    scene, sam3, _ = world
+    native_tools = native.NativeToolkit(scene, sam3, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native_tools))
+    toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    reply = toolkit.execute_tool("python", {"code": """
+robo.move_both(left=dict(hold=True), right=dict(xyz=[10, 0, 1]))
+r = robo.move_both(left=dict(gripper=robo.OPEN, opening=.5), right=dict(xyz=[.25, 0, .95], pitch=45))
+"""})
+    assert reply.ok and reply.images
+    assert [r.tool for r in robot._ledger.records] == ["move_both", "move_both"]
+    motion = reply.result["motion"]
+    assert motion["step"] == 2 and motion["reached"] and not motion["blocked"]
+    assert motion["earlier_issues"][0]["step"] == 1 and motion["earlier_issues"][0]["blocked"]
+    state = robot.state()
+    assert motion["arms"]["left"]["opening"] == pytest.approx(.5)
+    assert motion["arms"]["right"]["tcp_xyz"] == pytest.approx(state.right.tcp_pos, abs=.0001)
+    assert motion["arms"]["right"]["reached"]
 
 
 def test_handoff_approach_checks_contact_and_rejects_overlapping_tips(world, tmp_path):

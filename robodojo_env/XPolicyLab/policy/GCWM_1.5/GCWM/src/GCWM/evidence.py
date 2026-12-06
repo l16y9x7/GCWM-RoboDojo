@@ -43,6 +43,7 @@ class MilestoneRecorder:
             "milestone_id": active.get("id"),
             "milestone_target": active.get("target"),
             "goal": str(plan.get("goal") or ""),
+            "milestones": [{k: m.get(k) for k in ("id", "name", "status")} for m in plan.get("milestones", [])],
         }
 
     def _milestone(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:

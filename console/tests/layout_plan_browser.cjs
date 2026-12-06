@@ -33,38 +33,36 @@ async function main() {
     await page.locator('#task-scope').selectOption('non-open-sample');
     const hint = page.locator('[data-slot="task-plan-hint"]');
     const random = page.locator('#include-random');
-    assert.equal(await row.isVisible(), false);
-    assert.equal(await random.isChecked(), false);
-    assert.match(await hint.innerText(), /Seed 1 .*共 34 次/);
-    const once = await submit();
-    assert.equal(once.length, 34);
-    assert.equal(new Set(once.map(item => item.task_name)).size, 34);
-    assert.ok(once.every(item => item.seed === 1 && item.repeat_count === 1 && !item.task_name.endsWith('_random')));
-    await random.check();
-    await page.locator('#evaluation-seed').selectOption('2');
-    assert.match(await hint.innerText(), /Seed 2 .*共 46 次/);
-    const variants = await submit();
-    const expectedOnce = await page.evaluate(() => Object.entries(state.taskGroups)
-      .filter(([group]) => group !== 'open').flatMap(([, tasks]) => tasks)
-      .map(task_name => ({task_name, seed: 2, layout_id: Math.min(...state.layoutCatalog[task_name][2]), repeat_count: 1})));
-    const byName = (a, b) => a.task_name.localeCompare(b.task_name);
-    assert.deepEqual(variants.slice().sort(byName), expectedOnce.sort(byName));
     const sampleCount = page.locator('#sample-count');
-    await sampleCount.fill('2');
-    assert.match(await hint.innerText(), /共 92 次/);
-    const twoWithVariants = await submit();
-    assert.equal(twoWithVariants.length, 92);
+    async function checkSample(seed, total, standardCount, randomCount) {
+      await page.locator('#evaluation-seed').selectOption(String(seed));
+      await sampleCount.fill(String(total));
+      const preview = await hint.innerText();
+      assert.ok(preview.includes(`共 ${34 * total} 次`), preview);
+      if (await random.isChecked()) {
+        assert.ok(preview.includes(`标准 ${standardCount} 次、random ${randomCount} 次`), preview);
+      }
+      const actual = await submit();
+      const expected = await page.evaluate(({seed, total, standardCount, randomCount}) => {
+        return Object.entries(state.taskGroups).filter(([group]) => group !== 'open').flatMap(([group, tasks]) =>
+          tasks.flatMap(task_name => {
+            let count = total;
+            if (group === 'generalization') count = task_name.endsWith('_random') ? randomCount : standardCount;
+            return [...state.layoutCatalog[task_name][seed]].sort((a, b) => a - b).slice(0, count)
+              .map(layout_id => ({task_name, seed, layout_id, repeat_count: 1}));
+          }));
+      }, {seed, total, standardCount, randomCount});
+      const byLayout = (a, b) => a.task_name.localeCompare(b.task_name) || a.layout_id - b.layout_id;
+      assert.equal(actual.length, 34 * total);
+      assert.deepEqual(actual.slice().sort(byLayout), expected.sort(byLayout));
+    }
+    assert.equal(await row.isVisible(), false);
+    assert.equal(await random.isChecked(), true);
+    await checkSample(1, 1, 0, 1);
+    await checkSample(2, 2, 1, 1);
+    await checkSample(2, 3, 1, 2);
     await random.uncheck();
-    assert.match(await hint.innerText(), /共 68 次/);
-    const two = await submit();
-    assert.equal(two.length, 68);
-    assert.ok(two.every(item => item.seed === 2 && item.repeat_count === 1 && !item.task_name.endsWith('_random')));
-    const expectedTwo = await page.evaluate(() => Object.entries(state.taskGroups)
-      .filter(([group]) => group !== 'open').flatMap(([, tasks]) => tasks)
-      .flatMap(task_name => [...state.layoutCatalog[task_name][2]].sort((a,b) => a-b).slice(0, 2)
-        .map(layout_id => ({task_name, seed: 2, layout_id, repeat_count: 1}))));
-    assert.deepEqual(twoWithVariants.slice().sort(byName), expectedTwo.slice().sort(byName));
-    assert.deepEqual(two.slice().sort(byName), expectedTwo.filter(item => !item.task_name.endsWith('_random')).sort(byName));
+    await checkSample(2, 2, 2, 0);
     await sampleCount.fill('0');
     await page.locator('#evaluation-seed').selectOption('1');
     await page.locator('#task-scope').selectOption('non-open');
@@ -74,6 +72,7 @@ async function main() {
     assert.equal(fullBatch.preset, 'agent_full');
     assert.equal(fullBatch.seed, 1);
     const benchmarkPlan = await page.evaluate(() => buildNonOpenLayoutPlan(1));
+    assert.deepEqual(await page.evaluate(() => buildNonOpenLayoutPlan(1, 50)), benchmarkPlan);
     assert.equal(benchmarkPlan.length, 1700);
     assert.ok(benchmarkPlan.every(item => item.seed === 1));
     const benchmarkCounts = Object.fromEntries(

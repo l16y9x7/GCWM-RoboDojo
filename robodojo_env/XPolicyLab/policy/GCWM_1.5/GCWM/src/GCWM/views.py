@@ -104,6 +104,53 @@ def overview(views, *, step, sim_step=None):
     return _jpeg(canvas)
 
 
+def inspection_panel(data, camera, step, sim_step, bbox, marks):
+    """Draw a requested crop and native-pixel markers without modifying the source."""
+    import numpy as np
+
+    image = _rgb(data)
+    x0, y0, x1, y1 = 0, 0, image.width, image.height
+    if bbox is not None:
+        box = np.asarray(bbox, dtype=float)
+        if box.shape != (4,) or not np.isfinite(box).all() or box[0] >= box[2] or box[1] >= box[3]:
+            raise ValueError("bbox must be (x0,y0,x1,y1) with increasing, finite original pixel coordinates")
+        x0, y0 = max(0, int(np.floor(box[0]))), max(0, int(np.floor(box[1])))
+        x1, y1 = min(x1, int(np.ceil(box[2]))), min(y1, int(np.ceil(box[3])))
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("bbox is outside the original image")
+    w, h = 480, 360
+    crop = ImageOps.contain(image.crop((x0, y0, x1, y1)), (w, h), Image.Resampling.LANCZOS)
+    tile = Image.new("RGB", (w, h + 2 * BAR), BG)
+    left, top = (w - crop.width) // 2, 2 * BAR + (h - crop.height) // 2
+    tile.paste(crop, (left, top))
+    _label(tile, 0, 0, f"{camera} | {frame_label(step, sim_step)}")
+    _label(tile, 0, BAR, f"source xyxy  {x0}, {y0}, {x1}, {y1}")
+    if marks is not None:
+        points = np.atleast_2d(np.asarray(marks, dtype=float))
+        if not points.size:
+            return tile
+        if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
+            raise ValueError("marks must be a (row,col) point or an array of such points")
+        draw = ImageDraw.Draw(tile)
+        for i, (r, c) in enumerate(points):
+            if x0 <= c < x1 and y0 <= r < y1:
+                x = left + (c - x0 + .5) * crop.width / (x1 - x0)
+                y = top + (r - y0 + .5) * crop.height / (y1 - y0)
+                draw.line((x - 5, y, x + 5, y), fill="cyan", width=2)
+                draw.line((x, y - 5, x, y + 5), fill="cyan", width=2)
+                draw.text((x + 6, y), str(i), fill="cyan", stroke_width=1, stroke_fill="black")
+    return tile
+
+
+def inspection_sheet(tiles):
+    w, h = tiles[0].size
+    cols = min(2, len(tiles))
+    canvas = Image.new("RGB", (cols * w, ((len(tiles) + cols - 1) // cols) * h), BG)
+    for i, tile in enumerate(tiles):
+        canvas.paste(tile, ((i % cols) * w, (i // cols) * h))
+    return _jpeg(canvas)
+
+
 def demo_overview(heads, example, frames, openings, events):
     """One chronological head-camera sheet. Event detection never affects sampling."""
     w, h = 384, 288

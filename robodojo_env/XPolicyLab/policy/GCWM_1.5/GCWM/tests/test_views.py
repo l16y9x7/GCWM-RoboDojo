@@ -102,6 +102,27 @@ def test_lookup_and_failure_review(robot, tmp_path):
         robot.show(step=1, sim_step=99)
 
 
+def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, tmp_path):
+    capture = robot._backend._capture
+    capture.on_delivery([{"step": 0, "images": {"cam_head": None}},
+                         {"step": 1, "sim_step": 2, "images": {"cam_left_wrist": None}}])()
+    tools = ArmToolkit(robot, workspace=tmp_path / "inspect", images="on-sim-step", feedback="pure")
+    panels = [{"camera": "cam_head", "step": 0, "bbox": [10, 20, 90, 80], "marks": [49.5, 49.5]},
+              {"camera": "cam_left_wrist", "sim_step": 2},
+              {"camera": "cam_right_wrist", "sim_step": 2}]
+    result = tools.execute_tool("python", {"code": f"robo.inspect_views({panels!r})"})
+    assert result.ok and "cam_right_wrist" in result.result["value"] and "'shown': 2" in result.result["value"]
+    assert "motion" not in result.result and len(result.images) == 1
+    sheet = Image.open(io.BytesIO(result.images[0]))
+    assert sheet.format == "JPEG" and sheet.size == (960, 408)
+    assert sheet.getpixel((90, 90))[0] > 245 and sheet.getpixel((700, 150))[1] > 245
+    red, green, blue = sheet.getpixel((240, 228))
+    assert red < 50 and min(green, blue) > 200
+    assert robot.image("cam_head", step=0)[50, 50].tolist() == [255, 0, 0]
+    denied = robot.inspect_views([{"camera": "cam_right_wrist", "sim_step": 2}])
+    assert denied["shown"] == 0 and not robot._take_show_requests()
+
+
 def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_path):
     capture = robot._backend._capture
     # Make the final snapshot match the last simulator frame exactly.
@@ -212,7 +233,7 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
         assert f"{camera}  shape={meta['shape']}  K={meta['intrinsic_matrix']}" in prompt
     initial = [tmp_path / "steps/0000" / (c + ".png") for c in CAMERAS]
     calls = [("python", {"code": "robo.show('cam_right_wrist', step=0)", "image_return": "none"}),
-             ("finish", {"status": "stuck", "summary": "offline check"})]
+             ("finish", {"status": "success", "summary": "offline check"})]
     seen = []
 
     def post(url, body, timeout_s):
@@ -262,7 +283,7 @@ def test_request_limit_grants_only_the_delivered_review(robot, tmp_path):
     tools.image_context_provider = lambda: [pending.pop()] if pending else []
     calls = [("python", {"code": "pass"}),
              ("python", {"code": "robo.show('cam_head', step=1, sim_step=1)"}),
-             ("finish", {"status": "stuck", "summary": "offline check"})]
+             ("finish", {"status": "success", "summary": "offline check"})]
     images = []
 
     def post(url, body, timeout_s):
@@ -385,7 +406,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
     monkeypatch.setattr(tools, "execute_tool", action)
     actions = iter([("python", {"code": "lift"}),
                     ("python", {"code": "robo.show('cam_left_wrist', step=3, sim_step=1)"}),
-                    ("finish", {"status": "stuck", "summary": "checked"})])
+                    ("finish", {"status": "success", "summary": "checked"})])
     actor, reviewer = [], []
     intent = "Lift straight and keep the wrist angle fixed."
     advice = "The fingers close further on the lift. Check whether the edge slips before changing contact."
@@ -410,8 +431,9 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
     reviewer_model = "offline-review" if mode in ("advice", "disabled") else None
     stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline", base_url="offline",
                              api_key=None, max_turns=4, budget_s=120, out_dir=run, transport=post,
-                             execution_reviewer_model=reviewer_model,
-                             execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "high"},
+                             execution_reviewer_model=reviewer_model, execution_reviewer_max_tokens=4096,
+                             execution_reviewer_reasoning_effort="high" if mode == "advice" else None,
+                             execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "medium"},
                              review_plan=lambda: {"goal": "lift the load", "milestone_hint": "pickup",
                                                   "milestone_target": "clear the support"})
     assert len(actor) == 3 and stats["errors"] == [] and stats["status"] == "completed"
@@ -431,8 +453,9 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
                for p in actor[2][-1]["content"])
     if reviewer:
         body, timeout, visible = reviewer[0]
-        assert visible == [] and 0 < timeout <= 30 and body["model"] == (reviewer_model or "offline")
-        assert body["reasoning_effort"] == "low" and body["max_tokens"] < 1024
+        assert visible == [] and 30 < timeout <= 60 and body["model"] == (reviewer_model or "offline")
+        assert body["reasoning_effort"] == ("high" if mode == "advice" else "medium")
+        assert body["max_tokens"] == 4096
         assert [m["role"] for m in body["messages"]] == ["system", "user"]
         context, image = body["messages"][1]["content"]
         evidence = json.loads(context["text"])
@@ -444,7 +467,102 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
         logged = [e for e in events if e.get("role") == "execution_reviewer"]
         assert len(logged) == 1 and logged[0]["image"] == slip["label"]
         assert logged[0]["model"] == body["model"]
+        assert logged[0]["reasoning_effort"] == body["reasoning_effort"]
         assert logged[0]["ok"] == (mode == "advice")
+
+
+@pytest.mark.parametrize(("entry", "outcome"), [
+    ("give_up", "approved"), ("finish:stuck", "denied"), ("finish:failure", "approved"),
+    ("give_up", "malformed"), ("give_up", "timeout"), ("give_up", "blocked_home"),
+    ("give_up", "truncated_home"), ("give_up", "no_image"), ("give_up", "episode_over"),
+    ("finish:stuck", "mixed"), ("give_up", "mixed"),
+])
+def test_give_up_requires_independent_astra_approval_and_measured_home(robot, tmp_path, monkeypatch, entry, outcome):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    reason = "The load is out of reach after the alternative approach."
+    task = "Move the load to the support."
+    avoid = [[[.1, .2, .3], [.2, .3, .4]]]
+    state = {"step": 1, "truncated": False, "left_gripper": .6}
+    plan = {"milestone_id": 1, "milestones": [{"id": 1, "name": "support", "status": "active"}]}
+    monkeypatch.setattr(robot, "_summary_dict", lambda: state)
+    monkeypatch.setattr(robot, "_last_state", SimpleNamespace(task=task))
+    if outcome == "no_image":
+        monkeypatch.setattr(robot._backend._capture, "snapshot", lambda step: {})
+    sequence, reviews, actor_feedback = [], [], []
+    external_stop = False
+
+    def home(*, arm, avoid):
+        sequence.append(("home", arm, avoid))
+        return SimpleNamespace(reached=outcome != "blocked_home", blocked=outcome == "blocked_home",
+                               truncated=outcome == "truncated_home", reason=None, steps_used=5)
+
+    monkeypatch.setattr(robot, "home", home)
+
+    def post(url, body, timeout):
+        nonlocal external_stop
+        if "tools" not in body:
+            sequence.append("review")
+            reviews.append((body, timeout))
+            if outcome == "timeout":
+                raise TimeoutError
+            if outcome == "episode_over":
+                external_stop = True
+            verdict = {"approved": outcome != "denied", "reason": "Inspect the far edge."}
+            if outcome == "malformed":
+                verdict["approved"] = "true"
+            return 200, {"choices": [{"message": {"content": json.dumps(verdict)}}],
+                         "usage": {"prompt_tokens": 11, "completion_tokens": 5}}
+        if sequence:
+            actor_feedback.extend(json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool")
+            external_stop = True  # The environment ends our test after the actor receives the decision.
+            return 200, {"choices": [{"message": {"content": "Inspect the scene again."}}]}
+        sequence.append("actor")
+        name, _, status = entry.partition(":")
+        payload = {"summary": reason, "status": status} if status else {"reason": reason}
+        payload["avoid"] = avoid
+        calls = [{"id": "request-stop", "type": "function",
+                  "function": {"name": name, "arguments": json.dumps(payload)}}]
+        if outcome == "mixed":
+            calls.append({"id": "premature-finish", "type": "function", "function": {
+                "name": "finish", "arguments": json.dumps({"status": "success", "summary": "done"})}})
+        return 200, {"choices": [{"message": {"content": "", "tool_calls": calls}}]}
+
+    stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline-actor", base_url="offline",
+                             api_key=None, max_turns=3, budget_s=240, out_dir=tmp_path / "run",
+                             transport=post, retries=0, should_stop=lambda: external_stop, review_plan=lambda: plan,
+                             execution_reviewer=False, execution_reviewer_model="another-model",
+                             execution_reviewer_reasoning_effort="high", execution_reviewer_max_tokens=4096,
+                             extra_body={"max_completion_tokens": 8192, "reasoning_effort": "low"})
+    expected_review = outcome not in ("no_image", "mixed")
+    assert len(reviews) == stats["give_up_requests"] == int(expected_review)
+    assert stats["review_requests"] == 0 and not stats["errors"]
+    if expected_review:
+        body, timeout = reviews[0]
+        assert body["model"] == "gpt-6.2-astra" and body["reasoning_effort"] == "high"
+        assert body["max_completion_tokens"] == 4096 and "max_tokens" not in body and timeout == 90
+        context, image = body["messages"][1]["content"]
+        evidence = json.loads(context["text"])
+        assert evidence["state"] == state and evidence["plan"] == plan and evidence["task"] == task
+        assert evidence["give_up_reason"] == reason and evidence["home_avoid"] == avoid
+        assert image["image_url"]["url"].startswith("data:image/jpeg") and "ACTOR_PRIVATE_HISTORY" not in str(body)
+        assert sequence[:2] == ["actor", "review"]
+    expected_home = outcome in ("approved", "blocked_home", "truncated_home")
+    assert [item for item in sequence if isinstance(item, tuple)] == ([("home", "both", avoid)] if expected_home else [])
+    if outcome == "approved":
+        assert tools.finish["status"] == "abandoned" and tools.finish["home"]["reached"]
+        assert tools.finish["give_up_review"]["approved"] and tools.finish["summary"] == reason
+        assert stats["requests"] == 2 and stats["input_tokens"] == 11 and stats["output_tokens"] == 5
+    else:
+        assert tools.finish is None
+        if outcome == "mixed":
+            assert len(actor_feedback) == 2 and all("alone" in f["error"] for f in actor_feedback)
+        elif outcome != "episode_over":
+            feedback = actor_feedback[0]
+            assert feedback["give_up_review"]["approved"] is expected_home
+            if outcome == "denied":
+                assert feedback["give_up_review"]["reason"] == "Inspect the far edge."
+            if expected_home:
+                assert "error" in feedback and "home" in feedback
 
 
 def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):

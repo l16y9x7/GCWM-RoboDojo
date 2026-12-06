@@ -247,6 +247,36 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         image = self.image(camera, step=step) if overlay else None
         return geometry.check_projection(view, xyz, observed, image)
 
+    def inspect_views(self, panels: list[dict]) -> dict:
+        """Attach one sheet of 1–6 previously shown views. Each dict takes camera,
+        optional step, sim_step, bbox=(x0,y0,x1,y1) and marks in original (row,col) pixels.
+        Pass robo.project(xyz, camera, step=step) as marks for a matching endpoint.
+
+        Steps default to the latest. Use the displayed sim frame number for intermediate
+        frames. Marks on a moving wrist must match the image time. Boxes are clipped to
+        the source. Tiles follow input order; unavailable views are reported and skipped.
+        """
+        from .views import inspection_panel, inspection_sheet
+
+        if not isinstance(panels, (list, tuple)) or not 1 <= len(panels) <= 6:
+            raise ValueError("inspect_views expects a list of 1–6 panel dictionaries")
+        tiles, unavailable = [], []
+        for i, panel in enumerate(panels):
+            if not isinstance(panel, dict) or "camera" not in panel or (
+                panel.keys() - {"camera", "step", "sim_step", "bbox", "marks"}
+            ):
+                raise ValueError("Each panel takes camera and optional step, sim_step, bbox, marks")
+            camera, step, sim_step = panel["camera"], panel.get("step", -1), panel.get("sim_step")
+            try:
+                index, data = self._shown_camera(camera, step, sim_step)
+                tiles.append(inspection_panel(data, camera, index, sim_step, panel.get("bbox"), panel.get("marks")))
+            except (ValueError, TypeError, IndexError, OSError) as exc:
+                unavailable.append({"panel": i + 1, "camera": camera, "reason": str(exc)})
+        if tiles:
+            label = f"inspection_{len(self._show_requests) + 1}.jpg"
+            self._show_requests.append((label, None, inspection_sheet(tiles)))
+        return {"shown": len(tiles), **({"unavailable": unavailable} if unavailable else {})}
+
     def insert(
         self, target, direction, depth: float, *, arm: str = "right",
         tip_offset=(0., 0., 0.), plane_point=None, camera: str = "cam_head",

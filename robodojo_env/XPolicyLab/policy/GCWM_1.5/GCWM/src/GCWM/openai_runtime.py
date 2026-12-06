@@ -21,10 +21,9 @@ Protocol (one episode):
    each.  Images returned by a tool (``on-motion`` or ``robo.show()``) cannot
    travel in a ``tool`` message under the OpenAI schema, so they follow in one
    extra ``user`` message that names the tool call they belong to.
-3. The episode ends when the agent calls ``finish``, when it replies without
-   a tool call (after ``nudges`` reminders), when the decision budget is
-   spent (``ArmToolkit`` refuses further ``python`` calls), when the wall
-   clock ``budget_s`` runs out, or when the provider keeps failing.
+3. The actor reports success with ``finish`` or requests ``give_up``. An approved
+   early stop finishes after homing. The environment, decision budget, deadline
+   and provider or protocol errors can also end the episode.
 
 Everything the model saw and said is written to ``messages.json`` (images
 replaced by references to PNG files under ``images/``), every request to
@@ -45,11 +44,13 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
-from .execution_review import FailedApproaches, parse_review, review_messages, reviewed_plan
+from .execution_review import (GIVE_UP_MODEL, GIVE_UP_PROMPT, FailedApproaches, parse_give_up,
+                               parse_review, recent_actions, review_messages, reviewed_plan, visual_request)
 from .milestone_status import milestone_status, review_reason
 from .views import frame_label
 
@@ -66,7 +67,8 @@ DEFAULT_TIMEOUT_S = float(os.environ.get("GCWM_OPENAI_TIMEOUT_S", "180"))
 DEFAULT_NUDGES = 2
 NUDGE_TEXT = (
     "The episode is not over: the simulator has not reported success and you have not "
-    "called `finish`. Continue by calling the `python` tool, or call `finish`."
+    "called `finish`. Continue with `python`, report observed success with `finish`, "
+    "or request an independently reviewed stop with `give_up`."
 )
 
 #: ``post(url, json_body, timeout_s) -> (status_code, parsed_json_or_text)``.
@@ -628,6 +630,14 @@ def _parse_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+def _requests_give_up(call: dict) -> bool:
+    function = call.get("function") or {}
+    if function.get("name") == "finish":
+        arguments, _ = _parse_arguments(function.get("arguments"))
+        return (arguments or {}).get("status") in ("failure", "stuck")
+    return function.get("name") == "give_up"
+
+
 def run_openai_agent(
     prompt_text: str,
     image_paths: list[str | Path],
@@ -649,6 +659,9 @@ def run_openai_agent(
     history_milestones_only: bool = False,
     execution_reviewer: bool = False,
     execution_reviewer_model: str | None = None,
+    execution_reviewer_reasoning_effort: str | None = None,
+    execution_reviewer_max_tokens: int | None = None,
+    execution_reviewer_timeout_s: float = 90.0,
     review_plan: Callable[[], dict[str, Any]] | None = None,
     initial_image_cameras: list[str | None] | None = None,
     opening_demo: tuple[str, bytes] | None = None,
@@ -695,6 +708,13 @@ def run_openai_agent(
         url += "/chat/completions"
     post = transport or httpx_transport(api_key)
     reviewer_model = execution_reviewer_model or model
+    extra = extra_body or {}
+    reviewer_effort = execution_reviewer_reasoning_effort or extra.get("reasoning_effort")
+    reviewer_token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
+    reviewer_tokens = (extra.get(reviewer_token_field, max_tokens) if execution_reviewer_max_tokens is None
+                       else execution_reviewer_max_tokens)
+    if execution_reviewer_timeout_s <= 0 or (reviewer_tokens is not None and reviewer_tokens < 0):
+        raise ValueError("Review timeout must be positive and token limit non-negative.")
     # The deadline can be noticed by the tool timer and again by the loop; the robot is stopped
     # once either way, so make the hook itself fire once.
     timeout_fired = False
@@ -707,6 +727,7 @@ def run_openai_agent(
         on_timeout()
 
     tools = openai_tools(arm_toolkit.get_tools_spec())
+    has_give_up = any(tool["function"]["name"] == "give_up" for tool in tools)
     transcript = _Transcript(
         out_dir, history_image_cameras=history_image_cameras,
         history_milestones_only=history_milestones_only,
@@ -788,6 +809,9 @@ def run_openai_agent(
     warnings: list[str] = []
     requests = 0
     review_requests = 0
+    give_up_requests = 0
+    used_models = [model]
+    require_action = False
     reviewed_steps: set[int] = set()
     failures = FailedApproaches(arm_toolkit.workspace) if execution_reviewer else None
     nudges_left = max(0, nudges)
@@ -823,66 +847,105 @@ def run_openai_agent(
 
     active_plan = current_plan() if failures is not None else {}
 
-    def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
-                 call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
-        nonlocal review_requests
-        candidates = result.review_images.keys() - reviewed_steps
-        if (not candidates or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
-                or arm_toolkit.robo._reported_success() or over()):
-            return None
-        # One diagnosis per tool result, focused on the latest unresolved action.
-        step = max(candidates)
-        label = result.review_images[step]
-        reviewed_steps.add(step)
-        timeout = min(30.0, request_timeout_s, remaining() / 2)
-        if timeout <= 0:
-            return None
-        try:
-            data = dict(images)[label]
-            plan = reviewed_plan(result, step, before, after)
-            milestone_id = plan.get("milestone_id")
-            messages = review_messages(result, step, label, image_part(data), intent, plan,
-                                       arm_toolkit.robo._ledger.records, failures.entries(milestone_id))
-        except Exception as exc:
-            event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
-            return None
-        body: dict[str, Any] = {"model": reviewer_model, "messages": messages}
-        extra = extra_body or {}
-        token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
-        limit = extra.get(token_field, max_tokens)
-        if limit:
-            body[token_field] = min(768, limit)
-        effort = extra.get("reasoning_effort")
-        if effort:
-            body["reasoning_effort"] = "low" if effort in ("medium", "high", "xhigh") else effort
-
-        review_requests += 1
-        event("execution_review_start", model=reviewer_model, request_round=request_rounds,
-              step=step, call_id=call_id, image=label)
+    def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False):
+        nonlocal review_requests, give_up_requests
+        timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
+        if timeout <= 0 or over():
+            return "", None
+        if give_up:
+            expert_model, role = GIVE_UP_MODEL, "give_up_reviewer"
+            give_up_requests += 1
+        else:
+            expert_model, role = reviewer_model, "execution_reviewer"
+            review_requests += 1
+        if expert_model not in used_models:
+            used_models.append(expert_model)
+        body = {"model": expert_model, "messages": messages}
+        if reviewer_tokens:
+            body[reviewer_token_field] = reviewer_tokens
+        if reviewer_effort:
+            body["reasoning_effort"] = reviewer_effort
+        metadata = dict(model=expert_model, reasoning_effort=reviewer_effort, request_round=request_rounds,
+                        step=step, call_id=call_id, image=label)
+        event("give_up_review_start" if give_up else "execution_review_start", **metadata,
+              token_limit=reviewer_tokens, timeout_s=timeout)
         started_review = time.perf_counter()
         code, advice, error, usage = 0, "", None, {}
-        failure = None
+        detail = None
         try:
             code, payload = post(url, body, timeout)
             if code == 200 and isinstance(payload, dict):
                 usage = account_usage(payload.get("usage"))
                 choices = payload.get("choices") or []
-                reply = choices[0].get("message", {}) if choices else {}
+                choice = choices[0] if choices else {}
+                reply = choice.get("message", {})
                 content = reply.get("content")
-                if isinstance(content, str) and not reply.get("tool_calls"):
-                    advice, failure = parse_review(content)
+                if (isinstance(content, str) and not reply.get("tool_calls")
+                        and choice.get("finish_reason") not in ("length", "content_filter")):
+                    advice, detail = parse_give_up(content) if give_up else parse_review(content)
                 if not advice:
-                    error = "no text diagnosis"
+                    error = "invalid review response"
             else:
                 error = f"HTTP {code}"
         except Exception as exc:
             error = type(exc).__name__
-        elapsed = round(time.perf_counter() - started_review, 3)
+        elapsed = time.perf_counter() - started_review
+        if give_up and elapsed > timeout:
+            advice, detail, error = "", None, "review deadline exceeded"
+        elapsed = round(elapsed, 3)
         if code == 200:
             request_latency.append(elapsed)
-        event("request", role="execution_reviewer", model=reviewer_model, request_round=request_rounds,
-              call_id=call_id, step=step, image=label, latency_s=elapsed, status_code=code,
-              ok=bool(advice), error=error, usage=usage, advice=advice)
+        event("request", role=role, **metadata, latency_s=elapsed, status_code=code,
+              ok=bool(advice), error=error, usage=usage, advice=advice,
+              **({"approved": detail} if give_up else {}))
+        return advice, detail
+
+    def assess_give_up(reason: str, avoid: list | None, *, call_id: str) -> dict:
+        from .views import snapshot
+
+        robo = arm_toolkit.robo
+        decision = {"model": GIVE_UP_MODEL, "approved": False}
+        try:
+            state = robo._summary_dict()
+            step = state["step"]
+            task = robo.task
+            cameras = snapshot(robo, step)
+            if not task or not cameras or state["truncated"]:
+                return {**decision, "reason": "A current task and live camera observation are required."}
+            plan = current_plan()
+            context = {
+                "task": task, "give_up_reason": reason, "plan": plan, "state": state,
+                "recent_actions": recent_actions(robo._ledger.records, step),
+                "prior_failures": failures.entries(plan.get("milestone_id"))[-5:] if failures else [],
+                "home_avoid": avoid or [],
+            }
+            messages = visual_request(GIVE_UP_PROMPT, context, image_part(overview(cameras, step=step)))
+            advice, approved = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg", give_up=True)
+        except Exception as exc:
+            event("give_up_review_unavailable", call_id=call_id, error=type(exc).__name__)
+            return {**decision, "reason": "Could not verify the current scene. Continue or inspect it again."}
+        if over() or remaining() <= 0:
+            return {**decision, "reason": "The episode ended during review."}
+        return {**decision, "approved": approved is True, "reason": advice or "No valid decision from Astra."}
+
+    def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
+                 call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
+        candidates = result.review_images.keys() - reviewed_steps
+        if (not candidates or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
+                or arm_toolkit.robo._reported_success() or over()):
+            return None
+        step = max(candidates)
+        label = result.review_images[step]
+        reviewed_steps.add(step)
+        try:
+            plan = reviewed_plan(result, step, before, after)
+            milestone_id = plan.get("milestone_id")
+            messages = review_messages(result, step, label, image_part(dict(images)[label]), intent, plan,
+                                       arm_toolkit.robo._ledger.records, failures.entries(milestone_id))
+        except Exception as exc:
+            event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
+            return None
+        advice, failure = ask_expert(messages, step, call_id, label)
         if not advice:
             return None
         feedback = {"step": step, "advice": advice}
@@ -926,6 +989,8 @@ def run_openai_agent(
             body["max_tokens"] = max_tokens
         if extra_body:
             body.update(extra_body)
+        if require_action:
+            body["tool_choice"] = "required"
         attempt = 0
         transport_attempt = 0
         limited = 0
@@ -1058,9 +1123,18 @@ def run_openai_agent(
                     or arm_toolkit.robo._reported_success()
                     or arm_toolkit.turn_budget_exhausted
                 )
-                if done or nudges_left == 0:
+                if done:
                     break
-                nudges_left -= 1
+                if nudges_left == 0:
+                    if not has_give_up:
+                        break
+                    if require_action or tool_choice == "required":
+                        errors.append("Actor returned no action after a required tool request.")
+                        status, returncode = "malformed", 2
+                        break
+                    require_action = True
+                else:
+                    nudges_left -= 1
                 transcript.add({"role": "user", "content": NUDGE_TEXT})
                 event("nudge", left=nudges_left)
                 continue
@@ -1074,6 +1148,7 @@ def run_openai_agent(
             pending_overviews = {}
             review_captions = {}
             malformed = 0
+            mixed_give_up = len(calls) > 1 and any(_requests_give_up(call) for call in calls)
             for index, call in enumerate(calls):
                 function = call.get("function") or {}
                 name = function.get("name") or ""
@@ -1083,10 +1158,15 @@ def run_openai_agent(
                 event("tool_start", tool=name, call_id=call_id)
                 arguments, problem = _parse_arguments(function.get("arguments"))
                 t0 = time.perf_counter()
-                if problem:
+                if mixed_give_up:
+                    malformed += 1
+                    result = ArmResult({"error": "Send the give_up request alone so Astra can review the current scene."})
+                elif problem:
                     malformed += 1
                     result = ArmResult({"error": problem})
                 else:
+                    if has_give_up:
+                        arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id)
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
@@ -1189,6 +1269,8 @@ def run_openai_agent(
             else:
                 malformed_streak = 0
     finally:
+        if has_give_up:
+            arm_toolkit.review_give_up = None
         if status == "timeout":
             stop_once()
         (out_dir / "messages.json").write_text(
@@ -1200,15 +1282,16 @@ def run_openai_agent(
     return {
         "runtime": "openai",
         "model": model,
-        "models": [model, reviewer_model] if review_requests and reviewer_model != model else [model],
+        "models": used_models,
         "base_url": base_url,
         "input_tokens": totals["prompt"],
         "cached_input_tokens": totals["cached"],
         "output_tokens": totals["completion"],
         "reasoning_output_tokens": totals["reasoning"],
         "total_tokens": totals["prompt"] + totals["completion"],
-        "requests": requests + review_requests,
+        "requests": requests + review_requests + give_up_requests,
         "review_requests": review_requests,
+        "give_up_requests": give_up_requests,
         "request_profile": request_profile,
         "request_latency_s": request_latency,
         "finish_reasons": finish_reasons,
@@ -1233,6 +1316,9 @@ def run_openai_agent(
             "tool_choice": tool_choice,
             "execution_reviewer": execution_reviewer,
             "execution_reviewer_model": reviewer_model if execution_reviewer else None,
+            "execution_reviewer_reasoning_effort": reviewer_effort,
+            "execution_reviewer_max_tokens": reviewer_tokens,
+            "execution_reviewer_timeout_s": execution_reviewer_timeout_s,
             "image_max_side": image_max_side,
             "max_context_images": max_context_images,
             "history_image_cameras": (

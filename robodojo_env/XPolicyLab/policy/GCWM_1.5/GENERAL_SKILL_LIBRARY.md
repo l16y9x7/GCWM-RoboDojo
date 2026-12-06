@@ -47,6 +47,9 @@ Saved scripts may still use the old names `handoff` and `preview_home`.
 
 ## Shared operating rules
 
+- If no feasible progress remains, call the model tool `give_up(reason, avoid=...)` on its own.
+  Astra reviews the task, current views and attempts. A denial gives a next check.
+  Approval invokes `robo.home("both", avoid=...)` and the policy ends once both arms reach home.
 - Read `robo.task` before planning. It is the benchmark's instruction for the current
   layout and is the only task-specific text supplied by the benchmark.
 - Use the head view to understand the overall scene and wrist views for close inspection.

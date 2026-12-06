@@ -157,14 +157,14 @@ function renderShell() {
     <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项前 N 个布局）</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项共 N 次）</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
       <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint" aria-live="polite"></span></div>
       <div class="task-plan-settings hidden" id="sample-options">
-        <label>每项布局数 <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
-        <label><input type="checkbox" id="include-random"> 同时评测 12 个 random 变体</label>
+        <label>每项总次数 <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
+        <label><input type="checkbox" id="include-random" checked> 标准版与 random 版分摊次数</label>
       </div>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
@@ -208,8 +208,11 @@ function syncTaskPlanMode() {
     const seed = Number(form.querySelector('#evaluation-seed').value);
     try {
       const count = form.querySelector('#sample-count').valueAsNumber;
-      const plan = buildNonOpenLayoutPlan(seed, count, form.querySelector('#include-random').checked);
-      hint.textContent = `不含 Open，${plan.length / count} 项任务，每项取 Seed ${seed} 的前 ${count} 个可用布局，共 ${plan.length} 次`;
+      const includeRandom = form.querySelector('#include-random').checked;
+      const plan = buildNonOpenLayoutPlan(seed, count, includeRandom);
+      const {standard, random} = pairedLayoutCounts(count);
+      const split = includeRandom ? `配对任务标准 ${standard} 次、random ${random} 次` : '配对任务仅跑标准版';
+      hint.textContent = `Seed ${seed} · ${plan.length / count} 个非 Open 任务，每项 ${count} 次，${split}，共 ${plan.length} 次`;
     } catch (error) {
       hint.textContent = error.message;
     }
@@ -253,26 +256,38 @@ function buildLayoutPlan({task, seeds, catalog, text, count}) {
   return plans;
 }
 
-function buildNonOpenLayoutPlan(seed, sampleCount = null, includeRandom = false) {
+function pairedLayoutCounts(total) {
+  const standard = Math.floor(total / 2);
+  return {standard, random: total - standard};
+}
+
+function buildNonOpenLayoutPlan(seed, sampleCount = null, includeRandom = true) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择可用的评测 Seed');
-  const generalizationTasks = (state.taskGroups.generalization || []).filter(name => !name.endsWith('_random'));
-  const standaloneTasks = Object.entries(state.taskGroups)
+  const count = sampleCount ?? 50;
+  if (!Number.isSafeInteger(count) || count < 1) throw new Error('每项总次数须为正整数');
+  const otherTasks = Object.entries(state.taskGroups)
     .filter(([group]) => !['generalization', 'open'].includes(group))
-    .flatMap(([, tasks]) => tasks);
-  if (standaloneTasks.length !== 22 || generalizationTasks.length !== 12) {
+    .flatMap(([, names]) => names);
+  const tasks = new Set([...otherTasks, ...(state.taskGroups.generalization || [])]);
+  const suffix = '_random';
+  const families = [...tasks].filter(task => !task.endsWith(suffix) || !tasks.has(task.slice(0, -suffix.length)));
+  if (families.length !== 34 || (sampleCount === null && tasks.size !== 46)) {
     throw new Error('任务目录与 34 个非 Open 评测集不匹配');
   }
   const plans = [];
-  for (const task of standaloneTasks) {
-    plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count: sampleCount ?? 50}));
+  function addLayouts(task, count) {
+    if (count > 0) {
+      plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog?.[task], text: '', count}));
+    }
   }
-  for (const task of generalizationTasks) {
-    const variants = sampleCount !== null && !includeRandom ? [task] : [task, `${task}_random`];
-    for (const pairedTask of variants) {
-      if (!(state.taskGroups.generalization || []).includes(pairedTask)) {
-        throw new Error(`评测任务缺少 random 变体：${pairedTask}`);
-      }
-      plans.push(...buildLayoutPlan({task: pairedTask, seeds: [seed], catalog: state.layoutCatalog?.[pairedTask], text: '', count: sampleCount ?? 25}));
+  const {standard, random} = pairedLayoutCounts(count);
+  for (const task of families) {
+    const variant = task + suffix;
+    if ((sampleCount === null || includeRandom) && tasks.has(variant)) {
+      addLayouts(task, standard);
+      addLayouts(variant, random);
+    } else {
+      addLayouts(task, count);
     }
   }
   return plans;

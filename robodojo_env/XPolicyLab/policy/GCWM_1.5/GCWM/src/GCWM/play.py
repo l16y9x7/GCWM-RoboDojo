@@ -10,8 +10,8 @@
 
 :func:`play_episode` is what the XPolicyLab adapter's ``model.py`` calls for each episode.
 The host (``GCWM.hosts.xpolicylab_robodojo``) wraps the evaluation client's observations
-in the robot class, :class:`GCWM.arms.ArmToolkit` gives the agent its ``python`` and
-``finish`` tools, and :func:`GCWM.openai_runtime.run_openai_agent` runs the conversation
+in the robot class, :class:`GCWM.arms.ArmToolkit` gives the agent its ``python``, ``finish``
+and ``give_up`` tools, and :func:`GCWM.openai_runtime.run_openai_agent` runs the conversation
 against an OpenAI-compatible endpoint.  This module owns the budget and ``result.json``.
 One episode per call.
 """
@@ -389,6 +389,8 @@ def play_episode(
             )
         _conclude(backend)
         result["environment_success"] = bool(backend.solved())
+        if (arm_toolkit.finish or {}).get("status") == "abandoned" and not result["environment_success"]:
+            result["reason"] = arm_toolkit.finish["give_up_review"]["reason"]
         if (
             status == "completed"
             and arm_toolkit.turn_budget_exhausted

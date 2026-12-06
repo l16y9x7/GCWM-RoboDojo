@@ -27,7 +27,10 @@ images: on-sim-step
 feedback: pure
 openai_options:
   execution_reviewer: true
-  execution_reviewer_model: gpt-6.2-astra  # Defaults to the actor. Set gpt-6.2-astra to use Astra for reviews.
+  execution_reviewer_model: gpt-6.2-astra
+  execution_reviewer_reasoning_effort: high
+  execution_reviewer_max_tokens: 4096
+  execution_reviewer_timeout_s: 90
   max_tokens: 8192
   max_context_images: 40
   history_milestones_only: true

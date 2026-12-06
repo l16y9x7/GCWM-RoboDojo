@@ -8,10 +8,10 @@
 
 """The agent's tools and its contract.
 
-:class:`ArmToolkit` is a tiny toolkit (``get_tools_spec`` / ``execute_tool``) with two tools:
+:class:`ArmToolkit` exposes the agent's tools through ``get_tools_spec`` and ``execute_tool``:
 ``python(code)``, which runs the code in a *persistent* namespace where ``robo`` lives (like a
-notebook: variables and functions defined in one cell are available in the next), and
-``finish(status, summary)``.  Every tool result is text (stdout, errors, optionally the ledger
+notebook: variables and functions defined in one cell are available in the next),
+``finish(status, summary)`` and ``give_up(reason)``. Every tool result is text (stdout, errors, optionally the ledger
 of primitive calls and the robot state) plus camera images as the image policy says.
 :func:`arm_contract` renders the instructions the agent reads about them.
 """
@@ -160,6 +160,27 @@ def _state_dict(robo: RobotBase) -> dict[str, Any]:
         return {"error": f"state unavailable: {exc}"}
 
 
+def _motion_issue(record) -> bool:
+    summary = record.summary
+    return bool(getattr(record, "error", None) or summary.get("ik_error") or summary.get("blocked")
+                or summary.get("reached") is False or summary.get("success") is False)
+
+
+def _motion_outcome(record, *, measurements: bool) -> dict:
+    summary = record.summary
+    outcome = {"action": record.tool}
+    if arm := record.kwargs.get("arm"):
+        outcome["arm"] = arm
+    for key in ("step", "reached", "blocked"):
+        if summary.get(key) is not None:
+            outcome[key] = summary[key]
+    if measurements and summary.get("arms"):
+        outcome["arms"] = summary["arms"]
+    if reason := (record.error or summary.get("reason") or summary.get("ik_error")):
+        outcome["reason"] = str(reason)[:300]
+    return outcome
+
+
 def _blocked_message(names: list[str], what: str) -> str:
     """Why a cell was not run (it named :data:`BLOCKED_NAMES` members)."""
 
@@ -201,6 +222,7 @@ class ArmToolkit:
         self._reviewed_steps: set[int] = set()
         self._reviewed_grasps: dict[tuple[str, int], tuple[int, str | None]] = {}
         self.finish: dict[str, Any] | None = None
+        self.review_give_up: Callable[[str, list | None], dict] | None = None
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._displayed: list[Any] = []
@@ -237,13 +259,13 @@ class ArmToolkit:
         finish = {
             "name": "finish",
             "description": (
-                "End the episode. Report success when observations confirm the requested "
-                "outcome and final state. Report failure or stuck if you cannot proceed."
+                "Report success when observations confirm the requested outcome and final state. "
+                "Use give_up to request an early stop for an unattainable task."
             ),
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["success", "failure", "stuck"]},
+                    "status": {"type": "string", "enum": ["success"]},
                     "summary": {"type": "string", "description": "one or two sentences"},
                 },
                 "required": ["status", "summary"],
@@ -269,10 +291,25 @@ class ArmToolkit:
                 "required": ["code"],
             },
         }
-        return [main, finish]
+        give_up = {
+            "name": "give_up",
+            "description": "Ask Astra to review an early stop. Approval starts a checked return of both arms.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "Observed blocker, attempts and remaining options."},
+                    "avoid": {"type": "array", "description": "Optional world-space boxes for the return path.",
+                              "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}},
+                },
+                "required": ["reason"],
+            },
+        }
+        return [main, finish, give_up]
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ArmResult:
         with self._lock:
+            if self.finish is not None:
+                return ArmResult({"error": "The episode has already finished."})
             image_return = input_dict.get("image_return")
             if image_return is not None and image_return not in IMAGE_RETURN_MODES:
                 return ArmResult({"error": f"image_return must be one of {IMAGE_RETURN_MODES}"})
@@ -289,6 +326,8 @@ class ArmToolkit:
             try:
                 if name == "finish":
                     result = self._finish(input_dict)
+                elif name == "give_up":
+                    result = self._give_up(input_dict.get("reason"), input_dict.get("avoid"))
                 elif name == "python":
                     result = self._python(str(input_dict.get("code", "")))
                 else:
@@ -366,10 +405,39 @@ class ArmToolkit:
     # -- tools ----------------------------------------------------------------
 
     def _finish(self, args: dict[str, Any]) -> ArmResult:
+        if args.get("status") in ("failure", "stuck"):
+            return self._give_up(args.get("summary"), args.get("avoid"))
+        if args.get("status") != "success":
+            return ArmResult({"error": "Use finish for observed success or give_up for an early stop."})
         self.finish = {
             "status": str(args.get("status", "")),
             "summary": str(args.get("summary", "")),
         }
+        return ArmResult({"ok": True, **self.finish})
+
+    def _give_up(self, reason: str, avoid: list | None) -> ArmResult:
+        if not isinstance(reason, str) or not reason.strip():
+            return ArmResult({"error": "Describe the observed blocker and the approaches already tried."})
+        if self.review_give_up is None or self.turn_budget_exhausted:
+            return ArmResult({"error": "Give-up approval is unavailable."})
+        decision = self.review_give_up(reason.strip(), avoid)
+        if decision.get("approved") is not True:
+            return ArmResult({"give_up_review": decision})
+        before = self._snapshot()
+        try:
+            home = self.robo.home(arm="both", avoid=avoid)
+        except EpisodeFinished as exc:
+            return ArmResult({"give_up_review": decision, "episode_finished": exc.reason})
+        except Exception as exc:
+            return self._feedback(before, {"give_up_review": decision, "error": f"Home failed: {exc}"})
+        feedback = {"give_up_review": decision, "home": {
+            "reached": home.reached, "blocked": home.blocked, "truncated": home.truncated,
+            "reason": home.reason, "steps_used": home.steps_used,
+        }}
+        if home.truncated or home.blocked or not home.reached:
+            feedback["error"] = "Both arms must reach home before abandonment can finish."
+            return self._feedback(before, feedback)
+        self.finish = {"status": "abandoned", "summary": reason.strip(), **feedback}
         return ArmResult({"ok": True, **self.finish})
 
     def _snapshot(self) -> tuple[int, int | None]:
@@ -379,10 +447,18 @@ class ArmToolkit:
         calls_before, steps_before = before
         records = self.robo._ledger.records[calls_before:]
         moved = any(r.stateful for r in records)
-        steps_after = self.robo._backend.env_steps()
         result: dict[str, Any] = dict(extra)
         if self.feedback == "pure":
+            actions = [r for r in records if r.stateful]
+            if actions:
+                result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
+                earlier = [_motion_outcome(r, measurements=False) for r in actions[:-1] if _motion_issue(r)]
+                if earlier:
+                    result["motion"]["earlier_issues"] = earlier[-3:]
+                    if len(earlier) > 3:
+                        result["motion"]["earlier_issue_count"] = len(earlier)
             return self._attach_images(result, moved, {}, records)
+        steps_after = self.robo._backend.env_steps()
         result["primitive_calls"] = [
             {
                 "tool": r.tool,
@@ -475,12 +551,7 @@ class ArmToolkit:
         if moved and policy in ("on-sim-step", "on-motion", "on-primitive"):
             for record in actions:
                 step = int(record.summary["step"])
-                motion_issue = (
-                    bool(getattr(record, "error", None) or record.summary.get("ik_error"))
-                    or record.summary.get("reached") is False
-                    or record.summary.get("success") is False
-                    or bool(record.summary.get("blocked"))
-                )
+                motion_issue = _motion_issue(record)
                 failed = motion_issue or (record is actions[-1] and bool(result.get("exception")))
                 send = record is actions[-1] or image_return == "all" or policy == "on-primitive"
                 if send:
@@ -615,8 +686,10 @@ Each reply pairs a decision with its Python call.
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","grasp_xyz":"p","entry":"down","closing_axis":"across rim"},"check":"pads straddle rim"}`
    On continuation give ID, skill, phase, changed args and next check. For
    queries, state the purpose. Use world metres or Python variables.
-3. Combine independent queries, updates and safe motions. Stop at the first
-   decision that needs a new view. Reuse stable measurements.
+3. Use the latest overview first. If detail is missing, batch the relevant crops
+   in one `robo.inspect_views` call. Once the
+   evidence is clear, combine geometry, path checks and safe motion in one call.
+   Stop when the next choice needs a new observation. Reuse stable measurements.
 
 ## Skills
 
@@ -641,8 +714,8 @@ Choose contact, direction, support and an observable effect. Use relevant args.
 
 Before motion look one milestone ahead for useful parallel work. Prefer
 `robo.move_both` when paths, visibility and loads stay clear in either finish
-order. Separate calls run serially. Pair approach with observation, transport
-with preparation or retreat with the next approach. For dependencies try a
+order. On a clear route, carry a verified load directly above its destination.
+Pair transport with preparation or retreat with the next approach. For dependencies try a
 shorter independent segment. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
 
@@ -715,8 +788,9 @@ Use an automatic review immediately. For a newly observed mismatch without
 a review, call `verify.check(milestone_id, ok=False, evidence=...)` once.
 Use the same check to reopen a completed outcome when it visibly regresses.
 Omit image_return. End the call to inspect the review before moving again.
-If the montage supports the reviewer's advice, act on it. If it shows the
-check passed, continue. If uncertain, find the first sign of trouble by step
+When the montage confirms the reviewer's diagnosis, revise the contradicted
+assumption and test the proposed action. If the check passed, continue.
+If uncertain, find the first sign of trouble by step
 and frame or use `robo.show` for the specific original. For grasps compare
 object motion with pad contact and measured opening. Retry a failed approach only
 after a material change. State what changed and how to verify it. See `harness/failed_approaches.json`
@@ -820,8 +894,10 @@ IMAGE_NOTES = {
 #: What a tool result holds besides images, per feedback mode.
 FEEDBACK_NOTES = {
     "pure": (
-        "The tool returns printed output, errors and the value of a trailing expression. "
-        "Read robo.state() when needed. Keep large arrays in Python."
+        "Python returns stdout, errors and the final expression. Motion feedback includes "
+        "the last action's outcome, measured TCP xyz (metres) and "
+        "gripper openings (0–1) where available. Use these with the overview. Read robo.state() "
+        "for additional fields. Print only new decision-relevant values."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "
@@ -839,7 +915,11 @@ secure compatible tiers early and protect progress while pursuing the highest at
 If stuck, change approach or advance an independent milestone. For all-or-nothing tasks
 keep pursuing the full goal.""",
     """Call `finish` with success only after verifying all conditions together.
-Otherwise report failure or stuck, what holds and what remains uncertain.""",
+If further progress appears impossible, call `give_up(reason, avoid=...)` with the
+observed blocker, attempts and remaining alternatives. Send this tool alone.
+Describe any held load and its clearance on the return path. On denial, use Astra's advice; on
+approval both arms return home before termination. If homing stalls, inspect
+the scene and clear the path before requesting again.""",
 )
 
 

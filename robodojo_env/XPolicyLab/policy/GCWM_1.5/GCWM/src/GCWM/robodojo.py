@@ -1235,6 +1235,26 @@ class RobodojoRobot(RobotBase):
         if state.truncated:
             self._truncated = True
 
+    def _motion_summary(self, tool, payload, envelope) -> dict[str, Any]:
+        summary = super()._motion_summary(tool, payload, envelope)
+        raw = ((envelope or {}).get("state") or {}).get("state") or {}
+        arms = {}
+        for side in self.ARMS:
+            measured = {}
+            pose = _sequence(raw.get(f"{side}_ee_pose"))
+            if len(pose) == 7 and all(math.isfinite(v) for v in pose) and any(pose[3:]):
+                measured["tcp_xyz"] = [round(v, 4) for v in self._last_state.arm(side).tcp_pos]
+            opening = _scalar(raw.get(f"{side}_ee_joint_state"), math.nan)
+            if math.isfinite(opening):
+                measured["opening"] = round(opening, 3)
+            if tool == "move_both" and isinstance(payload.get(side), dict):
+                measured.update({k: payload[side][k] for k in ("reached", "blocked") if k in payload[side]})
+            if measured:
+                arms[side] = measured
+        if arms:
+            summary["arms"] = arms
+        return summary
+
     def _summary_dict(self) -> dict[str, Any]:
         """Compact state for the per-turn tool feedback (host-facing)."""
         state = self.state()
