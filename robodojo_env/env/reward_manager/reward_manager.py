@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from typing import Any, List, Tuple
 
+from env.reward_manager.diagnostics import ScoreDiagnostics
 from env.reward_manager.func_parser import Func_Parser
 from utils.transformer import safe_deepcopy_keep_callable
 
@@ -9,6 +10,7 @@ class RewardManager:
     def __init__(self, num_envs):
         self.num_envs = num_envs
         self.env = None
+        self.diagnostics = None
         self.func_parser = Func_Parser(num_envs)
         self.check_list = [[] for _ in range(self.num_envs)]
         self.final_check_list = [[] for _ in range(self.num_envs)]
@@ -38,9 +40,17 @@ class RewardManager:
         if func is None or not callable(func):
             raise ValueError(f"Unknown func_name: {func_name}")
         args = safe_deepcopy_keep_callable(func_args)
-        return func(args)
+        if self.diagnostics is None or self.diagnostics.disabled:
+            return func(args)
+        metrics = {}
+        args["_score_metrics"] = metrics
+        value = func(args)
+        self.diagnostics.observe(env_idx, Func, value, metrics)
+        return value
 
     def reset(self):
+        if self.diagnostics is not None:
+            self.diagnostics.reset()
         self.func_parser.reset()
         self.check_list = [[] for _ in range(self.num_envs)]
         self.final_check_list = [[] for _ in range(self.num_envs)]
@@ -64,6 +74,8 @@ class RewardManager:
     def initialize(self, env):
         self.env = env
         self.func_parser.initialize(env)
+        owner = env.world if getattr(env, "slot", None) is not None else env
+        self.diagnostics = ScoreDiagnostics(env) if hasattr(owner, "take_action_cnt") else None
 
     def init_state(self):
         self.func_parser.init_state()
@@ -260,7 +272,7 @@ class RewardManager:
 
     def check_once(self, check, env_idx, op="or"):
         if callable(check) or isinstance(check, Tuple):
-            reward = check(env_idx) if callable(check) else self.call_func_parser(check, env_idx)
+            reward = self._check_atomic(check, env_idx)
             if reward < 1:
                 return False
             return True
@@ -294,7 +306,10 @@ class RewardManager:
 
     def _check_atomic(self, check, env_idx):
         if callable(check):
-            return check(env_idx)
+            value = check(env_idx)
+            if self.diagnostics is not None:
+                self.diagnostics.observe(env_idx, check, value, {})
+            return value
         if isinstance(check, Tuple):
             return self.call_func_parser(check, env_idx)
         raise ValueError(f"Invalid check type: {type(check)}")
@@ -660,7 +675,15 @@ class RewardManager:
         else:
             self._gated_score_lst = None
 
+        if self.diagnostics is not None:
+            for idx in env_idx_list:
+                score = 100.0 if reward_lst[idx] else (self._gated_score_lst[idx] if has_any_score else 0.0)
+                self.diagnostics.summary(self, idx, bool(reward_lst[idx]), score)
         return reward_lst
+
+    def log_final_score(self, env_idx, success, score, *, reason=None):
+        if self.diagnostics is not None:
+            self.diagnostics.summary(self, env_idx, success, score, final=True, reason=reason)
 
     def _score_for_state(
         self,

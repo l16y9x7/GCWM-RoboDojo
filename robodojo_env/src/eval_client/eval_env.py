@@ -213,6 +213,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 items = manifest.get("items")
                 if not isinstance(items, list) or len(items) != self.num_envs:
                     raise RuntimeError("wave manifest items must match configured num_envs")
+                self.score_wave_items = items
                 self.model_client = WaveModelClient(
                     access_url,
                     items,
@@ -1112,6 +1113,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             # eval total, accounting them under unstable_nums instead.
             unstable_in_batch = [e for e in exist_envs if e in self.unstable_envs]
             if unstable_in_batch:
+                for env_idx in unstable_in_batch:
+                    self.reward_manager.log_final_score(env_idx, None, None, reason="unstable simulation layout")
                 self.unstable_nums += len(unstable_in_batch)
                 self.episode_nums -= len(unstable_in_batch)
             eval_envs = [e for e in exist_envs if e not in self.unstable_envs]
@@ -1140,6 +1143,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     "sim_step": int(self.take_action_cnt[env_idx]),
                     "step_limit": int(self.step_limit_for(env_idx)),
                 }
+                self.reward_manager.log_final_score(env_idx, bool(self.success[env_idx]), episode_score * 100)
                 video_path = os.path.join(self.save_dir, f"episode_{index:07d}.mp4")
                 self.save_video(env_idx, video_path, tag)
 

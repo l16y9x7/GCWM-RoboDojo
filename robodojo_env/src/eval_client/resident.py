@@ -194,6 +194,7 @@ class WorkerInbox:
 
     def complete(self, env, slot):
         item = env.station_items[slot]
+        task = env.station_tasks[slot]
         reason = env.runtime_incomplete_episodes.get(slot)
         if slot in env.unstable_envs:
             reason = reason or "unstable simulation layout"
@@ -203,13 +204,16 @@ class WorkerInbox:
                 self.publish_scenes(self.scene_state["phase"], slots=slots)
         if reason or self.cancelled(item):
             env.success[slot] = False
+            if task is not None:
+                task.reward_manager.log_final_score(0, None, None, reason=reason or "execution cancelled")
             self.marker(item, "execution_failed", reason=reason or "execution cancelled")
             env._abort_video_writers([slot])
             return
         succeeded = bool(env.success[slot])
-        task = env.station_tasks[slot]
         score = 1.0 if succeeded else (float(task.reward_manager.get_score()[0]) / 100.0
                                       if hasattr(task, "get_score") else 0.0)
+        if task is not None:
+            task.reward_manager.log_final_score(0, succeeded, score * 100)
         detail = {"layout_id": item["layout_id"], "success": succeeded, "score": score,
                   "sim_step": int(env.take_action_cnt[slot]), "step_limit": int(env.step_limit_for(slot))}
         directory = self.report_dir(item)
