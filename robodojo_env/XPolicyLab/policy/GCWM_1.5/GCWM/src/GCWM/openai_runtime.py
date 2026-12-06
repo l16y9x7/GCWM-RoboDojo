@@ -150,6 +150,16 @@ def httpx_transport(api_key: str | None) -> Transport:
     return post
 
 
+def _is_image_policy_block(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error", payload)
+    if not isinstance(error, dict) or error.get("code") != "content_policy_violation":
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and message.casefold().startswith("image processing blocked")
+
+
 # -- the loop -------------------------------------------------------------------
 
 
@@ -919,6 +929,7 @@ def run_openai_agent(
         attempt = 0
         transport_attempt = 0
         limited = 0
+        image_block_retried = False
         while True:
             attempt += 1
             left = remaining()
@@ -968,8 +979,11 @@ def run_openai_agent(
                 pause = min(RATE_LIMIT_MAX_WAIT_S, 5.0 * 2.0 ** min(limited - 1, 5))
                 wait(max(0.0, min(pause * (0.5 + random.random()), remaining())))
                 continue
-            # 4xx other than 408/429 is our fault (bad request, context overflow): no retry.
             retryable = code in (0, 408, 409, 425) or code >= 500
+            # Replay the unchanged request once for this specific image-processing error.
+            if code == 400 and not image_block_retried and _is_image_policy_block(payload):
+                image_block_retried = True
+                retryable = True
             if not retryable or attempt > retries:
                 # Fatal: the episode ends on a provider failure (``errors`` is
                 # what play.py judges as planner_error).

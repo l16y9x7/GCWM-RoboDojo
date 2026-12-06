@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from GCWM._backend import Ledger
@@ -493,7 +494,12 @@ def test_python_exception_is_logged_and_next_call_can_recover(tmp_path):
     assert not ArmResult({"error": "unknown tool"}).ok
 
 
-def test_initial_images_remain_in_later_provider_requests(tmp_path):
+@pytest.mark.parametrize("first_failure", [
+    (500, {"error": "temporary failure"}),
+    (400, {"code": "content_policy_violation",
+           "message": "Image processing blocked due to content policy violation. trace_id: example"}),
+])
+def test_initial_images_remain_in_later_provider_requests(tmp_path, first_failure):
     image = tmp_path / "initial.png"
     image.write_bytes(b"image-bytes")
     requests = []
@@ -523,7 +529,7 @@ def test_initial_images_remain_in_later_provider_requests(tmp_path):
     def transport(_url, body, _timeout):
         requests.append(deepcopy(body))
         if len(requests) == 1:
-            return 500, {"error": "temporary failure"}
+            return first_failure
         return 200, replies.pop(0)
 
     toolkit = SimpleNamespace(
@@ -557,12 +563,7 @@ def test_initial_images_remain_in_later_provider_requests(tmp_path):
         for part in (message.get("content") or [])
         if isinstance(part, dict)
     )
-    assert any(
-        part.get("type") == "image_url"
-        for message in requests[1]["messages"]
-        for part in (message.get("content") or [])
-        if isinstance(part, dict)
-    )
+    assert requests[1] == requests[0]
     assert all(tool["function"]["name"] != "manage_images" for tool in requests[0]["tools"])
     manifests = [
         json.loads(line)
@@ -576,3 +577,23 @@ def test_initial_images_remain_in_later_provider_requests(tmp_path):
     assert manifests[0]["messages"][0]["images"][0]["image_ref"].endswith("001_initial.png")
     assert manifests[1]["messages"] == manifests[0]["messages"]
     assert manifests[2]["messages"][0]["images"][0]["image_ref"].endswith("001_initial.png")
+
+
+@pytest.mark.parametrize(("code", "message", "expected_requests"), [
+    ("content_policy_violation", "Image processing blocked due to content policy violation.", 2),
+    ("content_policy_violation", "Text content blocked.", 1),
+    ("invalid_image", "Image processing blocked.", 1),
+])
+def test_planner_stops_after_image_retry_or_other_bad_request(tmp_path, code, message, expected_requests):
+    toolkit = SimpleNamespace(
+        get_tools_spec=lambda: [], turn_budget_exhausted=False, finish=None, turns=[],
+        robo=SimpleNamespace(_reported_success=lambda: False),
+    )
+    result = run_openai_agent(
+        "scene", [], toolkit, model="test", base_url="http://localhost/v1", api_key=None,
+        max_turns=4, budget_s=10, out_dir=tmp_path, retries=5, sleep=lambda _: None,
+        transport=lambda *_: (400, {"error": {"code": code, "message": message}}),
+    )
+    assert result["status"] == "error"
+    assert result["requests"] == expected_requests
+    assert message in result["errors"][-1]
