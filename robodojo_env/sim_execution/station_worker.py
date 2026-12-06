@@ -113,10 +113,33 @@ class StationWorkers:
                                       if slot["default_matches"] != (task in exceptions)}
                 matches[route].add(slot["layout"])
             pools[f"{self.settings.node_id}-gpu-{gpu}"] = {
+                "generation": root.name,
                 "phase": world.get("phase", "building"), "capacity": len(world.get("slots", ())),
                 "slots": slots, "layouts": {key: sorted(names) for key, names in matches.items()},
             }
         return pools
+
+    def reclaim_idle(self, gpu, generation):
+        # RuntimeService fences new admissions on this GPU until we return.
+        # Do not hold the shared worker lock while Docker waits for Kit to exit.
+        with self.lock:
+            process, root = self.workers.get(gpu, (None, None))
+            if (process is None or root.name != generation or process.poll() is not None
+                    or read_json(self.gpu_dir(gpu) / "current.json") != {"generation": generation}
+                    or not (root / "ready.json").is_file()
+                    or (read_json(root / "scenes.json") or {}).get("phase") != "ready"
+                    or any((root / "pending").glob("*.json"))):
+                return False
+        if not self.docker.terminate_wave(gpu, generation):
+            return False
+        process.wait(timeout=5)
+        with self.lock:
+            if self.workers.get(gpu) == (process, root):
+                del self.workers[gpu]
+                marker = self.gpu_dir(gpu) / "current.json"
+                if read_json(marker) == {"generation": generation}:
+                    marker.unlink(missing_ok=True)
+        return True
 
     def stop_previous(self, gpu):
         state = read_json(self.gpu_dir(gpu) / "current.json")

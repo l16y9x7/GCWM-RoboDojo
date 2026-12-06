@@ -5,6 +5,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -741,6 +742,7 @@ class RuntimeService:
         self.lock = threading.RLock()
         self.active: dict[str, dict[str, Any]] = {}
         self.unresolved: dict[str, dict[str, Any]] = {}
+        self._reclaiming: set[str] = set()
         self._capacity_configured = False
         self._ready_containers: set[str] = set()
         self._container_wakeup = threading.Event()
@@ -1066,6 +1068,7 @@ class RuntimeService:
             container = self.docker.container_status(gpu)
             with self.lock:
                 active = self.active.get(gpu)
+                reclaiming = gpu in self._reclaiming
                 unknowns = {item.get("workstation_id"): item for item in self.unresolved.values()
                             if item.get("gpu_index") == gpu}
             if not active and not unknowns and (not configured_ids[gpu] or gpu not in ready_containers):
@@ -1093,7 +1096,8 @@ class RuntimeService:
                               "runtime_kind": "managed_container", "container_id": container["container_id"],
                               "gpu_available": gpu_available, "gpu_error": gpu_error})
             pools.append({"gpu_id": f"host-gpu-{gpu}", "gpu_index": gpu,
-                          "gpu_available": gpu_available, "gpu_error": gpu_error})
+                          "gpu_available": gpu_available, "gpu_error": gpu_error,
+                          **({"memory_stable": False} if reclaiming else {})})
             active_members = {
                 member["identity"].get("workstation_id"): member
                 for member in active.get("members", [])
@@ -1121,6 +1125,35 @@ class RuntimeService:
                 **({"scene_routing": self.station_workers.scene_routing()} if self.station_workers is not None else {}),
                 "warm_worker_pools": self.station_workers.ready_pools() if self.station_workers is not None else []}
 
+    def _reclaim_idle_worker(self, payload):
+        gpu = next((g for g in self.settings.gpus
+                    if payload.get("resource_pool_id") == f"{self.settings.node_id}-gpu-{g}"), None)
+        generation = payload.get("generation")
+        reserve = payload.get("reserve_mib")
+        if (gpu is None or not isinstance(generation, str) or not re.fullmatch(r"resident_[0-9a-f]{32}", generation)
+                or type(reserve) not in (int, float) or not math.isfinite(reserve) or reserve <= 0):
+            return {"error": {"code": "invalid_command", "message": "invalid idle worker request"}}, 400
+        with self.lock:
+            if (self.station_workers is None or gpu in self._reclaiming or gpu in self.active
+                    or any(row.get("gpu_index") == gpu for row in self.unresolved.values())):
+                return {"accepted": False, "message": "worker is busy or unavailable"}, 200
+            self._reclaiming.add(gpu)
+        try:
+            free = self._gpu_free_memory(gpu)
+            if free is None or not 0 <= free < reserve:
+                return {"accepted": False, "message": "memory pressure no longer confirmed"}, 200
+            if not self.station_workers.reclaim_idle(gpu, generation):
+                return {"accepted": False, "message": "idle worker no longer matches"}, 200
+            LOG.info("idle_worker_reclaimed gpu_index=%s generation=%s free_mib=%s reserve_mib=%s",
+                     gpu, generation, free, reserve)
+            return {"accepted": True}, 200
+        except Exception as exc:
+            LOG.exception("idle_worker_reclaim_failed gpu_index=%s generation=%s", gpu, generation)
+            return {"accepted": False, "message": str(exc)}, 200
+        finally:
+            with self.lock:
+                self._reclaiming.discard(gpu)
+
     def command(self, command: dict[str, Any]) -> tuple[dict[str, Any], int]:
         if not isinstance(command, dict):
             return {"error": {"code": "invalid_command", "message": "JSON object required"}}, 400
@@ -1129,6 +1162,10 @@ class RuntimeService:
         payload = command.get("payload")
         if not isinstance(command_id, str) or not IDENTIFIER.fullmatch(command_id):
             return {"error": {"code": "invalid_command", "message": "valid command_id required"}}, 400
+        if command_type == "reclaim_idle_worker":
+            if command.get("node_id") != self.settings.node_id or not isinstance(payload, dict):
+                return {"error": {"code": "invalid_command", "message": "invalid reclaim envelope"}}, 400
+            return self._reclaim_idle_worker(payload)
         if command_type == "configure_workstations":
             if command.get("node_id") != self.settings.node_id or not isinstance(payload, dict):
                 return {"error": {"code": "invalid_command", "message": "invalid capacity envelope"}}, 400
@@ -1186,6 +1223,8 @@ class RuntimeService:
                         raise ValueError("workstation_id is outside the configured capacity")
                     if gpu not in self._ready_containers:
                         return {"accepted": False, "message": "GPU container is waiting for capacity or startup"}, 200
+                    if gpu in self._reclaiming:
+                        return {"accepted": False, "message": "idle GPU worker is exiting"}, 200
                     active = self.active.get(gpu)
                     member_ids = {item["identity"].get("workstation_id") for item in active.get("members", [])} \
                         if active and "members" in active else (

@@ -22,7 +22,7 @@ from core.scheduling import (
     TaskPlanItem,
 )
 from core.models import WorkstationState
-from core.task_catalog import TASK_NAMES, resident_profile
+from core.task_catalog import TASK_NAMES, configured_step_limit, resident_profile
 
 
 class SchedulerError(RuntimeError):
@@ -43,6 +43,38 @@ OCCUPIED_STATION_STATES = {"reserved", "preparing", "scene_ready", "running", "c
 
 def _wave_task(item: dict[str, Any]) -> tuple[str, bool]:
     return item["task_name"], "layout_id" in item
+
+
+def _layout_name(item):
+    seed = item.get("seed", 0)
+    return f"{item['task_name']}:{seed}:{item.get('layout_id', seed)}"
+
+
+def _reusable_group_size(world, free_slots, first_slot, first_layout, layouts):
+    """Count distinct compatible slots left after placing the first layout."""
+    if len(layouts) == 1:
+        return 1
+    remaining = list(layouts)
+    remaining.remove(first_layout)
+    matches = world.get("layouts", {})
+    choices = [set(matches.get(world["slots"].get(slot), ())) for slot in free_slots if slot != first_slot]
+    placed = {}
+
+    def place(layout, seen):
+        for slot, allowed in enumerate(choices):
+            if slot in seen or layout not in allowed:
+                continue
+            seen.add(slot)
+            if slot not in placed or place(placed[slot], seen):
+                placed[slot] = layout
+                return True
+        return False
+
+    for layout in remaining:
+        place(layout, set())
+        if len(placed) == len(choices):
+            break
+    return 1 + len(placed)
 
 
 def _resource_failure(result: dict[str, Any]) -> tuple[str, str] | None:
@@ -81,6 +113,7 @@ class SchedulerService:
         self._lock = threading.RLock()
         self._commands_changed = threading.Condition(self._lock)
         self._scene_drains: dict[str, str] = {}
+        self._last_reclaim: dict[str, tuple[str, float]] = {}
         self._db = sqlite3.connect(self.database_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -713,15 +746,17 @@ class SchedulerService:
                     {pool["resource_pool_id"] for pool in pools},
                     {station["workstation_id"] for station in stations},
                 )
+            reclaim = None
             if expired:
                 self._enqueue_reconciliation(node_id, expired)
             else:
-                self._dispatch_locked()
+                reclaim = self._dispatch_locked(reclaim_node=node_id)
             for batch_id in released_batches:
                 self._finish_stopping_batch(batch_id)
                 self._refresh_batch_state(batch_id)
         self._notify_commands()
-        return {"node_id": node_id, "state": state, "observed_at": now}
+        return {"node_id": node_id, "state": state, "observed_at": now,
+                **({"reclaim_idle_worker": reclaim} if reclaim else {})}
 
     def _apply_workstation_snapshot(
         self,
@@ -1931,7 +1966,7 @@ class SchedulerService:
         error = result.get("error")
         return isinstance(error, dict) and error.get("code") == "execution_wave_error"
 
-    def _dispatch_locked(self) -> None:
+    def _dispatch_locked(self, *, reclaim_node: str | None = None) -> dict[str, Any] | None:
         batches = self._db.execute("SELECT * FROM batches WHERE state='queued' OR state='running' ORDER BY created_at").fetchall()
         # A wait owns no workstation or policy session. Drop the intent when a
         # batch is stopped/paused or its item has already found another GPU.
@@ -1947,13 +1982,18 @@ class SchedulerService:
                 del self._scene_drains[pool_id]
         opening_pools = set()
         drain_requests = {}
+        reclaimable = {}
         wave_commands: dict[tuple[str, str, str, str], list[str]] = {}
         for batch in batches:
             config = json.loads(batch["config_json"])
             batch_id = batch["batch_id"]
             while True:
-                selection = self._next_candidate(batch_id, config["allocation_mode"], opening_pools, drain_requests)
+                blocked_workers = {}
+                selection = self._next_candidate(batch_id, config["allocation_mode"], opening_pools, drain_requests,
+                                                 reclaim_node, blocked_workers)
                 if selection is None:
+                    # Only consider eviction for demand still unsatisfied after normal placement.
+                    reclaimable.update(blocked_workers)
                     # Also reconcile batches persisted by older schedulers with
                     # stopped items but a queued batch state. No new execution
                     # event will arrive to make those batches resumable.
@@ -2052,8 +2092,35 @@ class SchedulerService:
                     (json.dumps(envelope), command_id),
                 )
         self._commands_changed.notify_all()
+        if reclaim_node and reclaimable:
+            return self._idle_reclaim_hint(reclaim_node, reclaimable)
+        return None
 
-    def _next_candidate(self, batch_id: str, mode: str, opening_pools, drain_requests):
+    def _idle_reclaim_hint(self, node_id, reclaimable):
+        # Give the last GPU time to report stable memory and take queued work
+        # before evicting another scene. A lost response must not block retries.
+        now = time.monotonic()
+        previous, sent = self._last_reclaim.get(node_id, (None, 0))
+        if previous and now - sent < 30:
+            row = self._db.execute("SELECT memory_stable FROM pools WHERE resource_pool_id=?",
+                                   (previous,)).fetchone()
+            if row and not row["memory_stable"]:
+                return None
+            reclaimable.pop(previous, None)
+        for pool_id, hint in reclaimable.items():
+            if self._db.execute(
+                "SELECT 1 FROM assignments WHERE resource_pool_id=? AND state!='released' "
+                "UNION ALL SELECT 1 FROM workstations WHERE resource_pool_id=? "
+                "AND (state!='idle' OR current_execution_id IS NOT NULL) LIMIT 1", (pool_id, pool_id),
+            ).fetchone():
+                continue
+            self._db.execute("UPDATE pools SET memory_stable=0 WHERE resource_pool_id=?", (pool_id,))
+            self._last_reclaim[node_id] = (pool_id, now)
+            return hint
+        return None
+
+    def _next_candidate(self, batch_id: str, mode: str, opening_pools, drain_requests,
+                        reclaim_node=None, blocked_workers=None):
         if mode == AllocationMode.AUTO.value:
             items = self._db.execute("SELECT * FROM items WHERE batch_id=? AND state='queued' ORDER BY ordinal", (batch_id,)).fetchall()
             requests = None
@@ -2062,25 +2129,20 @@ class SchedulerService:
             items = [self._item_row(batch_id, requests[0]["item_id"])] if requests else []
         if not items:
             return None
-        if mode == AllocationMode.AUTO.value and len(items) > 1:
-            active_rows = self._db.execute(
-                "SELECT i.item_json FROM assignments a JOIN items i ON i.item_id=a.item_id "
-                "WHERE a.batch_id=? AND a.state!='released'",
-                (batch_id,),
-            ).fetchall()
-            active_by_task: dict[str, int] = {}
-            for active_row in active_rows:
-                active_task = json.loads(active_row["item_json"])["task_name"]
-                active_by_task[active_task] = active_by_task.get(active_task, 0) + 1
-            items.sort(
-                key=lambda row: (
-                    active_by_task.get(json.loads(row["item_json"])["task_name"], 0),
-                    row["ordinal"],
-                ),
-            )
         request = requests[0] if requests else None
         requested_station = request["workstation_id"] if request else None
         config = json.loads(self._batch_row(batch_id)["config_json"])
+        # Keep layouts together even when the submitted plan interleaves tasks.
+        # Use the original task order so placing one item cannot reorder its peers.
+        values = {row["item_id"]: json.loads(row["item_json"]) for row in items}
+        task_order = {}
+        for entry in config.get("task_plan", ()):
+            task_order.setdefault(entry["task_name"], len(task_order))
+        items.sort(key=lambda row: task_order.get(values[row["item_id"]]["task_name"], len(task_order)))
+        queued_layouts = {}
+        for row in items:
+            value = values[row["item_id"]]
+            queued_layouts.setdefault(value["task_name"], []).append(_layout_name(value))
         rows = self._db.execute(
             "SELECT w.*,p.resource_pool_id,p.gpu_id,p.observed_at,p.memory_total_mib,p.memory_free_mib,"
             "p.memory_stable,p.active_json,p.stabilizing_execution_id,p.gpu_available,p.degraded_slots,"
@@ -2123,6 +2185,8 @@ class SchedulerService:
                           and row["memory_free_mib"] < config["gpu_safety_reserve_mib"] for row in rows):
             blocker = "gpu_safety_reserve"
         candidates = []
+        free_slots = {}
+        pool_tasks = {}
         pool_assignments = {}
         pool_profiles = {}
         node_runtimes = {}
@@ -2138,6 +2202,7 @@ class SchedulerService:
                     "JOIN items i ON i.item_id=a.item_id "
                     "WHERE a.resource_pool_id=? AND a.state!='released' ORDER BY a.rowid", (pool_id,),
                 ).fetchall()
+                pool_tasks[pool_id] = {json.loads(a["item_json"])["task_name"] for a in pool_assignments[pool_id]}
             active_assignments = pool_assignments[pool_id]
             active_execution_ids = set(json.loads(station["active_json"] or "[]"))
             pending_groups = set()
@@ -2154,10 +2219,7 @@ class SchedulerService:
             if resident and pool_id not in pool_profiles:
                 # Include reservations made earlier in this dispatch, before the
                 # next heartbeat can advertise the worker's actual scene.
-                pool_profiles[pool_id] = {
-                    resident_profile(json.loads(a["item_json"])["task_name"])
-                    for a in active_assignments
-                }
+                pool_profiles[pool_id] = {resident_profile(task) for task in pool_tasks[pool_id]}
             pending_wave = False
             if active_assignments:
                 station_capacity = self._db.execute(
@@ -2180,16 +2242,43 @@ class SchedulerService:
                 continue
             if station["memory_free_mib"] < config["gpu_safety_reserve_mib"]:
                 blocker = "gpu_safety_reserve"
+                if (station["node_id"] == reclaim_node and resident and not active_assignments
+                        and not active_execution_ids and pool_id in runtime.get("warm_worker_pools", [])):
+                    world = runtime.get("scene_routing", {}).get(pool_id, {})
+                    generation = world.get("generation")
+                    if generation and world.get("phase") == "ready":
+                        blocked_workers[pool_id] = {
+                            "resource_pool_id": pool_id, "generation": generation,
+                            "reserve_mib": config["gpu_safety_reserve_mib"],
+                        }
                 continue
             busy = max(len(active_assignments), len(active_execution_ids))
             candidates.append((station, runtime, pending_groups, busy))
+            free_slots.setdefault(pool_id, []).append(station["workstation_id"])
 
+        # Fill an existing group with the smallest worst-case step-limit gap.
+        # Unknown limits fall back to plan order and never block admission.
+        step_limits = {
+            pool: [limit for name in names if (limit := configured_step_limit(name)) is not None]
+            for pool, names in pool_tasks.items()
+        }
+        profile_demand = {}
+        if pool_profiles:
+            for name, pending in queued_layouts.items():
+                profile = resident_profile(name)
+                profile_demand[profile] = profile_demand.get(profile, 0) + len(pending)
+        selected = None
+        considered = set()
         for item in items:
-            item_value = json.loads(item["item_json"])
+            item_value = values[item["item_id"]]
             task = item_value["task_name"]
+            if task in considered:
+                continue
+            limit = configured_step_limit(task)
             profile = resident_profile(task) if pool_profiles else None
             seed = item_value.get("seed", 0)
-            layout = f"{task}:{seed}:{item_value.get('layout_id', seed)}"
+            layout = _layout_name(item_value)
+            layouts = queued_layouts[task]
             best = None
             wait = []
             reason = blocker
@@ -2207,8 +2296,9 @@ class SchedulerService:
                     wait.append((busy, pool_id))
                     reason = "waiting_for_scene_drain"
                     continue
-                # Reuse a matching live slot first, then fill a compatible
-                # group being opened this pass before starting another GPU.
+                # Prefer a GPU that fits the group. A single compatible live
+                # slot cannot take its neighbours unless they also match.
+                fit = min(len(layouts), len(free_slots[pool_id]))
                 rank = 1 if pool_id in opening_pools else 2
                 if resident and "scene_routing" in runtime:
                     owner = self._scene_drains.get(pool_id)
@@ -2221,14 +2311,21 @@ class SchedulerService:
                     if (pool_id not in opening_pools and world.get("phase") == "ready" and world.get("capacity") == capacity and key
                             and layout in world.get("layouts", {}).get(key, ())):
                         rank = 0
+                        fit = _reusable_group_size(world, free_slots[pool_id], station["workstation_id"], layout, layouts)
                     elif pool_id not in opening_pools and (busy or world.get("phase") == "draining"):
                         wait.append((busy, pool_id))
                         reason = "waiting_for_scene_drain"
                         continue
-                if best is None or rank < best[0]:
-                    best = rank, station, busy, resident and "scene_routing" in runtime
-                if rank == 0:
-                    break
+                # Finish filling the selected card before overflowing a large
+                # task. For a new task, avoid splitting a pair across cards.
+                gap = (max(abs(limit - other) for other in step_limits[pool_id])
+                       if limit is not None and step_limits[pool_id] else float("inf"))
+                # A rare hardware/render profile should not occupy a large
+                # empty card when a smaller one can run its entire queue.
+                unused = max(0, len(free_slots[pool_id]) - profile_demand[profile]) if resident else 0
+                priority = (task not in pool_tasks[pool_id], -fit, gap, rank, unused)
+                if best is None or priority < best[0]:
+                    best = priority, station, busy, resident and "scene_routing" in runtime
             if best is None:
                 # Reserve one draining GPU, leaving other cards open for compatible work.
                 if wait:
@@ -2240,18 +2337,27 @@ class SchedulerService:
                     self._db.execute("UPDATE manual_requests SET message=? WHERE request_id=? AND state='pending'",
                                      (reason, request["request_id"]))
                 continue
-            rank, station, busy, routing = best
-            drain_requests.pop(item["item_id"], None)
-            self._scene_drains = {pool: owner for pool, owner in self._scene_drains.items() if owner != item["item_id"]}
-            if routing and rank != 0 and not busy:
-                opening_pools.add(station["resource_pool_id"])
-            if request:
-                self._db.execute("UPDATE manual_requests SET state='reserved',message=NULL WHERE request_id=?", (request["request_id"],))
-            if item_value.get("blocked_reason") is not None:
-                item_value["blocked_reason"] = None
-                self._save_item(item_value["item_id"], item_value)
-            return item, station, station
-        return None
+            (different, _, gap, rank, _), station, busy, routing = best
+            considered.add(task)
+            order = (different, gap)
+            if selected is None or order < selected[0]:
+                selected = order, item, station, busy, routing, rank
+            if not different or not any(pool_tasks.values()):
+                break
+        if selected is None:
+            return None
+        _, item, station, busy, routing, rank = selected
+        item_value = values[item["item_id"]]
+        drain_requests.pop(item["item_id"], None)
+        self._scene_drains = {pool: owner for pool, owner in self._scene_drains.items() if owner != item["item_id"]}
+        if routing and rank != 0 and not busy:
+            opening_pools.add(station["resource_pool_id"])
+        if request:
+            self._db.execute("UPDATE manual_requests SET state='reserved',message=NULL WHERE request_id=?", (request["request_id"],))
+        if item_value.get("blocked_reason") is not None:
+            item_value["blocked_reason"] = None
+            self._save_item(item_value["item_id"], item_value)
+        return item, station, station
 
     @staticmethod
     def _workstation_index(workstation_id: str) -> int:

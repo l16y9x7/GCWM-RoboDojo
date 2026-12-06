@@ -181,9 +181,6 @@ def grasp_review(capture, records, step, failed, reviewed):
     if len(outcomes) > 5:
         outcomes = outcomes[:3] + ["..."] + outcomes[-2:]
     lines.append(". ".join(outcomes))
-    lines.append("Track the object against both pads and its support. "
-                 "If unclear, keep the grip and change viewpoint. "
-                 "For a miss or slip, give the likely cause or uncertainty and how to test a change.")
     selected = _select(capture, frames, starts)
     sheet = views.review_sheet(selected, step=step)
     for arm, start in starts.items():

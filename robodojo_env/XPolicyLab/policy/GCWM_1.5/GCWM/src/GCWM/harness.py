@@ -123,6 +123,8 @@ HARNESS_FILES = {
                     )
                     data["next"] = following["name"] if following else None
                     data["next_id"] = following["id"] if following else None
+                elif status == "active" and data.get("next_id") is None:
+                    data["next"], data["next_id"] = item["name"], item["id"]
                 self._write(data)
                 if capture and (status == "completed" or issue):
                     checkpoint = emit("plan.mark", {
@@ -197,7 +199,7 @@ HARNESS_FILES = {
                         "action_ok": None,
                     }, capture=False)
                 status = value("status")
-                if (value("blocked") or value("truncated") or feasible is False
+                if (value("blocked") or value("truncated") or feasible is False or value("reached") is False
                         or value("error") or value("ik_error") or value("success") is False):
                     status = "failed"
                 elif status is None:
@@ -234,8 +236,12 @@ HARNESS_FILES = {
                 if item is not None:
                     record["milestone_id"] = item["id"]
                     record["milestone"] = item["name"]
-                    if record.get("kind") == "preview":
+                    if record.get("kind") == "preview" or (
+                        record.get("kind") == "primitive_result" and item["status"] == "completed"
+                    ):
+                        # A later primitive can fail while this outcome still holds.
                         record["plan_status"] = item["status"]
+                        capture = False
                     else:
                         plan = Plan()._update(item["id"], record["plan_status"])
                 elif isinstance(ref, int) or plan.get("milestones"):
@@ -276,14 +282,14 @@ def seed_workspace(workspace: Path) -> list[str]:
 MILESTONE_EXAMPLE = """\
 ## Milestone format
 
-Register outcomes once in dependency order. Use stable IDs (assigned from 1)
-or unique names. Example during execution
+Register requested outcomes once in dependency order. IDs start at 1. Example
+in progress for two placements and a requested final pose
 
 ```json
 [
-  {"id": 1, "name": "survey", "target": "Identify the relevant region", "evidence": "The region is visible and distinguishable", "status": "completed"},
-  {"id": 2, "name": "align", "target": "Reach the intended alignment", "evidence": "The wrist view confirms alignment", "status": "active"},
-  {"id": 3, "name": "verify", "target": "Check the requested end state", "evidence": "The final observation meets the task criteria", "status": "pending"}
+  {"id":1,"name":"A placed","target":"A on its support","evidence":"A stays after release","status":"completed"},
+  {"id":2,"name":"B placed","target":"B at its destination","evidence":"B stays after release","status":"active"},
+  {"id":3,"name":"final pose","target":"requested arm pose","evidence":"measured pose matches","status":"pending"}
 ]
 ```
 
@@ -302,8 +308,7 @@ Report only changed milestones, e.g.
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "Study live views and any demo before writing milestones. Inspect details first if needed. "
-        "Before motion register the whole plan, including the final state. "
+        "After inspecting the scene and any demo, register the requested outcomes before motion. "
         "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
@@ -315,9 +320,8 @@ def build_harness_prompt(base_prompt: str) -> str:
         "verify.check(milestone, *, ok, evidence)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
-        "Start pending. set_next activates. Edits return changes. show() returns the full plan. "
-        "check_result records feedback. Preview feasibility and motion success cannot complete "
-        "a milestone. Verify live evidence with check(ok=bool, evidence=...). True completes, "
-        "False keeps active. This saves a checkpoint. Skip redundant marks.\n\n"
+        "Start pending. set_next activates. check_result logs a primitive. "
+        "Use check(ok=..., evidence=...) for an observed outcome. True completes it. "
+        "False keeps or makes it active. Each check saves a checkpoint. Record it once.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

@@ -40,9 +40,9 @@ approximate, especially near contact.
   After closing, `holding=True` suggests contact and `holding=None` means
   uncertain. When available, compare `width_m` with the intended contact span.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
-  Set `speed` on move_to or each moving side of move_both (0.05–1,
-  default 1). Slow down for precision. Use `robo.wait(steps)` briefly when
-  settling matters. It advances simulation while holding both arms and grips.
+  Omit `speed` for normal travel (default 1). A lower value on move_to or a
+  moving side of move_both adds steps along the same path. `robo.wait(steps)`
+  advances simulation while holding both arms and grips.
   `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space.
   A reachable endpoint alone gives no guarantee about intervening obstacles.
   Reach depends on orientation and height. If a downward pose cannot reach

@@ -57,6 +57,7 @@ def test_lookup_and_failure_review(robot, tmp_path):
     assert result.result["images"] == [
         "step_0001_sim_008_overview.jpg", "step_0001_error_review.jpg",
     ]
+    assert result.review_images == {1: "step_0001_error_review.jpg"}
     assert result.image_cameras == [None, None]
     overview, review = result.images
     sheet = Image.open(io.BytesIO(overview))
@@ -292,6 +293,7 @@ def test_failed_verification_reviews_once_without_motion(robot, tmp_path):
     ]
     first = tools.execute_tool("python", {"code": "pass"})
     assert first.result["images"] == ["check.png", "step_0001_error_review.jpg"]
+    assert first.review_images == {1: "step_0001_error_review.jpg"}
     assert first.image_contexts == [checkpoint, None]
     transcript = _Transcript(tmp_path)
     transcript.add({"role": "user"}, list(zip(first.result["images"], first.images)),
@@ -326,11 +328,13 @@ def _motion(robot, name, kwargs, samples, **summary):
 def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
     close = _motion(robot, "grip", dict(arm="left", gripper=1), [.9, .6, .3, .12, .027])
-    assert len(tools._attach_images({}, True, {}, [close]).images) == 1
+    ordinary = tools._attach_images({}, True, {}, [close])
+    assert len(ordinary.images) == 1 and ordinary.review_images == {}
     lift = _motion(robot, "move_pose", dict(arm="left", gripper=1, xyz=[0, 0, 1]),
                    [.027, .026, .025, 0, 0, 0, 0], reached=True)
     result = tools._attach_images({}, True, {}, [lift])
     assert result.result["images"][-1] == "grasp_0002_0003_review.jpg"
+    assert result.review_images == {3: "grasp_0002_0003_review.jpg"}
     assert len(result.images) == 2
     assert Image.open(io.BytesIO(result.images[-1])).size == (960, 864)
     transcript = _Transcript(tmp_path)
@@ -340,7 +344,7 @@ def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_pat
     assert parts[-1]["type"] == "image_url"
     caption = parts[-2]["text"]
     assert "step 2 0.027 -> step 3 0.000" in caption and "target reached" in caption
-    assert "likely cause" in caption and "how to test" in caption
+    assert "likely cause" not in caption  # Guidance lives in the prompt; captions carry observations.
     assert robot.sim_frames(2) == []
     transcript.publish()
     assert [f["sim_step"] for f in robot.sim_frames(2)] == [1, 5]
@@ -349,6 +353,92 @@ def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_pat
     blocked = _motion(robot, "move_pose", dict(arm="left", gripper=1), [], reached=False)
     assert not tools._attach_images({}, True, {}, [blocked]).images
     assert tools._error_review(4, {}, {}) is None
+
+
+@pytest.mark.parametrize("mode", ["advice", "timeout", "empty", "disabled"])
+def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, monkeypatch, mode):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    execute = tools.execute_tool
+    slip = {}
+
+    def action(name, args):
+        if name == "python" and args["code"] == "lift":
+            _motion(robot, "grip", dict(arm="left", gripper=1), [.6, .2, .027])
+            lift = _motion(robot, "move_pose", dict(arm="left", xyz=[0, 0, 1]),
+                           [.027, .026, 0, 0], reached=True)
+            result = tools._attach_images({}, True, {}, [lift])
+            slip["label"] = result.review_images[3]
+            return result
+        result = execute(name, args)
+        if name == "python" and result.images:
+            # A later verification can return an overview of the same failed step.
+            # Include a fresh, real montage alongside the requested original.
+            montage = robot._backend._capture.candidates(3, last_only=True)[0]
+            from GCWM.views import overview
+            result.images.append(overview(montage["images"], step=3))
+            result.image_cameras.append(None)
+            result.result["images"].append("recheck.jpg")
+            result.review_images[3] = "recheck.jpg"
+        return result
+
+    monkeypatch.setattr(tools, "execute_tool", action)
+    actions = iter([("python", {"code": "lift"}),
+                    ("python", {"code": "robo.show('cam_left_wrist', step=3, sim_step=1)"}),
+                    ("finish", {"status": "stuck", "summary": "checked"})])
+    actor, reviewer = [], []
+    intent = "Lift straight and keep the wrist angle fixed."
+    advice = "The fingers close further on the lift. Check whether the edge slips before changing contact."
+
+    def post(url, body, timeout_s):
+        if "tools" not in body:
+            reviewer.append((body, timeout_s, robot.sim_frames(3)))
+            if mode == "timeout":
+                raise TimeoutError("offline")
+            return 200, {"choices": [{"message": {"content": advice if mode == "advice" else ""}}],
+                         "usage": {"prompt_tokens": 12, "completion_tokens": 7,
+                                   "prompt_tokens_details": {"cached_tokens": 2}}}
+        actor.append(json.loads(json.dumps(body["messages"])))
+        name, args = next(actions)
+        call = {"id": str(len(actor)), "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+        return 200, {"choices": [{"message": {"content": intent, "tool_calls": [call]}}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 3}}
+
+    run = tmp_path / "run"
+    stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline", base_url="offline",
+                             api_key=None, max_turns=4, budget_s=120, out_dir=run, transport=post,
+                             execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "high"},
+                             review_plan=lambda: {"goal": "lift the load", "milestone_hint": "pickup",
+                                                  "milestone_target": "clear the support"})
+    assert len(actor) == 3 and stats["errors"] == [] and stats["status"] == "completed"
+    assert len(reviewer) == stats["review_requests"] == (mode != "disabled")
+    assert stats["requests"] == len(actor) + len(reviewer)
+    assert stats["input_tokens"] == (72 if mode in ("advice", "empty") else 60)
+    assert stats["output_tokens"] == (16 if mode in ("advice", "empty") else 9)
+    assert stats["cached_input_tokens"] == (2 if mode in ("advice", "empty") else 0)
+    feedback = json.loads(next(m["content"] for m in actor[1] if m["role"] == "tool"))
+    if mode == "advice":
+        assert feedback["execution_review"] == {"step": 3, "advice": advice}
+    else:
+        assert "execution_review" not in feedback
+        assert "Measured opening" in str(actor[1][-1]["content"])
+    assert any(p.get("image_url", {}).get("url", "").startswith("data:image/png")
+               for p in actor[2][-1]["content"])
+    if reviewer:
+        body, timeout, visible = reviewer[0]
+        assert visible == [] and 0 < timeout <= 30 and body["model"] == "offline"
+        assert body["reasoning_effort"] == "low" and body["max_tokens"] < 1024
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        context, image = body["messages"][1]["content"]
+        evidence = json.loads(context["text"])
+        assert evidence["actor_intent"] == intent and evidence["milestone_target"] == "clear the support"
+        assert [a["action"] for a in evidence["recent_actions"]] == ["grip", "move_pose"]
+        assert "0.027" in evidence["motion_evidence"] and "ACTOR_PRIVATE_HISTORY" not in str(body)
+        assert image == actor[1][-1]["content"][-1]
+        events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+        logged = [e for e in events if e.get("role") == "execution_reviewer"]
+        assert len(logged) == 1 and logged[0]["image"] == slip["label"]
+        assert logged[0]["ok"] == (mode == "advice")
 
 
 def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
@@ -360,7 +450,7 @@ def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
     caption = result.image_contexts[-1]["grasp_review"]
     assert "blocked within pose tolerance (arm stopped short)" in caption
     assert "target reached" not in caption
-    assert "keep the grip and change viewpoint" in caption
+    assert "Measured opening" in caption
 
 
 def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):

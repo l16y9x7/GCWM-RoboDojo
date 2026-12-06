@@ -1019,8 +1019,9 @@ class RobodojoRobot(RobotBase):
         it to a move_to pose after checking the path and room to close.
         'close' squeezes and pauses. 'release'
         opens the giver only after a successful close and your explicit visual
-        evidence of receiver contact. 'withdraw' moves the giver clear. Use
-        opening for open/release, e.g. a small release before withdrawal.
+        evidence of receiver contact. 'withdraw' moves the giver clear. Leave
+        opening unset for full release when clear. With a partial release,
+        confirm the giver's pads have disengaged before withdrawal.
         Poses preserve grip. preview=True checks geometry only, without motion
         or proof of contact. reached reports motion only. If holding is None,
         release requires confirmed=True after verifying contact in the images.

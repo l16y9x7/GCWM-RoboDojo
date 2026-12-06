@@ -100,6 +100,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "using only the listed APIs" in flat
     assert "implement Pick with arm motions and gripper commands" in flat
     assert "For any skill" in flat and "pause even when reached=True" in flat
+    assert "Use an automatic review immediately" in flat and "without a review" in flat
     assert "verify.check(milestone_id, ok=False, evidence=...)" in flat
     assert "Omit image_return" in flat
     assert "MoveTo" not in flat and "fixed base" in flat

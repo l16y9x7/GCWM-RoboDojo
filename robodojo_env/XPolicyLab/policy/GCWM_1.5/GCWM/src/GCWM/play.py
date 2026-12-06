@@ -300,6 +300,7 @@ def play_episode(
                 on_timeout=lambda: robo._stop_episode("timeout"),
                 initial_image_cameras=list(card.images),
                 opening_demo=opening_demo,
+                review_plan=milestone_recorder.context,
                 # a backend whose environment somebody else owns says when that owner has
                 # ended the episode
                 should_stop=getattr(backend, "episode_over", None),

@@ -168,9 +168,7 @@ class SchedulerHTTPSmokeTests(unittest.TestCase):
         ])
         started = self.client.request("POST", f"/v1/batches/{mixed['batch_id']}/start", {})
         first_wave = [item for item in started["items"] if item["state"] == "assigned"]
-        self.assertEqual({item["task_name"] for item in first_wave}, {
-            "stack_blocks", "stack_blocks_random",
-        })
+        self.assertEqual([item["task_name"] for item in first_wave], ["stack_blocks", "stack_blocks"])
         completed = self._wait_batch(mixed["batch_id"])
         self.assertEqual(completed["item_counts"], {"succeeded": 4})
         self.client.request("POST", "/v1/workstation-pool", {"size": 30})

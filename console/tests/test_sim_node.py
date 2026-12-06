@@ -4,6 +4,7 @@ import logging
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from core.models import utc_now
@@ -129,6 +130,28 @@ class SimNodeTests(unittest.TestCase):
     def tearDown(self):
         self.journal.close()
         self.temp.cleanup()
+
+    def test_reclaim_heartbeat_forwards_once_and_waits_for_new_samples(self):
+        agent = self.agent
+        agent._refresh_runtime(force=True)
+        for _ in range(self.config.memory_stable_samples):
+            agent._sample_host()
+        hint = {"resource_pool_id": "test-node-gpu-2", "generation": "resident_" + "a" * 32,
+                "reserve_mib": 8192}
+        self.scheduler.heartbeat = lambda *a, **kw: {"reclaim_idle_worker": hint}
+        with patch("sim_node.agent.threading.Thread") as thread:
+            agent._heartbeat()
+            agent._heartbeat()
+            thread.return_value.start.assert_called_once()
+            self.assertEqual([p["memory_stable"] for p in agent._snapshot_payload()[0]], [False, True])
+            thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
+        self.assertEqual(self.runtime.commands[-1]["payload"], hint)
+        self.assertEqual(self.runtime.commands[-1]["command_type"], "reclaim_idle_worker")
+        for _ in range(self.config.memory_stable_samples):
+            agent._sample_host()
+        self.assertFalse(agent._snapshot_payload()[0][0]["memory_stable"])
+        agent._refresh_runtime(force=True)
+        self.assertTrue(agent._snapshot_payload()[0][0]["memory_stable"])
 
     def test_default_gpu_configuration_uses_gpu_3_only(self):
         config = SimNodeConfig.from_env({

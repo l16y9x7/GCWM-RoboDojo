@@ -107,6 +107,62 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.service.close()
         self.temp.cleanup()
 
+    def test_reclaim_only_current_idle_resident_under_memory_pressure(self):
+        from sim_execution.station_worker import StationWorkers
+        from src.eval_client.resident import write_json
+
+        generation = "resident_" + "a" * 32
+        self.docker.settings = self.settings
+        workers = self.service.station_workers = StationWorkers(self.docker)
+        root = workers.gpu_dir("2") / generation
+        write_json(root.parent / "current.json", {"generation": generation})
+        write_json(root / "ready.json", {})
+        write_json(root / "scenes.json", {"phase": "ready", "slots": []})
+        process = MagicMock()
+        process.poll.return_value = None
+        workers.workers["2"] = process, root
+        pool = self.settings.node_id + "-gpu-2"
+        self.assertEqual(workers.scene_routing()[pool]["generation"], generation)
+        payload = {"resource_pool_id": pool, "generation": generation, "reserve_mib": 8192}
+        command = {"command_id": "reclaim", "command_type": "reclaim_idle_worker",
+                   "node_id": self.settings.node_id, "payload": payload}
+        def reclaim():
+            result, code = self.service.command(command)
+            self.assertEqual(code, 200)
+            return result["accepted"]
+
+        with patch.object(self.service, "_gpu_free_memory", return_value=8153) as free:
+            self.service.active["2"] = {"members": [{}]}
+            self.assertFalse(reclaim())
+            self.service.active.clear()
+            self.service.unresolved["run"] = {"gpu_index": "2"}
+            self.assertFalse(reclaim())
+            self.service.unresolved.clear()
+            payload["generation"] = "resident_" + "b" * 32
+            self.assertFalse(reclaim())
+            payload["generation"] = generation
+            free.return_value = 8192
+            self.assertFalse(reclaim())
+            free.return_value = 8153
+            pending = root / "pending" / "run.json"
+            write_json(pending, {})
+            self.assertFalse(reclaim())
+            pending.unlink()
+            self.assertEqual(self.docker.terminated_waves, [])
+            def check_admission(timeout):
+                response, code = self.service.command(self.command())
+                self.assertEqual(code, 200)
+                self.assertFalse(response["accepted"])
+                self.assertIn("exiting", response["message"])
+            process.wait.side_effect = check_admission
+            self.assertTrue(reclaim())
+            self.assertFalse(reclaim())
+        self.assertEqual(self.docker.terminated_waves, [("2", generation)])
+        process.wait.assert_called_once()
+        self.assertNotIn("2", workers.workers)
+        self.assertFalse((root.parent / "current.json").exists())
+        self.assertIn("2", self.docker.running_gpus)
+
     def test_default_runtime_gpu_configuration_uses_gpu_3_only(self):
         with patch.dict("os.environ", {}, clear=True):
             settings = Settings()

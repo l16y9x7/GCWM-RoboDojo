@@ -60,6 +60,8 @@ class ArmResult:
     image_contexts: list[dict[str, Any] | None] = field(default_factory=list)
     on_sent: dict[str, Callable[[], None]] = field(default_factory=dict)
     overview_sources: dict[tuple[int, str], str] = field(default_factory=dict)
+    # An observed execution issue and the composite image that shows it.
+    review_images: dict[int, str] = field(default_factory=dict)
 
     def combine_matching_overviews(self, labels: list[str]) -> None:
         """One identical observation can serve as both action feedback and milestone evidence."""
@@ -74,8 +76,10 @@ class ArmResult:
             )
             if action is None:
                 continue
-            self.image_contexts[index] = {**context, "also_action": action}
             label = labels[index]
+            if self.review_images.get(source.get("native_step")) == action:
+                self.review_images[source["native_step"]] = label
+            self.image_contexts[index] = {**context, "also_action": action}
             action_sent = self.on_sent.pop(action, None)
             checkpoint_sent = self.on_sent.get(label)
             if action_sent and checkpoint_sent:
@@ -317,9 +321,12 @@ class ArmToolkit:
                             if (review_reason(milestone) and step
                                     and self._image_return_override is None
                                     and self.images == "on-sim-step"):
+                                if camera == "overview":
+                                    result.review_images.setdefault(step, label)
                                 review = self._error_review(step, result.result, result.on_sent)
                                 if review:
                                     review_label, strip, review_context = review
+                                    result.review_images[step] = review_label
                                     labels.append(review_label)
                                     result.images.append(strip)
                                     result.image_cameras.append(None)
@@ -458,6 +465,7 @@ class ArmToolkit:
         on_sent = {}
         overview_sources = {}
         review_contexts = {}
+        review_images = {}
 
         def attach(label, data, camera=None):
             attached.append(label)
@@ -467,13 +475,13 @@ class ArmToolkit:
         if moved and policy in ("on-sim-step", "on-motion", "on-primitive"):
             for record in actions:
                 step = int(record.summary["step"])
-                failed = (
+                motion_issue = (
                     bool(getattr(record, "error", None) or record.summary.get("ik_error"))
                     or record.summary.get("reached") is False
                     or record.summary.get("success") is False
-                    or record.summary.get("blocked") is True
-                    or (record is actions[-1] and bool(result.get("exception")))
+                    or bool(record.summary.get("blocked"))
                 )
+                failed = motion_issue or (record is actions[-1] and bool(result.get("exception")))
                 send = record is actions[-1] or image_return == "all" or policy == "on-primitive"
                 if send:
                     frames = []
@@ -497,6 +505,8 @@ class ArmToolkit:
                             preview = views.overview(frame["images"], step=step, sim_step=index)
                             label = f"step_{step:04d}_{source}_overview.jpg"
                             attach(label, preview)
+                            if motion_issue:
+                                review_images[step] = label
                             if image_return != "all":
                                 overview_sources[step, views.frame_digest(frame["images"])] = label
                             if capture is not None:
@@ -508,6 +518,8 @@ class ArmToolkit:
                     if review:
                         label, strip, context = review
                         attach(label, strip)
+                        if motion_issue or not failed:  # Motion error or a measured grasp warning.
+                            review_images[step] = label
                         if context:
                             review_contexts[label] = context
         for label, camera, data in requested:
@@ -524,7 +536,7 @@ class ArmToolkit:
             result["images"] = attached
         contexts = [review_contexts.get(label) for label in attached] if review_contexts else []
         return ArmResult(result, images, image_cameras, image_contexts=contexts, on_sent=on_sent,
-                         overview_sources=overview_sources)
+                         overview_sources=overview_sources, review_images=review_images)
 
     def _budget_left(self, used: int) -> bool:
         """False once the decision budget is spent; ends the episode on the robot."""
@@ -590,25 +602,21 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Plan and act
 
-Before committing to milestones compare the live scene with any demo. Look for
-order, hand roles, support changes and release cues. Only live evidence counts.
-If a detail could change the plan, inspect it first and wait for the result.
-Skip unavailable examples. Never replay poses from these reference scenes.
-Use approximate gripper events to find contacts. At any time request three
-views with `robo.demo(frames=[35,40])` or `robo.demo(start=30, end=60, count=6)`
-(inclusive, zero-based, up to 8). `robo.demo()` recalls the grid. Keep the same
-example for details or select another with example=2.
+Before planning, compare the live scene with any demo for hand roles, support
+and release cues. If a detail could change the plan, inspect it first and wait
+for the result. Use live geometry for motion. Demo poses belong to reference scenes.
+`robo.demo()` recalls the grid. Use its gripper events to select three-view
+details with `robo.demo(frames=[35,40])` or `robo.demo(start=30, end=60, count=6)`
+at any time (zero-based, inclusive, up to 8). Select another example with example=2.
 
-Each turn, put these in the same reply.
-1. Result (only new evidence, uncertainty or changed milestone status). Compare
-   with the last check. Omit if nothing changed.
-2. Skill for motion. Give one compact dictionary per independent role, e.g.
+Each reply pairs a decision with its Python call.
+1. Report only new evidence or changed milestone status. Omit an empty update.
+2. For motion, give the skill and args for each independent role, e.g.
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","grasp_xyz":"p","entry":"down","closing_axis":"across rim"},"check":"pads straddle rim"}`
-   On continuation give ID, skill, phase, changed args and next check. Use live
-   world metres or Python variables. For queries alone just state the purpose.
-3. Call Python using those choices. Combine independent queries, plan updates,
-   checks and safe motions. Stop where new evidence matters. Reuse stable measurements.
-   Print only useful changes. Do not repeat the plan or code in prose.
+   On continuation give ID, skill, phase, changed args and next check. For
+   queries, state the purpose. Use world metres or Python variables.
+3. Combine independent queries, updates and safe motions. Stop at the first
+   decision that needs a new view. Reuse stable measurements.
 
 ## Skills
 
@@ -638,20 +646,20 @@ with preparation or retreat with the next approach. For dependencies try a
 shorter independent segment. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
 
-For uncertain reach or separation use `robo.preview_both`. Rank by clearance
-and prior results. Test at most four total before reassessing. Stop at the
-first suitable path and execute if safe. Avoid Cartesian grids. On refusal
-change contact, route or hand. Reuse checks only from unchanged starts.
-Inspect both outcomes. Both grips act immediately. Use dict(hold=True) to
-hold still. Each moving side takes move_to arguments without arm. A gripper-only
-side takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz. Record paired
-progress with verify.check_result and verify the outcome visually.
+Use `robo.preview_both` for uncertain reach or separation. Rank candidates by
+clearance and test at most four total before reassessing. Stop at the first suitable
+path. Avoid Cartesian grids. Reuse checks only from unchanged starts.
+Inspect both outcomes. Grip commands act at motion start. Use dict(hold=True)
+to hold still. A moving side takes move_to args without arm. A gripper-only side
+takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz.
 
 ## Motion rules
 
-Use normal speed in free space. For sensitive contact, shorten the stroke,
-reduce `speed` and observe displacement before continuing. Allow for sliding
-after contact ends. Use a short `robo.wait` only when settling affects a decision.
+Omit `speed` for approach in clear space, travel with a secure load and clear
+retreat. Slow only the short segment where contact or load stability requires
+it, then resume normal speed. If settling or an external response matters,
+use `robo.wait` and look for the expected change. If progress is visible,
+let it finish. If nothing changes, check the trigger before waiting again.
 
 ### Support during contact
 
@@ -668,9 +676,9 @@ Verify stability before continuing. Release only when the result holds.
 
 ### Grasp and test
 
-- Plan back from release and withdrawal. Choose a hand that can reach both
-  poses with little reorientation. Track the object relative to the pads.
-  Keep a viable wrist orientation across waypoints and avoid reversing turns.
+- Plan back from release and withdrawal. Choose a hand and grasp that can
+  reach both poses with the load oriented for placement. Carry directly when
+  feasible. Before staging, check the receiving grasp and its route to the goal.
 - For difficult grasps, briefly compare contacts. Treat friction as uncertain.
   Choose the closing axis across opposing faces. Consider a wider rigid span
   or a load-bearing feature. For thin or obstructed parts, compare top,
@@ -680,9 +688,11 @@ Verify stability before continuing. Release only when the result holds.
   could eject the part, reposition. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
-- For uncertain holds, test just clear of support at fixed wrist orientation.
-  Compare wrist views to check the load stays fixed relative to both pads.
-  Recheck after turning or changing support. Opening alone is inconclusive.
+- On each new pickup, test just clear of support at fixed wrist orientation.
+  End the call on that first short lift. Before turning or carrying sideways,
+  confirm in its returned views that the intended feature lifted with the
+  fingers and stayed fixed relative to both pads. For a flexible object,
+  track the gripped feature. One clear observation suffices. Opening alone is inconclusive.
 
 ### Lift and transport
 
@@ -694,22 +704,22 @@ point to any part of the load or fingers, allowing for tilt, swing and settling.
 Aim for about 0.05 m of free space when feasible. Increase the margin with
 uncertainty. Bound hidden geometry or inspect another view.
 
-Lift clear before crossing an edge. Check actual height and hold. Record
-estimated clearance and assumptions in the lift evidence. If clearance
-is insufficient, lift higher within reach, reroute or change the grasp.
-Recheck after rotation or scene changes. For delicate holds use short,
-smooth moves and recheck contact between moves.
+Lift clear before crossing an edge. Check actual height and hold, and record
+clearance in the lift evidence. If needed, lift higher within reach or reroute.
+Recheck the grasp after a rotation, contact or visible load shift.
 
 ### Unexpected outcomes
 
-For any skill, if the observed effect misses your check, pause even when
-reached=True. Record the discrepancy on the active milestone with
-`verify.check(milestone_id, ok=False, evidence=...)`. Omit image_return.
-End the call to inspect the review before moving again. Identify the first
-sign of trouble by step and frame when visible. For grasps trace contact
-and opening from approach through lift. If evidence is missing, inspect the
-current state. Before retrying, give the likely cause or uncertainty, the
-parameter or strategy to change and how to check the result.
+For any skill, if the expected change is missing, pause even when reached=True.
+Use an automatic review immediately. For a newly observed mismatch without
+a review, call `verify.check(milestone_id, ok=False, evidence=...)` once.
+Use the same check to reopen a completed outcome when it visibly regresses.
+Omit image_return. End the call to inspect the review before moving again.
+If the montage supports the reviewer's advice, act on it. If it shows the
+check passed, continue. If uncertain, find the first sign of trouble by step
+and frame or use `robo.show` for the specific original. For grasps compare
+object motion with pad contact and measured opening. Change one relevant
+parameter and check its effect. After a repeated miss, switch contact, route or hand.
 
 If contact is unclear, keep the grip and check from another angle. If the
 load shifts unexpectedly, stop lifting or carrying. Before regrasping,
@@ -718,12 +728,12 @@ the next approach. Locate a lost object again.
 
 ### Placement
 
-Align the held object over the destination while clear. Recheck the offset
-from the pads to its bottom. For a supported placement, descend toward
-support height plus that offset at the grasp point. Check the sweep of both
-opening fingers, the wrist and the retreat against completed placements.
-Confirm support before release. Withdraw along a clear exit, then verify
-stability before crossing the scene.
+Align while clear, then descend to support height plus the pad-to-bottom
+offset. Check finger, wrist and retreat clearance. Once supported, open
+fully where room allows. With a partial release, confirm both pads disengaged
+before retreat. Check the requested relation and stability. Leave a satisfactory
+placement alone. If the apparent offset is within measurement uncertainty,
+inspect another view before disturbing completed work.
 
 ### Insert, Transfer and Home
 
@@ -741,9 +751,9 @@ stability before crossing the scene.
   visual confirmation. Verify retention, then 'withdraw' the giver with pose.
   Verify the object follows the receiver on a small test move.
 - Follow the requested final state. For a required hold do not open, withdraw
-  or home that hand. Otherwise clear obstacles before returning, one arm at a
-  time if needed. Recheck disturbed milestones and final conditions. Get
-  independent evidence when uncertainty exceeds tolerance.
+  or home that hand. Plan room and time for required release, retreat and Home.
+  Start that sequence once the other required work is complete. Recheck
+  disturbed milestones and verify the final state from observable evidence.
 """
 
 

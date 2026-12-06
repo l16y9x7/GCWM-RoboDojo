@@ -24,6 +24,7 @@ def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
     assert [item["status"] for item in plan] == ["completed", "active", "pending"]
     assert [(m["id"], m["status"]) for m in plan[:2]] == [(m["id"], m["status"]) for m in summary]
     assert "only changed milestones" in prompt
+    assert all(m["name"] not in {"survey", "verify"} for m in plan)
     assert all("target" in m and "evidence" in m for m in plan)
     assert all(set(m) == {"id", "status"} for m in summary)
     assert "observation=" not in prompt
@@ -79,6 +80,10 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
         assert report["status"] == "preview" and report["feasible"] == preview["feasible"]
         assert report["ok"] is None and report["action_ok"] is None
         assert report["plan_status"] == plan.show()["milestones"][0]["status"] == "completed"
+    for reached, expected in [(True, "passed"), (False, "failed")]:
+        report = harness.Verify().check_result(1, {"reached": reached})
+        assert report["status"] == expected and report["plan_status"] == "completed"
+        assert plan.show()["milestones"][0]["status"] == "completed"
     # Existing callers can still mark a verified milestone with the old spelling.
     plan.mark("grasp", "confirmed")
 
@@ -106,6 +111,10 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     assert events[-1][1]["milestone"]["id"] == 3
     assert [m["status"] for m in plan.show()["milestones"]] == ["completed", "active", "completed"]
     assert harness.Verify().check_result(2, {"status": "passed"})["milestone_id"] == 2
+    harness.Verify().check(2, ok=True, evidence="stable")
+    assert plan.show()["next_id"] is None
+    harness.Verify().check(1, ok=False, evidence="visibly displaced")
+    assert plan.show()["next_id"] == 1 and plan.show()["milestones"][0]["status"] == "active"
     with pytest.raises(KeyError, match="repeat only the check"):
         harness.Verify().check_result("lift move", {"status": "passed"})
     for name in tuple(sys.modules):
@@ -139,6 +148,7 @@ def test_milestone_recorder_uses_only_available_views_at_exact_step(tmp_path):
             return png
 
     recorder = MilestoneRecorder(Robot(), workspace, tmp_path / "result")
+    assert recorder.context()["milestone_target"] == "on support"
     checkpoint = recorder(
         "plan.mark",
         {

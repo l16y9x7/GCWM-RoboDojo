@@ -80,6 +80,8 @@ class SimNodeAgent:
         self._outbox_retry_at = 0.0
         self._outbox_failures = 0
         self._capacity_revision: str | None = None
+        self._reclaiming: set[str] = set()
+        self._refresh_after_reclaim: set[str] = set()
 
     def request_stop(self, *_: Any) -> None:
         self._stop.set()
@@ -200,6 +202,8 @@ class SimNodeAgent:
         if not force and now - self._last_runtime_poll < self.config.runtime_poll_interval_s:
             return
         self._last_runtime_poll = now
+        with self._snapshot_lock:
+            refresh = self._refresh_after_reclaim.copy()
         try:
             status = self.runtime.status()
             if not isinstance(status.get("workstations", []), list):
@@ -211,6 +215,7 @@ class SimNodeAgent:
                     raise HttpApiError("runtime process state is invalid")
             with self._snapshot_lock:
                 self._runtime_status = status
+                self._refresh_after_reclaim.difference_update(refresh)
                 self._runtime_error = None
                 self._last_runtime_success = time.monotonic()
         except HttpApiError as exc:
@@ -326,8 +331,41 @@ class SimNodeAgent:
             payload["workstations"] = stations
         response = self.scheduler.heartbeat(self.config.node_id, payload,
                                              **({"timeout_s": timeout_s} if timeout_s is not None else {}))
+        hint = response.get("reclaim_idle_worker")
+        if isinstance(hint, dict):
+            self._request_reclaim(hint)
         log_event(self.logger, logging.DEBUG, "node_heartbeat_sent", node_id=self.config.node_id,
                   state=response.get("state", state), gpu_count=len(pools), workstation_count=len(stations))
+
+    def _request_reclaim(self, hint):
+        pool = hint.get("resource_pool_id")
+        gpu = next((g for g in self.config.gpu_indices if pool == f"{self.config.node_id}-gpu-{g}"), None)
+        with self._snapshot_lock:
+            if gpu is None or gpu in self._reclaiming or gpu in self._refresh_after_reclaim:
+                return
+            self._reclaiming.add(gpu)
+        # Docker shutdown must not block heartbeats or other GPUs' command delivery.
+        threading.Thread(target=self._reclaim_idle_worker, args=(gpu, hint), daemon=True).start()
+
+    def _reclaim_idle_worker(self, gpu, hint):
+        try:
+            response = self.runtime.command({
+                "command_id": f"cmd_reclaim_{gpu}", "command_type": "reclaim_idle_worker",
+                "node_id": self.config.node_id, "payload": hint,
+            })
+            log_event(self.logger, logging.INFO, "idle_worker_reclaim", gpu_index=gpu,
+                      generation=hint.get("generation"), accepted=response.get("accepted"),
+                      reason=response.get("message"))
+        except HttpApiError as exc:
+            log_event(self.logger, logging.WARNING, "idle_worker_reclaim_failed", gpu_index=gpu, reason=str(exc))
+        finally:
+            # Require fresh cold/warm metadata and a new stable memory window,
+            # even if the HTTP response was lost during shutdown.
+            with self._snapshot_lock:
+                self._gpu_history[gpu].clear()
+                self._gpu_stable[gpu] = False
+                self._refresh_after_reclaim.add(gpu)
+                self._reclaiming.discard(gpu)
 
     def _snapshot_payload(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         with self._snapshot_lock:
@@ -357,7 +395,8 @@ class SimNodeAgent:
             pool_id = reading.resource_pool_id(self.config.node_id)
             runtime_pool = runtime_pools.get(reading.gpu_index) or runtime_pools.get(reading.gpu_id, {})
             stable = self._gpu_stable.get(reading.gpu_index, False) and ready
-            if runtime_pool.get("memory_stable") is False:
+            if (runtime_pool.get("memory_stable") is False or reading.gpu_index in self._reclaiming
+                    or reading.gpu_index in self._refresh_after_reclaim):
                 stable = False
             pool_payload = {
                 "resource_pool_id": pool_id, "gpu_id": reading.gpu_id,

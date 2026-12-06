@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
+from .execution_review import review_messages
 from .milestone_status import milestone_status, review_reason
 from .views import frame_label
 
@@ -328,10 +329,12 @@ class _Transcript:
                         superseded.append(part)
                     elif (key := part.milestone_key()) is not None:
                         latest[key] = part
-            # Keep historical evidence together, then show the action views in execution order.
+            # The latest diagnosed view also survives a one-image context limit.
+            diagnosed = captions if not opening and captions else {}
             batch = zip(images, cameras, contexts, strict=True)
             for (name, data), camera, context in sorted(
-                batch, key=lambda item: 2 if (item[2] or {}).get("grasp_review") else int(item[2] is None)
+                batch, key=lambda item: (item[0][0] in diagnosed,
+                                         bool((item[2] or {}).get("grasp_review")), item[2] is None)
             ):
                 sent_part = image_part(data)
                 if (reuse and name.startswith("official_demo_") and
@@ -383,7 +386,7 @@ class _Transcript:
                     caption = (
                         _milestone_caption(entry.context)
                         if key is not None and entry.context is not None
-                        else review or label or _view_caption(name)
+                        else label or review or _view_caption(name)
                     )
                     entry.annotation = {"type": "text", "text": caption}
                     parts_sent.append(entry.annotation)
@@ -634,6 +637,8 @@ def run_openai_agent(
     max_context_images: int = 40,
     history_image_cameras: list[str] | tuple[str, ...] | None = None,
     history_milestones_only: bool = False,
+    execution_reviewer: bool = False,
+    review_plan: Callable[[], dict[str, Any]] | None = None,
     initial_image_cameras: list[str | None] | None = None,
     opening_demo: tuple[str, bytes] | None = None,
     nudges: int = DEFAULT_NUDGES,
@@ -651,7 +656,7 @@ def run_openai_agent(
     ``on_timeout`` is called first) or ``error`` (the provider failed after
     ``retries``); ``returncode`` is 0 clean, 2 after a provider error, ``None`` on
     timeout.  ``extra_body`` is merged into
-    every request (``reasoning_effort``, ``chat_template_kwargs`` ...).
+    every actor request (``reasoning_effort``, ``chat_template_kwargs`` ...).
     ``tool_choice`` is OpenAI's: ``auto`` lets the model answer in text,
     ``required`` makes every reply a tool call (``python`` or ``finish``),
     which small thinking models need (they otherwise think and emit nothing).
@@ -770,6 +775,8 @@ def run_openai_agent(
     errors: list[str] = []
     warnings: list[str] = []
     requests = 0
+    review_requests = 0
+    reviewed_steps: set[int] = set()
     nudges_left = max(0, nudges)
     malformed_streak = 0
     max_malformed_streak = 3
@@ -786,6 +793,74 @@ def run_openai_agent(
 
     def over() -> bool:
         return bool(should_stop is not None and should_stop())
+
+    def account_usage(raw: dict | None) -> dict[str, int]:
+        usage = _usage_fields(raw)
+        for key in totals:
+            totals[key] += usage[key]
+        request_profile.append(totals["prompt"])
+        return usage
+
+    def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
+                 call_id: str) -> tuple[str, str] | None:
+        nonlocal review_requests
+        candidates = result.review_images.keys() - reviewed_steps
+        if (not candidates or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
+                or arm_toolkit.robo._reported_success() or over()):
+            return None
+        # One diagnosis per tool result, focused on the latest unresolved action.
+        step = max(candidates)
+        label = result.review_images[step]
+        reviewed_steps.add(step)
+        timeout = min(30.0, request_timeout_s, remaining() / 2)
+        if timeout <= 0:
+            return None
+        try:
+            data = dict(images)[label]
+            messages = review_messages(result, step, label, image_part(data), intent,
+                                       review_plan() if review_plan else {}, arm_toolkit.robo._ledger.records)
+        except Exception as exc:
+            event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
+            return None
+        body: dict[str, Any] = {"model": model, "messages": messages}
+        extra = extra_body or {}
+        token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
+        limit = extra.get(token_field, max_tokens)
+        if limit:
+            body[token_field] = min(768, limit)
+        effort = extra.get("reasoning_effort")
+        if effort:
+            body["reasoning_effort"] = "low" if effort in ("medium", "high", "xhigh") else effort
+
+        review_requests += 1
+        event("execution_review_start", request_round=request_rounds, step=step, call_id=call_id, image=label)
+        started_review = time.perf_counter()
+        code, advice, error, usage = 0, "", None, {}
+        try:
+            code, payload = post(url, body, timeout)
+            if code == 200 and isinstance(payload, dict):
+                usage = account_usage(payload.get("usage"))
+                choices = payload.get("choices") or []
+                reply = choices[0].get("message", {}) if choices else {}
+                content = reply.get("content")
+                if isinstance(content, str) and not reply.get("tool_calls"):
+                    advice = content.strip()[:800]
+                if not advice:
+                    error = "no text diagnosis"
+            else:
+                error = f"HTTP {code}"
+        except Exception as exc:
+            error = type(exc).__name__
+        elapsed = round(time.perf_counter() - started_review, 3)
+        if code == 200:
+            request_latency.append(elapsed)
+        event("request", role="execution_reviewer", request_round=request_rounds,
+              call_id=call_id, step=step, image=label, latency_s=elapsed, status_code=code,
+              ok=bool(advice), error=error, usage=usage, advice=advice)
+        if not advice:
+            return None
+        result.result = {"execution_review": {"step": step, "advice": advice}, **result.result}
+        return label, f"Execution review | step {step}"
 
     def wait(seconds: float) -> None:
         """Sleep, in slices short enough to notice that the episode has been ended."""
@@ -899,10 +974,7 @@ def run_openai_agent(
                 else:
                     status, returncode = "error", 2
                 break
-            usage = _usage_fields(response.get("usage"))
-            for key in totals:
-                totals[key] += usage[key]
-            request_profile.append(totals["prompt"])  # cumulative
+            usage = account_usage(response.get("usage"))
             choice = response["choices"][0]
             finish_reasons.append(choice.get("finish_reason"))
             message = choice.get("message") or {}
@@ -960,6 +1032,7 @@ def run_openai_agent(
             pending_contexts: list[dict[str, Any] | None] = []
             pending_callbacks = {}
             pending_overviews = {}
+            review_captions = {}
             malformed = 0
             for index, call in enumerate(calls):
                 function = call.get("function") or {}
@@ -981,9 +1054,6 @@ def run_openai_agent(
                 tool_requests.append(
                     {"request": requests, "tool": name, "elapsed_s": round(elapsed, 3)}
                 )
-                transcript.add(
-                    {"role": "tool", "tool_call_id": call_id, "content": _tool_result_text(result)}
-                )
                 names = result.result.get("images") or []
                 call_images: list[tuple[str, bytes]] = []
                 call_cameras: list[str | None] = []
@@ -1001,6 +1071,13 @@ def run_openai_agent(
                     )
                     call_cameras.append(cameras[position])
                     call_contexts.append(contexts[position])
+                if execution_reviewer and name == "python" and result.review_images:
+                    caption = diagnose(result, call_images, content if isinstance(content, str) else "", call_id)
+                    if caption:
+                        review_captions[caption[0]] = caption[1]
+                transcript.add(
+                    {"role": "tool", "tool_call_id": call_id, "content": _tool_result_text(result)}
+                )
                 if call_images:
                     pending_callbacks.update(result.on_sent)
                     pending_overviews.update(result.overview_sources)
@@ -1041,6 +1118,7 @@ def run_openai_agent(
                     image_cameras=pending_cameras,
                     image_contexts=pending_contexts,
                     caption_views=True,
+                    captions=review_captions,
                     on_sent=pending_callbacks,
                     overview_sources=pending_overviews,
                     image_limit=max_context_images,
@@ -1080,7 +1158,8 @@ def run_openai_agent(
         "output_tokens": totals["completion"],
         "reasoning_output_tokens": totals["reasoning"],
         "total_tokens": totals["prompt"] + totals["completion"],
-        "requests": requests,
+        "requests": requests + review_requests,
+        "review_requests": review_requests,
         "request_profile": request_profile,
         "request_latency_s": request_latency,
         "finish_reasons": finish_reasons,
@@ -1103,6 +1182,7 @@ def run_openai_agent(
             "max_tokens": max_tokens,
             "extra_body": extra_body or {},
             "tool_choice": tool_choice,
+            "execution_reviewer": execution_reviewer,
             "image_max_side": image_max_side,
             "max_context_images": max_context_images,
             "history_image_cameras": (

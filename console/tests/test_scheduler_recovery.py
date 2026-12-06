@@ -1136,6 +1136,119 @@ class SceneRoutingTests(unittest.TestCase):
             {"task_name": task, "seed": 0, "layout_id": 0} for task in tasks]})
         return self.service.start_batch(batch["batch_id"])
 
+    def test_idle_memory_reclaim_requires_demand_then_fresh_cold_budget(self):
+        snapshot = self.snapshot([False])
+        pool = snapshot["resource_pools"][0]
+        pool["memory_free_mib"] = 8153
+        runtime = snapshot["metadata"]["runtime"]
+        generation = "resident_" + "a" * 32
+        runtime["scene_routing"]["node-gpu-0"]["generation"] = generation
+        self.service.register_node(snapshot)
+        beat = lambda: self.service.heartbeat("node", snapshot)
+        self.assertNotIn("reclaim_idle_worker", beat())
+        batch_id = self.start(0)["batch_id"]
+        self.assertEqual(beat()["reclaim_idle_worker"], {
+            "resource_pool_id": "node-gpu-0", "generation": generation, "reserve_mib": 8192,
+        })
+        runtime.update(scene_routing={}, warm_worker_pools=[])
+        pool.update(memory_free_mib=20000, memory_stable=False)
+        self.assertNotIn("reclaim_idle_worker", beat())
+        state = lambda: self.service.get_batch(batch_id)["items"][0]["state"]
+        self.assertEqual(state(), "queued")
+        pool.update(memory_free_mib=10000, memory_stable=True)
+        beat()
+        self.assertEqual(state(), "queued")
+        pool.update(memory_free_mib=12500)
+        beat()
+        self.assertEqual(state(), "assigned")
+
+    def test_reclaim_skips_busy_gpu_and_satisfied_demand(self):
+        snapshot = self.snapshot([True, False])
+        runtime = snapshot["metadata"]["runtime"]
+        for world in runtime["scene_routing"].values():
+            world["generation"] = "resident_" + "a" * 32
+        snapshot["resource_pools"][0]["memory_free_mib"] = 4000
+        self.service.register_node(snapshot)
+        self.start(1)
+        self.assertNotIn("reclaim_idle_worker", self.service.heartbeat("node", snapshot))
+        snapshot["resource_pools"][1]["memory_free_mib"] = 4000
+        self.start(2)
+        self.assertNotIn("reclaim_idle_worker", self.service.heartbeat("node", snapshot))
+
+    def test_one_waiting_item_does_not_evict_every_idle_gpu(self):
+        snapshot = self.snapshot([False, False])
+        runtime = snapshot["metadata"]["runtime"]
+        for i, pool in enumerate(snapshot["resource_pools"]):
+            pool["memory_free_mib"] = 5000
+            runtime["scene_routing"][pool["resource_pool_id"]]["generation"] = f"resident_{i:032x}"
+        self.service.register_node(snapshot)
+        batch = self.start(4)
+        hint = self.service.heartbeat("node", snapshot)["reclaim_idle_worker"]
+        self.assertEqual(hint["resource_pool_id"], "node-gpu-0")
+        pool = snapshot["resource_pools"][0]
+        pool.update(memory_stable=False, memory_free_mib=18000)
+        runtime["warm_worker_pools"].remove("node-gpu-0")
+        del runtime["scene_routing"]["node-gpu-0"]
+        self.assertNotIn("reclaim_idle_worker", self.service.heartbeat("node", snapshot))
+        pool.update(memory_stable=True)
+        self.assertNotIn("reclaim_idle_worker", self.service.heartbeat("node", snapshot))
+        self.assertEqual(self.service.get_batch(batch["batch_id"])["items"][0]["state"], "assigned")
+
+    def test_interleaved_layouts_run_in_pairs_on_the_same_gpu(self):
+        snapshot = self.snapshot([False, False])
+        snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
+        self.service.register_node(snapshot)
+        plan = [{"task_name": task, "seed": 1, "layout_id": layout}
+                for layout in (0, 1) for task in ("stack_bowls", "stack_blocks")]
+        batch = self.service.create_batch({"policy_id": "policy", "task_plan": plan})
+        rows = self.service.start_batch(batch["batch_id"])["items"]
+        self.assertEqual([x["resource_pool_id"] for x in rows],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-0", "node-gpu-1"])
+
+    def test_pair_prefers_room_for_both_over_one_hot_slot(self):
+        self.service.register_node(self.snapshot([True, False]))
+        rows = self.start(0, 7)["items"]
+        self.assertEqual([x["resource_pool_id"] for x in rows], ["node-gpu-1"] * 2)
+
+    def test_pair_skips_last_single_slot_then_backfills_it(self):
+        snapshot = self.snapshot([False, False])
+        snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
+        self.service.register_node(snapshot)
+        plan = [{"task_name": task, "seed": 0, "layout_id": layout} for task, layout in (
+            ("stack_blocks", 0), ("stack_bowls", 0), ("stack_bowls", 1), ("stack_blocks_random", 0),
+        )]
+        batch = self.service.create_batch({"policy_id": "policy", "task_plan": plan})
+        rows = self.service.start_batch(batch["batch_id"])["items"]
+        self.assertEqual([x["resource_pool_id"] for x in rows],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-1", "node-gpu-0"])
+
+    def test_large_task_spills_over_instead_of_waiting_for_one_gpu(self):
+        self.service.register_node(self.snapshot([False, False]))
+        rows = self.start(5, 6, 7)["items"]
+        self.assertEqual([x["resource_pool_id"] for x in rows], ["node-gpu-0", "node-gpu-0", "node-gpu-1"])
+
+    def test_cross_task_groups_prefer_nearby_simulation_limits(self):
+        snapshot = self.snapshot([False, False])
+        snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
+        self.service.register_node(snapshot)
+        # The submitted order alternates short and long tasks. All four use
+        # the same hardware and render interval.
+        batch = self.start_tasks("deposit_coin", "pack_objects_into_box", "insert_key", "play_stacking_toy")
+        self.assertEqual([x["resource_pool_id"] for x in batch["items"]],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-0", "node-gpu-1"])
+
+    def test_step_proximity_does_not_split_two_layouts_of_one_task(self):
+        snapshot = self.snapshot([False, False])
+        snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
+        self.service.register_node(snapshot)
+        plan = [{"task_name": task, "seed": 0, "layout_id": layout} for task, layout in (
+            ("deposit_coin", 0), ("insert_key", 0), ("deposit_coin", 1), ("insert_key", 1),
+        )]
+        batch = self.service.create_batch({"policy_id": "policy", "task_plan": plan})
+        rows = self.service.start_batch(batch["batch_id"])["items"]
+        self.assertEqual([x["resource_pool_id"] for x in rows],
+                         ["node-gpu-0", "node-gpu-1", "node-gpu-0", "node-gpu-1"])
+
     def test_render_interval_splits_initial_wave_but_allows_compatible_tasks(self):
         snapshot = self.snapshot([False, False])
         # GPU 0 has room for all three. Capacity alone must not decide placement.
@@ -1146,8 +1259,9 @@ class SceneRoutingTests(unittest.TestCase):
         snapshot["metadata"]["runtime"].update(scene_routing={}, warm_worker_pools=[])
         self.service.register_node(snapshot)
         batch = self.start_tasks("stack_bowls_random", "store_laptop_and_headphones", "deposit_coin")
+        # The two compatible tasks fit the smaller card exactly.
         self.assertEqual([i["resource_pool_id"] for i in batch["items"]],
-                         ["node-gpu-0", "node-gpu-1", "node-gpu-0"])
+                         ["node-gpu-1", "node-gpu-0", "node-gpu-1"])
         sizes = {c["payload"]["task_name"]: c["payload"]["target_wave_size"]
                  for c in self.service.poll_commands("node", 0)}
         self.assertEqual(sizes, {"stack_bowls_random": 2, "deposit_coin": 2,
