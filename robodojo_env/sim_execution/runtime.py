@@ -21,6 +21,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Thread
 
+from env.reward_manager.diagnostics import score_diagnostics_path
 from .result_publisher import ResultPublisher, result_files
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2350,7 +2351,8 @@ class RuntimeService:
                        str((result.get("error") or {}).get("message") or "")
                        if result.get("error") else "RoboDojo reported task failure"),
         })
-        files = result_files(report_path, log_path)
+        score_log = score_diagnostics_path(self.settings.results_path, payload["simulation_run_id"])
+        files = result_files(report_path, log_path, score_log=score_log)
         video_files = [(path, kind) for path, kind in files if kind == "video"]
         result_files_only = [(path, kind) for path, kind in files if kind != "video"]
         artifact_context = {**payload, "started_at": result.get("started_at"),

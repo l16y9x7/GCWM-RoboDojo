@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from XPolicyLab.utils import prompt_capture
+from XPolicyLab.utils.prompt_archive import compact_page, export_page
 from XPolicyLab.utils.prompt_html import render_request_html
 from XPolicyLab.utils.result_paths import allocate_result_directory
 
@@ -82,8 +83,11 @@ def test_outgoing_attempts_preserve_images_tools_and_text_in_place(host):
             client.post(url, json=body)
             client.post("https://example.invalid/segment", json=body)
     assert len(hooks) == 4
-    pages = sorted(logs.iterdir())
+    pages = sorted(logs.glob("call_*.html"))
     assert [p.name for p in pages] == [f"call_{n:06d}.html" for n in (1, 2, 3)]
+    sources = PromptParts(pages[0].read_text(encoding="utf-8")).images
+    assert sorted((logs / "assets").iterdir()) == sorted(logs / src for src in sources)
+    assert [(logs / src).read_bytes() for src in sources] == [b"AAA", b"BBB"]
     for page in pages[:2]:
         html = page.read_text(encoding="utf-8")
         view = PromptParts(html)
@@ -93,11 +97,39 @@ def test_outgoing_attempts_preserve_images_tools_and_text_in_place(host):
         assert view.paths == ["messages[0].content[0].text", "messages[0].content[1].image_url.url",
                               "messages[0].content[2].text", "messages[0].content[3].image_url",
                               "messages[2].content"]
-        assert view.images == images
+        assert view.images == sources
         assert "\n&lt;look&gt;" in html and "call_x" in html and "example-secret" not in html
-        assert html.index(images[0]) < html.index("between") < html.index(images[1])
-    assert PromptParts(pages[2].read_text(encoding="utf-8")).images == images[:1]
+        assert html.index(sources[0]) < html.index("between") < html.index(sources[1])
+    assert PromptParts(pages[2].read_text(encoding="utf-8")).images == sources[:1]
     assert sent[2] == body and sent[0] == sent[1]
+    for n, (page, request) in enumerate(zip(pages, sent), 1):
+        export = host / "standalone.html"
+        export_page(page, export)
+        assert export.read_bytes() == render_request_html(request, f"第 {n} 次模型调用").encode()
+
+
+def test_compact_existing_pages_and_export_without_changing_prompt_text(tmp_path):
+    image = {"type": "image_url", "image_url": "data:image/png;base64,QUFB"}
+    text = {"type": "text", "text": "img-src data: 'self' file:; <img src=\"assets/example.png\">"}
+    original = render_request_html({"messages": [{"role": "user", "content": [text, image]}]}, "trial").encode()
+    pages = [tmp_path / f"call_{n:06d}.html" for n in (1, 2)]
+    for page in pages:
+        page.write_bytes(original)
+    export = tmp_path / "standalone.html"
+    export_page(pages[0], export)
+    assert export.read_bytes() == original
+    assert compact_page(pages[0])
+    assert not compact_page(pages[0])
+    asset, = (tmp_path / "assets").iterdir()
+    asset.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        export_page(pages[0], export)
+    assert export.read_bytes() == original
+    assert compact_page(pages[1])  # The intact inline copy repairs the shared image.
+    assert list((tmp_path / "assets").iterdir()) == [asset]
+    for page in pages:
+        export_page(page, export)
+        assert export.read_bytes() == original
 
 
 def test_composed_text_preserves_adjacency_and_image_position():
@@ -164,5 +196,5 @@ def test_requests_transport_recognizes_provider_messages_only(host):
     pages = list(host.rglob("call_*.html"))
     assert len(pages) == 1
     view = PromptParts(pages[0].read_text(encoding="utf-8"))
-    assert view.images == ["data:image/png;base64,QUFB"]
+    assert [(pages[0].parent / src).read_bytes() for src in view.images] == [b"AAA"]
     assert view.paths[-1] == "messages[0].content[0].content[0].source.data"

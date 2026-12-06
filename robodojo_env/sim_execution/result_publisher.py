@@ -185,7 +185,7 @@ class ResultPublisher:
         return None
 
 
-def result_files(report_path: str, log_path: str) -> list[tuple[Path, str]]:
+def result_files(report_path: str, log_path: str, *, score_log: Path | None = None) -> list[tuple[Path, str]]:
     report = Path(report_path)
     files: list[tuple[Path, str]] = []
     if report.is_file():
@@ -200,4 +200,6 @@ def result_files(report_path: str, log_path: str) -> list[tuple[Path, str]]:
     log = Path(log_path)
     if log.is_file() and log.stat().st_size:
         files.append((log, "log"))
+    if score_log is not None and score_log.is_file() and score_log.stat().st_size:
+        files.append((score_log, "log"))
     return files

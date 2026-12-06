@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 
+from env.reward_manager.diagnostics import ScoreDiagnostics, score_diagnostics_path
 from sim_execution.result_publisher import ResultPublisher, result_files
 
 
@@ -99,6 +103,32 @@ class ResultPublisherTests(unittest.TestCase):
             self.assertEqual([(path.name, kind) for path, kind in discovered], [
                 ("episode_cam_head_fail.mp4", "video"),
             ])
+
+    def test_score_logs_follow_run_when_a_resident_slot_is_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            world = SimpleNamespace(num_envs=2, run_id="resident", take_action_cnt=[3, 8],
+                                    station_items=[{"simulation_run_id": "sim-a"}, {"simulation_run_id": "sim-b"}],
+                                    score_archive_root=root)
+            diagnostics = ScoreDiagnostics(world)
+            worker_log = StringIO()
+            with redirect_stderr(worker_log):
+                diagnostics._emit(0, "check")
+                diagnostics._emit(1, "check")
+                diagnostics._emit(0, "final", score=50)
+                world.station_items[:] = [{"simulation_run_id": "sim-c"}, None]
+                diagnostics._emit(0, "check")
+                diagnostics._emit(1, "check")
+            events = [json.loads(line) for line in worker_log.getvalue().splitlines()]
+            for run, expected in (("sim-a", [events[0], events[2]]), ("sim-b", [events[1]]),
+                                  ("sim-c", [events[3]])):
+                path = score_diagnostics_path(root, run)
+                archived = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(archived, expected)
+                self.assertEqual({event["simulation_run_id"] for event in archived}, {run})
+                self.assertEqual(result_files(str(root / "_result.json"), str(root / "missing.log"),
+                                              score_log=path), [(path, "log")])
+            self.assertFalse(score_diagnostics_path(root, "resident").exists())
 
 
 if __name__ == "__main__":

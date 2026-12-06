@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from html import escape
 
 _STYLE = """
@@ -72,12 +73,14 @@ def _image(part: dict) -> tuple[str, str, dict] | None:
     return None
 
 
-def render_request_html(body: dict, title: str) -> str:
+def render_request_html(body: dict, title: str, *, image_source: Callable[[str], str] | None = None) -> str:
     """Use the request's message and content order, including the image bytes supplied by the caller."""
     image_links = []
     image_groups = []
+    shared_images = False
 
     def render_parts(parts, base: str, notes: list[str], prefix: str = "") -> str:
+        nonlocal shared_images
         indexed = isinstance(parts, list)
         blocks = []
         for index, part in enumerate(parts if indexed else [parts], 1):
@@ -102,7 +105,9 @@ def render_request_html(body: dict, title: str) -> str:
                 number = len(image_links) + 1
                 image_links.append(f'<a href="#image-{number}">图 {number}</a>')
                 if re.match(r"^data:image/(?:png|jpeg|jpg|gif|webp|avif);base64,", url, re.I):
-                    visual = f'<img src="{escape(url, quote=True)}" alt="图 {number}" loading="lazy">'
+                    src = image_source(url) if image_source else url
+                    shared_images |= src != url
+                    visual = f'<img src="{escape(src, quote=True)}" alt="图 {number}" loading="lazy">'
                 else:
                     visual = _pre(url)
                     if url.lower().startswith(("http://", "https://")):
@@ -190,10 +195,11 @@ def render_request_html(body: dict, title: str) -> str:
         nav.append(f'<a href="#message-{len(articles)}">跳到末条消息</a>')
     if settings:
         nav.append('<a href="#settings">工具及请求参数</a>')
+    image_policy = "data: 'self' file:" if shared_images else "data:"
     return ("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
-            'img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
+            f"img-src {image_policy}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
             f"<title>{escape(title)}</title><style>{_STYLE}</style></head><body><main>"
             f'<header class="page-head"><h1>{escape(title)}</h1><p class="meta">{escape(str(body.get("model") or ""))}'
             f' · {len(articles)} 条消息 · {len(image_links)} 张图片</p><nav aria-label="图文定位">{"".join(nav)}</nav>{index}</header>'

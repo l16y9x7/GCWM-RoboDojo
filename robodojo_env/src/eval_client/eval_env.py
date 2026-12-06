@@ -69,6 +69,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.eval_num = int(self.eval_cfg.get("eval_num", 50))
             self.policy_name = self.eval_cfg.get("policy_name", None)
             managed_run = inbox or os.getenv("ROBODOJO_WAVE_MANIFEST_PATH") or os.getenv("ROBODOJO_POLICY_SESSION_ID")
+            self.score_archive_root = "eval_result" if managed_run else None
             self.preparation_mode = os.getenv("ROBODOJO_SCENE_PREP_MODE", "fast" if managed_run else "official")
             if self.preparation_mode not in {"fast", "official"}:
                 raise ValueError("ROBODOJO_SCENE_PREP_MODE must be fast or official")

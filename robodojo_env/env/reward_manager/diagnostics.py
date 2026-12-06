@@ -1,11 +1,13 @@
-"""Read-only observations of the evaluator, written to the Isaac worker log."""
+"""Read-only observations of the evaluator for the worker log and per-run result archive."""
 
 import json
 import math
+import re
 import sys
 from datetime import datetime, timezone
 from functools import partial, wraps
 from numbers import Integral, Real
+from pathlib import Path
 from types import FunctionType
 
 
@@ -28,6 +30,20 @@ def _log_value(value):
     return getattr(value, "__qualname__", type(value).__name__)
 
 
+def score_diagnostics_path(results_root, run_id):
+    if (not results_root or not isinstance(run_id, str) or run_id in {".", ".."}
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", run_id)):
+        return None
+    return Path(results_root) / "_runtime" / "scores" / run_id / "score_diagnostics.jsonl"
+
+
+def _worker_log(line):
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _log_only(method):
     @wraps(method)
     def guarded(self, *args, **kwargs):
@@ -38,10 +54,7 @@ def _log_only(method):
         except Exception as exc:
             # Losing telemetry must not terminate a slot or change its grade.
             self.disabled = True
-            try:
-                print(f"[score_diagnostic] log unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)
-            except (OSError, ValueError):
-                pass
+            _worker_log(f"[score_diagnostic] log unavailable: {type(exc).__name__}")
     return guarded
 
 
@@ -57,6 +70,7 @@ class ScoreDiagnostics:
         self.latest = [{} for _ in range(self.env.num_envs)]
         self.last_emitted = [{} for _ in range(self.env.num_envs)]
         self.last_progress = {}
+        self.archive_warnings = set()
 
     def _slot(self, idx):
         return idx if self.slot is None else self.slot
@@ -84,7 +98,20 @@ class ScoreDiagnostics:
                           else item.get("layout_id")),
             "sim_step": self.world.take_action_cnt[slot], **fields,
         }
-        print(json.dumps(_log_value(event), ensure_ascii=False, separators=(",", ":")), file=sys.stderr, flush=True)
+        line = json.dumps(_log_value(event), ensure_ascii=False, separators=(",", ":"))
+        _worker_log(line)
+        # Vacant slots in a resident or wave worker have no run of their own.
+        run = item.get("simulation_run_id") if items else event["simulation_run_id"]
+        path = score_diagnostics_path(getattr(self.world, "score_archive_root", None), run)
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(line + "\n")
+            except OSError as exc:
+                if path not in self.archive_warnings:
+                    self.archive_warnings.add(path)
+                    _worker_log(f"[score_diagnostic] cannot archive {run}: {exc}")
 
     def _describe(self, idx, check, group="any_of", budget=None):
         if isinstance(check, list):

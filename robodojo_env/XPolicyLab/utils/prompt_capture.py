@@ -6,7 +6,7 @@ import asyncio
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from itertools import count
 import json
 import logging
@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
 
+from .prompt_archive import store_image
 from .prompt_html import render_request_html
 
 _LOG = logging.getLogger(__name__)
@@ -93,7 +94,7 @@ def save_request(directory: Path, body: dict) -> Path:
             pending.unlink()
     try:
         with handle:
-            handle.write(render_request_html(body, f"第 {n} 次模型调用"))
+            handle.write(render_request_html(body, f"第 {n} 次模型调用", image_source=partial(store_image, directory)))
         pending.replace(path)
     except BaseException:
         pending.unlink(missing_ok=True)

@@ -485,6 +485,7 @@ function updateEpisodeReplay() {
 function renderEpisodeDetail(result, replay, main, info) {
   const identity = result.identity || {};
   const verdict = resultVerdict(result.result);
+  const scoreLog = (result.artifacts || []).find(file => file.filename === 'score_diagnostics.jsonl');
   const runId = result.result_id || identity.simulation_run_id || '—';
   main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真视频</h2><span>三个视角 · 独立播放</span></div><div class="episode-video-grid">${renderEpisodeVideos(result)}</div></section>
     <section class="episode-panel episode-tui-panel"><div class="episode-panel-head episode-tui-head"><div class="episode-tui-heading"><h2><span class="episode-task-name">${escapeHtml(result.task_name || '未记录任务名')}</span><span class="episode-seed">Seed ${escapeHtml(result.seed ?? '—')}</span></h2><p title="${escapeHtml(runId)}">${escapeHtml(runId)}</p></div>${tag(verdict)}</div><div class="episode-tui-content" data-slot="episode-replay" tabindex="0" aria-label="策略执行内容"></div></section>`;
@@ -498,7 +499,7 @@ function renderEpisodeDetail(result, replay, main, info) {
     ['开始时间', result.episode_started_at || result.started_at ? fmtTime(result.episode_started_at || result.started_at) : '未记录'], ['完成时间', result.finished_at ? fmtTime(result.finished_at) : '未记录'],
   ];
   info.innerHTML = `<section class="episode-panel"><div class="episode-panel-head episode-runtime-head"><h2>运行信息</h2>${tag(verdict)}</div><div class="episode-kv">${kv.map(([label, value]) => `<div><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div></section>
-    <section class="episode-panel episode-result-panel"><div class="episode-panel-head"><h2>仿真结果数据</h2></div><div class="episode-result-data">${renderResultValue(result.result || {})}</div></section>`;
+    <section class="episode-panel episode-result-panel"><div class="episode-panel-head"><h2>仿真结果数据</h2>${scoreLog ? `<a class="text-link" href="${escapeHtml(artifactUrl(result, scoreLog))}" download>下载评分明细</a>` : ''}</div><div class="episode-result-data">${renderResultValue(result.result || {})}</div></section>`;
   const commands = document.createElement('div');
   main.prepend(commands);
   mountCommandSnapshots(commands, 'run', identity.batch_id, runId);
