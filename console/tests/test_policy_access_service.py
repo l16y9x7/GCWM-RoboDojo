@@ -647,6 +647,17 @@ class PolicyAccessHTTPTests(unittest.TestCase):
         action = json.loads(action_response.read())
         self.assertEqual(action["identity"]["policy_session_id"], self.session.policy_session_id)
         self.assertEqual(action["action"], {"arm_joint_state": [0.5]})
+        session_path = f"/v1/policy-sessions/{self.session.policy_session_id}"
+        with self._request("GET", session_path) as response:
+            self.assertIs(json.load(response)["observation_replay"], True)
+        with self._request("POST", session_path + "/observations", observation) as replay:
+            self.assertTrue(json.load(replay)["accepted"])
+        with self.assertRaises(urllib.error.HTTPError) as conflict:
+            self._request("POST", session_path + "/observations", {**observation, "observation": {}})
+        self.assertEqual(conflict.exception.code, 409)
+        conflict.exception.close()
+        self.assertEqual(sum(call == "update_obs" for call, _ in self.fake.calls), 1)
+        self.assertEqual(self.service.get_session(self.session.policy_session_id).state, PolicySessionState.RUNNING)
         self.fake.action_responses = [[]]
         finished_response = self._request(
             "GET",

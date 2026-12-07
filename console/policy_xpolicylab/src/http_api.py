@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -167,6 +168,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 response = session.to_dict()
                 response["control_protocol"] = self.server.service.get_session_control_protocol(session_id)
                 response["observation_encodings"] = ["xpl_image_base64"]
+                response["observation_replay"] = True
                 self._json_response(HTTPStatus.OK, response)
                 return
         except PolicyAccessError as exc:
@@ -178,9 +180,10 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         path, _query = self._path_query()
-        body = self._read_json()
-        if body is None:
+        parsed = self._read_json(fingerprint=path.endswith("/observations"))
+        if parsed is None:
             return
+        body, digest = parsed
         if path == "/v1/policies":
             try:
                 definition = decode_policy_definition(body)
@@ -289,7 +292,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 observation = decode_observation(body)
                 if observation.identity.policy_session_id != session_id:
                     raise PolicyAccessError("path and observation policy_session_id differ")
-                self.server.service.handle_observation(observation)
+                self.server.service.handle_observation(observation, replay_digest=digest)
                 self._json_response(
                     HTTPStatus.ACCEPTED,
                     {"accepted": True},
@@ -370,7 +373,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
             raise PolicyAccessError("timeout_s must be non-negative")
         return timeout
 
-    def _read_json(self) -> dict[str, Any] | None:
+    def _read_json(self, *, fingerprint: bool) -> tuple[dict[str, Any], bytes | None] | None:
         raw_length = self.headers.get("Content-Length")
         try:
             length = int(raw_length or "0")
@@ -381,22 +384,30 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
             self._json_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request_too_large", "request body is too large")
             return None
         try:
-            value = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.close_connection = True
+                self._json_error(HTTPStatus.BAD_REQUEST, "invalid_json", "incomplete request body")
+                return None
+            value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._json_error(HTTPStatus.BAD_REQUEST, "invalid_json", str(exc))
             return None
         if not isinstance(value, dict):
             self._json_error(HTTPStatus.BAD_REQUEST, "invalid_json", "request body must be an object")
             return None
-        return value
+        return value, hashlib.sha256(raw).digest() if fingerprint else None
 
     def _json_response(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.end_headers()
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _json_error(self, status: HTTPStatus, code: str, message: str) -> None:
         self._json_response(status, {"error": {"code": code, "message": message}})

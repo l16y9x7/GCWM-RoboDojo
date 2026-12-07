@@ -13,13 +13,68 @@ from PIL import Image
 from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.evidence import MilestoneRecorder
 from GCWM.execution_review import reviewed_plan
-from GCWM.harness import build_harness_prompt
+from GCWM.harness import build_harness_prompt, seed_workspace
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
 from GCWM.play import build_prompt
 from GCWM.prompt import api_reference
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 from GCWM.views import CAMERAS, _review_indices
+
+
+def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypatch):
+    from GCWM.play import _use_workspace
+
+    work, run = tmp_path / "workspace", tmp_path / "run"
+    seed_workspace(work)
+    tools = ArmToolkit(robot, workspace=work, images="on-sim-step", feedback="pure")
+    recorder = MilestoneRecorder(robot, work, run)
+    tools.milestone_recorder, tools.image_context_provider = recorder, recorder.drain
+    monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
+    monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
+    actions = iter([
+        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
+        ("python", {"code": "for _ in range(2):\n    v.check(1, ok=True, evidence='appears stable')"}),
+        ("finish", {"status": "success", "summary": "looks done"}),
+        ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
+        ("finish", {"status": "success", "summary": "edge checked"}),
+    ])
+    reviews, feedback = [], []
+
+    def post(url, body, timeout):
+        if "tools" not in body:
+            assert body["model"] == "gpt-6.2-astra"
+            reviews.append(body["messages"][-1]["content"])
+            decision = ({"verdict": "insufficient_evidence", "reason": "Edge occluded.",
+                         "next_check": "Show the right wrist."} if len(reviews) == 1 else
+                        {"verdict": "approved", "reason": "Edge visibly supported."})
+            message = {"content": json.dumps(decision)}
+            usage = {"prompt_tokens": 12, "completion_tokens": 3}
+        else:
+            feedback[:] = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
+            name, args = next(actions)
+            message = {"content": "", "tool_calls": [{"id": str(len(feedback)), "type": "function",
+                       "function": {"name": name, "arguments": json.dumps(args)}}]}
+            usage = {"prompt_tokens": 20, "completion_tokens": 4}
+        return 200, {"choices": [{"message": message}], "usage": usage}
+
+    with _use_workspace(work):
+        import harness.events
+        harness.events.bind(recorder)
+        stats = run_openai_agent("task", [], tools, model="gpt-6.2-sol", base_url="offline", api_key=None,
+                                 max_turns=7, budget_s=120, out_dir=run, transport=post,
+                                 review_plan=lambda: {"task_instruction": "Secure the load."})
+    assert stats["milestone_review_requests"] == 2 and stats["review_requests"] == 0
+    assert stats["input_tokens"] == 5 * 20 + 2 * 12
+    assert [len(parts) for parts in reviews] == [2, 3]  # text, overview, optional close-up
+    assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
+    assert feedback[2]["pending_milestones"] == [1]
+    assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
+    assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
+    events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+    metered = [e for e in events if e.get("role") == "milestone_verifier"]
+    assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
+    assert all(e["model"] == "gpt-6.2-astra" and e["usage"]["prompt"] == 12 for e in metered)
 
 
 def test_review_compares_to_last_kept_frame_and_preserves_endpoints():
@@ -102,12 +157,13 @@ def test_lookup_and_failure_review(robot, tmp_path):
         robot.show(step=1, sim_step=99)
 
 
-def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, tmp_path):
+@pytest.mark.parametrize("crop_key", ["bbox", "box"])
+def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, tmp_path, crop_key):
     capture = robot._backend._capture
     capture.on_delivery([{"step": 0, "images": {"cam_head": None}},
                          {"step": 1, "sim_step": 2, "images": {"cam_left_wrist": None}}])()
     tools = ArmToolkit(robot, workspace=tmp_path / "inspect", images="on-sim-step", feedback="pure")
-    panels = [{"camera": "cam_head", "step": 0, "bbox": [10, 20, 90, 80], "marks": [49.5, 49.5]},
+    panels = [{"camera": "cam_head", "step": 0, crop_key: [10, 20, 90, 80], "marks": [49.5, 49.5]},
               {"camera": "cam_left_wrist", "sim_step": 2},
               {"camera": "cam_right_wrist", "sim_step": 2}]
     result = tools.execute_tool("python", {"code": f"robo.inspect_views({panels!r})"})
@@ -121,6 +177,10 @@ def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, t
     assert robot.image("cam_head", step=0)[50, 50].tolist() == [255, 0, 0]
     denied = robot.inspect_views([{"camera": "cam_right_wrist", "sim_step": 2}])
     assert denied["shown"] == 0 and not robot._take_show_requests()
+    with pytest.raises(ValueError, match="Recent delivered endpoint steps for cam_head: 0"):
+        robot.image("cam_head", step=1)
+    with pytest.raises(ValueError, match="one crop"):
+        robot.inspect_views([{"camera": "cam_head", "box": [0, 0, 10, 10], "bbox": [5, 5, 15, 15]}])
 
 
 def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_path):
@@ -469,6 +529,9 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
         assert logged[0]["model"] == body["model"]
         assert logged[0]["reasoning_effort"] == body["reasoning_effort"]
         assert logged[0]["ok"] == (mode == "advice")
+        if mode == "empty":
+            assert logged[0]["choice_count"] == 1 and logged[0]["content_chars"] == 0
+            assert logged[0]["has_tool_calls"] is False
 
 
 @pytest.mark.parametrize(("entry", "outcome"), [

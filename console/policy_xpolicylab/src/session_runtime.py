@@ -32,6 +32,7 @@ class PolicySessionRuntime:
         self._last_observation_sequence = 0
         self._last_action_sequence = 0
         self._last_observation: ObservationMessage | None = None
+        self._accepted_observation_digest: bytes | None = None
         self._policy_done = False
         self._session_ended = False
         self._call_lock = RLock()
@@ -40,7 +41,7 @@ class PolicySessionRuntime:
     def reset(self) -> Any:
         return self.model.reset()
 
-    def handle_observation(self, message: ObservationMessage) -> None:
+    def handle_observation(self, message: ObservationMessage, *, replay_digest: bytes | None = None) -> bool:
         identity = message.identity
         lock_started = perf_counter()
         with self._call_lock:
@@ -52,8 +53,15 @@ class PolicySessionRuntime:
             if self._policy_done or self._session_ended:
                 raise PolicySessionStateError("policy session no longer accepts observations")
             if message.sequence <= self._last_observation_sequence:
+                if replay_digest is not None:
+                    if (message.sequence == self._last_observation_sequence
+                            and replay_digest == self._accepted_observation_digest):
+                        _event("observation_replay_acknowledged", identity, observation_sequence=message.sequence)
+                        return False
+                    raise PolicySessionStateError("observation sequence is stale or its payload differs")
                 raise ValueError("observation sequence must increase within a session")
             self._last_observation_sequence = message.sequence
+            self._accepted_observation_digest = None
             self._last_observation = message
             _event("observation_received", message.identity, observation_sequence=message.sequence)
             observation = message.observation
@@ -72,10 +80,12 @@ class PolicySessionRuntime:
                        duration_ms=round((perf_counter() - started) * 1000),
                        error_type=type(exc).__name__)
                 raise
+            self._accepted_observation_digest = replay_digest
             _event("observation_forwarded", message.identity,
                    observation_sequence=message.sequence,
                    duration_ms=round((perf_counter() - started) * 1000),
                    session_lock_wait_ms=lock_wait_ms)
+            return True
 
     def get_action(self) -> ActionPollResult:
         """Poll once, preserving RoboDojo eval's repeated-get_action semantics.

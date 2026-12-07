@@ -35,8 +35,9 @@ approximate, especially near contact.
   closure during transport. A grip command supplied with a move takes effect
   at the start. Use a separate command for a release that depends on arrival.
 - Measured `.gripper` and `Gripper.opening` range from 0 closed to 1 open.
-  The gap is roughly `0.002 + 0.109 * opening` metres. For a narrower approach
-  use `gripper=robo.OPEN, opening=f` with `0 < f <= 1` on a move or set_gripper.
+  The gap is roughly `0.002 + 0.109 * opening` metres. Set the approach gap
+  with `gripper=robo.OPEN, opening=f` (`0 < f <= 1`), keep it with `robo.KEEP`
+  during entry, then use `robo.set_gripper(arm, robo.CLOSE)` at grasp depth.
   After closing, `holding=True` suggests contact and `holding=None` means
   uncertain. When available, compare `width_m` with the intended contact span.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.

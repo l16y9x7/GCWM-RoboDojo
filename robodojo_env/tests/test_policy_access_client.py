@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from src.eval_client.policy_access_client import PolicyAccessModelClient
-from XPolicyLab.utils.process_data import decode_image_bit, encode_image_bit
 
 
 class PolicyAccessModelClientTests(unittest.TestCase):
@@ -56,6 +55,8 @@ class PolicyAccessModelClientTests(unittest.TestCase):
                 client.call("get_action")
 
     def test_negotiated_transport_and_action_poll(self):
+        from XPolicyLab.utils.process_data import encode_image_bit
+
         received = []
         identity = self.client().identity
 
@@ -104,6 +105,27 @@ class PolicyAccessModelClientTests(unittest.TestCase):
                 server.shutdown()
                 thread.join(3)
 
+    def test_only_negotiated_observation_retries_after_a_lost_reply(self):
+        client = self.client()
+        client._observation_replay = True
+        received = {"accepted": True}
+        with patch.object(client, "_request", side_effect=[TimeoutError(), received]) as request:
+            self.assertEqual(client.call("update_obs", obs={"state": {}}), received)
+        first, retry = request.call_args_list
+        self.assertEqual(first.args, retry.args)
+        self.assertEqual(first.args[2]["sequence"], 1)
+        self.assertLess(first.kwargs["request_timeout_s"], client.timeout_s)
+        self.assertLessEqual(retry.kwargs["request_timeout_s"], client.timeout_s)
+        with patch.object(client, "_request", side_effect=TimeoutError()) as request:
+            with self.assertRaises(TimeoutError):
+                client.call("get_action")
+            request.assert_called_once()
+        client._observation_replay = False
+        with patch.object(client, "_request", side_effect=TimeoutError()) as request:
+            with self.assertRaises(TimeoutError):
+                client.call("update_obs", obs={"state": {}})
+            request.assert_called_once()
+
     def test_get_action_returns_action_when_identity_matches(self):
         client = self.client()
         with patch.object(client, "_request", return_value={
@@ -144,6 +166,8 @@ class PolicyAccessModelClientTests(unittest.TestCase):
         self.assertEqual(body["identity"], client.identity)
 
     def test_update_observation_preserves_all_camera_geometry_and_rgb(self):
+        from XPolicyLab.utils.process_data import decode_image_bit
+
         client = self.client()
         colors = {
             "cam_head": (230, 20, 35),
@@ -187,6 +211,8 @@ class PolicyAccessModelClientTests(unittest.TestCase):
             np.testing.assert_array_equal(original[240, 320], rgb)
 
     def test_missing_head_camera_does_not_remove_other_cameras(self):
+        from XPolicyLab.utils.process_data import decode_image_bit
+
         client = self.client()
         observation = {"vision": {
             "cam_left_wrist": {"color": np.zeros((96, 128, 3), dtype=np.uint8)},
@@ -201,6 +227,8 @@ class PolicyAccessModelClientTests(unittest.TestCase):
         self.assertEqual(vision["cam_right_wrist"], {"color": None, "shape": [96, 128, 3]})
 
     def test_update_observation_accepts_tensor_and_encoded_buffer_inputs(self):
+        from XPolicyLab.utils.process_data import decode_image_bit, encode_image_bit
+
         image = np.full((48, 64, 3), (235, 25, 40), dtype=np.uint8)
         encoded = encode_image_bit(image, quality=85)
         # Recreate the old unmarked, channel-reversed JPEG format without

@@ -123,6 +123,8 @@ class BatchMetricsTest(unittest.TestCase):
 
         self.assertIsNone(result["estimated_cost_usd"])
         self.assertFalse(result["cost_available"])
+        self.assertEqual(result["live_usage"]["input_tokens"], 100)
+        self.assertIsNone(result["live_usage"]["total_estimated_cost_usd"])
         self.assertIsNone(result["items"][item_id]["cost_usd"])
         self.assertIsNone(result["items"][item_id]["inference_seconds"])
 
@@ -151,9 +153,12 @@ class BatchMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(result["total_estimated_cost_usd"], 0.001)
         self.assertEqual(result["cost_basis"], "OpenAI official API prices; cached input uses the official cached-input rate")
 
-    def test_uses_published_openai_rates_for_gpt_6_2_sol(self):
+    def test_uses_published_openai_rates_for_actor_and_reviewer(self):
         self.assertEqual(analytics._pricing("gpt-6.2-sol"), {
             "input": 2.0, "cached": 0.10, "output": 10.0,
+        })
+        self.assertEqual(analytics._pricing("gpt-6.2-astra"), {
+            "input": 8.0, "cached": 0.40, "output": 40.0,
         })
 
     def test_prefers_latest_attempt_directory_with_model_events(self):
@@ -195,6 +200,9 @@ class BatchMetricsTest(unittest.TestCase):
                 {"type": "request", "latency_s": 7.0, "ok": True, "status_code": 200},
                 {"type": "assistant", "usage": {"prompt": 900, "completion": 20}},
             ]),
+            ("item_requeued", "exec_old", "queued", None, 3000, [
+                {"type": "assistant", "usage": {"prompt": 3000, "completion": 50}},
+            ]),
         ):
             run_dir = self.agent_root / execution_id
             _write(run_dir / "batch_runtime.json", {
@@ -209,6 +217,8 @@ class BatchMetricsTest(unittest.TestCase):
              "attempts": [{"execution_id": "exec_done"}]},
             {"item_id": "item_live", "state": "running", "duration_seconds": None,
              "attempts": [{"execution_id": "exec_live"}]},
+            {"item_id": "item_requeued", "state": "queued", "duration_seconds": None,
+             "attempts": [{"execution_id": "exec_old"}]},
         ]}
         store = ResultStore(self.result_root, history_root=self.result_root, agent_results_root=self.agent_root)
         with patch.object(analytics, "_pricing", return_value={"input": 2.0, "output": 10.0}):
@@ -217,6 +227,11 @@ class BatchMetricsTest(unittest.TestCase):
         self.assertEqual(result["average_simulation_seconds"], 40)
         self.assertEqual(result["average_inference_seconds"], 2.0)
         self.assertEqual(result["input_tokens"], 100)
+        live = result["live_usage"]
+        self.assertEqual(live["episode_count"], 2)
+        self.assertEqual(live["input_tokens"], 500)
+        self.assertAlmostEqual(live["estimated_cost_usd"], 0.0012)
+        self.assertAlmostEqual(live["total_estimated_cost_usd"], 0.0024)
 
 
 if __name__ == "__main__":

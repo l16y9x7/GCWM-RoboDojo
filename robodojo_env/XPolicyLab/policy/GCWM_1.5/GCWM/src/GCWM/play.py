@@ -292,6 +292,7 @@ def play_episode(
             max_turns=max_turns,
         )
         arm_toolkit.image_context_provider = milestone_recorder.drain
+        arm_toolkit.milestone_recorder = milestone_recorder
         prompt = build_prompt(
             card,
             images=images,
@@ -345,7 +346,7 @@ def play_episode(
                 on_timeout=lambda: robo._stop_episode("timeout"),
                 initial_image_cameras=list(card.images),
                 opening_demo=opening_demo,
-                review_plan=milestone_recorder.context,
+                review_plan=lambda: {**milestone_recorder.context(), "task_instruction": card.task_language},
                 # a backend whose environment somebody else owns says when that owner has
                 # ended the episode
                 should_stop=getattr(backend, "episode_over", None),

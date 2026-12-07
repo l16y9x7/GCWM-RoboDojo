@@ -87,41 +87,110 @@ HARNESS_FILES = {
                 self._write(data)
                 return {"goal": data["goal"]}
 
-            def add_milestone(self, name, *, target="", evidence="", status="pending"):
+            def add_milestone(self, name, *, target="", evidence="", status="pending", before=None, critical=True):
                 data = self._read()
-                number = 1 + max((m["id"] for m in data["milestones"]), default=0)
-                data["milestones"].append({
-                    "id": number, "name": str(name), "target": str(target), "evidence": str(evidence),
-                    "status": milestone_status(status),
-                })
-                if data.get("next") is None and data["milestones"][-1]["status"] != "completed":
-                    data["next"] = str(name)
-                    data["next_id"] = number
+                items = data["milestones"]
+                name = str(name)
+                status = milestone_status(status)
+                if type(critical) is not bool:
+                    raise TypeError("critical must be a bool")
+                if critical and status == "completed":
+                    raise ValueError("Register the outcome first, then submit the observed evidence to verify.check.")
+                parent = None
+                if before is not None:
+                    parent = find_milestone(data, before)
+                    if parent is None:
+                        raise KeyError(f"unknown milestone: {before!r}")
+                    for existing in items:
+                        if existing.get("before_id") == parent["id"] and existing["name"] == name:
+                            return {k: existing[k] for k in ("id", "name", "status")}
+                item = {"id": 1 + max((m["id"] for m in items), default=0), "name": name,
+                        "target": str(target), "evidence": str(evidence), "status": status, "critical": critical}
+                if parent is None:
+                    items.append(item)
+                else:
+                    item["before_id"] = parent["id"]
+                    items.insert(items.index(parent), item)
+                    if status != "completed":
+                        parent["status"] = "pending"
+                        parent.pop("acceptance", None)
+                        item["status"] = "active"
+                if item["status"] != "completed" and (parent is not None or data.get("next") is None):
+                    data["next"], data["next_id"] = name, item["id"]
                 self._write(data)
-                return {"id": number, "name": str(name), "status": data["milestones"][-1]["status"]}
+                return {k: item[k] for k in ("id", "name", "status")}
+
+            def revise(self, milestone, *, reason, name=None, target=None, evidence=None):
+                data = self._read()
+                item = find_milestone(data, milestone)
+                if item is None:
+                    raise KeyError(f"unknown milestone: {milestone!r}")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("describe the observation that changed the plan")
+                changes = {k: str(v) for k, v in dict(name=name, target=target, evidence=evidence).items()
+                           if v is not None and str(v) != item.get(k)}
+                if changes:
+                    previous = {k: item.get(k) for k in changes}
+                    data.setdefault("notes", []).append({"milestone_id": item["id"], "reason": reason.strip(),
+                                                         "previous": previous, "changes": changes})
+                    item.update(changes)
+                    if "target" in changes or "evidence" in changes:
+                        item.pop("acceptance", None)
+                    if item["status"] == "completed" and ("target" in changes or "evidence" in changes):
+                        item["status"] = "active"
+                        if data["next_id"] is None:
+                            data["next_id"] = item["id"]
+                    if data["next_id"] == item["id"]:
+                        data["next"] = item["name"]
+                    self._write(data)
+                return {"id": item["id"], "status": item["status"], "changes": changes}
 
             def mark(self, name, status, *, note=""):
                 data = self._update(name, status, note=note, capture=True)
                 item = find_milestone(data, name)
                 change = {"id": item["id"], "status": item["status"], "next_id": data["next_id"]}
+                if "acceptance" in item:
+                    change["acceptance"] = item["acceptance"]
                 if "checkpoint" in data:
                     change["checkpoint"] = data["checkpoint"]
                 return change
 
-            def _update(self, name, status, *, note="", capture=False):
+            def _update(self, name, status, *, note="", capture=False, claim="", panels=None):
                 data = self._read()
                 issue = status if status in ("failed", "blocked") else None
                 status = milestone_status(status)
                 item = find_milestone(data, name)
                 if item is None:
                     raise KeyError(f"unknown milestone: {name!r}")
+                if status == "completed" and item.get("critical", True):
+                    previous = item.get("acceptance") or {}
+                    if item["status"] != "completed" or previous.get("verdict") != "approved":
+                        decision = emit("milestone.accept", {"milestone": dict(item), "goal": data.get("goal", ""),
+                                                            "claim": str(claim or note), "panels": panels})
+                        if not isinstance(decision, dict) or decision.get("verdict") not in (
+                            "approved", "insufficient_evidence", "not_met"
+                        ):
+                            decision = {"verdict": "insufficient_evidence", "reason": "Astra review unavailable; retry verification."}
+                        item["acceptance"] = decision
+                        if decision["verdict"] != "approved":
+                            status = "active"
+                elif status != "completed":
+                    item.pop("acceptance", None)
                 item["status"] = status
                 if note:
                     item["last_note"] = str(note)
                 if status == "completed" and data.get("next_id") == item["id"]:
-                    following = next(
-                        (m for m in data["milestones"] if m["status"] != "completed"), None
-                    )
+                    unfinished = [m for m in data["milestones"] if m["status"] != "completed"]
+                    following = next((m for m in unfinished if m["id"] == item.get("before_id")), None)
+                    if following is not None:
+                        while True:
+                            prerequisite = next((m for m in unfinished if m.get("before_id") == following["id"]), None)
+                            if prerequisite is None:
+                                break
+                            following = prerequisite
+                        following["status"] = "active"
+                    else:
+                        following = next(iter(unfinished), None)
                     data["next"] = following["name"] if following else None
                     data["next_id"] = following["id"] if following else None
                 elif status == "active" and data.get("next_id") is None:
@@ -176,13 +245,13 @@ HARNESS_FILES = {
 
             # Both methods still accept the old observation keyword for saved scripts.
             # Evidence is the only verification text returned to the model.
-            def check(self, milestone, *, ok, evidence, observation=""):
+            def check(self, milestone, *, ok, evidence, panels=None, observation=""):
                 if not isinstance(ok, bool):
                     raise TypeError("ok must be a verified bool")
                 record = {"milestone": milestone, "ok": ok,
                           "plan_status": "completed" if ok else "active",
                           "evidence": str(evidence)}
-                return self._append(record, capture=True)
+                return self._append(record, capture=True, panels=panels)
 
             def check_result(self, milestone, result, *, observation=""):
                 def value(key, default=None):
@@ -230,7 +299,7 @@ HARNESS_FILES = {
                 }
                 return self._append(record, capture=status == "failed")
 
-            def _append(self, record, *, capture):
+            def _append(self, record, *, capture, panels=None):
                 plan = plan_snapshot()
                 ref = record["milestone"]
                 item = find_milestone(plan, ref)
@@ -244,8 +313,14 @@ HARNESS_FILES = {
                         record["plan_status"] = item["status"]
                         capture = False
                     else:
-                        plan = Plan()._update(item["id"], record["plan_status"])
-                elif isinstance(ref, int) or plan.get("milestones"):
+                        plan = Plan()._update(item["id"], record["plan_status"], claim=record["evidence"], panels=panels)
+                        item = find_milestone(plan, item["id"])
+                        record["plan_status"] = item["status"]
+                        if record["ok"] is True and "acceptance" in item:
+                            decision = record["acceptance"] = item["acceptance"]
+                            record["ok"] = {"approved": True, "not_met": False,
+                                            "insufficient_evidence": None}[decision["verdict"]]
+                elif isinstance(ref, int) or plan.get("milestones") or record.get("plan_status") == "completed":
                     raise KeyError(
                         f"Unknown milestone {ref!r}. Read plan.show()['milestones'] and "
                         "repeat only the check with its integer id. "
@@ -283,7 +358,7 @@ def seed_workspace(workspace: Path) -> list[str]:
 MILESTONE_EXAMPLE = """\
 ## Milestone format
 
-Register requested outcomes once in dependency order. IDs start at 1. Example
+Register the initial outcomes in dependency order. Keep their IDs when revising the plan. Example
 in progress for two placements and a requested final pose
 
 ```json
@@ -313,16 +388,23 @@ def build_harness_prompt(base_prompt: str) -> str:
         "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
-        'plan.add_milestone(name, *, target="", evidence="", status="pending")\n'
+        'plan.add_milestone(name, *, target="", evidence="", status="pending", before=None, critical=True)\n'
+        "plan.revise(milestone, *, reason, name=None, target=None, evidence=None)\n"
         "plan.set_next(name)\n"
         'plan.mark(name, status, *, note="")\n'
         "plan.show()\n"
         "verify.check_result(milestone, result)\n"
-        "verify.check(milestone, *, ok, evidence)\n"
+        "verify.check(milestone, *, ok, evidence, panels=None)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
-        "Start pending. set_next activates. check_result logs a primitive. "
-        "Use check(ok=..., evidence=...) for an observed outcome. True completes it. "
-        "False keeps or makes it active. Each check saves a checkpoint. Record it once.\n\n"
+        "When observations invalidate a milestone, revise its target or evidence by ID. "
+        "Preserve the task's required outcomes. If a new physical prerequisite must hold first, "
+        "add it with before=original_id, verify it, then resume. A new motion alone uses the same ID.\n\n"
+        "Use critical milestones for requested outcomes; critical=False is for supporting steps. "
+        "Log routine motions with check_result. To complete a critical outcome, call "
+        "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
+        "Astra checks the current views independently. For close-ups or before/after evidence, pass panels "
+        "as in robo.inspect_views. Only approval completes it. If evidence is insufficient, collect the "
+        "requested view or remeasure and resubmit. If the outcome slips, record ok=False to reopen it.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

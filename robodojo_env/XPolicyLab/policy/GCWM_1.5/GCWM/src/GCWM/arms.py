@@ -223,6 +223,7 @@ class ArmToolkit:
         self._reviewed_grasps: dict[tuple[str, int], tuple[int, str | None]] = {}
         self.finish: dict[str, Any] | None = None
         self.review_give_up: Callable[[str, list | None], dict] | None = None
+        self.milestone_recorder = None
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._displayed: list[Any] = []
@@ -409,6 +410,9 @@ class ArmToolkit:
             return self._give_up(args.get("summary"), args.get("avoid"))
         if args.get("status") != "success":
             return ArmResult({"error": "Use finish for observed success or give_up for an early stop."})
+        if self.milestone_recorder is not None and (pending := self.milestone_recorder.pending_acceptance()):
+            return ArmResult({"error": "Critical outcomes still need Astra approval before finish.",
+                              "pending_milestones": pending})
         self.finish = {
             "status": str(args.get("status", "")),
             "summary": str(args.get("summary", "")),
@@ -757,8 +761,12 @@ Verify stability before continuing. Release only when the result holds.
   or a load-bearing feature. For thin or obstructed parts, compare top,
   angled and side entry independently of that axis. Tilt when it seats both
   pads deeper while clearing supports and leaving room for placement.
-- Check actual depth before closing. If only the tips reach or squeezing
-  could eject the part, reposition. For off-centre loads, grip nearer the
+- Before entry, open slightly wider than the target at the grasp site along
+  the closing axis. Leave clearance on both sides, enough for alignment
+  uncertainty. Keep that gap through the approach. If the part shifts or tips
+  before closing, withdraw and re-center. Close in a separate command once
+  both pads straddle the target at grasp depth. If only the tips reach or
+  squeezing could eject the part, reposition. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
 - On each new pickup, test just clear of support at fixed wrist orientation.

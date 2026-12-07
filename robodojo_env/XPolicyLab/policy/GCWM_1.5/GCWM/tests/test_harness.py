@@ -30,7 +30,8 @@ def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
     assert "observation=" not in prompt
 
 
-def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monkeypatch):
+@pytest.fixture
+def episode_harness(tmp_path, monkeypatch):
     seed_workspace(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -38,9 +39,21 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
         if name == "harness" or name.startswith("harness."):
             del sys.modules[name]
     harness = importlib.import_module("harness")
+    importlib.import_module("harness.events").bind(
+        lambda kind, payload: {"verdict": "approved", "reason": "observed"} if kind == "milestone.accept" else None
+    )
+    yield harness
+    for name in tuple(sys.modules):
+        if name == "harness" or name.startswith("harness."):
+            del sys.modules[name]
+
+
+def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, episode_harness):
+    harness = episode_harness
     events = []
     importlib.import_module("harness.events").bind(
-        lambda kind, payload: events.append((kind, payload)) or {"checkpoint_id": "c1"}
+        lambda kind, payload: {"verdict": "approved", "reason": "observed"} if kind == "milestone.accept"
+        else events.append((kind, payload)) or {"checkpoint_id": "c1"}
     )
 
     plan = harness.Plan()
@@ -117,9 +130,75 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, monke
     assert plan.show()["next_id"] == 1 and plan.show()["milestones"][0]["status"] == "active"
     with pytest.raises(KeyError, match="repeat only the check"):
         harness.Verify().check_result("lift move", {"status": "passed"})
-    for name in tuple(sys.modules):
-        if name == "harness" or name.startswith("harness."):
-            del sys.modules[name]
+
+
+def test_critical_milestone_paths_fail_closed_and_revisions_need_review(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    events = importlib.import_module("harness.events")
+    events.bind(None)
+    with pytest.raises(ValueError, match="Register"):
+        plan.add_milestone("secured", status="confirmed")
+    plan.add_milestone("secured", target="secure")
+    assert plan.mark(1, "confirmed")["status"] == "active"
+    assert verify.check(1, ok=True, evidence="claimed secure")["ok"] is None
+    plan.add_milestone("inspect edge", critical=False)
+    assert plan.mark(2, "completed")["status"] == "completed"
+
+    calls = []
+    def review(kind, payload):
+        if kind == "milestone.accept":
+            calls.append(payload["milestone"]["target"])
+            return {"verdict": "approved", "reason": "edge visible"}
+    events.bind(review)
+    assert verify.check(1, ok=True, evidence="edge visible")["ok"] is True
+    assert plan.mark(1, "completed")["status"] == "completed"
+    plan.revise(1, target="both edges secure", reason="second edge became visible")
+    assert plan.show()["milestones"][0]["status"] == "active"
+    plan.mark(1, "completed")
+    assert calls == ["secure", "both edges secure"]
+
+
+def test_insert_prerequisite_and_resume_original_outcome(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    plan.add_milestone("independent outcome")
+    goal = plan.add_milestone("part secured", evidence="part moves with gripper")["id"]
+    plan.set_next(goal)
+    verify.check(goal, ok=True, evidence="part held")
+    verify.check(goal, ok=False, evidence="part slipped")
+    recovery = plan.add_milestone("part accessible", before=goal)
+    assert recovery["status"] == "active"
+    assert plan.add_milestone("part accessible", before=goal) == recovery
+    assert [m["id"] for m in plan.show()["milestones"]] == [1, recovery["id"], goal]
+    extra = plan.add_milestone("route clear", before=recovery["id"])
+    assert episode_harness.Plan().show()["next_id"] == extra["id"]
+    verify.check(extra["id"], ok=True, evidence="route clear")
+    assert plan.show()["next_id"] == recovery["id"]
+    verify.check(recovery["id"], ok=True, evidence="part accessible")
+    state = plan.show()
+    assert state["next_id"] == goal
+    assert state["milestones"][-1]["status"] == "active"
+    assert state["milestones"][-1]["evidence"] == "part moves with gripper"
+    assert state["milestones"][0]["status"] == "pending"
+    verify.check(goal, ok=True, evidence="part held again")
+    assert plan.show()["next_id"] == 1
+
+
+def test_revise_keeps_id_and_requires_fresh_evidence_for_changed_target(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    plan.set_goal("deliver the part")
+    original = plan.add_milestone("secure part", target="part held", evidence="lift observed")["id"]
+    verify.check(original, ok=True, evidence="part lifted")
+    assert plan.revise(original, name="pickup", reason="clarify label")["status"] == "completed"
+    fields = {"target": "part supported in gripper", "evidence": "part follows the retreat"}
+    change = plan.revise(original, reason="support moved", **fields)
+    assert change == {"id": original, "status": "active", "changes": fields}
+    assert plan.revise(original, reason="support moved", **fields)["changes"] == {}
+    plan.revise(original, name="secure again", reason="clarify active outcome")
+    state = episode_harness.Plan().show()
+    assert (state["goal"], state["next_id"], state["next"]) == ("deliver the part", original, "secure again")
+    assert state["notes"][1]["previous"] == {"target": "part held", "evidence": "lift observed"}
+    assert len(state["notes"]) == 3
+    assert verify.recent()[0]["milestone_id"] == original
 
 
 def test_milestone_recorder_uses_only_available_views_at_exact_step(tmp_path):

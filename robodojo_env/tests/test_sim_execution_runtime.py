@@ -1025,6 +1025,42 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.service.active["2"]["members"]), 2)
         self.assertEqual(self.service.active["2"]["state"], "launching")
 
+    def test_cancelled_resident_build_exits_only_after_all_members_stop(self):
+        from sim_execution.station_worker import StationTicket, StationWorkers
+        from src.eval_client.resident import write_json
+
+        self.docker.settings = self.settings
+        workers = self.service.station_workers = StationWorkers(self.docker)
+        root = workers.gpu_dir("2") / ("resident_" + "b" * 32)
+        write_json(root.parent / "current.json", {"generation": root.name})
+        write_json(root / "scenes.json", {"phase": "building"})
+        worker = MagicMock()
+        worker.poll.return_value = None
+        workers.workers["2"] = worker, root
+        members = [{"process": StationTicket(worker, root, name), "cancel": threading.Event(),
+                    "workstation_state": "preparing"} for name in ("first", "second")]
+        self.service.active["2"] = {"state": "resident", "members": members}
+        first, second = members
+        def abort():
+            self.service._abort_cancelled_build("2", first)
+        first["cancel"].set()
+        abort()
+        second["cancel"].set()
+        write_json(root / "scenes.json", {"phase": "ready"})
+        abort()
+        write_json(root / "scenes.json", {"phase": "building"})
+        write_json(root.parent / "current.json", {"generation": "other"})
+        abort()
+        self.assertEqual(self.docker.terminated_waves, [])
+        write_json(root.parent / "current.json", {"generation": root.name})
+        worker.wait.side_effect = lambda timeout: setattr(worker.poll, "return_value", -15)
+        with patch("sim_execution.station_worker.time.sleep"):
+            code = first["process"].wait_result(lambda run: None, cancel=first["cancel"],
+                                                abort_cancelled_build=abort)
+        self.assertEqual(code, -15)
+        self.assertEqual(self.docker.terminated_waves, [("2", root.name)])
+        self.assertNotIn("2", self.service._reclaiming)
+
     def test_stopping_all_mixed_wave_members_signals_each_task_worker(self):
         members = []
         for index, task in enumerate(("stack_blocks", "fold_clothes"), start=1):

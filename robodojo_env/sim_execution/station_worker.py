@@ -37,13 +37,18 @@ class StationTicket:
                                     "episode_started_at": previous.get("occurred_at")})
         return code or 1
 
-    def wait_result(self, read_terminal):
+    def wait_result(self, read_terminal, *, cancel=None, abort_cancelled_build=None):
+        next_stop_check = 0.0
         while True:
             if read_terminal(self.run):
                 return 0
             code = self.poll()
             if code is not None:
                 return code
+            if (abort_cancelled_build is not None and cancel is not None
+                    and cancel.is_set() and time.monotonic() >= next_stop_check):
+                abort_cancelled_build()
+                next_stop_check = time.monotonic() + 5
             time.sleep(0.2)
 
     def wait(self, timeout=None):
@@ -206,3 +211,17 @@ class StationWorkers:
 
     def cancel(self, run):
         write_json(self.settings.results_path / "_runtime" / "cancel" / (run + ".json"), {"cancelled_at": now()})
+
+    def abort_build(self, gpu, ticket):
+        # RuntimeService has fenced admissions and checked every member's stop
+        # request. Confirm that Docker still owns this exact building generation.
+        with self.lock:
+            worker, root = self.workers.get(gpu, (None, None))
+            if (worker is not ticket.worker or root != ticket.root or worker.poll() is not None
+                    or read_json(root.parent / "current.json") != {"generation": root.name}
+                    or (read_json(root / "scenes.json") or {}).get("phase", "building") != "building"):
+                return False
+        if not self.docker.terminate_wave(gpu, root.name):
+            return False
+        worker.wait(timeout=5)
+        return True

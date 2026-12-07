@@ -146,7 +146,7 @@ function renderShell() {
           </div>
           <div class="gpu-config-grid" data-slot="processes"></div>
         </div></section>
-      <section class="section current-items-section"><div class="section-head current-items-head"><div><h2>任务记录</h2><select class="batch-selector current-batch-selector" data-slot="current-batch-selector" aria-label="选择运行总览批次"></select><div class="current-batch-caption" data-slot="current-batch-caption"></div></div><div class="form-actions"><span class="current-batch-actions" data-slot="current-batch-actions"></span><button class="text-link" data-go="batches">批次详情</button></div></div><div class="table-scroll"><table class="current-items-table"><thead><tr><th>任务</th><th>进度</th><th>状态</th><th>平均仿真耗时</th><th>平均推理耗时</th><th>Token 输入量</th><th>Token 成本</th><th>操作</th></tr></thead><tbody data-slot="current-items"></tbody></table></div><div class="current-items-pagination" data-slot="current-items-pagination"></div></section>
+      <section class="section current-items-section"><div class="section-head current-items-head"><div><h2>任务记录</h2><select class="batch-selector current-batch-selector" data-slot="current-batch-selector" aria-label="选择运行总览批次"></select><div class="current-batch-caption" data-slot="current-batch-caption"></div></div><div class="form-actions"><span class="current-batch-actions" data-slot="current-batch-actions"></span><button class="text-link" data-go="batches">批次详情</button></div></div><div class="table-scroll"><table class="current-items-table"><thead><tr><th>任务</th><th>进度</th><th title="成功局数 / 已判定成功或失败的局数">成功率</th><th title="按已返回分数的局统计，每局满分 100">分数</th><th>状态</th><th>平均仿真耗时</th><th>平均推理耗时</th><th>Token 输入量</th><th>Token 成本</th><th>操作</th></tr></thead><tbody data-slot="current-items"></tbody></table></div><div class="current-items-pagination" data-slot="current-items-pagination"></div></section>
     </div>`;
   document.getElementById('view-policies').innerHTML = `
     <div class="page-head"><div><div class="eyebrow">Policy Access</div><h1>策略服务</h1><p>查看已登记的可用策略服务和本地可接入策略包。</p></div><div class="form-actions"><button class="button secondary" data-action="refresh-policy-catalog">重新扫描</button><button class="button" data-action="policy-onboarding">登记策略</button></div></div>
@@ -337,6 +337,24 @@ function itemVerdict(item) {
   if (item.state === 'failed' && isRuntimeException(item.result)) return 'error';
   return item.state === 'scene_ready' ? 'preparing' : item.state;
 }
+const gradeNumber = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
+function taskGrades(items) {
+  let successes = 0, judged = 0, scored = 0, points = 0;
+  for (const item of items) {
+    const verdict = itemVerdict(item);
+    if (verdict !== 'succeeded' && verdict !== 'failed') continue;
+    judged++;
+    if (verdict === 'succeeded') successes++;
+    const score = item.result?.score;
+    if (Number.isFinite(score) && score >= 0 && score <= 1) {
+      scored++;
+      points += 100 * score;
+    }
+  }
+  return {successes, judged, scored, points,
+    rate: judged ? gradeNumber.format(100 * successes / judged) + '%' : '—',
+    average: scored ? gradeNumber.format(points / scored) : '—'};
+}
 function taskGroupStatus(items, batch) {
   const active = items.some(item => activeEpisodeStates.has(item.state));
   if (active && batch?.state === 'stopping') return 'stopping';
@@ -436,9 +454,13 @@ function renderMetrics() {
   const onlineNodes = nodes.filter(node => ['online', 'degraded'].includes(node.state)).length;
   const current = selectedBatch();
   const summary = state.batchMetrics[current?.batch_id] || {};
+  const usage = summary.live_usage || summary;
+  const usageScope = summary.live_usage ? `已记录 ${usage.episode_count} 局 · 含运行中` : '已结束且有用量的局';
+  const costFoot = usage.cost_available ? `${usageScope} · 官方标准费率估算`
+    : usage.episode_count ? '部分模型缺少费率' : '等待用量或模型费率';
   const itemCounts = current?.item_counts || {};
   const finishedItems = (itemCounts.succeeded || 0) + (itemCounts.failed || 0) + (itemCounts.exception || 0);
-  const successRate = finishedItems ? `${Math.round((itemCounts.succeeded || 0) * 100 / finishedItems)}%` : '暂无数据';
+  const successRate = Array.isArray(current?.items) ? taskGrades(current.items).rate : '—';
   const activeItems = Object.entries(itemCounts).reduce((count, [status, value]) =>
     count + (['assigned', 'preparing', 'scene_ready', 'running', 'stopping'].includes(status) ? Number(value || 0) : 0), 0);
   const averageSimulation = summary.average_simulation_seconds != null
@@ -450,9 +472,9 @@ function renderMetrics() {
   const metrics = [
     ['平均仿真耗时', averageSimulation, simulationFoot],
     ['平均推理耗时', fmtDuration(summary.average_inference_seconds), '每 episode 模型请求耗时总和的平均值'],
-    ['平均 Token 输入量', fmtTokens(summary.input_tokens), '当前批次已有用量 episode 的平均输入量'],
-    ['平均推理成本', fmtCost(summary.estimated_cost_usd), summary.cost_available ? '当前批次已有用量 episode 的平均推理成本 · OpenAI 官方定价' : '缺少用量或官方模型价格时不估算'],
-    ['总推理成本', fmtCost(summary.total_estimated_cost_usd), summary.cost_available ? '当前批次已有用量 episode 的累计推理成本 · OpenAI 官方定价' : '缺少用量或官方模型价格时不估算'],
+    ['平均 Token 输入量', fmtTokens(usage.input_tokens), usageScope],
+    ['平均推理成本', fmtCost(usage.estimated_cost_usd), costFoot],
+    ['总推理成本', fmtCost(usage.total_estimated_cost_usd), costFoot],
   ];
   document.querySelector('[data-slot="metrics"]').innerHTML = metrics.map(([label, value, foot]) => `<div class="metric"><div class="metric-label">${label}</div><div class="metric-value">${value}</div><div class="metric-foot">${escapeHtml(foot)}</div></div>`).join('');
   const policyGpuSamples = state.policyGpuResources.filter(gpu => gpu.memory_total_mib != null);
@@ -712,6 +734,7 @@ function renderBatches() {
   const batches = [...state.batches].sort(latestFirst);
   const previousBatchId = state.selectedBatchId;
   const selected = selectedBatch();
+  const batchGrades = taskGrades(state.batchDataFresh ? selected?.items || [] : []);
   const taskMetrics = state.batchMetrics[selected?.batch_id]?.items || {};
   const runs = new Map(state.results.filter(r => r.identity?.batch_id === selected?.batch_id)
     .map(r => [r.identity?.simulation_run_id, r]));
@@ -758,8 +781,7 @@ function renderBatches() {
     }
     const errorCount = items.filter(item => itemVerdict(item) === 'error').length;
     const failureCount = items.filter(item => itemVerdict(item) === 'failed').length;
-    const successCount = items.filter(item => itemVerdict(item) === 'succeeded').length;
-    const successRate = done ? `${Math.round(successCount * 100 / done)}%` : '—';
+    const successRate = batchGrades.rate;
     const itemRows = !state.batchDataFresh ? '' : items.map(item => {
       const status = itemStatus(item, selected);
       const retry = canRetryItem(item, selected)
@@ -779,15 +801,19 @@ function renderBatches() {
   }
   const current = selected;
   const currentItems = state.batchDataFresh ? current?.items || [] : [];
+  const recordedTasks = new Set(state.results.filter(row => row.identity?.batch_id === current?.batch_id).map(row => row.task_name));
+  const taskNames = new Set(currentItems.map(item => item.task_name));
   const groups = new Map();
   for (const item of currentItems) {
-    const key = item.task_name || '未命名任务';
+    const name = item.task_name || '未命名任务';
+    const base = name.replace(/_random$/, '');
+    const key = taskNames.has(base) ? base : name;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(item);
   }
   const groupedRows = [...groups.entries()].map(([taskName, items]) => {
     const terminalItems = items.filter(itemTerminal);
-    const completedItems = items.filter(item => item.state === 'succeeded');
+    const grades = taskGrades(items);
     const activeCount = items.filter(item => activeEpisodeStates.has(item.state)).length;
     const active = activeCount > 0;
     const errors = items.filter(item => itemVerdict(item) === 'error').length;
@@ -799,8 +825,6 @@ function renderBatches() {
     const durationText = durations.length
       ? fmtDuration(durations.reduce((sum, value) => sum + value, 0) / durations.length)
       : active ? '运行中' : '暂无数据';
-    const taskSuccessRate = terminalItems.length
-      ? `${Math.round(completedItems.length * 100 / terminalItems.length)}%` : '暂无数据';
     const inference = measuredItems.map(item => Number(taskMetrics[item.item_id].inference_seconds));
     const terminalMetrics = terminalItems.map(item => taskMetrics[item.item_id]).filter(Boolean);
     const tokenRows = terminalMetrics.filter(row => row.input_tokens != null);
@@ -809,16 +833,28 @@ function renderBatches() {
     const costs = terminalMetrics.map(row => row.cost_usd).filter(value => value != null).map(Number);
     const cost = tokenRows.length && costs.length === tokenRows.length
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
-    const hasRecords = active || items.some(item => item.result_id) ||
-      state.results.some(result => result.identity?.batch_id === current?.batch_id && result.task_name === taskName);
-    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td><td data-label="进度">已处理 ${terminalItems.length}/${items.length}${active ? ` · ${activeCount} 进行中` : ''}<span class="sub">${completedItems.length} 成功 · ${failures} 失败 · ${errors} 异常 · 成功率 ${taskSuccessRate}</span>${items.length === 1 && items[0].simulation_run_id ? `<span class="sub">${itemSteps(items[0])}</span>` : ''}</td><td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作"><button class="text-link" data-episode-task="${escapeHtml(taskName)}" data-episode-batch="${escapeHtml(current?.batch_id || '')}"${hasRecords ? '' : ' disabled'}>查看任务记录</button></td></tr>`;
+    const variants = [...new Set(items.map(item => item.task_name))].sort().map(name => {
+      const rows = items.filter(item => item.task_name === name);
+      const hasRecords = recordedTasks.has(name) || rows.some(item => activeEpisodeStates.has(item.state) || item.result_id);
+      return {name, label: name?.endsWith('_random') ? 'random' : '普通',
+        grades: rows.length === items.length ? grades : taskGrades(rows), hasRecords};
+    });
+    const breakdown = field => variants.length === 1 ? '' : `<span class="sub">${variants.map(v => `${v.label} ${v.grades[field]}`).join(' · ')}</span>`;
+    const links = variants.map(v => `<button class="text-link" data-episode-task="${escapeHtml(v.name)}" data-episode-batch="${escapeHtml(current.batch_id)}"${v.hasRecords ? '' : ' disabled'}>${variants.length > 1 ? v.label + '版记录' : '查看任务记录'}</button>`).join('<br>');
+    const total = grades.scored ? `<span class="sub">累计 ${gradeNumber.format(grades.points)} / ${grades.scored * 100}</span>` : '';
+    return `<tr><td data-label="任务"><strong>${escapeHtml(taskName)}</strong></td>
+      <td data-label="进度">已处理 ${terminalItems.length}/${items.length}${active ? ` · ${activeCount} 进行中` : ''}<span class="sub">${grades.successes} 成功 · ${failures} 失败 · ${errors} 异常</span>${items.length === 1 && items[0].simulation_run_id ? `<span class="sub">${itemSteps(items[0])}</span>` : ''}</td>
+      <td data-label="成功率">${grades.rate}${grades.judged ? ` <small>(${grades.successes}/${grades.judged})</small>` : ''}${breakdown('rate')}</td>
+      <td data-label="分数">${grades.scored ? `均分 ${grades.average}` : '—'}${total}${breakdown('average')}</td>
+      <td data-label="状态">${tag(status)}</td><td data-label="平均仿真耗时">${durationText}</td><td data-label="平均推理耗时">${inference.length ? fmtDuration(inference.reduce((sum, value) => sum + value, 0) / inference.length) : '暂无数据'}</td><td data-label="Token 输入量">${tokenRows.length ? fmtTokens(tokens) : '暂无数据'}</td><td data-label="Token 成本">${cost == null ? '暂无数据' : fmtCost(cost)}</td><td data-label="操作">${links}</td></tr>`;
   });
   const itemPageSize = 10;
   const itemPageCount = Math.max(1, Math.ceil(groups.size / itemPageSize));
   state.currentItemsPage = Math.max(1, Math.min(state.currentItemsPage, itemPageCount));
   const itemPageStart = (state.currentItemsPage - 1) * itemPageSize;
   document.querySelector('[data-slot="current-batch-caption"]').textContent = current
-    ? `批次名称：${current.name || '未命名批次'} · 批次 ID：${current.batch_id}`
+    ? `批次名称：${current.name || '未命名批次'} · 批次 ID：${current.batch_id}` +
+      (state.batchDataFresh && Array.isArray(current.items) ? ` · 本批已判 ${batchGrades.judged} 局，成功率 ${batchGrades.rate} · 均分 ${batchGrades.average}` : '')
     : '暂无批次';
   const runStatus = batchRunStatus(current);
   const batchControls = [];
@@ -847,7 +883,7 @@ function renderBatches() {
   document.querySelector('[data-slot="current-batch-actions"]').innerHTML = batchControls.join('');
   const taskPageEnd = Math.min(itemPageStart + itemPageSize, groups.size);
   const pageRows = groupedRows.slice(itemPageStart, itemPageStart + itemPageSize).join('');
-  document.querySelector('[data-slot="current-items"]').innerHTML = pageRows || `<tr><td colspan="8" class="empty">${state.batchDataFresh ? '当前批次暂无任务' : '批次任务状态同步中，请稍候刷新。'}</td></tr>`;
+  document.querySelector('[data-slot="current-items"]').innerHTML = pageRows || `<tr><td colspan="10" class="empty">${state.batchDataFresh ? '当前批次暂无任务' : '批次任务状态同步中，请稍候刷新。'}</td></tr>`;
   document.querySelector('[data-slot="current-items-pagination"]').innerHTML = groups.size > itemPageSize
     ? `<span>${itemPageStart + 1}–${taskPageEnd} / ${groups.size} 个任务</span><div><button class="result-page-arrow" data-current-items-page="-1" aria-label="上一页"${state.currentItemsPage <= 1 ? ' disabled' : ''}>‹</button><span>第 ${state.currentItemsPage} / ${itemPageCount} 页</span><button class="result-page-arrow" data-current-items-page="1" aria-label="下一页"${state.currentItemsPage >= itemPageCount ? ' disabled' : ''}>›</button></div>`
     : `<span>${groups.size ? `${itemPageStart + 1}–${taskPageEnd} / ${groups.size} 个任务` : '暂无任务'}</span>`;

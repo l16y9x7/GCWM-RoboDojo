@@ -7,6 +7,7 @@ import io
 import json
 import threading
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,17 @@ class MilestoneRecorder:
         self._sequence = 0
         self._pending: list[tuple[str, bytes, str, dict[str, Any]]] = []
         self._lock = threading.Lock()
+        self.review_completion: Callable[[dict], dict] | None = None
+        self._approved: dict[int, tuple[str, str]] = {}
+
+    def pending_acceptance(self) -> list:
+        """Check successes against decisions received by this episode's host."""
+        critical = [m for m in self._plan().get("milestones", []) if m.get("critical", True)]
+        if not critical:
+            return ["register the required task outcomes"]
+        return [m.get("id") for m in critical if m.get("status") != "completed"
+                or (m.get("acceptance") or {}).get("verdict") != "approved"
+                or self._approved.get(m.get("id")) != (m.get("target", ""), m.get("evidence", ""))]
 
     def _plan(self) -> dict[str, Any]:
         try:
@@ -42,8 +54,10 @@ class MilestoneRecorder:
             "milestone_hint": next_name if isinstance(next_name, str) and next_name else None,
             "milestone_id": active.get("id"),
             "milestone_target": active.get("target"),
+            "milestone_evidence": active.get("evidence"),
             "goal": str(plan.get("goal") or ""),
-            "milestones": [{k: m.get(k) for k in ("id", "name", "status")} for m in plan.get("milestones", [])],
+            "milestones": [{k: m[k] for k in ("id", "name", "status", "before_id") if k in m}
+                           for m in plan.get("milestones", [])],
         }
 
     def _milestone(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -59,14 +73,16 @@ class MilestoneRecorder:
         ref = (record or {}).get("milestone_id") or provided.get("id") or name
         item = {**(find_milestone(plan, ref) or {}), **provided}
         if record is not None:
-            verification = {key: record.get(key) for key in ("ok", "evidence")}
+            verification = {key: record[key] for key in ("ok", "evidence", "acceptance") if key in record}
             status = "completed" if verification["ok"] else "active"
-            issue = None if verification["ok"] else "failed"
+            issue = "failed" if verification["ok"] is False else None
         else:
             verification = None
             raw = payload.get("status") or item.get("status") or "pending"
             status = milestone_status(raw)
             issue = review_reason({"status": raw, "issue": payload.get("issue")})
+            if status == "completed" and item.get("acceptance"):
+                verification = {"ok": True, "evidence": payload.get("note", ""), "acceptance": item["acceptance"]}
         return {
             "id": item.get("id") or (record or {}).get("milestone_id"),
             "name": name,
@@ -78,10 +94,20 @@ class MilestoneRecorder:
             "issue": issue,
             "note": str(payload.get("note") or item.get("last_note") or ""),
             "verification": verification,
-            "source": "policy_self_check",
+            "source": "astra_verification" if (verification or {}).get("acceptance") else "policy_self_check",
         }
 
     def __call__(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if kind == "milestone.accept":
+            if self.review_completion is None:
+                return {"verdict": "insufficient_evidence", "reason": "Astra review unavailable; retry verification."}
+            decision = self.review_completion(payload)
+            item = payload["milestone"]
+            if decision.get("verdict") == "approved":
+                self._approved[item["id"]] = item.get("target", ""), item.get("evidence", "")
+            else:
+                self._approved.pop(item["id"], None)
+            return decision
         if kind not in {"verify.check", "plan.mark"}:
             raise ValueError(f"unknown milestone event: {kind!r}")
         with self._lock:

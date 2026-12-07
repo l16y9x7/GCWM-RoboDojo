@@ -3,17 +3,28 @@ from __future__ import annotations
 
 import base64
 from datetime import UTC, datetime
+from http.client import IncompleteRead
 import json
 import math
 import os
 import sys
 import time
 from typing import Any
+import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    import requests
+except ImportError:
+    requests = None
+
 
 CONTROL_KEY = "__robodojo_control__"
+_CONNECTION_ERRORS = (TimeoutError, ConnectionError, IncompleteRead)
+if requests is not None:
+    _CONNECTION_ERRORS += (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
+_REQUEST_ERRORS = _CONNECTION_ERRORS + (urllib.error.URLError,)
 
 
 def _policy_observation(observation: Any, *, compact: bool = False) -> Any:
@@ -107,6 +118,7 @@ class PolicyAccessModelClient:
 
     _http = None
     _compact = False
+    _observation_replay = False
 
     def __init__(self, base_url: str, session_id: str, token: str = "", timeout_s: float = 300.0):
         if not base_url or not session_id:
@@ -134,13 +146,10 @@ class PolicyAccessModelClient:
         if self.identity.get("policy_session_id") != session_id:
             raise RuntimeError("policy access API returned an identity for a different session")
         self._compact = "xpl_image_base64" in (session.get("observation_encodings") or [])
+        self._observation_replay = session.get("observation_replay") is True
         # Reuse connections across observations and long polls. Minimal deployments
         # without requests can still use the compact format over the stdlib client.
-        try:
-            import requests
-        except ImportError:
-            pass
-        else:
+        if requests is not None:
             self._http = requests.Session()
         _timing_event("policy_transport", policy_session_id=session_id,
                       encoding="base64" if self._compact else "byte_list",
@@ -177,9 +186,7 @@ class PolicyAccessModelClient:
                 image_encode_ms=round((conversion_started - encode_started) * 1000, 3),
                 conversion_ms=conversion_ms,
             )
-            response = self._request(
-                "POST", f"/v1/policy-sessions/{self.session_id}/observations", body,
-            )
+            response = self._post_observation(body)
             callback = getattr(self, "on_observation_submitted", None)
             if callback:
                 callback()
@@ -230,6 +237,28 @@ class PolicyAccessModelClient:
             self._http.close()
             self._http = None
 
+    def _post_observation(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        path = f"/v1/policy-sessions/{self.session_id}/observations"
+        if not self._observation_replay:
+            return self._request("POST", path, body)
+        # Leave time to recover a lost upload or acknowledgement within the
+        # original timeout. A retry must send the identical sequence and bytes.
+        deadline = time.monotonic() + self.timeout_s
+        try:
+            return self._request("POST", path, body, request_timeout_s=min(30.0, self.timeout_s / 2))
+        except _REQUEST_ERRORS as exc:
+            if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, _CONNECTION_ERRORS):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            _timing_event("policy_observation_retry", simulation_run_id=(self.identity or {}).get("simulation_run_id"),
+                          observation_sequence=body["sequence"], reason=type(exc).__name__)
+            if self._http is not None:
+                self._http.close()
+                self._http = requests.Session()
+            return self._request("POST", path, body, request_timeout_s=remaining)
+
     def _request(
         self,
         method: str,
@@ -258,8 +287,8 @@ class PolicyAccessModelClient:
                     status = response.status
                     response_body = response.read()
             else:
-                # Neither an observation POST nor a consuming action poll can be
-                # safely replayed after an ambiguous disconnect. No retries/redirects.
+                # Retrying is scoped to negotiated observation replay. An action
+                # poll consumes an action and must never be retried here.
                 with self._http.request(method, url, data=raw, headers=headers,
                                         timeout=timeout, allow_redirects=False) as response:
                     status = response.status_code

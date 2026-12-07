@@ -2031,7 +2031,10 @@ class RuntimeService:
                     self.emit("resource_stable", payload, resource_pool_id=payload["resource_pool_id"],
                               memory_free_mib=free, observed_at=utc_now())
             if self.station_workers is not None:
-                return_code = process.wait_result(self._episode_terminal_event)
+                return_code = process.wait_result(
+                    self._episode_terminal_event, cancel=execution["cancel"],
+                    abort_cancelled_build=lambda: self._abort_cancelled_build(gpu, execution),
+                )
             else:
                 return_code = self._wait_for_group_progress(
                     {"process": process, "members": [execution]}, execution["cancel"],
@@ -2603,6 +2606,29 @@ class RuntimeService:
             return float(output)
         except (OSError, subprocess.SubprocessError, ValueError, IndexError):
             return None
+
+    def _abort_cancelled_build(self, gpu, member):
+        with self.lock:
+            group = self.active.get(gpu, {})
+            ticket = member.get("process")
+            if (group.get("state") != "resident" or not ticket or gpu in self._reclaiming
+                    or not any(item is member for item in group["members"])
+                    or any(row.get("gpu_index") == gpu for row in self.unresolved.values())):
+                return
+            for item in group["members"]:
+                other_ticket = item.get("process")
+                if (not item["cancel"].is_set() or item.get("workstation_state") != "preparing"
+                        or other_ticket is None or other_ticket.worker is not ticket.worker):
+                    return
+            self._reclaiming.add(gpu)
+        try:
+            if self.station_workers.abort_build(gpu, ticket):
+                LOG.info("cancelled_resident_build_stopped gpu_index=%s generation=%s", gpu, ticket.root.name)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            LOG.exception("cancelled_resident_build_stop_failed gpu_index=%s", gpu)
+        finally:
+            with self.lock:
+                self._reclaiming.discard(gpu)
 
     def _stop(self, command: dict[str, Any], payload: dict[str, Any]) -> None:
         execution_id = payload["execution_id"]

@@ -228,7 +228,12 @@ class Steps:
         index = self.index(step)
         camera = name.removesuffix(".png")
         if name != f"{camera}.png" or (index, camera) not in self._defaults:
-            raise ValueError(f"{name} unavailable at step={index}. Only views already sent to the model can be queried.")
+            steps = sorted(s for s, c in self._defaults if c == camera)[-3:]
+            available = ", ".join(map(str, steps)) or "none"
+            message = f"{name} unavailable at step={index}. Recent delivered endpoint steps for {camera}: {available}."
+            if index == len(self.records) - 1:
+                message += " End this Python call to receive any newly selected views."
+            raise ValueError(message)
         return self._defaults[index, camera].read_bytes()
 
     def frame_info(self, step: int) -> list[dict]:

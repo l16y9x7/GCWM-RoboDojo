@@ -128,7 +128,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "## Plan and act" in contract
     assert "partial credit" in flat and "highest attainable tier" in flat
     assert "all-or-nothing" in flat and "full goal" in flat
-    assert "Combine independent queries" in flat and "Reuse stable measurements" in flat
+    assert "combine geometry, path checks and safe motion in one call" in flat and "Reuse stable measurements" in flat
     assert "Recheck disturbed milestones" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
@@ -155,6 +155,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "from opposite sides" in contract
     assert "Plan back from release" in flat and "reach both poses" in flat
     assert "compare top, angled and side entry" in flat and "closing axis" in flat
+    assert "open slightly wider than the target" in flat and "Keep that gap through the approach" in flat
+    assert "Close in a separate command" in flat and "both pads straddle the target at grasp depth" in flat
     assert "seats both pads deeper" in flat and "support the far end with the free hand" in flat
     assert "test just clear of support" in flat and "fixed relative to both pads" in flat
     assert "keep the grip and check from another angle" in flat

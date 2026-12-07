@@ -35,6 +35,7 @@ tokens) goes into
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -49,8 +50,10 @@ from pathlib import Path
 from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
-from .execution_review import (GIVE_UP_MODEL, GIVE_UP_PROMPT, FailedApproaches, parse_give_up,
-                               parse_review, recent_actions, review_messages, reviewed_plan, visual_request)
+from .execution_review import (
+    ASTRA_MODEL, GIVE_UP_MODEL, GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
+    parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
+)
 from .milestone_status import milestone_status, review_reason
 from .views import frame_label
 
@@ -181,11 +184,14 @@ def _milestone_caption(context: dict[str, Any]) -> str:
     if issue := review_reason(milestone):
         lines.append(f"Check — {issue}")
     verification = milestone.get("verification") or {}
+    decision = verification.get("acceptance") or {}
+    evidence_label = "Sol claim" if decision else ("Evidence" if verification else "Criterion")
     seen = set()
     for label, value in (
         ("Target", milestone.get("target")),
-        ("Evidence" if verification else "Criterion",
-         verification.get("evidence") or milestone.get("evidence")),
+        (evidence_label, verification.get("evidence") or milestone.get("evidence")),
+        (f"Astra ({decision.get('verdict')})", decision.get("reason")),
+        ("Next check", decision.get("next_check")),
         ("Note", milestone.get("note")),
     ):
         text = " ".join(str(value or "").split())
@@ -810,6 +816,9 @@ def run_openai_agent(
     requests = 0
     review_requests = 0
     give_up_requests = 0
+    milestone_requests = 0
+    recorder = getattr(arm_toolkit, "milestone_recorder", None)
+    last_declines: dict[int, tuple[bytes, dict]] = {}
     used_models = [model]
     require_action = False
     reviewed_steps: set[int] = set()
@@ -847,16 +856,23 @@ def run_openai_agent(
 
     active_plan = current_plan() if failures is not None else {}
 
-    def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False):
-        nonlocal review_requests, give_up_requests
+    def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
+                   milestone_id: int | None = None):
+        nonlocal review_requests, give_up_requests, milestone_requests
         timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
         if timeout <= 0 or over():
             return "", None
-        if give_up:
-            expert_model, role = GIVE_UP_MODEL, "give_up_reviewer"
+        if milestone_id is not None:
+            expert_model, role, start_event = ASTRA_MODEL, "milestone_verifier", "milestone_review_start"
+            parse = parse_milestone
+            milestone_requests += 1
+        elif give_up:
+            expert_model, role, start_event = GIVE_UP_MODEL, "give_up_reviewer", "give_up_review_start"
+            parse = parse_give_up
             give_up_requests += 1
         else:
-            expert_model, role = reviewer_model, "execution_reviewer"
+            expert_model, role, start_event = reviewer_model, "execution_reviewer", "execution_review_start"
+            parse = parse_review
             review_requests += 1
         if expert_model not in used_models:
             used_models.append(expert_model)
@@ -867,8 +883,9 @@ def run_openai_agent(
             body["reasoning_effort"] = reviewer_effort
         metadata = dict(model=expert_model, reasoning_effort=reviewer_effort, request_round=request_rounds,
                         step=step, call_id=call_id, image=label)
-        event("give_up_review_start" if give_up else "execution_review_start", **metadata,
-              token_limit=reviewer_tokens, timeout_s=timeout)
+        if milestone_id is not None:
+            metadata["milestone_id"] = milestone_id
+        event(start_event, **metadata, token_limit=reviewer_tokens, timeout_s=timeout)
         started_review = time.perf_counter()
         code, advice, error, usage = 0, "", None, {}
         detail = None
@@ -880,25 +897,88 @@ def run_openai_agent(
                 choice = choices[0] if choices else {}
                 reply = choice.get("message", {})
                 content = reply.get("content")
-                if (isinstance(content, str) and not reply.get("tool_calls")
+                if (isinstance(content, str) and not reply.get("tool_calls") and not reply.get("refusal")
                         and choice.get("finish_reason") not in ("length", "content_filter")):
-                    advice, detail = parse_give_up(content) if give_up else parse_review(content)
+                    advice, detail = parse(content)
                 if not advice:
                     error = "invalid review response"
+                    metadata.update(choice_count=len(choices), finish_reason=choice.get("finish_reason"),
+                                    content_chars=len(content) if isinstance(content, str) else None,
+                                    has_tool_calls=bool(reply.get("tool_calls")))
             else:
                 error = f"HTTP {code}"
         except Exception as exc:
             error = type(exc).__name__
         elapsed = time.perf_counter() - started_review
-        if give_up and elapsed > timeout:
+        if (give_up or milestone_id is not None) and elapsed > timeout:
             advice, detail, error = "", None, "review deadline exceeded"
         elapsed = round(elapsed, 3)
         if code == 200:
             request_latency.append(elapsed)
+        if give_up:
+            metadata["approved"] = detail
+        if milestone_id is not None and detail:
+            metadata.update(detail)
         event("request", role=role, **metadata, latency_s=elapsed, status_code=code,
-              ok=bool(advice), error=error, usage=usage, advice=advice,
-              **({"approved": detail} if give_up else {}))
+              ok=bool(advice), error=error, usage=usage, advice=advice)
         return advice, detail
+
+    def assess_milestone(payload: dict, *, call_id: str, reports: list) -> dict:
+        from .views import snapshot
+
+        item = payload["milestone"]
+        decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "verdict": "insufficient_evidence",
+                    "reason": "No valid Astra decision.", "next_check": "Retry verification with a current view."}
+        robo = arm_toolkit.robo
+        try:
+            state = robo._summary_dict()
+            step = state["step"]
+            cameras = snapshot(robo, step)
+            if not cameras or state["truncated"] or over() or remaining() <= 0:
+                raise ValueError("A current live camera observation is required.")
+            context = {"task": current_plan().get("task_instruction") or robo.task, "goal": payload.get("goal"),
+                       "milestone": {k: item.get(k) for k in ("id", "name", "target", "evidence")},
+                       "actor_claim": payload.get("claim"), "state": state, "live_cameras": list(cameras),
+                       "recent_actions": recent_actions(robo._ledger.records, step)}
+            measurements = current_measurements(robo._ledger.records)
+            if measurements:
+                context["current_rgb_measurements"] = measurements
+            panels = payload.get("panels")
+            extra = None
+            if panels is not None:
+                info, extra = robo._inspection_sheet(panels)
+                if extra is None or info.get("unavailable"):
+                    raise ValueError(f"Use available, previously shown panels: {info}")
+                context["additional_panels"] = panels
+            live = overview(cameras, step=step)
+            messages = visual_request(MILESTONE_PROMPT, context, image_part(live))
+            if extra is not None:
+                messages[-1]["content"].append(image_part(extra))
+            # Only reuse an actual decline for identical evidence. Service failures can be retried.
+            digest = hashlib.sha256(messages[-1]["content"][0]["text"].encode())
+            digest.update(live)
+            if extra is not None:
+                digest.update(extra)
+            signature = digest.digest()
+            previous = last_declines.get(item["id"])
+            if previous and previous[0] == signature:
+                decision = previous[1]
+            else:
+                reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
+                                            milestone_id=item["id"])
+                if detail and not over() and remaining() > 0:
+                    decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "step": step,
+                                "reason": reason, **detail}
+                    if detail["verdict"] == "approved":
+                        last_declines.pop(item["id"], None)
+                    else:
+                        last_declines[item["id"]] = signature, decision
+        except (TypeError, ValueError, IndexError) as exc:
+            decision["reason"] = str(exc)[:400]
+        except Exception as exc:
+            event("milestone_review_unavailable", call_id=call_id, milestone_id=item["id"], error=type(exc).__name__)
+        reports.append(decision)
+        return decision
 
     def assess_give_up(reason: str, avoid: list | None, *, call_id: str) -> dict:
         from .views import snapshot
@@ -1167,9 +1247,14 @@ def run_openai_agent(
                 else:
                     if has_give_up:
                         arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id)
+                    reports = []
+                    if recorder is not None:
+                        recorder.review_completion = partial(assess_milestone, call_id=call_id, reports=reports)
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
+                    if reports:
+                        result.result = {"milestone_reviews": reports, **result.result}
                 elapsed = time.perf_counter() - t0
                 tool_requests.append(
                     {"request": requests, "tool": name, "elapsed_s": round(elapsed, 3)}
@@ -1269,6 +1354,8 @@ def run_openai_agent(
             else:
                 malformed_streak = 0
     finally:
+        if recorder is not None:
+            recorder.review_completion = None
         if has_give_up:
             arm_toolkit.review_give_up = None
         if status == "timeout":
@@ -1289,7 +1376,8 @@ def run_openai_agent(
         "output_tokens": totals["completion"],
         "reasoning_output_tokens": totals["reasoning"],
         "total_tokens": totals["prompt"] + totals["completion"],
-        "requests": requests + review_requests + give_up_requests,
+        "requests": requests + review_requests + give_up_requests + milestone_requests,
+        "milestone_review_requests": milestone_requests,
         "review_requests": review_requests,
         "give_up_requests": give_up_requests,
         "request_profile": request_profile,

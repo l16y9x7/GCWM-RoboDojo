@@ -89,15 +89,17 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
     control_pending: set[int] = set()
     control_cursor = 0
 
-    def fail_env(env_idx: int, error: Exception, *, reason: str = "policy_exchange_failed") -> None:
-        print(f"[wave_eval] env{env_idx} {reason}: {type(error).__name__}: {error}", flush=True)
+    def fail_env(env_idx: int, error: Exception, *, reason: str = "policy_exchange_failed", operation: str = "") -> None:
+        detail = f"{type(error).__name__}: {error}"
+        message = f"{reason}: {operation}: {detail}" if operation else f"{reason}: {detail}"
+        print(f"[wave_eval] env{env_idx} {message}", flush=True)
         task_env.success[env_idx] = False
         task_env.end_flag[env_idx] = True
         queues[env_idx].clear()
         awaiting[env_idx] = False
         mark_incomplete = getattr(task_env, "mark_runtime_episode_incomplete", None)
         if callable(mark_incomplete):
-            mark_incomplete(env_idx, f"{reason}: {type(error).__name__}: {error}")
+            mark_incomplete(env_idx, message)
         if hasattr(task_env, "clear_pending_control"):
             task_env.clear_pending_control(env_idx)
         control_pending.discard(env_idx)
@@ -271,7 +273,7 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
                                 outcome=type(error).__name__,
                             )
                             if env_idx not in ended:
-                                fail_env(env_idx, error)
+                                fail_env(env_idx, error, operation="submit_observation")
                         else:
                             _timing_event(
                                 "sim_observation_submit_timing", **trace_identities[env_idx],
@@ -293,7 +295,7 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
                             outcome=type(error).__name__,
                         )
                         awaiting[env_idx] = False
-                        fail_env(env_idx, error)
+                        fail_env(env_idx, error, operation="poll_action")
                         continue
                     _timing_event(
                         "sim_policy_poll_timing", **trace_identities[env_idx],
@@ -320,7 +322,7 @@ def eval_wave(task_env: Any, model_client: Any, *, inbox=None) -> None:
                         try:
                             task_env.finish_env_from_policy(env_idx)
                         except Exception as error:
-                            fail_env(env_idx, error)
+                            fail_env(env_idx, error, operation="finish_env_from_policy")
                             continue
                         if not task_env.success[env_idx]:
                             print(

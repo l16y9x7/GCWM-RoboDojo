@@ -11,6 +11,7 @@ from .history import step_usage
 _OFFICIAL_OPENAI_PRICES = {
     # USD per million tokens, from https://openai.com/api/pricing/.
     "gpt-6.2-sol": {"input": 2.0, "cached": 0.10, "output": 10.0},
+    "gpt-6.2-astra": {"input": 8.0, "cached": 0.40, "output": 40.0},
 }
 _PRICE_LOCK = RLock()
 
@@ -72,6 +73,20 @@ def _metric_sources(result_store, batch_id):
                 yield directory
     if history:
         yield from history.agent_run_directories(batch_id)
+
+
+def _usage_summary(rows):
+    rows = [row for row in rows if row["input_tokens"] is not None]
+    count = len(rows)
+    priced = bool(rows) and all(row["cost_usd"] is not None for row in rows)
+    total_cost = sum(row["cost_usd"] for row in rows) if priced else None
+    return {
+        "episode_count": count,
+        "input_tokens": sum(row["input_tokens"] for row in rows) / count if count else None,
+        "estimated_cost_usd": total_cost / count if priced else None,
+        "total_estimated_cost_usd": total_cost,
+        "cost_available": priced,
+    }
 
 
 def batch_metrics(result_store, batch_id, batch):
@@ -189,17 +204,15 @@ def batch_metrics(result_store, batch_id, batch):
                     if row["inference_seconds"] is not None}
     durations = [float(terminal_by_id[item_id]["duration_seconds"]) for item_id in measured_ids]
     inference = [terminal_metrics[item_id]["inference_seconds"] for item_id in measured_ids]
-    usage_items = [row for row in terminal_metrics.values() if row["input_tokens"] is not None]
-    costs = [row["cost_usd"] for row in usage_items if row["cost_usd"] is not None]
-    all_costs_known = bool(usage_items) and len(costs) == len(usage_items)
+    # A requeued item can still have a previous attempt's archive until it is assigned again.
+    live_usage = _usage_summary(row for item_id, row in metrics.items()
+                                if by_id[item_id].get("state") not in (None, "queued"))
     return {
         "batch_id": batch_id,
         "average_simulation_seconds": sum(durations) / len(durations) if durations else None,
         "average_inference_seconds": sum(inference) / len(inference) if inference else None,
-        "input_tokens": sum(row["input_tokens"] for row in usage_items) / len(usage_items) if usage_items else None,
-        "estimated_cost_usd": sum(costs) / len(costs) if all_costs_known else None,
-        "total_estimated_cost_usd": sum(costs) if all_costs_known else None,
-        "cost_available": all_costs_known,
+        **_usage_summary(terminal_metrics.values()),
+        "live_usage": live_usage,
         "cost_basis": "OpenAI official API prices; cached input uses the official cached-input rate",
         "items": metrics,
     }

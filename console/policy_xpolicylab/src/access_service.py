@@ -376,7 +376,7 @@ class PolicyAccessService:
                        policy_instance_id=instance.policy_instance_id)
             return handle.session
 
-    def handle_observation(self, message: ObservationMessage):
+    def handle_observation(self, message: ObservationMessage, *, replay_digest: bytes | None = None):
         handle = self._require_session(message.identity.policy_session_id)
         if handle.session.state in {
             PolicySessionState.FINISHED,
@@ -385,14 +385,14 @@ class PolicyAccessService:
         }:
             raise PolicySessionConflict("policy session is already terminal")
         try:
-            handle.runtime.handle_observation(message)
+            forwarded = handle.runtime.handle_observation(message, replay_digest=replay_digest)
         except PolicySessionStateError as exc:
             raise PolicySessionConflict(str(exc)) from exc
         except Exception as exc:
             self._fail_session(message.identity.policy_session_id, exc)
             raise PolicyExecutionError(f"policy observation failed: {exc}") from exc
         with self._lock:
-            if handle.session.state not in {
+            if forwarded and handle.session.state not in {
                 PolicySessionState.FINISHED,
                 PolicySessionState.STOPPED,
                 PolicySessionState.ERROR,
