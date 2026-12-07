@@ -406,8 +406,8 @@ def play_episode(
             and not result["environment_success"]
         ):
             # The provider dropped the session (overload, 429, transport) and the agent never
-            # got to finish: an infrastructure failure, to be rerun rather than counted
-            # against the agent.
+            # got to finish.  The status records why the episode ended; the episode is reported
+            # as it stands, like any other.
             result["status"] = "planner_error"
             result["reason"] = "provider error mid-episode"
         result["env_steps_total"] = backend.env_steps()

@@ -671,9 +671,9 @@ def _located(shapes, mask=None):
 )
 def test_the_geometry_has_the_faces_of_a_cube_the_head_camera_sees_from_the_side(x, y, yaw):
     # Off the camera's axis two side faces are in view.  Their pixels all fall on two edges of
-    # the footprint, and the principal axis of the pixels is then the cube's diagonal: in
-    # RoboDojo the blocks of stack_blocks, all square to the table, came back with a
-    # grasp_yaw of 44 to 47 degrees.  The fingers have to close across two faces.
+    # the footprint, and the principal axis of the pixels is then the cube's diagonal, so an
+    # estimate that follows that axis returns a grasp_yaw about 45 degrees off the faces.
+    # The fingers have to close across two faces.
     obj = _located([{"center": (x, y), "size": (0.035, 0.035, 0.035), "yaw": yaw}])
     off_a_face = (obj["grasp_yaw"] - yaw) % 90.0
     assert min(off_a_face, 90.0 - off_a_face) <= 3.0
