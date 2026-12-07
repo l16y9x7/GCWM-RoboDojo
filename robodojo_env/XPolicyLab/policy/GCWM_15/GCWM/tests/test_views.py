@@ -10,9 +10,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from GCWM._backend import CallRecord
 from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.evidence import MilestoneRecorder
-from GCWM.execution_review import reviewed_plan
+from GCWM.execution_review import review_messages, reviewed_plan
 from GCWM.harness import build_harness_prompt, seed_workspace
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
@@ -703,6 +704,24 @@ def test_late_failed_check_uses_its_milestone_even_after_switch():
                                             "milestone": {"id": 1, "issue": "failed"}}])
     assert reviewed_plan(result, 9, previous, current)["milestone_id"] == 1
     assert reviewed_plan(result, 10, previous, current).get("milestone_id") is None
+
+
+def test_paired_review_uses_only_the_milestone_linked_to_the_blocked_arm():
+    arms = {"left": {"reached": True, "blocked": True}, "right": {"reached": True}}
+    record = CallRecord(0, "move_both", {"left": {"xyz": [0, 0, 1]}, "right": {"xyz": [1, 0, 1]}},
+                        0, 1, True, True, summary={"step": 3, "blocked": True, "arms": arms})
+    current = {"milestone_id": 4}
+    result = ArmResult({})
+    assert "milestone_id" not in reviewed_plan(result, 3, current, current, [record])
+    result.image_contexts.append({"source": {"native_step": 3}, "milestone": {
+        "id": 5, "issue": "failed", "verification": {"ok": False, "arm": "left"},
+    }})
+    plan = reviewed_plan(result, 3, current, current, [record])
+    messages = review_messages(result, 3, "view.jpg", {}, "place", plan, [record], [])
+    evidence = json.loads(messages[-1]["content"][0]["text"])
+    assert evidence["milestone_id"] == evidence["checks"][0]["id"] == 5
+    assert evidence["checks"][0]["arm"] == "left"
+    assert evidence["recent_actions"][0]["outcome"]["arms"] == arms
 
 
 def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):

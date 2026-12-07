@@ -1,8 +1,10 @@
-# GCWM_1.5
+# GCWM_15
 
-This version derives from `GCWM_copy`. Keep the sibling import bridge
-`../GCWM_1/5/__init__.py` when copying the adapter. XPolicyLab splits the
-version at the dot when importing the model and deployment modules.
+This version derives from `GCWM_copy`. Copy this directory to
+`XPolicyLab/policy/GCWM_15/`. RoboDojo imports `GCWM_15.deploy` and the
+policy server imports `GCWM_15.model` under `XPolicyLab.policy`.
+Standalone runs write to a fresh `episode-*` directory under `result_dir`.
+The team console uses its batch and episode labels for the same logs.
 
 ### Optional official demonstrations
 
@@ -64,7 +66,7 @@ robo.show("cam_right_wrist", step=3, sim_step=2) # Only if this wrist was shown
 
 **Contributor:** GCWM | **Paper:** GCWM technical report | **arXiv:** not yet available | **Original code:** [PyRUA-Lean](https://github.com/DAGroup-PKU/PyRUA-Lean) (Apache-2.0; see [`GCWM/NOTICE`](GCWM/NOTICE))
 
-`GCWM_1.5` is this XPolicyLab adapter, a separate experiment copy of `policy/GCWM`. The package — the episode loop, the `robo` API, and the prompts — is included as [`GCWM/`](GCWM/) (`src` layout; imported as `GCWM`). The policy server puts this copy's `GCWM/src` first on `PYTHONPATH`, so it does not load the original adapter. It runs a code-writing agent on RoboDojo: a language model writes Python against a small robot API (`robo`), one cell at a time, while the episode runs; each motion call becomes native joint actions. The same program-writing loop, the same primitives and the same prompt serve every task: nothing is tuned, routed or stored per task. There is no VLA and no training entry; SAM3 (segmentation) is the only model the policy side loads. The adapter is evaluation-only and supports `bench_name=RoboDojo`, `env_cfg_type=arx_x5`, `action_type=joint`.
+`GCWM_15` is this XPolicyLab adapter, a separate experiment copy of `policy/GCWM`. The package — the episode loop, the `robo` API, and the prompts — is included as [`GCWM/`](GCWM/) (`src` layout; imported as `GCWM`). The policy server puts this copy's `GCWM/src` first on `PYTHONPATH`, so it does not load the original adapter. It runs a code-writing agent on RoboDojo: a language model writes Python against a small robot API (`robo`), one cell at a time, while the episode runs; each motion call becomes native joint actions. The same program-writing loop, the same primitives and the same prompt serve every task: nothing is tuned, routed or stored per task. There is no VLA and no training entry; SAM3 (segmentation) is the only model the policy side loads. The adapter is evaluation-only and supports `bench_name=RoboDojo`, `env_cfg_type=arx_x5`, `action_type=joint`.
 
 Shared conventions — argument meanings, checkpoint naming, split-machine deployment, `EVAL_ENV_TYPE` — are documented in the [XPolicyLab README](../../README.md). Official results: [RoboDojo LeaderBoard](https://robodojo-benchmark.com/LeaderBoard).
 
@@ -73,7 +75,7 @@ Shared conventions — argument meanings, checkpoint naming, split-machine deplo
 Inside the policy environment (any environment with a CUDA build of `torch` and the `torchvision` built for it; `install.sh` installs neither and keeps both as they are):
 
 ```bash
-cd XPolicyLab/policy/GCWM_1.5
+cd XPolicyLab/policy/GCWM_15
 bash install.sh              # XPolicyLab's server, the GCWM package, the sam3 package
 bash download_assets.sh      # SAM3's checkpoint (3.4 GB) into ./checkpoints/sam3.pt
 ```
@@ -99,7 +101,7 @@ export OPENAI_BASE_URL=https://YOUR_API_HOST/v1
 export OPENAI_API_KEY=...
 export GCWM_MODEL=<model name>         # the model's name at that endpoint
 
-cd XPolicyLab/policy/GCWM_1.5
+cd XPolicyLab/policy/GCWM_15
 bash eval.sh <bench_name> <task_name> <ckpt_name> <env_cfg_type> <action_type> <seed> \
   <policy_gpu_id> <env_gpu_id> <policy_conda_env> <eval_env_conda_env>
 
@@ -110,9 +112,44 @@ bash eval.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 0 GCWM RoboDoj
 EVAL_ENV_TYPE=debug bash eval.sh RoboDojo stack_bowls no-checkpoint arx_x5 joint 0 0 0 GCWM RoboDojo
 ```
 
-`action_type` must be `joint`: the program's poses are solved to joint targets by the package's own kinematics. `env_cfg_type` is `arx_x5`. `ckpt_name` is ignored; `no-checkpoint` is the conventional placeholder. Batch evaluation is not supported: one conversation drives one environment (`eval_batch: false`). The policy GPU holds SAM3 (about 8 GB). Each episode's programs, tool calls and transcript are kept under `result_dir` (`./results/<task>_s<seed>-<time>/`, named from the `task_name` and `seed` the policy server is started with; the layout is recorded as -1 there and is in RoboDojo's own `eval_result/`).
+`action_type` must be `joint`: the program's poses are solved to joint targets by the package's own kinematics. `env_cfg_type` is `arx_x5`. `ckpt_name` is ignored; `no-checkpoint` is the conventional placeholder. Batch evaluation is not supported: one conversation drives one environment (`eval_batch: false`). The policy GPU holds SAM3 (about 8 GB). Each episode's programs, tool calls and transcript are kept under `result_dir` (default `./results`). RoboDojo records layouts and scores in its own `eval_result/`.
 
 `EVAL_ENV_TYPE=debug` holds the robot where the debug client's observation has it: the loop, the action keys and their dimensions are exercised, and no episode is started. A completed debug run prints `[MAIN] eval finished`.
+
+### Split deployment with official RoboDojo
+
+Use one RoboDojo revision and its recorded XPolicyLab submodule on both hosts. Put the full policy directory at `XPolicyLab/policy/GCWM_15` on the policy host. Start the server from the RoboDojo root with the actual task name so it can select the matching official demonstration. The example uses an SSH-forwarded port on the simulator host.
+
+```bash
+# Policy host, with the model API configured and the shared SAM3 service running.
+bash scripts/robodojo.sh server \
+  --policy-dir XPolicyLab/policy/GCWM_15 --policy-env "${POLICY_ENV:?set the policy conda environment}" \
+  --task stack_bowls --ckpt no-checkpoint --env-cfg arx_x5 --action-type joint \
+  --bind-host 127.0.0.1 --policy-port 50890
+```
+
+On the simulator host, put `__init__.py`, `deploy.py` and `deploy.yml` from the same policy revision in one directory. Mount it read-only in the [official simulator image](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/a2bf7a7e640eea2d9df9e8d8b967c809d079ad13/docker/README.md). Point `SIM_IMAGE` at the tag built from your checkout, and set the other variables below to absolute paths. For multiple policy servers, give each server and its client a matching port.
+
+```bash
+# Simulator host. Establish the port forward before running the client.
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:50890:127.0.0.1:50890 "${POLICY_SSH_HOST:?set an SSH host alias}"
+```
+
+```bash
+# Simulator host, in a second shell.
+mkdir -p "${EVAL_RESULTS:?set the results directory}"
+docker run --rm --gpus all --network host --ipc host \
+  -v "${SIM_ASSETS:?set the Assets directory}:/workspace/RoboDojo/Assets:ro" \
+  -v "${SIM_ASSETS}:${SIM_ASSETS}:ro" \
+  -v "${SIM_CACHE:?set the simulator cache directory}:/root/.cache" \
+  -v "${POLICY_ADAPTER:?set the client policy directory}:/workspace/RoboDojo/XPolicyLab/policy/GCWM_15:ro" \
+  -v "${EVAL_RESULTS}:/workspace/RoboDojo/eval_result" "${SIM_IMAGE:?set the official image tag}" \
+  bash scripts/robodojo.sh client --task stack_bowls --policy-name GCWM_15 \
+    --policy-host 127.0.0.1 --policy-port 50890 --env-cfg arx_x5 --action-type joint \
+    --ckpt no-checkpoint --env-gpu 0 --seed 0 --eval-num 1
+```
+
+When updating the policy, restart its server and use the matching client files on the next run. The simulator image can be reused.
 
 ### Expected results
 

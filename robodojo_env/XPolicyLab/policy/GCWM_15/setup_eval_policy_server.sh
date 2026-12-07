@@ -92,7 +92,7 @@ conda activate "${policy_conda_env}"
 unset SAM3_CHECKPOINT_PATH
 
 # Vendored src first, so this copy is imported ahead of any other GCWM install.
-# BENCH_ROOT on the path: `XPolicyLab.policy.GCWM_1.5` resolves whether or not XPolicyLab
+# BENCH_ROOT on the path: `XPolicyLab.policy.GCWM_15` resolves whether or not XPolicyLab
 # was pip-installed into this environment.
 exec env \
     PYTHONUNBUFFERED=1 \

@@ -16,5 +16,5 @@
   "port_count": 30,
   "max_instances": 30,
   "ready_timeout_s": 1200,
-  "log_path": "var/policy_instances/GCWM_1.5.log"
+  "log_path": "var/policy_instances/GCWM_15.log"
 }

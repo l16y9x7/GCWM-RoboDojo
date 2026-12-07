@@ -177,9 +177,9 @@ def api_reference(
     if constants:
         sections.append("Constants:\n" + "\n".join(f"    {c}" for c in constants))
     public = _public_members(robot_cls)
-    skills = [name for name in ("transfer", "insert", "home") if name in public]
+    skills = [name for name in ("hold", "transfer", "insert", "home") if name in public]
     if skills:
-        sections.append("Executable skills (preview=True checks without moving):\n" +
+        sections.append("Executable skills:\n" +
                         "\n".join(_render_callable(var, name, public.pop(name), compact=compact)
                                   for name in skills))
     members: list[str] = []

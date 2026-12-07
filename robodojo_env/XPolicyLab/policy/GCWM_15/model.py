@@ -18,13 +18,13 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from XPolicyLab.model_template import ModelTemplate
-from XPolicyLab.utils.result_paths import allocate_result_directory
 
 # The console validates model.py directly, outside setup_eval_policy_server.sh.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "GCWM" / "src"))
@@ -36,6 +36,18 @@ from GCWM.hosts.xpolicylab_bridge import STATUS_KEY, Bridge
 ARM_DIM, EE_DIM = [6, 6], [1, 1]
 #: The robot of this adapter: colour images and the robot's state, no depth image.
 ROBOT = "robodojo_xpl_rgb"
+
+
+def _episode_directory(root: Path, runtime: dict[str, Any], *, task: str, layout: int, seed: Any) -> Path:
+    """Use the console's result layout when available, or allocate a standalone run."""
+    try:
+        from XPolicyLab.utils.result_paths import allocate_result_directory
+    except ModuleNotFoundError as exc:
+        if exc.name != "XPolicyLab.utils.result_paths":
+            raise
+        root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="episode-", dir=root))
+    return allocate_result_directory(root, runtime, task=task, layout=layout, seed=seed)
 
 
 def _hold(obs: dict[str, Any]) -> dict[str, list[float]]:
@@ -224,7 +236,7 @@ class Model(ModelTemplate):
                 or ""
             ),
         }
-        out = allocate_result_directory(
+        out = _episode_directory(
             self.result_dir, runtime, task=task, layout=layout, seed=eval_seed,
         )
         trace_env = {

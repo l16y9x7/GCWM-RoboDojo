@@ -53,6 +53,7 @@ class _Primitives:
         self.env = env
         self.sam3_client = sam3_client
         self._last_obs: dict[str, Any] | None = None
+        self._holds: dict[str, tuple[list[float], float]] = {}
         self.cancelled = threading.Event()
 
     def _check_cancelled(self) -> None:
@@ -331,6 +332,7 @@ class NativeToolkit:
             "move_both": partial(tools.move_both, self._primitives, start),
             "preview_both": partial(tools.preview_both, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
+            "hold": partial(tools.hold, self._primitives),
             "wait": partial(tools.wait, self._primitives),
             "insert": partial(tools.insert, self._primitives),
             "preview_insert": partial(tools.insert, self._primitives, preview=True),

@@ -253,12 +253,14 @@ HARNESS_FILES = {
                           "evidence": str(evidence)}
                 return self._append(record, capture=True, panels=panels)
 
-            def check_result(self, milestone, result, *, observation=""):
+            def check_result(self, milestone, result, *, arm=None, observation=""):
                 def value(key, default=None):
                     if isinstance(result, dict):
                         return result.get(key, default)
                     return getattr(result, key, default)
 
+                if arm not in (None, "left", "right", "both"):
+                    raise ValueError("arm must be left, right or both")
                 # A preview never moved the robot. Even a refused preview must
                 # leave the active milestone, evidence images and grasp review alone.
                 feasible = value("feasible")
@@ -268,8 +270,33 @@ HARNESS_FILES = {
                         "feasible": feasible, "reason": value("reason"), "ok": None,
                         "action_ok": None,
                     }, capture=False)
+                missing = object()
+                sides = {name: value(name, missing) for name in ("left", "right")}
+                paired = all(side is not missing for side in sides.values())
+                if paired:
+                    if arm is None:
+                        acting = [name for name, side in sides.items() if side is not None]
+                        if len(acting) != 1:
+                            return {"milestone": milestone, "status": "needs_arm", "ok": None,
+                                    "action_ok": None, "evidence": "Reuse this result with arm='left' or "
+                                    "'right' for independent milestones, or 'both' for a shared outcome."}
+                        arm = acting[0]
+                    if arm != "both":
+                        result = sides[arm]
+                reported_arm = value("arm")
+                if reported_arm and arm not in (None, reported_arm):
+                    raise ValueError(f"The result is for {reported_arm}, not {arm}. Reuse the matching result.")
+                arm = arm or reported_arm
+                if result is None:
+                    return self._append({
+                        "milestone": milestone, "kind": "primitive_result", "status": "not_executed",
+                        "arm": arm, "ok": None, "action_ok": None, "evidence": "No motion result for this arm.",
+                    }, capture=False)
                 status = value("status")
-                if (value("blocked") or value("truncated") or feasible is False or value("reached") is False
+                # Both arm records carry the same episode-end flag. Use the actual
+                # side outcome when attributing a paired action to one hand.
+                ended = value("truncated") and (not paired or arm == "both")
+                if (value("blocked") or ended or value("feasible") is False or value("reached") is False
                         or value("error") or value("ik_error") or value("success") is False):
                     status = "failed"
                 elif status is None:
@@ -297,6 +324,8 @@ HARNESS_FILES = {
                     "evidence": str(value("evidence") or (details if details else status)),
                     "error": value("error"),
                 }
+                if arm:
+                    record["arm"] = arm
                 return self._append(record, capture=status == "failed")
 
             def _append(self, record, *, capture, panels=None):
@@ -306,10 +335,10 @@ HARNESS_FILES = {
                 if item is not None:
                     record["milestone_id"] = item["id"]
                     record["milestone"] = item["name"]
-                    if record.get("kind") == "preview" or (
+                    if record.get("plan_status") is None or (
                         record.get("kind") == "primitive_result" and item["status"] == "completed"
                     ):
-                        # A later primitive can fail while this outcome still holds.
+                        # A preview, an inactive arm, or a later primitive cannot undo a verified outcome.
                         record["plan_status"] = item["status"]
                         capture = False
                     else:
@@ -393,7 +422,7 @@ def build_harness_prompt(base_prompt: str) -> str:
         "plan.set_next(name)\n"
         'plan.mark(name, status, *, note="")\n'
         "plan.show()\n"
-        "verify.check_result(milestone, result)\n"
+        "verify.check_result(milestone, result, *, arm=None)\n"
         "verify.check(milestone, *, ok, evidence, panels=None)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
@@ -401,10 +430,13 @@ def build_harness_prompt(base_prompt: str) -> str:
         "Preserve the task's required outcomes. If a new physical prerequisite must hold first, "
         "add it with before=original_id, verify it, then resume. A new motion alone uses the same ID.\n\n"
         "Use critical milestones for requested outcomes; critical=False is for supporting steps. "
-        "Log routine motions with check_result. To complete a critical outcome, call "
+        "For independent goals on one move_both result r, call verify.check_result(left_id, r, arm='left') "
+        "and verify.check_result(right_id, r, arm='right'). Use arm='both' once for a shared outcome. "
+        "To complete a critical outcome, call "
         "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
         "Astra checks the current views independently. For close-ups or before/after evidence, pass panels "
-        "as in robo.inspect_views. Only approval completes it. If evidence is insufficient, collect the "
-        "requested view or remeasure and resubmit. If the outcome slips, record ok=False to reopen it.\n\n"
+        "as in robo.inspect_views. Only approval completes it. When Astra requests evidence, "
+        "resubmit after a new view or a measurement of the claimed quantity answers its next_check. "
+        "If the outcome slips, record ok=False to reopen it.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

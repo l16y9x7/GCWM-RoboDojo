@@ -132,6 +132,38 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, episo
         harness.Verify().check_result("lift move", {"status": "passed"})
 
 
+def test_paired_motion_is_attributed_to_the_selected_milestone_arm(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    for name in ("left placement", "right placement", "shared handoff"):
+        plan.add_milestone(name)
+    events = []
+    importlib.import_module("harness.events").bind(lambda kind, payload: events.append(kind))
+    # Both TCPs reached tolerance, but only the left arm hit an obstruction.
+    pair = SimpleNamespace(
+        left=SimpleNamespace(arm="left", reached=True, blocked=True, truncated=True),
+        right=SimpleNamespace(arm="right", reached=True, blocked=False, truncated=True),
+        reached=False, blocked=True, reason="left arm stopped short", steps_used=19,
+    )
+    assert verify.check_result(1, pair)["status"] == "needs_arm"
+    assert verify.recent() == [] and plan.show()["milestones"][0]["status"] == "pending"
+    left = verify.check_result(1, pair, arm="left")
+    right = verify.check_result(2, pair, arm="right")
+    assert (left["arm"], left["status"], left["ok"]) == ("left", "failed", False)
+    assert (right["arm"], right["status"], right["ok"]) == ("right", "passed", True)
+    assert left["plan_status"] == right["plan_status"] == "active"
+    assert events == ["verify.check"]
+    assert verify.check_result(3, pair, arm="both")["status"] == "failed"
+
+    held = {"left": None, "right": {"holding": True, "opening": 0.45}, "reached": True}
+    assert verify.check_result(1, held, arm="left")["status"] == "not_executed"
+    grip = verify.check_result(2, held)
+    assert grip["arm"] == "right" and grip["ok"] is None
+    refused = dict(left=None, right=None, reached=False, blocked=True, steps_used=0)
+    assert verify.check_result(2, refused, arm="right")["ok"] is None
+    assert verify.check_result(3, refused, arm="both")["status"] == "failed"
+    assert [event for event in events if event == "milestone.accept"] == []
+
+
 def test_critical_milestone_paths_fail_closed_and_revisions_need_review(episode_harness):
     plan, verify = episode_harness.Plan(), episode_harness.Verify()
     events = importlib.import_module("harness.events")
@@ -248,6 +280,8 @@ def test_milestone_recorder_uses_only_available_views_at_exact_step(tmp_path):
     assert Path(checkpoint["image_ref"]).read_bytes() == pending[0][1]
     assert Image.open(io.BytesIO(pending[0][1])).size == (960, 528)
     assert (tmp_path / "result/milestones/checks.jsonl").is_file()
-    failed = recorder("verify.check", {"record": {"milestone": "place", "ok": False}})
+    failed = recorder("verify.check", {"record": {"milestone": "place", "arm": "left", "ok": False}})
     assert failed["status"] == "active"
-    assert recorder.drain()[0][3]["milestone"]["issue"] == "failed"
+    failed_milestone = recorder.drain()[0][3]["milestone"]
+    assert failed_milestone["issue"] == "failed"
+    assert failed_milestone["verification"]["arm"] == "left"

@@ -139,6 +139,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "inspect it first and wait for the result" in flat
     assert '"skill":"Pick","phase":"approach"' in flat and '"check":' in flat
     assert '"grasp_xyz":"p"' in flat and "point_2d" not in flat
+    assert '"grasp_depth_m":"d"' in flat and "along the entry direction" in flat
+    assert "Use that midpoint as `grasp_xyz`" in flat
     assert "within the parent skill" in flat
     assert "skill dictionary as your own execution guide" in flat
     assert "using only the listed APIs" in flat
@@ -154,10 +156,12 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "offset_below_grasp" in contract and "stop lifting or carrying" in flat
     assert "from opposite sides" in contract
     assert "Plan back from release" in flat and "reach both poses" in flat
-    assert "compare top, angled and side entry" in flat and "closing axis" in flat
+    assert "closing axis across opposing faces" in flat and "visible pad contacts" in flat
     assert "open slightly wider than the target" in flat and "Keep that gap through the approach" in flat
     assert "Close in a separate command" in flat and "both pads straddle the target at grasp depth" in flat
-    assert "seats both pads deeper" in flat and "support the far end with the free hand" in flat
+    assert "support the far end with the free hand" in flat
+    assert "Hold is a support role" in flat and "robo.hold(arm, active=False)" in flat
+    assert "give both arms targets in the same `robo.move_both` call" in flat
     assert "test just clear of support" in flat and "fixed relative to both pads" in flat
     assert "keep the grip and check from another angle" in flat
     assert "Separate release from the next approach" in flat

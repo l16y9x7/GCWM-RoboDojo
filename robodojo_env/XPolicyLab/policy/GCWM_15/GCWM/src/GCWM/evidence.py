@@ -73,7 +73,7 @@ class MilestoneRecorder:
         ref = (record or {}).get("milestone_id") or provided.get("id") or name
         item = {**(find_milestone(plan, ref) or {}), **provided}
         if record is not None:
-            verification = {key: record[key] for key in ("ok", "evidence", "acceptance") if key in record}
+            verification = {key: record[key] for key in ("ok", "evidence", "arm", "acceptance") if key in record}
             status = "completed" if verification["ok"] else "active"
             issue = "failed" if verification["ok"] is False else None
         else:

@@ -965,6 +965,18 @@ class RobodojoRobot(RobotBase):
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
+    def hold(self, arm: str, *, active: bool = True) -> dict:
+        """Support an object at rest or in motion alongside the working hand. Call once.
+        For coordinated motion give both arms targets in move_both and use KEEP
+        on the support arm. It carries or turns the load throughout the motion.
+        Its grasp command persists across calls. Check relative contact and slip.
+        active=False ends support in place. Commanding a wider opening also ends it.
+        Starting or ending support takes no simulation steps.
+        """
+        if type(active) is not bool:
+            raise ValueError("active must be a bool")
+        return self._readonly("hold", {"arm": _arm(arm), "active": active})
+
     def preview_both(self, left: dict, right: dict) -> dict:
         """Optional read-only check with the same inputs as move_both. Returns feasible
         and either a refusal reason or joint_targets per arm and paired_targets.

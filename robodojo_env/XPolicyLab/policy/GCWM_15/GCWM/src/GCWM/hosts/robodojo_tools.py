@@ -186,22 +186,37 @@ def _act(
     state: dict[str, Any],
     joints: dict[str, Sequence[float]],
     grips: dict[str, float | None],
+    *,
+    acting: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """One native action: the arms named in ``joints`` to those angles, the others held."""
+    """Send a native action, retaining each support arm's established setpoint."""
 
     action: dict[str, list[float]] = {}
+    active_arms = joints.keys() if acting is None else acting
+    held = getattr(primitives, "_holds", {})
     for arm in ARMS:
         q = joints.get(arm)
+        g = grips.get(arm)
+        if arm in held and arm not in active_arms:
+            q, g = held[arm]
         action[f"{arm}_arm_joint_state"] = [
             float(v) for v in (q if q is not None else _joints(state, arm))
         ]
-        g = grips.get(arm)
         if g is None:
             g = _keep(primitives, state, arm)
         _remember(primitives, arm, g)
         action[f"{arm}_ee_joint_state"] = [float(g)]
     _obs_step, _reward, done, info = primitives.env.step(action)
     obs = _obs(primitives)
+    for arm in active_arms:
+        if arm not in held:
+            continue
+        opening = action[f"{arm}_ee_joint_state"][0]
+        if opening > held[arm][1]:
+            del held[arm]
+        else:
+            # Keep the pose actually reached, including a partially completed carry.
+            held[arm] = _joints(obs["state"], arm), opening
     status = (info.get("status") or {}) if isinstance(info, dict) else {}
     return obs["state"], {**status, "over": True} if done else status
 
@@ -227,6 +242,9 @@ def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
     further -> follow it.
     """
 
+    held = getattr(primitives, "_holds", {})
+    if arm in held:
+        return held[arm][1]
     measured = _opening(state, arm)
     last = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
     if last is None:
@@ -396,10 +414,27 @@ def _timed_path(q, ways, speed):
     return out
 
 
-def _hold_targets(primitives, state):
+def hold(primitives, arm, active=True):
+    """Remember or clear a support joint target without advancing physics."""
+    if arm not in ARMS or type(active) is not bool:
+        return {"error": "hold needs a left or right arm and a boolean active"}
+    held = primitives._holds
+    if active and arm not in held:
+        state = _obs(primitives)["state"]
+        command = getattr(primitives, "_grip_commands", {}).get(arm, _opening(state, arm))
+        held[arm] = _joints(state, arm), command
+    elif not active:
+        held.pop(arm, None)
+    return {"arm": arm, "active": active}
+
+
+def _hold_targets(primitives, state, acting=()):
     joints = {arm: _joints(state, arm) for arm in ARMS}
     last = getattr(primitives, "_grip_commands", {}) or {}
     grips = {arm: last.get(arm, _opening(state, arm)) for arm in ARMS}
+    for arm, target in getattr(primitives, "_holds", {}).items():
+        if arm not in acting:
+            joints[arm], grips[arm] = target
     return joints, grips
 
 
@@ -411,7 +446,7 @@ def wait(primitives, steps=1):
     used = 0
     while used < steps and not _spent(status):
         primitives._check_cancelled()
-        state, status = _act(primitives, state, joints, grips)
+        state, status = _act(primitives, state, joints, grips, acting=())
         used += 1
     return dict(steps_used=used, truncated=_spent(status))
 
@@ -420,7 +455,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
            preview=False):
     """Track a rigid tip along the supplied unit axis, with no joint swing or jaw release."""
     state = _obs(primitives)["state"]
-    start, grips = _hold_targets(primitives, state)
+    start, grips = _hold_targets(primitives, state, acting=(arm,))
     pose = _pose_of(arm, start[arm])
     entry, axis, offset = (np.asarray(v, float) for v in (entry_xyz, direction, tip_offset))
     local_tip = pose[:3, :3].T @ offset
@@ -457,7 +492,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         return stop(why)
     path = _timed_path(start[arm], _followable(start[arm], ways), speed)
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-    previous = start
+    previous = {a: _joints(state, a) for a in ARMS}
     plan = []
     last_depth = initial_depth
     for q in path:
@@ -490,7 +525,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
             issue = kin.pair_path_issue(actual, target, spans)
             if issue:
                 return stop(issue)
-            state, status = _act(primitives, state, target, grips)
+            state, status = _act(primitives, state, target, grips, acting=(arm,))
             tip, progress, lateral = measure(_joints(state, arm))
             out.update(steps_used=out["steps_used"] + 1, estimated_depth=progress,
                        estimated_tip_xyz=tip.tolist(),
@@ -546,7 +581,8 @@ def move_pose(
         return {"error": "xyz must be three finite numbers"}
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
-        state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening
+        state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
+        opening=opening, supporting=arm in getattr(primitives, "_holds", {}),
     )
     if not ways:
         return result
@@ -573,7 +609,7 @@ def move_pose(
 
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
-    *, speed=1.0, opening=None
+    *, speed=1.0, opening=None, supporting=False
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
@@ -584,7 +620,7 @@ def _prepare_move(
     # The fingers are interchangeable only while they hold nothing: with an object in the hand
     # the half-turned pose turns the object (172 of 3373 moves made holding something arrived
     # turned 180 degrees: pours tipped the wrong way, a laptop stood up upside down).
-    empty = _opening(state, arm) >= OPEN_FOR_HALF_TURN and (
+    empty = not supporting and _opening(state, arm) >= OPEN_FOR_HALF_TURN and (
         grip is None or grip >= OPEN_FOR_HALF_TURN
     )
     options = []
@@ -689,14 +725,14 @@ def grip(
             return {"error": "opening is for an open command, between 0 (excluded) and 1"}
         command = opening
     state = _obs(primitives)["state"]
-    hold = {a: _joints(state, a) for a in ARMS}  # both arms keep the joints they had
+    joints, _ = _hold_targets(primitives, state)
     before = _opening(state, arm)
     steps = 0
     status: dict[str, Any] = {}
     last = before
     for _ in range(GRIP_MAX_ACTIONS):
         primitives._check_cancelled()
-        state, status = _act(primitives, state, hold, {arm: command})
+        state, status = _act(primitives, state, joints, {arm: command}, acting=(arm,))
         steps += 1
         now = _opening(state, arm)
         if steps >= 2 and abs(now - last) < GRIP_STILL:
@@ -753,6 +789,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
     start = {a: _joints(state, a) for a in ARMS}
     openings = {a: _opening(state, a) for a in ARMS}
     paths, goals, grips, details = {}, {}, {}, {}
+    acting = tuple(a for a in ARMS if not specs[a].get("hold"))
+    held = getattr(primitives, "_holds", {})
 
     def refused(reason):
         if preview:
@@ -762,11 +800,13 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
     for a, spec in specs.items():
         primitives._check_cancelled()
         if "xyz" in spec:
-            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **spec)
+            paths[a], goals[a], grips[a], details[a] = _prepare_move(
+                state, start_joints, a, **spec, supporting=a in held
+            )
             if not paths[a]:
                 return refused(f"{a}: {details[a]['ik_error']}")
         else:
-            paths[a] = [start[a]]
+            paths[a] = [held[a][0] if a in held else start[a]]
             grips[a] = None if spec.get("hold") else spec.get("opening", _command(spec["gripper"]))
 
     def spans(obs):
@@ -820,7 +860,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
             reason = issue
             break
         before = state
-        state, status = _act(primitives, state, target, grips)
+        state, status = _act(primitives, state, target, grips, acting=acting)
         steps += 1
         if _spent(status) or status.get("over"):
             reason = "episode ended"
@@ -939,7 +979,7 @@ def home(
         return {"error": "arm must be 'left', 'right' or 'both'"}
     arms = ARMS if arm == "both" else (arm,)
     state = _obs(primitives)["state"]
-    start, grips = _hold_targets(primitives, state)
+    start, grips = _hold_targets(primitives, state, acting=arms)
     path, lifted, issue = _home_path(primitives, start, start_joints, arms, tol, lift)
     steps = 0
 
@@ -955,7 +995,7 @@ def home(
         spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
         return kin.pair_path_issue(previous, target, spans, avoid=avoid)
 
-    previous = start
+    previous = {a: _joints(state, a) for a in ARMS}
     for i, target in enumerate(path, 1):
         primitives._check_cancelled()
         issue = check(previous, target)
@@ -984,7 +1024,7 @@ def home(
             issue = check(actual, target)
             if issue:
                 return result(f"return step {i}: {issue}")
-            state, status = _act(primitives, state, target, grips)
+            state, status = _act(primitives, state, target, grips, acting=arms)
             steps += 1
             lag = max(float(np.max(np.abs(np.subtract(_joints(state, a), target[a]))))
                       for a in arms)
@@ -1533,6 +1573,7 @@ __all__ = [
     "back_project",
     "extrinsic_of",
     "grip",
+    "hold",
     "home",
     "insert",
     "locate",

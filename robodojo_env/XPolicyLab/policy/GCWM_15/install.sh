@@ -2,7 +2,7 @@
 # The policy environment of GCWM: XPolicyLab's policy server, this package, and SAM3,
 # the one model the policy side loads.  Run it inside the environment the policy server will
 # use (<policy_env> of eval.sh), from this directory once it lives at
-# XPolicyLab/policy/GCWM_1.5.  That environment needs a CUDA build of torch and the
+# XPolicyLab/policy/GCWM_15.  That environment needs a CUDA build of torch and the
 # torchvision that goes with it first: this script installs neither, and keeps both as they are.
 #
 #   bash install.sh [<GCWM checkout>]

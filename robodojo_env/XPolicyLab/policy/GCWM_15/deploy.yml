@@ -1,4 +1,4 @@
-policy_name: GCWM_1.5
+policy_name: GCWM_15
 protocol: ws
 host: localhost
 port: null

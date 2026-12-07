@@ -243,6 +243,81 @@ def test_home_preview_and_execution_protect_a_box_on_the_swing(world, tmp_path):
     assert scene.grip["right"] == pytest.approx(.4)
 
 
+def test_hold_can_carry_during_partner_motion(world, tmp_path, monkeypatch):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    robot.set_gripper("left", robot.OPEN, opening=.4)
+    pose = list(scene.joints["left"])
+    steps = scene.step_count
+    assert robot.hold("left") == {"arm": "left", "active": True}
+    scene.joints["left"][0] += .04
+    scene.grip["left"] = .7
+    robot.hold("left")  # keep the original target after a disturbance
+    partner = dict(gripper=robot.OPEN, opening=.6)
+    assert robot.preview_both(dict(hold=True), partner)["feasible"]
+    assert scene.step_count == steps
+    assert robot.move_both(dict(hold=True), partner).reached
+    assert scene.joints["left"] == pytest.approx(pose)
+    assert scene.grip["left"] == pytest.approx(.4)
+    scene.joints["left"][0] += .06
+    robot.wait(1)
+    assert scene.joints["left"] == pytest.approx(pose)
+    native_step = scene.step
+    simultaneous_openings = []
+
+    def record_step(action):
+        before = {arm: list(scene.joints[arm]) for arm in kin.ARMS}
+        result = native_step(action)
+        if all(scene.joints[arm] != before[arm] for arm in kin.ARMS):
+            simultaneous_openings.append(action["left_ee_joint_state"][0])
+        return result
+
+    monkeypatch.setattr(scene, "step", record_step)
+    carried = robot.move_both(
+        left=dict(xyz=[-.25, -.15, .90], pitch=90, gripper=robot.KEEP),
+        right=dict(xyz=[.25, -.17, .91], pitch=90, gripper=robot.KEEP),
+    )
+    assert carried.reached and scene.grip["left"] == pytest.approx(.4)
+    assert len(simultaneous_openings) > 1
+    assert simultaneous_openings == pytest.approx([.4] * len(simultaneous_openings))
+    presented = list(scene.joints["left"])
+    assert presented != pytest.approx(pose)
+    scene.joints["left"][0] += .05
+    robot.set_gripper("right", robot.CLOSE)
+    assert scene.joints["left"] == pytest.approx(presented)
+    assert scene.grip["left"] == pytest.approx(.4)
+    steps = scene.step_count
+    assert robot.hold("left", active=False) == {"arm": "left", "active": False}
+    assert scene.step_count == steps and scene.grip["left"] == pytest.approx(.4)
+    scene.joints["left"][0] += .06
+    robot.wait(1)
+    assert scene.joints["left"][0] == pytest.approx(presented[0] + .06)
+    robot.hold("left")
+    robot.set_gripper("left", robot.CLOSE)
+    scene.joints["left"][0] += .03
+    robot.wait(1)
+    assert scene.joints["left"][0] == pytest.approx(presented[0] + .06)
+    robot.set_gripper("left", robot.OPEN)
+    scene.joints["left"][0] += .03
+    robot.wait(1)
+    assert scene.joints["left"][0] == pytest.approx(presented[0] + .09)
+
+
+def test_a_wide_support_keeps_the_requested_wrist_orientation(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    xyz = [.25, -.15, .90]
+    assert robot.move_to(xyz, arm="right", pitch=90, yaw=0).reached
+    assert scene.grip["right"] == pytest.approx(1)
+    robot.hold("right")
+    before = kin.fk("right", scene.joints["right"])[:3, :3].copy()
+    turn = robot.move_to(xyz, arm="right", pitch=90, yaw=180)
+    assert "half a turn" not in (turn.note or "")
+    if turn.reached:
+        after = kin.fk("right", scene.joints["right"])[:3, :3]
+        assert kin.rotation_error(before, after) > 170
+
+
 def test_speed_opening_and_wait_via_policy(world, tmp_path):
     scene, sam, _ = world
     robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))

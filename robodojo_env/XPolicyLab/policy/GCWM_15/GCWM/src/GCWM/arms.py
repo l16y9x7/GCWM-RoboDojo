@@ -687,13 +687,15 @@ at any time (zero-based, inclusive, up to 8). Select another example with exampl
 Each reply pairs a decision with its Python call.
 1. Report only new evidence or changed milestone status. Omit an empty update.
 2. For motion, give the skill and args for each independent role, e.g.
-   `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","grasp_xyz":"p","entry":"down","closing_axis":"across rim"},"check":"pads straddle rim"}`
+   `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","entry":"down","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"across rim"},"check":"pads straddle rim"}`
    On continuation give ID, skill, phase, changed args and next check. For
    queries, state the purpose. Use world metres or Python variables.
-3. Use the latest overview first. If detail is missing, batch the relevant crops
-   in one `robo.inspect_views` call. Once the
-   evidence is clear, combine geometry, path checks and safe motion in one call.
-   Stop when the next choice needs a new observation. Reuse stable measurements.
+3. Use the latest overview first. Batch independent measurements and any needed
+   crops (`robo.inspect_views`) from the same observation. Reuse stable measurements.
+   When the evidence is clear, combine geometry, path checks and safe motion in one call.
+   If a numeric check alone decides a known next move, branch on its actual result
+   in Python. End the call for visual confirmation, a required review or an
+   outcome the branch did not cover.
 
 ## Skills
 
@@ -706,6 +708,10 @@ Keep approach, lift, transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
 - Grasp secures contact. Pick adds lift and clearance. Place specifies destination,
   relation, orientation, carry_z and release condition.
+- Hold is a support role for the same milestone. Name the supporting hand,
+  load-bearing contact, the access or relative motion the working hand needs,
+  and the release cue. The supporting hand can carry or turn the object
+  while the other hand acts.
 - Push, Pull, Press, Open, Close need contact, stroke or stop cue and any brace.
   Pour needs opening, tilt and stop cue. Adapt other intents as needed.
 - Transfer, Insert and Home have dedicated methods `robo.transfer`, `robo.insert`
@@ -717,8 +723,10 @@ Choose contact, direction, support and an observable effect. Use relevant args.
 ## Planning principles
 
 Before motion look one milestone ahead for useful parallel work. Prefer
-`robo.move_both` when paths, visibility and loads stay clear in either finish
-order. On a clear route, carry a verified load directly above its destination.
+`robo.move_both` for independent actions that stay clear in either finish
+order. For coupled actions, choose paired waypoints relative to the object
+and account for whichever arm reaches its waypoint first. On a clear route,
+carry a verified load directly above its destination.
 Pair transport with preparation or retreat with the next approach. For dependencies try a
 shorter independent segment. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
@@ -741,26 +749,33 @@ let it finish. If nothing changes, check the trigger before waiting again.
 ### Support during contact
 
 Before pushing, pulling, turning or inserting, identify what should move,
-what must stay fixed and what resists the force or torque. Compare the moving
-part against its base and the base against the scene. If the base can slide
+what must stay fixed relative to the object or scene, and what resists the
+force or torque. Compare actual motion with the intended motion. If the base can slide
 or tip, use the free hand to brace a firm surface against the expected drift.
 Keep clear of moving parts, pinch points and the other arm's path.
 
-Establish support first. Hold it while the other hand makes a small test
-motion. If the base shifts, stop. Log drift and a revised brace (hand, contact
-and opposing direction) or another way to secure the base in verify.check.
-Verify stability before continuing. Release only when the result holds.
+Establish support first. At confirmed contact call `robo.hold(arm)` once.
+To move together, give both arms targets in the same `robo.move_both` call.
+Use `robo.KEEP` on the supporting hand as it translates or rotates the load.
+Choose `dict(hold=True)` for a segment that calls for a stationary brace.
+Watch the grasp relative to the load and the working hand relative to its
+contact. If either slips, stop. Log drift and a revised brace (hand, contact and opposing
+direction) or another support in verify.check. Verify stability before continuing.
+At the release cue, once the load is supported and the other arm is clear, use
+`robo.hold(arm, active=False)`, then open or withdraw as needed.
 
 ### Grasp and test
 
 - Plan back from release and withdrawal. Choose a hand and grasp that can
   reach both poses with the load oriented for placement. Carry directly when
   feasible. Before staging, check the receiving grasp and its route to the goal.
-- For difficult grasps, briefly compare contacts. Treat friction as uncertain.
-  Choose the closing axis across opposing faces. Consider a wider rigid span
-  or a load-bearing feature. For thin or obstructed parts, compare top,
-  angled and side entry independently of that axis. Tilt when it seats both
-  pads deeper while clearing supports and leaving room for placement.
+- For difficult grasps, choose the closing axis across opposing faces or
+  a load-bearing feature. Choose the approach from visible pad contacts,
+  clearance from supports and room for placement.
+- For Pick, measure `grasp_depth_m` along the entry direction from the near edge
+  of the chosen feature to the intended pad midpoint. Use that midpoint as
+  `grasp_xyz`. Choose enough overlap for both pads while keeping the fingertips
+  and palm clear of surrounding surfaces. If clearance is tight, change the entry or grasp site.
 - Before entry, open slightly wider than the target at the grasp site along
   the closing axis. Leave clearance on both sides, enough for alignment
   uncertainty. Keep that gap through the approach. If the part shifts or tips

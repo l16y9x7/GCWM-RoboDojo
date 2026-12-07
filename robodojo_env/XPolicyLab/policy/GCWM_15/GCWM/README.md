@@ -1,20 +1,20 @@
 # GCWM
 
-RoboDojo Agent Track 的打榜 agent。Python 包和命令是 `GCWM`。在这份 XPolicyLab 提交里，适配器目录是 `policy/GCWM_1.5`。代码派生自 PyRUA-Lean，来源和许可见 [`NOTICE`](NOTICE)。
+RoboDojo Agent Track 的打榜 agent。Python 包和命令是 `GCWM`。在这份 XPolicyLab 提交里，适配器目录是 `policy/GCWM_15`。代码派生自 PyRUA-Lean，来源和许可见 [`NOTICE`](NOTICE)。
 
 语言模型在回合进行中写 Python，调用 `robo`。这个包把动作解成双臂关节目标，通过 XPolicyLab 的 websocket 交给 RoboDojo 自己的 evaluation client。评测用的机器人是 `robodojo_xpl_rgb`：三路彩色图和关节状态，没有深度图，没有 VLA。agent 收到的任务相关文本只有官方 Detail Description（`extra_info.detailed_instruction`），原样传入。
 
 ## 布局
 
 - `src/GCWM/`：agent 循环（OpenAI 兼容接口）、`robo` API、IK、SAM3 测距、评测 host。
-- 上一级 `policy/GCWM_1.5/`：XPolicyLab 适配器（`model.py`、`deploy.py`、`eval.sh`、`install.sh`）。
+- 上一级 `policy/GCWM_15/`：XPolicyLab 适配器（`model.py`、`deploy.py`、`eval.sh`、`install.sh`）。
 
 ## 安装
 
-策略环境里需要已经装好的 CUDA 版 `torch` 和对应的 `torchvision`。适配器在 `XPolicyLab/policy/GCWM_1.5`，本包在其下的 `GCWM/`。`install.sh` 用 `../..` 找 XPolicyLab：
+策略环境里需要已经装好的 CUDA 版 `torch` 和对应的 `torchvision`。适配器在 `XPolicyLab/policy/GCWM_15`，本包在其下的 `GCWM/`。`install.sh` 用 `../..` 找 XPolicyLab：
 
 ```bash
-cd XPolicyLab/policy/GCWM_1.5
+cd XPolicyLab/policy/GCWM_15
 bash install.sh
 bash download_assets.sh
 ```
@@ -34,7 +34,7 @@ export GCWM_MODEL=<模型名>
 在适配器目录里跑。`action_type` 必须是 `joint`。
 
 ```bash
-cd XPolicyLab/policy/GCWM_1.5
+cd XPolicyLab/policy/GCWM_15
 bash eval.sh RoboDojo stack_blocks no-checkpoint arx_x5 joint 0 0 0 <policy_env> <eval_env>
 ```
 

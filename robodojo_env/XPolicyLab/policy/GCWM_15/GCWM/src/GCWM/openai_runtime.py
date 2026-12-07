@@ -1018,10 +1018,11 @@ def run_openai_agent(
         label = result.review_images[step]
         reviewed_steps.add(step)
         try:
-            plan = reviewed_plan(result, step, before, after)
+            records = arm_toolkit.robo._ledger.records
+            plan = reviewed_plan(result, step, before, after, records)
             milestone_id = plan.get("milestone_id")
             messages = review_messages(result, step, label, image_part(dict(images)[label]), intent, plan,
-                                       arm_toolkit.robo._ledger.records, failures.entries(milestone_id))
+                                       records, failures.entries(milestone_id))
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None

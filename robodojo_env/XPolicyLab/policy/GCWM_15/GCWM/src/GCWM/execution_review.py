@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +138,8 @@ class FailedApproaches:
         tmp.replace(self.path)
 
 
-def reviewed_plan(result: ArmResult, step: int, before: dict, after: dict) -> dict:
+def reviewed_plan(result: ArmResult, step: int, before: dict, after: dict,
+                  records: Sequence[CallRecord] = ()) -> dict:
     # An explicit failed check can refer to another milestone, even after set_next().
     checked = {}
     for context in result.image_contexts:
@@ -151,8 +153,14 @@ def reviewed_plan(result: ArmResult, step: int, before: dict, after: dict) -> di
         expected = after.get("milestone_evidence") if item["id"] == after.get("milestone_id") else None
         return {**after, "milestone_id": item["id"], "milestone_hint": item.get("name"),
                 "milestone_target": item.get("target"), "milestone_evidence": expected}
-    if checked or (before.get("milestone_id") is not None
-                   and before["milestone_id"] != after.get("milestone_id")):
+    motion = next((r for r in reversed(records) if r.stateful and r.summary.get("step") == step), None)
+    # Without a failed milestone check, two acting hands do not identify the
+    # owner of a failure. Still review the motion without writing to either ID.
+    unassigned_pair = (motion is not None and motion.tool == "move_both" and not motion.kwargs.get("handoff")
+                       and all(side in motion.kwargs and not motion.kwargs[side].get("hold")
+                               for side in ("left", "right")))
+    switched = before.get("milestone_id") is not None and before["milestone_id"] != after.get("milestone_id")
+    if checked or unassigned_pair or switched:
         return {k: after[k] for k in ("goal", "task_instruction") if k in after}
     return after
 
@@ -171,6 +179,11 @@ def recent_actions(records: list[CallRecord], step: int) -> list[dict]:
         outcome = {k: (s[k][:180] if isinstance(s[k], str) else s[k]) for k in (
             "success", "reached", "blocked", "ik_error", "reason", "holding", "opening", "steps_used",
         ) if s.get(k) is not None}
+        if record.tool == "move_both" and s.get("arms"):
+            outcome["arms"] = {
+                arm: {k: data[k] for k in ("reached", "blocked", "opening") if k in data}
+                for arm, data in s["arms"].items()
+            }
         if record.error:
             outcome["error"] = str(record.error).splitlines()[-1][:180]
         recent.append({"step": s["step"], "action": record.tool, "args": args, "outcome": outcome})
@@ -212,7 +225,9 @@ def review_messages(result: ArmResult, step: int, label: str, image: dict, inten
     contexts = dict(zip(labels, result.image_contexts))
     evidence = (contexts.get(label) or {}).get("grasp_review") or result.result.get("grasp_review", "")
     checks = [
-        {"target": str(m.get("target") or "")[:220], "status": m.get("status"), "issue": m.get("issue"),
+        {"id": m.get("id"), "target": str(m.get("target") or "")[:220],
+         "status": m.get("status"), "issue": m.get("issue"),
+         **({"arm": arm} if (arm := (m.get("verification") or {}).get("arm")) else {}),
          "check": str(m.get("evidence") or m.get("note") or "")[:300]}
         for c in result.image_contexts if c and (c.get("source") or {}).get("native_step") == step
         and (m := c.get("milestone"))

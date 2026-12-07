@@ -9,7 +9,7 @@
 """Command line: print the robot API or the prompt the agent reads.
 
 Episodes are run by RoboDojo's evaluation through the XPolicyLab adapter
-(``policy/GCWM_1.5``), not from this command.
+(``policy/GCWM_15``), not from this command.
 """
 
 from __future__ import annotations
