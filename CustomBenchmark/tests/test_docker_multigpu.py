@@ -33,11 +33,13 @@ class DockerMultiGpuTests(unittest.TestCase):
                         "policy_session_id": "session-one"}
         self.run_dir = config.results_root / "0.1.0/sim-one"
         self.run_dir.mkdir(parents=True)
+        self.backend.material_cache = self.root / "material_cache"
+        self.backend.material_cache.mkdir()
 
     def test_gpu_mode_uses_scheduled_workstation_for_both_docker_device_modes(self):
         for mode, argument, value in (("cdi", "--device", "nvidia.com/gpu=1"), ("nvidia", "--gpus", "device=1")):
             self.backend.gpu_mode = mode
-            with patch("custom_benchmark.services.docker_backend.subprocess.Popen", side_effect=LaunchIntercepted) as launch:
+            with patch("custom_benchmark.services.docker_backend.shutil.copytree"), patch("custom_benchmark.services.docker_backend.subprocess.Popen", side_effect=LaunchIntercepted) as launch:
                 with self.assertRaises(LaunchIntercepted):
                     self.backend._run_session(self.run_dir, self.payload, lambda *args: None, threading.Event())
             command = launch.call_args.args[0]
@@ -53,7 +55,7 @@ class DockerMultiGpuTests(unittest.TestCase):
         for mode in ("cdi", "nvidia"):
             with self.subTest(gpu_mode=mode):
                 self.backend.gpu_mode = mode
-                with patch("custom_benchmark.services.docker_backend.subprocess.Popen", side_effect=LaunchIntercepted) as launch:
+                with patch("custom_benchmark.services.docker_backend.shutil.copytree"), patch("custom_benchmark.services.docker_backend.subprocess.Popen", side_effect=LaunchIntercepted) as launch:
                     with self.assertRaises(LaunchIntercepted):
                         self.backend._run_session(self.run_dir, self.payload, lambda *args: None, threading.Event())
                 command = launch.call_args.args[0]

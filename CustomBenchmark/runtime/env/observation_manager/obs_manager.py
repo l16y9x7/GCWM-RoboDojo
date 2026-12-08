@@ -42,7 +42,7 @@ class ObsManager:
         self.capture_render_max_passes = int(self.obs_config.get("capture_render_max_passes", 16))
         # Cold RTX/SDG initialization can take many more renders under concurrent
         # worker startup. Keep this separate from the normal per-observation fence.
-        self.camera_startup_timeout_s = float(self.obs_config.get("camera_startup_timeout_s", 120.0))
+        self.camera_startup_timeout_s = float(self.obs_config.get("camera_startup_timeout_s", 600.0))
         if self.collect_freq > 0:
             self.collect_interval = 1.0 / (self.dt * self.collect_freq)
         else:

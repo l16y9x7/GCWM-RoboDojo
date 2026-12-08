@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import math
+import os
 import re
 from pathlib import Path
 import numpy as np
@@ -21,6 +22,8 @@ class NativeEpisode:
             raise ValueError("Saved layout must match the task, seed directory and explicit layout index")
         self.layout_id = int(match.group(1))
         cfg = build_config(config.task_id, config.seed, config.device, self.layout_id)
+        cfg.eval_cfg.observation["camera_startup_timeout_s"] = float(
+            os.environ.get("CUSTOM_BENCHMARK_CAMERA_STARTUP_TIMEOUT_S", "600"))
         cfg.eval_cfg.custom_layout_id = self.layout_id
         self.env = task_cls(cfg, app)
         self.actions_executed = 0

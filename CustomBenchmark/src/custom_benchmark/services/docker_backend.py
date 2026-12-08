@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ import uuid
 
 from .result_publisher import ResultPublisher, result_files
 from .runtime import safe_id
+from .startup_gate import StartupGate
 from custom_benchmark.simulation.recording import save_json
 
 
@@ -34,6 +36,14 @@ class DockerBackend:
         self.result_token = os.environ.get("CUSTOM_BENCHMARK_RESULT_TOKEN", "")
         self.dependencies = dependencies
         self._readiness_cache = None
+        self.startup_gate = StartupGate(
+            int(os.environ.get("CUSTOM_BENCHMARK_STARTUP_CONCURRENCY", "2")),
+            int(os.environ.get("CUSTOM_BENCHMARK_STARTUP_PER_GPU", "1")))
+        self.camera_startup_timeout = float(os.environ.get("CUSTOM_BENCHMARK_CAMERA_STARTUP_TIMEOUT_S", "600"))
+        self.startup_timeout = float(os.environ.get("CUSTOM_BENCHMARK_WORKER_STARTUP_TIMEOUT_S", "900"))
+        if not (math.isfinite(self.camera_startup_timeout) and math.isfinite(self.startup_timeout)
+                and 0 < self.camera_startup_timeout < self.startup_timeout < 4200):
+            raise ValueError("Require 0 < camera startup timeout < worker startup timeout < 4200")
 
     def ready(self):
         if (not self.assets.is_dir() or not self.extensions.is_dir() or not self.material_cache.is_dir()
@@ -185,9 +195,6 @@ class DockerBackend:
         run_dir.mkdir(parents=True, exist_ok=False)
         if not run_dir.resolve().is_relative_to(self.config.results_root.resolve()):
             raise RuntimeError("Result directory escapes the independent results root")
-        # Every trial owns its writable client cache; no old project or shared cache is mutated.
-        client_cache = run_dir / "cache/ov/client"
-        shutil.copytree(self.material_cache, client_cache, symlinks=False)
         session_identity = {key: value for key, value in payload.items() if key in {
             "batch_id", "item_id", "execution_id", "simulation_run_id", "node_id", "resource_pool_id", "workstation_id",
             "process_id", "gpu_id", "policy_id", "config_version", "benchmark_id", "benchmark_version"}}
@@ -222,6 +229,37 @@ class DockerBackend:
 
     def _run_session(self, run_dir, payload, on_event, cancel):
         gpu_index, _ = self.config.station_identity(payload)
+        queued = time.monotonic()
+        def record(state, **fields):
+            save_json(run_dir / "startup.json", {"state": state, "gpu_index": gpu_index, **fields})
+        record("queued")
+        lease = self.startup_gate.acquire(gpu_index, cancel)
+        if lease is None:
+            record("cancelled_before_launch")
+            return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
+        queue_seconds = time.monotonic() - queued
+        admitted = time.monotonic()
+        def ready():
+            record("ready", queue_seconds=queue_seconds, startup_seconds=time.monotonic() - admitted)
+            lease.release()
+        try:
+            record("admitted", queue_seconds=queue_seconds)
+            return self._run_admitted_session(run_dir, payload, on_event, cancel, lease, ready)
+        finally:
+            try:
+                if not lease.released:
+                    record("cleanup_unconfirmed" if lease.quarantined else "ended_before_ready",
+                           queue_seconds=queue_seconds, startup_seconds=time.monotonic() - admitted)
+            finally:
+                lease.release()
+
+    def _run_admitted_session(self, run_dir, payload, on_event, cancel, lease, ready):
+        gpu_index, _ = self.config.station_identity(payload)
+        if cancel.is_set():
+            return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
+        # Cache copying is also admitted: ten cold workers must not saturate storage.
+        client_cache = run_dir / "cache/ov/client"
+        shutil.copytree(self.material_cache, client_cache, symlinks=False)
         job = {"identity": payload, "task_id": payload["task_name"], "seed": payload.get("seed", 0),
                "layout_id": payload.get("layout_id", 0), "assets_root": "/assets", "output_dir": "/output",
                "benchmark_id": payload["benchmark_id"], "benchmark_version": payload["benchmark_version"],
@@ -236,6 +274,7 @@ class DockerBackend:
             "--label", "custom-benchmark.execution=" + payload["execution_id"],
             *gpu_options, "--network", "host", "--ipc", "private", "--shm-size", "4g",
             "--env", "CUSTOM_BENCHMARK_POLICY_ACCESS_TOKEN", "--env", "PYTHONDONTWRITEBYTECODE=1",
+            "--env", f"CUSTOM_BENCHMARK_CAMERA_STARTUP_TIMEOUT_S={self.camera_startup_timeout}",
             "--env", "CUSTOM_BENCHMARK_ASSETS_ROOT=/assets",
             "--env", "CUSTOM_BENCHMARK_EXTENSION_ROOT=/benchmark-dependencies/extensions",
             "--mount", f"type=bind,src={self.assets.resolve()},dst=/assets,readonly",
@@ -246,8 +285,9 @@ class DockerBackend:
         environment = {**os.environ, "CUSTOM_BENCHMARK_POLICY_ACCESS_TOKEN": self.policy_token}
         cursor = 0
         started = time.monotonic()
+        scene_ready = False
         def drain_events():
-            nonlocal cursor
+            nonlocal cursor, scene_ready
             lifecycle = run_dir / "lifecycle.jsonl"
             if not lifecycle.exists():
                 return
@@ -261,21 +301,39 @@ class DockerBackend:
                         break
                     event = json.loads(line)
                     name = event.get("event") or event.get("event_type")
+                    if name == "scene_ready" and not scene_ready:
+                        scene_ready = True
+                        ready()
                     if name in {"scene_ready", "execution_started", "execution_progress"}:
                         on_event(name, {k: v for k, v in event.items() if k not in {"event", "event_type"}})
         with (run_dir / "worker.log").open("wb") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
-            while process.poll() is None:
-                drain_events()
-                if cancel.is_set() or time.monotonic() - started > 4200:
-                    (run_dir / "cancel").touch()
-                    if time.monotonic() - started > 4200:
+            try:
+                while process.poll() is None:
+                    drain_events()
+                    if cancel.is_set():
+                        break
+                    elapsed = time.monotonic() - started
+                    if not scene_ready and elapsed > self.startup_timeout:
+                        raise TimeoutError(f"Worker startup exceeded {self.startup_timeout:g}s before scene_ready; see worker.log")
+                    if elapsed > 4200:
                         raise TimeoutError("Worker exceeded its total wall-clock budget")
-                    self.stop(payload)
-                time.sleep(0.5)
-            drain_events()
-            if process.returncode != 0 and not cancel.is_set():
-                raise RuntimeError(f"Worker exited with code {process.returncode}; see worker.log")
+                    cancel.wait(0.5)
+                drain_events()
+                if process.returncode != 0 and not cancel.is_set():
+                    raise RuntimeError(f"Worker exited with code {process.returncode}; see worker.log")
+            finally:
+                if process.poll() is None or process.returncode != 0:
+                    (run_dir / "cancel").touch()
+                    # This host watchdog can stop a container blocked inside native render.
+                    # Keep its startup slot quarantined if cleanup cannot be confirmed.
+                    try:
+                        if not self.stop(payload):
+                            raise RuntimeError("Worker cleanup unconfirmed")
+                        process.wait(timeout=30)
+                    except Exception:
+                        lease.quarantined = True
+                        raise
         if cancel.is_set() and not (run_dir / "result.json").is_file():
             return {"status": "cancelled", "success": False, "reason": "worker_stopped"}
         result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))

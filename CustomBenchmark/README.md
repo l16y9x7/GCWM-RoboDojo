@@ -236,6 +236,25 @@ and must not be substituted for that explicit interpreter.
 The service account must already have authorized access to the configured Docker
 socket; the templates do not grant privileges or alter Docker permissions.
 
+Cold starts are admitted separately from workstation capacity. Each custom runtime
+process defaults to at most two initializing workers across the node and one per
+GPU (`CUSTOM_BENCHMARK_STARTUP_CONCURRENCY=2`,
+`CUSTOM_BENCHMARK_STARTUP_PER_GPU=1`). A worker releases its startup permit at
+`scene_ready`; ready workers continue running concurrently. Queued starts remain
+in the preparing state and can be cancelled without launching a container. Their
+queue/startup timings are recorded in the run directory's `startup.json`.
+
+Camera warmup allows 600 seconds by default
+(`CUSTOM_BENCHMARK_CAMERA_STARTUP_TIMEOUT_S`), while the host Docker supervisor
+allows 900 seconds from container launch to `scene_ready`
+(`CUSTOM_BENCHMARK_WORKER_STARTUP_TIMEOUT_S`). Queue time is excluded. The latter
+can terminate a native render that never returns; it must exceed the camera
+budget and remain below the 4200-second total worker watchdog. Fresh dispatcher
+deliveries, complete RGB buffers, and stable exposure are still required.
+Failed cleanup quarantines an unreleased startup permit until the process is
+reconciled and the idle runtime is restarted. Run one custom runtime process per
+node; multiple independent processes do not share this in-memory admission gate.
+
 The local deployment guide identifies the existing host agent as
 `robodojo-sim63-node.service`, with checkout `/data3/RoboDojoGo/sim_node` and
 environment file `/data3/RoboDojoGo/sim_node/.env`. Its owner must confirm the live
