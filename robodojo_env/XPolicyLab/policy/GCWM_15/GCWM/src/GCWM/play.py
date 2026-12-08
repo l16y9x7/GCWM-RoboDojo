@@ -304,8 +304,6 @@ def play_episode(
         # With one image slot, keep the live scene.
         opening_demo = (None if (openai_options or {}).get("max_context_images") == 1
                         else opening_overview(demonstrations))
-        if opening_demo is None:
-            prompt += "\n\nNo opening demo is attached. Plan from live observations."
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
             "chars": len(prompt),

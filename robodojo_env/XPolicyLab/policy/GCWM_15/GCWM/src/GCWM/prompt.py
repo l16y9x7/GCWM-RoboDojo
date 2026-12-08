@@ -252,8 +252,8 @@ class TaskCard:
         """The card as the agent reads it: robot, facts, images, then the task description.
 
         The description is the benchmark's text as it came (for RoboDojo the official Detail
-        Description, :func:`GCWM.hosts.robodojo_native.instruction_of`), between ``<<<``
-        and ``>>>`` so that its line breaks and quotes reach the agent unchanged.
+        Description, :func:`GCWM.hosts.robodojo_native.instruction_of`). Its internal
+        line breaks and quotes are preserved.
 
         The task's identity and its seed (the layout) stay out: RoboDojo's
         Agent Track allows no task-conditioned text but the official task
@@ -279,16 +279,7 @@ class TaskCard:
                 f"- Opening overview, step 0. Available cameras: {', '.join(self.images)}. "
                 "Use `robo.show(camera, step=0)` to inspect an original."
             )
-        lines += [
-            "",
-            "## Task description (official, authoritative)",
-            "",
-            "The benchmark's own description of this task, verbatim:",
-            "",
-            "<<<",
-            self.task_language.strip(),
-            ">>>",
-        ]
+        lines.extend(["", "## Task", "", self.task_language.strip()])
         return "\n".join(lines)
 
 

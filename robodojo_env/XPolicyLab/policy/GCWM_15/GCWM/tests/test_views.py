@@ -801,7 +801,8 @@ def test_late_failed_check_uses_its_milestone_even_after_switch():
 
 
 def test_paired_review_uses_only_the_milestone_linked_to_the_blocked_arm():
-    arms = {"left": {"reached": True, "blocked": True}, "right": {"reached": True}}
+    arms = {"left": {"reached": True, "blocked": True, "dist_to_target_m": .009},
+            "right": {"reached": True, "opening_before": .35, "opening": .19}}
     record = CallRecord(0, "move_both", {"left": {"xyz": [0, 0, 1]}, "right": {"xyz": [1, 0, 1]}},
                         0, 1, True, True, summary={"step": 3, "blocked": True, "arms": arms})
     current = {"milestone_id": 4}

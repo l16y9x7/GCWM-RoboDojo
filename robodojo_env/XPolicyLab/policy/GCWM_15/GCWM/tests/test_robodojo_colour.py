@@ -937,10 +937,10 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     model._episode.join(30.0)
     assert len(model.results) == 2 and len(loaded) == 1
     assert len(lookups) == 2
-    assert "No opening demo" in openings[-1][0]["text"]
     assert sum(p["type"] == "image_url" for p in openings[-1]) == 1
     second, = (path for path in (tmp_path / "results").glob("*/*/result.json") if path.parent != out)
     abandoned = json.loads(second.read_text())
+    assert openings[-1][0]["text"].endswith("## Task\n\n" + abandoned["task_language"].strip())
     assert abandoned["finish"]["status"] == "abandoned" and abandoned["finish"]["home"]["reached"]
     assert abandoned["status"] == "completed" and not abandoned["environment_success"]
     assert abandoned["reason"] == abandoned["finish"]["give_up_review"]["reason"]
@@ -1678,5 +1678,5 @@ def test_the_card_carries_the_detail_description_unchanged():
         robot="robodojo_xpl_rgb",
     )
     text = card.render()
-    assert f"<<<\n{DETAIL}\n>>>" in text  # line breaks kept, nothing escaped or quoted
+    assert text.endswith(f"## Task\n\n{DETAIL}")  # preserve the benchmark's wording and line breaks
     assert "\\n" not in text  # no repr-escaped line breaks

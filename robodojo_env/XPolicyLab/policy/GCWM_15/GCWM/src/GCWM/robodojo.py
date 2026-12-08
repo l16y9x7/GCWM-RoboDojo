@@ -633,6 +633,7 @@ class RobodojoRobot(RobotBase):
         "steps_used",
         "max_joint_error_rad",
         "holding",
+        "opening_before",
         "opening",
         "width_m",
         "ik_error",
@@ -1267,7 +1268,9 @@ class RobodojoRobot(RobotBase):
             if math.isfinite(opening):
                 measured["opening"] = round(opening, 3)
             if tool == "move_both" and isinstance(payload.get(side), dict):
-                measured.update({k: payload[side][k] for k in ("reached", "blocked") if k in payload[side]})
+                measured.update({k: payload[side][k] for k in (
+                    "reached", "blocked", "dist_to_target_m", "ik_error", "holding", "opening_before"
+                ) if payload[side].get(k) is not None})
             if measured:
                 arms[side] = measured
         if arms:

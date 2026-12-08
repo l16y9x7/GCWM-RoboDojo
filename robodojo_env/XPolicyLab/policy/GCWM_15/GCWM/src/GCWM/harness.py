@@ -312,7 +312,7 @@ HARNESS_FILES = {
                     raise ValueError(f"invalid primitive result status: {status!r}")
                 details = {k: value(k) for k in (
                     "reached", "blocked", "truncated", "steps_used", "holding", "opening",
-                    "reason", "ik_error", "error"
+                    "dist_to_target_m", "estimated_depth", "lateral_error", "reason", "ik_error", "error"
                 ) if value(k) is not None}
                 ok = None if status == "needs_verification" else status == "passed"
                 record = {
@@ -446,7 +446,8 @@ def build_harness_prompt(base_prompt: str) -> str:
         "and verify.check_result(right_id, r, arm='right'). Use arm='both' once for a shared outcome. "
         "To complete a critical outcome, call "
         "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
-        "Astra checks the current views independently. For close-ups or before/after evidence, pass panels "
+        "Astra checks the current views independently. For a required crossing or change of support, "
+        "pass panels from before and after the transition. For other close-ups pass panels "
         "as in robo.inspect_views. Only approval completes it. When Astra requests evidence, "
         "resubmit after a new view or a measurement of the claimed quantity answers its next_check. "
         "If the outcome slips, record ok=False to reopen it.\n\n"

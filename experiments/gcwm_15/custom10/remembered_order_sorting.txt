@@ -1,0 +1,5 @@
+Sort the items into the baskets in the order shown on the white card.
+
+Read the card from the far edge of the table toward you. The black dots number the rows. Each row shows the item on the left and its basket color on the right.
+
+Leave everything in place while you read. When you’re ready, send one hold command. Both arms will stay still and the card will disappear. Then place each listed item in its matching basket, in order. Leave the other items where they are and finish with both grippers open.

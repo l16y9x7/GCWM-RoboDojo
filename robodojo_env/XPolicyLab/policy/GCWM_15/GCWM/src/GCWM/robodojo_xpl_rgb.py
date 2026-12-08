@@ -307,7 +307,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         first move to align_xyz on a clear path. Recompute offsets after turning.
         tolerance bounds lateral error and tracking error. speed is as in move_to.
         reached describes estimated tip travel assuming a rigid grasp. Inspect
-        images for slip, obstructions and seating before releasing separately.
+        the object relative to the entrance before easing the grip. Verify that
+        it stays seated under its own support before withdrawing.
         """
         arm = _arm(arm)
         vector = _floats(direction, 3, "direction")

@@ -39,7 +39,7 @@ approximate, especially near contact.
   with `gripper=robo.OPEN, opening=f` (`0 < f <= 1`), keep it with `robo.KEEP`
   during entry, then use `robo.set_gripper(arm, robo.CLOSE)` at grasp depth.
   After closing, `holding=True` suggests contact and `holding=None` means
-  uncertain. When available, compare `width_m` with the intended contact span.
+  uncertain. Both `holding` and `width_m` come from the same jaw opening.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   Omit `speed` for normal travel (default 1). A lower value on move_to or a
   moving side of move_both adds steps along the same path. `robo.wait(steps)`
@@ -48,9 +48,9 @@ approximate, especially near contact.
   A reachable endpoint alone gives no guarantee about intervening obstacles.
   Reach depends on orientation and height. If a downward pose cannot reach
   the desired height, consider a shallower pitch, another route or hand.
-- `reached=True` allows about 0.01 m and 5 degrees of error. If also
-  `blocked`, check actual contact, `final_xyz` and orientation before
-  closing or continuing. A push may still have worked. For `ik_error`
+- `move_to` allows about 0.01 m and 5 degrees of error. If the remaining
+  error is comparable to the grasp clearance, compare `final_xyz` with the
+  contact point before closing. A blocked push may still have worked. For `ik_error`
   with zero steps, use suggested alternatives or revise the path.
 - Home retains grip and checks both arms and the table. Protect objects with
   padded world bounds `avoid=[(min_xyz, max_xyz), ...]`. Preview with
@@ -60,8 +60,9 @@ approximate, especially near contact.
   tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
   the opening for SAM (two views, or supply plane_point). In world metres,
   offset runs from TCP to the leading tip. Direction points inward. Check
-  the match, align outside at align_xyz if needed, then insert. Verify seating
-  visually before releasing. The skill estimates tip travel assuming no slip.
+  the match, align outside at align_xyz if needed, then insert. Depth and
+  lateral error assume a rigid grasp and the supplied entrance. For a staged
+  release use OPEN with an opening slightly above the current reading.
 - `steps_used` counts native actions, shared for paired moves. A rejected
   pair can have a reason and no side results. If `truncated` is true, motion
   has ended. There is one episode, so recover in place while it is active.

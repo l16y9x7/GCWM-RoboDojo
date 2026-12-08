@@ -174,6 +174,10 @@ def _motion_outcome(record, *, measurements: bool) -> dict:
             outcome[key] = summary[key]
     if measurements and summary.get("arms"):
         outcome["arms"] = summary["arms"]
+    if measurements:
+        for key in ("dist_to_target_m", "opening_before", "opening", "estimated_depth", "lateral_error"):
+            if summary.get(key) is not None:
+                outcome[key] = summary[key]
     if reason := (record.error or summary.get("reason") or summary.get("ik_error")):
         outcome["reason"] = str(reason)[:300]
     return outcome
@@ -743,7 +747,9 @@ Before each motion, look across all ready milestones for work each hand can do.
 If two segments stay clear in either finish order, send both targets in one
 `robo.move_both` call. Pair two approaches, transport with preparation, or a
 retreat with the next approach. If paths converge, pair a shorter independent segment
-where possible. Take turns wherever one action depends on the other or their
+where possible. If one grasp fails, preserve the other hand's confirmed load;
+replan the affected side and pair again when their paths are independent.
+Take turns wherever one action depends on the other or their
 paths conflict. For coupled motion, choose waypoints relative to the object and
 allow either arm to arrive first. On a clear route, carry a verified load directly
 above its destination. Reassess after contact, lift, release or transfer.
@@ -815,7 +821,9 @@ edges. Use `carry_z >= highest_z + offset_below_grasp + margin`, where the offse
 covers the lowest load or finger point, tilt, swing and settling. Aim for about
 0.05 m clearance when feasible; increase it with uncertainty or inspect hidden geometry.
 Lift clear before crossing an edge. Check actual height and hold, record clearance,
-and lift higher or reroute if needed. Recheck grip after rotation, contact or load shift.
+and lift higher or reroute if needed. After a loaded turn, contact or change of support, use its returned view to
+compare the same feature against the pads before the next dependent motion.
+If it slipped, support the load and remeasure the grasp and tip offset.
 
 ### Unexpected outcomes
 
@@ -843,8 +851,10 @@ view before correcting an offset within measurement uncertainty.
 
 ### Insert, Transfer and Home
 
-- Insert after confirming alignment; brace a movable receiver. Stop on slip and
-  verify seating before release. Use another wrist view only when needed.
+- See the tip relative to the entrance before insertion. Brace a moving receiver.
+  For a required entry path, keep a view from before and after crossing.
+  When releasing, ease the grip in place and check the object against the receiver.
+  If it tips or slides, keep it supported and realign. Withdraw once it holds its pose.
 - Transfer in shared reach. Plan both contacts and space for pads, opening and
   retreat, often from opposite sides. Change presentation if blocked; when staging,
   leave the next contact exposed. Use `robo.transfer(giver, stage, ...)` one stage
