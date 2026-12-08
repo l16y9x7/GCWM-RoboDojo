@@ -62,7 +62,11 @@ hand acts. If that pose becomes unsafe or obstructs the task, replan and
 confirm a new safe observer pose before continuing. Choose the pose from the
 current scene; do not assume fixed coordinates work for every scene.
 
-Use one bounded action phase per Python call; inspect before a dependent action.
+Use one bounded action phase per model reply; inspect before a dependent action.
+The runtime allows one state-changing robot API across all Python calls in a reply.
+A second is refused with `observation_required` before execution, even if caught.
+Print results and update Harness, then wait for current images and the next reply.
+This refusal is a decision boundary, not evidence of a failed physical action.
 After results, report action, evidence/uncertainty, current or changed milestones
 and next boundary. Keep the full plan in Harness; do not repeat it every turn.
 Report observations/decisions, not hidden reasoning. Current views establish

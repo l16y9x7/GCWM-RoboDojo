@@ -1,0 +1,324 @@
+{
+  "Rigid": [
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_basket_blue",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "basket_blue"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_basket_orange",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "basket_orange"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_parcel_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "parcel_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_parcel_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "parcel_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_parcel_2",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "parcel_2"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_parcel_3",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "parcel_3"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_parcel_4",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "parcel_4"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_remembered_order_sorting_order_card",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "order_card"
+        ]
+      }
+    }
+  ]
+}

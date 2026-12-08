@@ -15,7 +15,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 
-from core.task_catalog import TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
+from core.task_catalog import OFFICIAL_TASK_NAMES, TASK_NAMES, official_standard_episode_count, official_standard_plan, task_catalog
+from core.benchmark_registry import benchmarks, get_benchmark
 from policy_xpolicylab.src.catalog import discover_packages
 from result_store import ResultStore, ResultStoreError
 from result_store.command_history import result_commands
@@ -114,15 +115,29 @@ class _Handler(BaseHTTPRequestHandler):
                 ],
             })
             return
-        if path.path == "/api/tasks":
-            self._json(200, {
-                "groups": task_catalog(),
-                "canonical_count": len(TASK_NAMES),
-                "official_standard": {
-                    "task_plan": official_standard_plan(),
-                    "episode_count": official_standard_episode_count(),
-                },
-            })
+        if path.path in {"/api/benchmarks", "/api/tasks"}:
+            try:
+                if path.path == "/api/benchmarks":
+                    self._json(200, {"benchmarks": [
+                        {**benchmark.identity, "name": benchmark.name,
+                         "ready_task_count": sum(t["status"] == "ready" for t in benchmark.tasks.values()),
+                         "draft_task_count": sum(t["status"] == "draft" for t in benchmark.tasks.values())}
+                        for benchmark in benchmarks()
+                    ]})
+                    return
+                query = parse_qs(path.query)
+                benchmark = get_benchmark(query.get("benchmark_id", [None])[0], query.get("benchmark_version", [None])[0])
+                document = {**benchmark.identity, "name": benchmark.name,
+                            "groups": benchmark.groups(), "layouts": benchmark.layouts(),
+                            "task_specs": [task for task in benchmark.tasks.values() if task["status"] == "ready"],
+                            "canonical_count": len(OFFICIAL_TASK_NAMES) if benchmark.legacy else 0,
+                            "available_count": sum(task["status"] == "ready" for task in benchmark.tasks.values())}
+                if benchmark.legacy:
+                    document["official_standard"] = {"task_plan": official_standard_plan(),
+                                                       "episode_count": official_standard_episode_count()}
+                self._json(200, document)
+            except (ValueError, OSError) as exc:
+                self._json(400, {"error": {"code": "invalid_benchmark", "message": str(exc)}})
             return
         if path.path == "/api/results":
             self._proxy("scheduler", "GET", f"/v1/results?{path.query or 'limit=500'}")
@@ -411,10 +426,17 @@ class _Handler(BaseHTTPRequestHandler):
             item.get("policy", {}).get("policy_id"): item
             for item in (policy_payload or {}).get("policies", [])
         }
-        for policy_id in access_entries:
-            self._upstream("scheduler", "POST", "/v1/policies", {
-                "policy_id": policy_id, "ready": True,
-            })
+        # A status refresh must not queue one 30-second write per policy when
+        # the scheduler is unavailable, or rewrite every ready registration.
+        if scheduler_status == 200:
+            for policy_id in access_entries:
+                if scheduler_entries.get(policy_id, {}).get("state") == "ready":
+                    continue
+                sync_status, _, _ = self._upstream("scheduler", "POST", "/v1/policies", {
+                    "policy_id": policy_id, "ready": True,
+                })
+                if not 200 <= sync_status < 300:
+                    break
         rows = []
         for policy_id in sorted(set(scheduler_entries) | set(access_entries)):
             scheduler_entry = scheduler_entries.get(policy_id, {})

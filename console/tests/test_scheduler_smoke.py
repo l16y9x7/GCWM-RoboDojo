@@ -125,7 +125,7 @@ class SchedulerHTTPSmokeTests(unittest.TestCase):
         self.assertEqual(batch["items"][0]["state"], "succeeded")
 
     def test_batch_rejects_seed_above_two(self):
-        with self.assertRaisesRegex(RuntimeError, "seed must be between 0 and 2"):
+        with self.assertRaisesRegex(RuntimeError, "unsupported seed for robodojo/stack_blocks: 3"):
             self.client.request("POST", "/v1/batches", {
                 "policy_id": "thin-smoke",
                 "task_plan": [{"task_name": "stack_blocks", "seed": 3}],

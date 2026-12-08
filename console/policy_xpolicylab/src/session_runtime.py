@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
-from time import monotonic, perf_counter
+from time import perf_counter
 from typing import Any
 
 from core.models import ActionMessage, ObservationMessage, PolicySession, utc_now
@@ -103,21 +103,19 @@ class PolicySessionRuntime:
             return self._get_action_locked()
 
     def wait_for_action(self, timeout_s: float | None = None) -> ActionPollResult:
-        """Repeat XPolicyLab get_action while it reports wait, as RoboDojo eval does."""
-        deadline = None if timeout_s is None else monotonic() + max(0.0, timeout_s)
-        lock_started = perf_counter()
-        with self._call_lock:
-            lock_wait_ms = round((perf_counter() - lock_started) * 1000)
-            if self._last_observation is not None:
-                _event("policy_action_lock_acquired", self._last_observation.identity,
-                       observation_sequence=self._last_observation_sequence,
-                       session_lock_wait_ms=lock_wait_ms)
-            while True:
-                result = self._get_action_locked()
-                if result.kind != "wait":
-                    return result
-                if deadline is not None and monotonic() >= deadline:
-                    return result
+        """Return one serialized model poll, including its explicit wait reply.
+
+        ``timeout_s`` remains accepted for HTTP/client compatibility. A wait may
+        return before that requested budget; the caller polls again after HTTP
+        204. Repeating a blocking model poll here could overshoot the budget
+        (two 20-second waits exceed a 30-second request and its HTTP margin).
+
+        This method cannot interrupt a single model call or lock acquisition;
+        its parameter is not a hard deadline. The model/client transport still
+        owns the timeout for that call. Action consumption and completion keep
+        the same serialized semantics as ``get_action``.
+        """
+        return self.get_action()
 
     def _get_action_locked(self) -> ActionPollResult:
         observation = self._last_observation

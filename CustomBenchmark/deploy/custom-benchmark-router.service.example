@@ -1,0 +1,23 @@
+# Example only: default env leaves custom routing disabled. Do not enable blindly.
+[Unit]
+Description=Single-node benchmark runtime router
+After=network-online.target robodojo-sim63-runtime.service custom-benchmark-runtime.service
+Wants=network-online.target
+RequiresMountsFor=/data3/CustomBenchmark /data2/skylar/custom-benchmark
+ConditionPathExists=/data2/skylar/custom-benchmark/config/router.env
+
+[Service]
+Type=simple
+User=skylar
+WorkingDirectory=/data3/CustomBenchmark
+Environment=PYTHONPATH=/data3/CustomBenchmark/src
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/data2/skylar/custom-benchmark/config/router.env
+ExecStart=/usr/bin/python3.11 -m custom_benchmark.services.router
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

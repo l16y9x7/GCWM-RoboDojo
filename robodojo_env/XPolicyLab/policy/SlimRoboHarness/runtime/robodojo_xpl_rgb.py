@@ -22,7 +22,8 @@ The host is :mod:`robodojo.hosts.xpolicylab_robodojo`.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from .robodojo import (
@@ -63,6 +64,11 @@ class ObjectSight(ObjectPose):
     views: how many cameras agreed on the measurement.  1: nothing but the
         camera asked saw the object, and its height is a guess (see
         ``locate``); ``note`` says which guess.
+    geometry_quality: source, match, warnings and whether a fresh table-supported
+        height passed geometry checks. ``match`` is not SAM confidence or a
+        calibrated height error; ``height_usable`` does not certify clearance.
+    source: measurement ID, native/observation steps, actual contributing cameras,
+        and original height provenance when a cached height was reused.
     score: SAM3 confidence.
     centroid: (row, col) of the mask in the image, as ``Segment.centroid``.
     area_px: mask pixels.
@@ -78,6 +84,12 @@ class ObjectSight(ObjectPose):
     """
 
     views: int = 1
+    geometry_quality: dict[str, Any] = field(default_factory=lambda: {
+        "source": "unknown", "views": 0, "match": None,
+        "shape_model": None, "remembered": False, "outgrown": False,
+        "warnings": ["quality_unavailable"], "height_usable": False,
+    })
+    source: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -253,8 +265,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             object, wrong for a hollow one or anything wider above than below, and for a tall
             thing that tapers; ``center_xyz`` is then off, along the line
             away from the robot, by about half of what the height is wrong
-            by.  An object once measured with ``views >= 2`` keeps that height
-            in later calls with the same prompt.  No position comes back
+            by. Previously measured heights are reused only with an unchanged
+            primary image, object mask and camera pose; a prompt alone is not
+            object identity. Inspect ``geometry_quality`` and ``source`` to
+            distinguish current measurements from cached heights. No position comes back
             (``center_xyz`` None, ``note`` says why) for a mask on the robot's
             own arm or on something that is not on the table.  The mask is
             the best match for the text, not proof of identity: check it
@@ -294,6 +308,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             camera=str(p.get("camera", camera)),
             note=str(note) if note else None,
             views=int(p.get("views") or 1),
+            **({"geometry_quality": deepcopy(p["geometry_quality"])}
+               if isinstance(p.get("geometry_quality"), dict) else {}),
+            source=deepcopy(p["source"]) if isinstance(p.get("source"), dict) else {},
         )
 
 

@@ -167,11 +167,13 @@ class SimNodeHTTPIntegrationTests(unittest.TestCase):
         count = len(RuntimeState.commands)
         self.agent._sync_workstation_capacity()
         self.assertEqual(len(RuntimeState.commands), count)
-        # The same persisted configuration is applied again after a runtime restart.
+        # Reapply the same configuration with a fresh operation ID after runtime
+        # state loss; the backend may retain an older command-response cache.
         RuntimeState.status["pool_sizes"] = {}
         self.agent._refresh_runtime(force=True)
         self.agent._sync_workstation_capacity()
-        self.assertEqual(RuntimeState.commands[-1], RuntimeState.commands[-2])
+        self.assertEqual(RuntimeState.commands[-1]["payload"], RuntimeState.commands[-2]["payload"])
+        self.assertNotEqual(RuntimeState.commands[-1]["command_id"], RuntimeState.commands[-2]["command_id"])
         self.assertEqual(RuntimeState.status["pool_sizes"], {"http-node-gpu-2": 5})
 
         for gpu in ("2", "3"):

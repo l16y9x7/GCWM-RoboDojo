@@ -106,6 +106,46 @@ for an explicit evidence-based milestone verdict.
 `place_on` needs a support with both `center_xyz` and `top_z`, directly or in a `find` Result.
 Low-level `robo.*` remains available for unusual motions.
 
+### Decision boundaries and pushes
+
+The OpenAI agent loop permits one state-changing robot API per model reply,
+shared across every Python tool call in that reply. The check runs before the
+backend; a second action reports `observation_required` even if generated code
+catches the exception. Read-only calls and Harness updates remain available.
+The next decision can act after current camera evidence was returned to the model;
+missing camera evidence keeps the action lock and read-only Python can retry capture.
+Disabling normal image returns does not disable this evidence requirement. A refusal
+is a pending decision boundary, not a physical failure. One `move_to` can still
+contain many control steps; `home` remains a composite API requiring visual clearance.
+
+`push_along` now requires `stage="approach"`, `"prepare"`, or `"push"`; a call
+without a stage is rejected before movement. Each stage performs at most one robot
+API and returns for observation: approach moves to the start with an open gripper,
+prepare closes it, and push follows a Cartesian line while preserving the prepared
+orientation/gripper command. Reuse the same bound `sk` and route arguments.
+Unprepared stages and changed start/orientation/grip are rejected without implicit
+corrective motion. Completed stages remain `needs_verification`; end-point arrival
+does not certify object displacement. Inspect failures before starting a new approach.
+
+### Geometry measurement quality
+
+`find` keeps its existing localization meaning (`found` with a 3D coordinate).
+Its compact `data["object"]` now also exposes `views`, `geometry_quality` and
+measurement `source`; `data["needs_observation"]` distinguishes an available
+coordinate from an adequately supported height estimate. Missing legacy quality
+is unknown, not reliable. Segmentation `score` and geometric projection `match`
+are separate quantities, neither a calibrated metric error bound.
+
+The quality/source metadata distinguishes fresh multiview, rough/single-view,
+cached and unavailable measurements, and lists actual contributing cameras and
+observation steps. Height-cache reuse requires matching primary image, mask and
+camera pose, rather than the query text alone; reused heights retain their original
+source. `height_usable` only gates the current table-supported estimate. It does
+not certify scene clearance, reliable dimensions of a held object, or benchmark
+success. Complete SAM3 traces remain archived instead of being injected into the
+image-history annotations. Active observation-arm planning and scene collision
+planning are separate work; these changes supply quality metadata and boundaries.
+
 SlimRoboHarness configures its native toolkit per episode with
 `gripper_feedback_source="command_target"`: official XPolicyLab gripper observations
 contain control targets, not measured finger openings. Raw gripper results expose

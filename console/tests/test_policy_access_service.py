@@ -388,7 +388,7 @@ class PolicyAccessServiceTests(unittest.TestCase):
             PolicyInstanceState.READY,
         )
 
-    def test_wait_reply_is_consumed_until_real_action_is_available(self):
+    def test_wait_reply_returns_before_the_next_action_poll(self):
         self._start_instance()
         client = FakeClient()
         client.action_responses = [
@@ -409,6 +409,9 @@ class PolicyAccessServiceTests(unittest.TestCase):
             {"status": "observation_accepted", "sequence": 1},
         )
         self.assertNotIn(("get_action", None), client.calls)
+        result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
+        self.assertEqual(result.kind, "wait")
+        self.assertEqual([name for name, _ in client.calls].count("get_action"), 1)
         result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
         self.assertEqual(result.kind, "action")
         self.assertEqual(result.action.action, {"arm_joint_state": [0.25]})
@@ -435,7 +438,9 @@ class PolicyAccessServiceTests(unittest.TestCase):
 
         self.service.handle_observation(observation)
         result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
-
+        self.assertEqual(result.kind, "wait")
+        self.assertEqual([name for name, _ in client.calls].count("get_action"), 1)
+        result = self.service.poll_action(session.policy_session_id, timeout_s=0.1)
         self.assertEqual(result.kind, "action")
         self.assertEqual(result.action.action, {"arm_joint_state": [0.25]})
         self.assertEqual([name for name, _ in client.calls].count("get_action"), 2)
@@ -727,6 +732,56 @@ class PolicyAccessHTTPTests(unittest.TestCase):
             {},
         )
         self.assertEqual(json.loads(stopped.read())["state"], "stopped")
+
+
+class SessionCreationFailureHTTPTests(unittest.TestCase):
+    """Exercise the real HTTP handler without spawning a policy process."""
+
+    def setUp(self):
+        self.service = Mock()
+        self.service.list_policies.return_value = []
+        self.server = create_http_server("127.0.0.1", 0, self.service, token="test-token")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def request(self, method, path, payload=None):
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=None if payload is None else json.dumps(payload).encode(), method=method,
+            headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+        )
+        return urllib.request.urlopen(request, timeout=2)
+
+    def test_session_runtime_error_returns_safe_structured_http_500(self):
+        identity = ExecutionIdentity(policy_id="policy_http", simulation_run_id="sim_unavailable")
+        self.service.create_session.side_effect = RuntimeError("secret=not-for-response")
+        with patch("policy_xpolicylab.src.http_api.logging.getLogger") as logger:
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                self.request("POST", "/v1/policy-sessions", {"identity": identity.to_dict()})
+            with raised.exception as error:
+                self.assertEqual(error.code, 500)
+                self.assertEqual(json.loads(error.read()), {"error": {
+                    "code": "policy_runtime_unavailable",
+                    "message": "policy runtime is unavailable; check policy-access logs",
+                }})
+            logger.return_value.exception.assert_called_once_with("Policy session runtime initialization failed")
+        with self.request("GET", "/v1/policies") as response:
+            self.assertEqual(response.status, 200)
+
+    def test_expected_session_conflict_remains_http_409(self):
+        identity = ExecutionIdentity(policy_id="policy_http", simulation_run_id="sim_conflict")
+        self.service.create_session.side_effect = PolicyAccessError("policy is busy")
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            self.request("POST", "/v1/policy-sessions", {"identity": identity.to_dict()})
+        with raised.exception as error:
+            self.assertEqual(error.code, 409)
+            self.assertEqual(json.loads(error.read())["error"]["code"], "session_create_failed")
 
 
 if __name__ == "__main__":

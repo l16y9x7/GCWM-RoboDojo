@@ -1,0 +1,723 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "custom10",
+  "benchmark_version": "0.1.0",
+  "name": "CustomBenchmark",
+  "description": "Independent ten-task manipulation benchmark with functional assets, scoring and validated physics fixtures.",
+  "tasks": [
+    {
+      "task_id": "match_containers_and_lids",
+      "number": 1,
+      "name": "容器配盖",
+      "name_en": "Match Containers and Lids",
+      "group": "generalization",
+      "status": "ready",
+      "description": "将三种尺寸的开口矩形容器分别配上合适的独立盖子，排除两个干扰盖；贴合、释放并保持稳定。各布局改变尺寸、颜色、朝向和位置。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "建议 3 个不同尺寸/形状的容器、3 个对应独立盖子，另加 1–2 个干扰盖；容器口与盖要有真实配合结构。数量为建议实例配置。",
+      "design_description": "从多个容器、对应盖子及干扰盖子中，根据形状和尺寸完成配对与合盖，确保贴合、稳定。不同场景改变模型、尺寸、材质、朝向和位置。",
+      "description_en": "Fit the three open rectangular containers with their matching lids, rejecting two distractor lids. Release each correctly fitted lid and wait for stability. Layouts vary dimensions, colors, orientations and positions.",
+      "capabilities_assessed": "Object recognition, geometric matching, adaptation across scenes",
+      "step_limit": 1600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.generalization",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T075119Z/output/match_containers_and_lids/report.json",
+        "report_sha256": "cd88c5dba80e7401c9f72746ca3e0c2c2fc240807e2437791daa73b4e0830cba",
+        "checks_passed": 8,
+        "checks_total": 8,
+        "case_count": 3,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_unsolved",
+          "correct_released_arrangement",
+          "wrong_matching_lids"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "retrieve_from_storage_rack",
+      "number": 2,
+      "name": "从收纳架取物",
+      "name_en": "Retrieve an Object from a Storage Rack",
+      "group": "generalization",
+      "status": "ready",
+      "description": "从两层三格收纳架的五件物品中取出指令指定目标，稳定放入接收托盘；保护其余物品的位置，不得取错或掉落。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 个有多个可访问格位的收纳架、1 个接收托盘、1 个目标物及若干相邻干扰物。建议 4–6 个可抓取物。",
+      "design_description": "根据指令从指定隔层取出目标物，稳定放入接收托盘，避免其他物品掉落或被取走。不同场景改变隔层尺寸、目标外观及周围布局。",
+      "description_en": "Retrieve the instructed target among five objects in a two-tier, three-column rack and place it stably in the receiving tray. Preserve all non-target objects.",
+      "capabilities_assessed": "Grasping in confined spaces, collision avoidance, generalization",
+      "step_limit": 1000,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.generalization",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T074532Z/output/retrieve_from_storage_rack/report.json",
+        "report_sha256": "c941db1e2e78b47379216acfa1f0ed40addaff63f5f399baa22adb3346c38d52",
+        "checks_passed": 8,
+        "checks_total": 8,
+        "case_count": 3,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_unsolved",
+          "correct_released_arrangement",
+          "neighbor_removed"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "restore_compartment_positions",
+      "number": 3,
+      "name": "记忆格位复原",
+      "name_en": "Restore Remembered Compartment Positions",
+      "group": "memory",
+      "status": "ready",
+      "description": "先观察四件物品在四格托盘中的排列；环境随后移走并打乱物品。机器人根据记忆将物品放回原格，执行阶段不再显示原始排列。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 个准确的 2×2 四格托盘、4 个可区分且可抓取的物体；格位标签可由贴图或场景标记生成。",
+      "design_description": "先观察四件物品在四格托盘中的排列；环境随后移走并打乱物品。机器人根据记忆将物品放回原格，执行阶段不再显示原始排列。",
+      "description_en": "First observe the arrangement of four objects in a tray with four compartments. The environment then removes and shuffles the objects. Return each object to its original compartment from memory; the original arrangement is not shown during execution.",
+      "capabilities_assessed": "Spatial memory, object-location association",
+      "step_limit": 1600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.memory_packing",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T091445Z/output/restore_compartment_positions/report.json",
+        "report_sha256": "cf1b97fcaf83ec5b79f888c09c17c0f3da95d8654111d89b94dcd6a895b19ce1",
+        "checks_passed": 15,
+        "checks_total": 15,
+        "case_count": 3,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_execution_unsolved",
+          "all_original_compartments",
+          "swapped_compartments_rejected"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "remembered_order_sorting",
+      "number": 4,
+      "name": "记忆订单分拣",
+      "name_en": "Remembered Order Sorting",
+      "group": "memory",
+      "status": "ready",
+      "description": "先只读观察含3–5项的实体订单卡，记住每项物品、顺序和目标篮。首次动作仅确认预览，卡片隐藏后按顺序放入两个对应篮子；不得漏取、错序或移动干扰物。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "3–5 个订单目标物、建议 2–3 个干扰物、2–3 个目的篮/目标区、1 张可隐藏的订单卡。",
+      "design_description": "参考 AGIBOT 的包裹分拣场景，并增加订单记忆要求。先展示一次含 3–5 个条目的订单卡，每条标明物品图示及目标篮子；观察期间禁止操作。订单隐藏后，从混有干扰物的桌面按订单顺序取出物品，放入对应篮子。不得漏取、重复取、放错篮子或错序，非订单物品保持原位。每回合随机生成订单及物品与篮子的对应关系。",
+      "description_en": "Observe the physical order card with 3–5 entries, their order and destination baskets. The first attempted action only acknowledges the preview. After the card is hidden, sort items into the two baskets in order and leave distractors untouched.",
+      "capabilities_assessed": "Working memory, object-destination association, completion tracking",
+      "step_limit": 1800,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.memory_packing",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T091520Z/output/remembered_order_sorting/report.json",
+        "report_sha256": "15aeb69169649d0754cc882d788e39cbc879ef71296fc715e2c75aa666aa6ab2",
+        "checks_passed": 17,
+        "checks_total": 17,
+        "case_count": 4,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_execution_unsolved",
+          "correct_order_and_baskets",
+          "reverse_order_rejected",
+          "wrong_basket_rejected"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "insert_slider_into_rail",
+      "number": 5,
+      "name": "导轨滑块装配",
+      "name_en": "Insert a Slider into a Guide Rail",
+      "group": "precision",
+      "status": "ready",
+      "description": "抓取带凸缘滑块，对准导轨端部入口，插入并推进至末端定位区。不能从上方放入；释放后滑块须完整嵌入、朝向正确且稳定。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 根带入口、限位/保持结构及终点挡块的导轨；1 个独立带凸缘滑块。结构必须使滑块只能从端部进入。",
+      "design_description": "抓取带凸缘滑块，对准导轨端部入口，插入并推进至末端定位区。不能从上方放入；释放后滑块须完整嵌入、朝向正确且稳定。",
+      "description_en": "Grasp a flanged slider, align it with the opening at one end of the guide rail, insert it, and advance it to the positioning zone at the far end. Do not place it into the rail from above. After release, the slider must be fully seated, correctly oriented, and stable.",
+      "capabilities_assessed": "Pose alignment, constrained motion, fine control",
+      "step_limit": 1200,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.assembly",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-20261208T074128Z/output/insert_slider_into_rail/report.json",
+        "report_sha256": "d09e76c9228445caff2e2e87b2ca0d49a609f965a2cda77072dad5b63c480102",
+        "checks_passed": 6,
+        "checks_total": 6,
+        "case_count": 2,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "entered_and_seated",
+          "teleported_from_above_rejected"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "connect_plates_with_pin",
+      "number": 6,
+      "name": "双板穿销连接",
+      "name_en": "Connect Two Plates with a Pin",
+      "group": "precision",
+      "status": "ready",
+      "description": "调整两块带孔连接板，使连接孔同轴，再将定位销穿过两块板并插至规定深度。最终连接稳定，不能只穿过一块板或斜卡在孔口。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "2 块独立可移动的通孔板、1 根独立销；孔径、板厚、板间距与销长相互匹配。",
+      "design_description": "调整两块带孔连接板，使连接孔同轴，再将定位销穿过两块板并插至规定深度。最终连接稳定，不能只穿过一块板或斜卡在孔口。",
+      "description_en": "Adjust two plates so their holes share the same axis, then pass a locating pin through both plates to the specified depth. The final connection must be stable; the pin must not pass through only one plate or become wedged at an angle in a hole opening.",
+      "capabilities_assessed": "Alignment of two objects, insertion depth control, coordinated manipulation",
+      "step_limit": 1400,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.assembly",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-20261208T074128Z/output/connect_plates_with_pin/report.json",
+        "report_sha256": "4110ff8a61c39a7d8ff439a20995f54857cd94d4544ca9d628aaf1b56084e4c5",
+        "checks_passed": 8,
+        "checks_total": 8,
+        "case_count": 3,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "pin_through_both_plates",
+          "one_plate_only_rejected",
+          "pin_resting_on_rim_rejected"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "assemble_two_level_shelf",
+      "number": 7,
+      "name": "组装双层置物架",
+      "name_en": "Assemble a Two-Level Shelf",
+      "group": "long-horizon",
+      "status": "ready",
+      "description": "使用底座、立柱、上层板和固定帽组装置物架，再将指定物品放到上下两层。最终结构完整、连接牢固、架体稳定，物品位置正确。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 块底板、1 块上层板、建议 4 根独立立柱、相应固定帽/连接件及至少 2 个用于上下层承载验证的物体。",
+      "design_description": "使用底座、立柱、上层板和固定帽组装置物架，再将指定物品放到上下两层。最终结构完整、连接牢固、架体稳定，物品位置正确。",
+      "description_en": "Assemble a shelf using the base, upright posts, upper shelf panel, and fastening caps, then place the specified objects on the lower and upper tiers. The final structure must be complete, securely connected, and stable, with all objects in the correct positions.",
+      "capabilities_assessed": "Multi-stage planning, step dependencies, assembly verification",
+      "step_limit": 2600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.assembly",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T084431Z/output/assemble_two_level_shelf/report.json",
+        "report_sha256": "5cc697c80e6d35eb90c48f88bc19143c8e8c339175a5a19c9a908a0aee2afdaa",
+        "checks_passed": 8,
+        "checks_total": 8,
+        "case_count": 3,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "complete_loaded_shelf",
+          "missing_cap_rejected",
+          "upper_load_left_on_table_rejected"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "partition_pack_close_box",
+      "number": 8,
+      "name": "分格备料与封盒",
+      "name_en": "Partition, Pack and Close a Box",
+      "group": "long-horizon",
+      "status": "ready",
+      "description": "移开独立盒盖，安装两块可互换隔板，将三类零件分别装入对应格；盖合后将整盒搬到发货区，所有零件须留在盒内。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 个可开合盒体与盖、能形成至少 3 个备料区域的可插入隔板、3 类不同零件各至少 1 件及 1 个发货/完成区；搬运时物品不能掉出。",
+      "design_description": "打开盒子、安装分隔板，将三类零件各一件放入对应格，盖好盒盖并移至发货区。不得漏装、混装或夹盖，运输中零件应留在盒内。",
+      "description_en": "Remove the separate lid, install two interchangeable dividers, and put the three part categories in their assigned compartments. Close and deliver the box to the shipping area without losing contents.",
+      "capabilities_assessed": "Sequential manipulation, state management, end-to-end verification",
+      "step_limit": 2400,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.memory_packing",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-20261208T074128Z/output/partition_pack_close_box/report.json",
+        "report_sha256": "f7fc4d63ecb99a87bedf6e5293654e6ff4b4feb50d505bc04c18dbeb02a193c0",
+        "checks_passed": 12,
+        "checks_total": 12,
+        "case_count": 5,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_closed_box_unsolved",
+          "open_partition_pack_close_deliver",
+          "skip_assembly_sequence_rejected",
+          "lost_content_rejected",
+          "interchanged_dividers_deliver"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    },
+    {
+      "task_id": "arrange_tableware_relations",
+      "number": 9,
+      "name": "按语言关系布置餐具",
+      "name_en": "Arrange Tableware from Spatial Instructions",
+      "group": "open",
+      "status": "ready",
+      "description": "从机器人视角，将叉子放到盘子左侧、勺子放到右侧、杯子直立放到盘子后方，满足规定间距和朝向，释放并保持稳定。0.1.0 使用固定目标关系与 15 个初始布局。",
+      "asset_readiness": "spoon_support_fix_20261208",
+      "step_limit": 800,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "1": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "2": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.tableware_relations",
+      "validation": {
+        "kind": "independent_environment_smoke",
+        "checks_passed": 14,
+        "checks_total": 14,
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "policy_executed": false,
+        "requires_independent_runtime_revalidation": false,
+        "independent_runtime": true,
+        "llm_requests": 0,
+        "report_sha256": "3ab2f23b9fef3fd840ab862716a8f9c678d9fddf4e96e896289412d5947d6544",
+        "report_path": "/data2/skylar/custom-benchmark/validation/smoke_20261208_032742/output/report.json",
+        "limitations": [
+          "Real physics validation covers seed 0, layout 0; all 15 layouts have offline generation checks.",
+          "This historical smoke used synthetic fixtures and no real policy; users have separately run task 9 through the console. Fixture checks do not establish autonomous policy success."
+        ]
+      },
+      "asset_requirements": "至少 1 个盘、1 个杯、1 把叉、1 把勺；需要可测量的位姿/方向，桌面目标关系不必增加实体标记。",
+      "design_description": "根据自然语言要求摆放盘子、杯子、叉子和勺子，同时满足相对位置、距离及朝向条件。各回合改变要求，未指定物品保持原位。",
+      "description_en": "Place the fork left of the plate, spoon right, and upright cup behind it from the robot viewpoint. Satisfy the specified gaps, orientations, release and stability checks. Version 0.1.0 uses fixed target relations and 15 initial layouts.",
+      "capabilities_assessed": "Language understanding, spatial reasoning, execution under multiple constraints"
+    },
+    {
+      "task_id": "sort_by_comparative_conditions",
+      "number": 10,
+      "name": "基于比较条件的物品分拣",
+      "name_en": "Sort Objects by Comparative Conditions",
+      "group": "open",
+      "status": "ready",
+      "description": "以白色基准杯为参照，根据物体自身高度及初始位置在灰托盘内/外的组合条件分拣到红、蓝区域。各回合交替高于/矮于的规则；基准杯及未选中物体保持原位。",
+      "asset_readiness": "custom10-alltasks-20261208T081340Z",
+      "asset_requirements": "1 个参考杯、建议 6–8 个高度跨越阈值的物体、1 个用于内外关系的托盘、2 个目的篮/区域；同时存在满足与不满足组合条件的物体。",
+      "design_description": "按动态指令分拣，例如“比基准杯高且在托盘外的放 A 区，比基准杯矮且在托盘内的放 B 区，其余不动”。各回合改变参照物、属性和条件。",
+      "description_en": "Compare each object’s upright height with the white reference cup and combine it with initial containment in the grey tray. Sort selected objects into the red/blue zones; taller/shorter rules alternate between layouts. Preserve the reference and all unselected objects.",
+      "capabilities_assessed": "Attribute comparison, reasoning over combined conditions, target selection",
+      "step_limit": 1600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "resident_profile": [
+        "custom10",
+        "0.1.0",
+        "arx_x5",
+        "tabletop-v1"
+      ],
+      "environment_config": "arx_x5",
+      "evaluator": "custom_benchmark.tasks.generalization",
+      "validation": {
+        "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T081450Z/output/sort_by_comparative_conditions/report.json",
+        "report_sha256": "e5de290c2e0e1c7d55ff7724630d9df4cb5c1ee0b7be4405571a3420d788208a",
+        "checks_passed": 10,
+        "checks_total": 10,
+        "case_count": 4,
+        "kind": "additional_tasks_real_physics_smoke",
+        "expected_cases": [
+          "initial_unsolved",
+          "correct_released_arrangement",
+          "selected_object_omitted",
+          "non_target_moved"
+        ],
+        "physical_layouts": [
+          [
+            0,
+            0
+          ]
+        ],
+        "independent_runtime": true,
+        "policy_executed": false,
+        "llm_requests": 0,
+        "limitations": [
+          "Real physics fixtures cover seed 0, layout 0; all nine task layouts have offline checks.",
+          "Synthetic placement and physical scoring checks do not establish autonomous policy success."
+        ]
+      }
+    }
+  ]
+}

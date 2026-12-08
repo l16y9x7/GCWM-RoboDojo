@@ -356,26 +356,15 @@ def seed_workspace(workspace: Path) -> list[str]:
 
 
 MILESTONE_EXAMPLE = """\
-## Milestone format
+## Initialize once and register outcomes
 
-Register the initial outcomes in dependency order. Keep their IDs when revising the plan. Example
-in progress for two placements and a requested final pose
-
-```json
-[
-  {"id":1,"name":"A placed","target":"A on its support","evidence":"A stays after release","status":"completed"},
-  {"id":2,"name":"B placed","target":"B at its destination","evidence":"B stays after release","status":"active"},
-  {"id":3,"name":"final pose","target":"requested arm pose","evidence":"measured pose matches","status":"pending"}
-]
-```
-
-Report only changed milestones, e.g.
-
-```json
-[
-  {"id": 1, "status": "completed"},
-  {"id": 2, "status": "active"}
-]
+```python
+import harness
+plan, verify = harness.Plan(), harness.Verify()
+plan.set_goal("place A on its support")
+placed = plan.add_milestone("A placed", target="A on its support",
+                            evidence="A stays after release")["id"]
+plan.set_next(placed)
 ```
 
 """
@@ -384,8 +373,8 @@ Report only changed milestones, e.g.
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "After inspecting the scene and any demo, register the requested outcomes before motion. "
-        "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
+        "After inspecting the scene and any demo, register all requested outcomes in dependency order "
+        "before motion. Plan and Verify persist progress; use the returned milestone IDs.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
         'plan.add_milestone(name, *, target="", evidence="", status="pending", before=None, critical=True)\n'
@@ -397,14 +386,16 @@ def build_harness_prompt(base_prompt: str) -> str:
         "verify.check(milestone, *, ok, evidence, panels=None)\n"
         "verify.recent(n=5)\n"
         "```\n\n"
-        "When observations invalidate a milestone, revise its target or evidence by ID. "
-        "Preserve the task's required outcomes. If a new physical prerequisite must hold first, "
-        "add it with before=original_id, verify it, then resume. A new motion alone uses the same ID.\n\n"
-        "Use critical milestones for requested outcomes; critical=False is for supporting steps. "
-        "Log routine motions with check_result. To complete a critical outcome, call "
-        "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
-        "Astra checks the current views independently. For close-ups or before/after evidence, pass panels "
-        "as in robo.inspect_views. Only approval completes it. If evidence is insufficient, collect the "
-        "requested view or remeasure and resubmit. If the outcome slips, record ok=False to reopen it.\n\n"
+        "Keep IDs when revising targets or evidence from new observations, and preserve required outcomes. "
+        "Add a physical prerequisite with before=original_id, verify it, then resume. "
+        "A new motion alone keeps the same ID. Use critical=False only for supporting steps.\n\n"
+        "check_result logs motion outcomes, not task completion. For a requested outcome, call "
+        "verify.check(id, ok=True, evidence=...) with the observed result and measurement method. "
+        "Astra independently reviews current views; only approval completes a critical milestone. "
+        "Pass panels as in robo.inspect_views for close-ups or before/after evidence. "
+        "If evidence is insufficient, obtain the requested view or measurement and resubmit. "
+        "If an outcome regresses, call verify.check with ok=False to reopen it. "
+        "Call finish with success only when all critical milestones are approved and all task conditions "
+        "hold together.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

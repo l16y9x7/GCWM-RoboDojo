@@ -34,6 +34,21 @@ from typing import Any, ClassVar
 from ._backend import Backend, EpisodeFinished, Ledger, ToolError, raise_for_error, unwrap
 
 
+class ObservationRequired(ToolError):
+    """A second action was requested before the model could inspect the first."""
+
+    code = "observation_required"
+
+    def __init__(self, tool: str, previous_tool: str) -> None:
+        super().__init__(
+            tool,
+            "observation_required: this decision already submitted "
+            f"{previous_tool}; inspect its returned observation in a later model "
+            "reply before submitting another robot action",
+            {"code": self.code, "previous_tool": previous_tool, "requested_tool": tool},
+        )
+
+
 class RobotBase:
     """Shared machinery of every robot class (see the module docstring)."""
 
@@ -84,8 +99,29 @@ class RobotBase:
         self._truncated = False
         self._stop_reason: str | None = None
         self._show_requests: list[str] = []
+        # Enabled by the model runner, not by independent host/robot callers.
+        # Count public stateful API dispatches, not low-level servo steps.
+        self._decision_boundary_enabled = False
+        self._decision_action: str | None = None
+        self._decision_rejections = 0
 
     # -- host-facing helpers (not part of the policy API) -------------------
+
+    def _begin_decision_round(self) -> None:
+        """Open one action slot after a new model reply has been received."""
+        self._decision_boundary_enabled = True
+        self._decision_action = None
+        self._decision_rejections = 0
+
+    def _claim_decision_action(self, tool: str) -> None:
+        if not self._decision_boundary_enabled:
+            return
+        if self._decision_action is not None:
+            self._decision_rejections += 1
+            raise ObservationRequired(tool, self._decision_action)
+        # Consume before backend dispatch: an error/timeout may follow a real
+        # movement, and catching that error must not authorize another action.
+        self._decision_action = tool
 
     def _take_show_requests(self) -> list[str]:
         """Return and clear the cameras requested through :meth:`show`."""
@@ -315,6 +351,7 @@ class RobotBase:
         build: Callable[[dict[str, Any]], Any],
     ) -> Any:
         self._guard()
+        self._claim_decision_action(tool)
         record = self._ledger.open(tool, kwargs, stateful=True)
         steps_before = self._backend.env_steps()
         started = time.perf_counter()
@@ -341,4 +378,4 @@ class RobotBase:
             self._ledger.commit(record)
 
 
-__all__ = ["RobotBase", "ToolError"]
+__all__ = ["RobotBase", "ToolError", "ObservationRequired"]

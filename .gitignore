@@ -31,3 +31,8 @@ logs/
 # Keep credential-free templates, including sam3.env.example.
 *.env
 !*.env.example
+
+# Local investigation output and generated policy packages.
+/outputs/
+/SlimRoboHarness.tar
+/harness/plan.json

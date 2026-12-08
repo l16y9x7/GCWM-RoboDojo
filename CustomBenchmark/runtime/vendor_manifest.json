@@ -1,0 +1,562 @@
+{
+  "schema_version": 1,
+  "source_project": "RoboDojo",
+  "license": "MIT",
+  "source_revision": "5f6d4bad325dd87bdd8245357e4566eacbecbc08",
+  "source_revision_note": "SHA256 per file is authoritative; source may contain local changes.",
+  "runtime_dependency_on_source_project": false,
+  "files": [
+    {
+      "source": "env/camera_manager/camera_manager.py",
+      "path": "env/camera_manager/camera_manager.py",
+      "source_sha256": "e9014dc296b338d2e9113940161d8b2b7e51017ca40cb4afe24b7f85f2f8b664",
+      "sha256": "e9014dc296b338d2e9113940161d8b2b7e51017ca40cb4afe24b7f85f2f8b664",
+      "modified": false
+    },
+    {
+      "source": "env/camera_manager/capture/camera_view.py",
+      "path": "env/camera_manager/capture/camera_view.py",
+      "source_sha256": "008dfcbdc1bfd4298440d651e50c29eb0d6856d6621daed8a3b601eb85299e52",
+      "sha256": "008dfcbdc1bfd4298440d651e50c29eb0d6856d6621daed8a3b601eb85299e52",
+      "modified": false
+    },
+    {
+      "source": "env/camera_manager/capture/render_sync.py",
+      "path": "env/camera_manager/capture/render_sync.py",
+      "source_sha256": "68d2aeaac524823d442708db8b99f37d7c9a4d5cfe01ba7e259d179982d4784a",
+      "sha256": "f3122eea458802cbbc6ae89bb4b0a967a00799e20782499dafe6d605284d6277",
+      "modified": true
+    },
+    {
+      "source": "env/camera_manager/capture/tiled_capture_manager.py",
+      "path": "env/camera_manager/capture/tiled_capture_manager.py",
+      "source_sha256": "322cb9eaf5943e9f3c25d9ca9334191fde251730740ad8fd1240204cf78b14dd",
+      "sha256": "322cb9eaf5943e9f3c25d9ca9334191fde251730740ad8fd1240204cf78b14dd",
+      "modified": false
+    },
+    {
+      "source": "env/description_manager/desc_manager.py",
+      "path": "env/description_manager/desc_manager.py",
+      "source_sha256": "2ee5e1b9ffd7f60bb2997031b0c124c1a6a06da97e9ff4d257ca2c408b92303e",
+      "sha256": "2ee5e1b9ffd7f60bb2997031b0c124c1a6a06da97e9ff4d257ca2c408b92303e",
+      "modified": false
+    },
+    {
+      "source": "env/environment/__init__.py",
+      "path": "env/environment/__init__.py",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "modified": false
+    },
+    {
+      "source": "env/environment/base_env.py",
+      "path": "env/environment/base_env.py",
+      "source_sha256": "42a1f1b266a46ee98b18d7b61f51147dc37b14ad472a8d6d41d36e0b6863d17b",
+      "sha256": "bad093ab39af569ad3b65de438dcc51334e7ca8ddc209882e4b526dd4270935c",
+      "modified": true
+    },
+    {
+      "source": "env/environment/isaac/__init__.py",
+      "path": "env/environment/isaac/__init__.py",
+      "source_sha256": "ec9fa00db90bc5368d1925940517753ee33c776668be16abe90ed6d5b34bd3da",
+      "sha256": "8211fc263e37cfd711d362ebbc1b77466b239271f9f4262a15b58c1c0a2e98ae",
+      "modified": true
+    },
+    {
+      "source": "env/environment/isaac/direct_rl_env.py",
+      "path": "env/environment/isaac/direct_rl_env.py",
+      "source_sha256": "db823074012ccbb6c447a48aef4052de2984982b20c1315211525fa19eb4f813",
+      "sha256": "db823074012ccbb6c447a48aef4052de2984982b20c1315211525fa19eb4f813",
+      "modified": false
+    },
+    {
+      "source": "env/environment/isaac/isaac_rl_env.py",
+      "path": "env/environment/isaac/isaac_rl_env.py",
+      "source_sha256": "ef857ba48b194b269929b9c4568511fa3ffb5e472875d26aa71ea8029681f526",
+      "sha256": "ef857ba48b194b269929b9c4568511fa3ffb5e472875d26aa71ea8029681f526",
+      "modified": false
+    },
+    {
+      "source": "env/environment/task_env.py",
+      "path": "env/environment/task_env.py",
+      "source_sha256": "908e7a849d2844241bae5e838afda7be4c4ab39e836c1c7de97aa3f33a5cdc3f",
+      "sha256": "908e7a849d2844241bae5e838afda7be4c4ab39e836c1c7de97aa3f33a5cdc3f",
+      "modified": false
+    },
+    {
+      "source": "env/observation_manager/obs_manager.py",
+      "path": "env/observation_manager/obs_manager.py",
+      "source_sha256": "c39bbe157217a624d27f5f90c1179dea3bbd5abf869259b55116699b3915218a",
+      "sha256": "850b6103a9522768543b052461e40420ef3f9db368a14ba22e7e59204c855c4d",
+      "modified": true
+    },
+    {
+      "source": "env/reward_manager/diagnostics.py",
+      "path": "env/reward_manager/diagnostics.py",
+      "source_sha256": "1c1092b8dc4a0ad4be3249a205186a87670c8c2cf8d2d681dc39b0fcf40538a1",
+      "sha256": "1c1092b8dc4a0ad4be3249a205186a87670c8c2cf8d2d681dc39b0fcf40538a1",
+      "modified": false
+    },
+    {
+      "source": "env/reward_manager/func_parser.py",
+      "path": "env/reward_manager/func_parser.py",
+      "source_sha256": "c4d73569d57b403c1afac35cad854df80b1f05aa3e53dd74a85ff2011fc2b7b1",
+      "sha256": "c4d73569d57b403c1afac35cad854df80b1f05aa3e53dd74a85ff2011fc2b7b1",
+      "modified": false
+    },
+    {
+      "source": "env/reward_manager/reward_manager.py",
+      "path": "env/reward_manager/reward_manager.py",
+      "source_sha256": "b099f9f4805170d0d14c8e13473b12d5ad51cb472e1ee2a802999515e1de7ca2",
+      "sha256": "b099f9f4805170d0d14c8e13473b12d5ad51cb472e1ee2a802999515e1de7ca2",
+      "modified": false
+    },
+    {
+      "source": "env/robot_manager/control_manager.py",
+      "path": "env/robot_manager/control_manager.py",
+      "source_sha256": "1d16398d5e5b7b8aa2ec496c603019be753b93c7b54a4aec878f8b694d775206",
+      "sha256": "1d16398d5e5b7b8aa2ec496c603019be753b93c7b54a4aec878f8b694d775206",
+      "modified": false
+    },
+    {
+      "source": "env/robot_manager/robot_class/x5.py",
+      "path": "env/robot_manager/robot_class/x5.py",
+      "source_sha256": "e510095c88de88f5d2fcf6030fb28b1d27225a65d098357536a1ca392aa91881",
+      "sha256": "e510095c88de88f5d2fcf6030fb28b1d27225a65d098357536a1ca392aa91881",
+      "modified": false
+    },
+    {
+      "source": "env/robot_manager/robot_config/x5.py",
+      "path": "env/robot_manager/robot_config/x5.py",
+      "source_sha256": "6c4a294853a43e343c86509f5d9e6f54813b937479dc3a852b8be5dc237dfcd9",
+      "sha256": "6c4a294853a43e343c86509f5d9e6f54813b937479dc3a852b8be5dc237dfcd9",
+      "modified": false
+    },
+    {
+      "source": "env/robot_manager/robot_manager.py",
+      "path": "env/robot_manager/robot_manager.py",
+      "source_sha256": "04779dd7101679faa18eb7da28beddc518da1ed8b88da86b5f1cccc25f3d4224",
+      "sha256": "7ba2302e84ebec37d1fa1f0180c9fb7ac48713ee02f5ce912b538643a53214d3",
+      "modified": true
+    },
+    {
+      "source": "env/scene_manager/contact_monitor.py",
+      "path": "env/scene_manager/contact_monitor.py",
+      "source_sha256": "21fddeec86d4c9a2041932e8680d460accbb98739fb61be0c33aaaeed644236f",
+      "sha256": "21fddeec86d4c9a2041932e8680d460accbb98739fb61be0c33aaaeed644236f",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/layout_manager.py",
+      "path": "env/scene_manager/layout_manager.py",
+      "source_sha256": "ff3deab4223ffa7b4e7eed8bcbaa23ba648be918e22d6e98add4710f33f6323a",
+      "sha256": "ff3deab4223ffa7b4e7eed8bcbaa23ba648be918e22d6e98add4710f33f6323a",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/articulation.py",
+      "path": "env/scene_manager/objects/articulation.py",
+      "source_sha256": "08f1c5f055dce2f760db2066cfda8c439ee8e766907ec294c3fdf52e6bc2dca0",
+      "sha256": "08f1c5f055dce2f760db2066cfda8c439ee8e766907ec294c3fdf52e6bc2dca0",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/background.py",
+      "path": "env/scene_manager/objects/background.py",
+      "source_sha256": "b54be3741f0d8de11c7aea412d5f05435bc641442d4dc42d6630d4d26a571bbd",
+      "sha256": "b54be3741f0d8de11c7aea412d5f05435bc641442d4dc42d6630d4d26a571bbd",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/dynamic.py",
+      "path": "env/scene_manager/objects/dynamic.py",
+      "source_sha256": "4adf34786066c3f3f9f74de1d87e5d285ff42dfd7f31cd6c62150f7decd44c39",
+      "sha256": "4adf34786066c3f3f9f74de1d87e5d285ff42dfd7f31cd6c62150f7decd44c39",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/fluid.py",
+      "path": "env/scene_manager/objects/fluid.py",
+      "source_sha256": "51cbc39987d30b32385cda66aba041a9bac1443a9dc6f2b357c55543f27e22d2",
+      "sha256": "51cbc39987d30b32385cda66aba041a9bac1443a9dc6f2b357c55543f27e22d2",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/garment.py",
+      "path": "env/scene_manager/objects/garment.py",
+      "source_sha256": "07927a49847a200c68707d655ccc24f3bd8c1d47d154fe0188e71d45fa0db11c",
+      "sha256": "07927a49847a200c68707d655ccc24f3bd8c1d47d154fe0188e71d45fa0db11c",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/geometry.py",
+      "path": "env/scene_manager/objects/geometry.py",
+      "source_sha256": "6713b7a64069353d18ef017d60647fc528d29e56b594cf1077fa4f48412415ef",
+      "sha256": "6713b7a64069353d18ef017d60647fc528d29e56b594cf1077fa4f48412415ef",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/ground.py",
+      "path": "env/scene_manager/objects/ground.py",
+      "source_sha256": "88036ff9ab0c3f3afff8de33895ad346fb27e60f9c584355e8015dcd9bfe7594",
+      "sha256": "88036ff9ab0c3f3afff8de33895ad346fb27e60f9c584355e8015dcd9bfe7594",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/light.py",
+      "path": "env/scene_manager/objects/light.py",
+      "source_sha256": "f5e2a1f0bd606f17f1c89cd76b1905442bd8d59baac53be4b96f12451502c52e",
+      "sha256": "f5e2a1f0bd606f17f1c89cd76b1905442bd8d59baac53be4b96f12451502c52e",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/physics_material.py",
+      "path": "env/scene_manager/objects/physics_material.py",
+      "source_sha256": "c354ed0c966fe2a9ad1c24b8ab01095a6690eb4603c7c1916aedf49e9aae167c",
+      "sha256": "c354ed0c966fe2a9ad1c24b8ab01095a6690eb4603c7c1916aedf49e9aae167c",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/physics_utils.py",
+      "path": "env/scene_manager/objects/physics_utils.py",
+      "source_sha256": "8d861bd119a5f11539b1e1c9bfea0a961dd0fd10b74b4f877ee0abe975fcc59a",
+      "sha256": "8d861bd119a5f11539b1e1c9bfea0a961dd0fd10b74b4f877ee0abe975fcc59a",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/primitives.py",
+      "path": "env/scene_manager/objects/primitives.py",
+      "source_sha256": "983ca3212dfef6597dd8a0c7c82509777d15a7e59ed923f81f55e4ed30e9eb3b",
+      "sha256": "983ca3212dfef6597dd8a0c7c82509777d15a7e59ed923f81f55e4ed30e9eb3b",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/rigid.py",
+      "path": "env/scene_manager/objects/rigid.py",
+      "source_sha256": "508bd1777d1663d4d6b24625df7925df47cbb4663cbc0286b61e1a14d9a5a061",
+      "sha256": "a1e8ca0ebc6c237a86aaa351bb092b625346260f71ee1334b2cb690b69d43925",
+      "modified": true
+    },
+    {
+      "source": "env/scene_manager/objects/room.py",
+      "path": "env/scene_manager/objects/room.py",
+      "source_sha256": "556acd4637cbaafc46518d06f112f1f1c5f3bc56ac73c60bc1c81f7bb5c067b9",
+      "sha256": "556acd4637cbaafc46518d06f112f1f1c5f3bc56ac73c60bc1c81f7bb5c067b9",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/objects/table.py",
+      "path": "env/scene_manager/objects/table.py",
+      "source_sha256": "7f192ee0abb34e54deceb94cce72141f564c3d217020bed005c9105858fd6002",
+      "sha256": "7f192ee0abb34e54deceb94cce72141f564c3d217020bed005c9105858fd6002",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/placement_monitor.py",
+      "path": "env/scene_manager/placement_monitor.py",
+      "source_sha256": "5aa8ad345378b78cd163dfd364724c5e31e3cbacdda08710bc9dc8071a86c762",
+      "sha256": "5aa8ad345378b78cd163dfd364724c5e31e3cbacdda08710bc9dc8071a86c762",
+      "modified": false
+    },
+    {
+      "source": "env/scene_manager/scene_manager.py",
+      "path": "env/scene_manager/scene_manager.py",
+      "source_sha256": "38192691a45bc98740366d6770419c42ad84cdd6c0d095f1634d83bfb054f2cf",
+      "sha256": "38192691a45bc98740366d6770419c42ad84cdd6c0d095f1634d83bfb054f2cf",
+      "modified": false
+    },
+    {
+      "source": "env/seeding.py",
+      "path": "env/seeding.py",
+      "source_sha256": "dd65afa5a6bd586756d600ebdc02ba54d9e8fe983ee25550eaf0e23691a72cbe",
+      "sha256": "dd65afa5a6bd586756d600ebdc02ba54d9e8fe983ee25550eaf0e23691a72cbe",
+      "modified": false
+    },
+    {
+      "source": "utils/cluttered_generator.py",
+      "path": "utils/cluttered_generator.py",
+      "source_sha256": "5d708c31fa4f201d0ea4b43cc8b622922cbcabcefad60760bbd1ff7c2287d817",
+      "sha256": "5d708c31fa4f201d0ea4b43cc8b622922cbcabcefad60760bbd1ff7c2287d817",
+      "modified": false
+    },
+    {
+      "source": "utils/ensure_usd_path.py",
+      "path": "utils/ensure_usd_path.py",
+      "source_sha256": "20ca7a6442a3d3b8221e31aa439c0e72721d2ce1917218c9be620261a2ab24a1",
+      "sha256": "20ca7a6442a3d3b8221e31aa439c0e72721d2ce1917218c9be620261a2ab24a1",
+      "modified": false
+    },
+    {
+      "source": "utils/load_file.py",
+      "path": "utils/load_file.py",
+      "source_sha256": "28bb9bae355250cb9badcfdc8134f6ec929153f579cd79978cf9b421facd6763",
+      "sha256": "28bb9bae355250cb9badcfdc8134f6ec929153f579cd79978cf9b421facd6763",
+      "modified": false
+    },
+    {
+      "source": "utils/path.py",
+      "path": "utils/path.py",
+      "source_sha256": "3f268cb498bb5973dd032f4dbb43e4d65bf47b2e09df56f79e3bafe245c8a4d0",
+      "sha256": "70294409acdd2d97990d1e8299f8985b459bc6bfaa9f8856229198a478268fc5",
+      "modified": true
+    },
+    {
+      "source": "utils/pipeline_utils.py",
+      "path": "utils/pipeline_utils.py",
+      "source_sha256": "26f86323e2159c7e7d91630a9fb2459a25fbb83d698998ffdbc63ad9f071fff8",
+      "sha256": "26f86323e2159c7e7d91630a9fb2459a25fbb83d698998ffdbc63ad9f071fff8",
+      "modified": false
+    },
+    {
+      "source": "utils/rotations.py",
+      "path": "utils/rotations.py",
+      "source_sha256": "efbc38b5638aa0d4d95a01004fef192a8ee37caa5b1705e15079caedb60265d7",
+      "sha256": "efbc38b5638aa0d4d95a01004fef192a8ee37caa5b1705e15079caedb60265d7",
+      "modified": false
+    },
+    {
+      "source": "utils/save_file.py",
+      "path": "utils/save_file.py",
+      "source_sha256": "3b429a978a941fea19a78e42a0c6b2be0a586bda7feea387d25113bc2d974fee",
+      "sha256": "3b429a978a941fea19a78e42a0c6b2be0a586bda7feea387d25113bc2d974fee",
+      "modified": false
+    },
+    {
+      "source": "utils/transformer.py",
+      "path": "utils/transformer.py",
+      "source_sha256": "f8646812542f1791f4eac4fcd928012d5fa2b11734c2c248783e3a6a58ea80f7",
+      "sha256": "f8646812542f1791f4eac4fcd928012d5fa2b11734c2c248783e3a6a58ea80f7",
+      "modified": false
+    },
+    {
+      "source": "utils/usd_schema.py",
+      "path": "utils/usd_schema.py",
+      "source_sha256": "be44d2b27719e63d36484c11ea0d53ee0e0399491630f82fd6953d476902988b",
+      "sha256": "be44d2b27719e63d36484c11ea0d53ee0e0399491630f82fd6953d476902988b",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/arx_x5.yml",
+      "path": "env_cfg/arx_x5.yml",
+      "source_sha256": "08734f93016a7e6a46e6a2426e854da1621c612bf8cd0b53be91d9da18987d49",
+      "sha256": "08734f93016a7e6a46e6a2426e854da1621c612bf8cd0b53be91d9da18987d49",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/sim/sim_config.yml",
+      "path": "env_cfg/sim/sim_config.yml",
+      "source_sha256": "886e120aa993e95552b397263278d63feb5bc74b4e77255803ff9479905dfce4",
+      "sha256": "886e120aa993e95552b397263278d63feb5bc74b4e77255803ff9479905dfce4",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/scene/default.yml",
+      "path": "env_cfg/scene/default.yml",
+      "source_sha256": "725ce0896dc9a8e0ae6985eefe6e490165b9313bff9e6ca9e90f606b7c75c0de",
+      "sha256": "725ce0896dc9a8e0ae6985eefe6e490165b9313bff9e6ca9e90f606b7c75c0de",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/robot/dual_x5.yml",
+      "path": "env_cfg/robot/dual_x5.yml",
+      "source_sha256": "58786b504343d094b2a37b3afacfd1835ea442ac941cd889c3b1c6b899241b60",
+      "sha256": "58786b504343d094b2a37b3afacfd1835ea442ac941cd889c3b1c6b899241b60",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/robot/_robot_info.json",
+      "path": "env_cfg/robot/_robot_info.json",
+      "source_sha256": "ebc8cea2886074b6ad6563d93b5695859802284b671ccf49e754fe75aff41731",
+      "sha256": "ebc8cea2886074b6ad6563d93b5695859802284b671ccf49e754fe75aff41731",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/camera/camera_config.yml",
+      "path": "env_cfg/camera/camera_config.yml",
+      "source_sha256": "279bf3bf3f1135d879fbd030e51a7c6a0cf2c3bee2a32ec0e59791aff463fed3",
+      "sha256": "279bf3bf3f1135d879fbd030e51a7c6a0cf2c3bee2a32ec0e59791aff463fed3",
+      "modified": false
+    },
+    {
+      "source": "env_cfg/camera/template.py",
+      "path": "env_cfg/camera/template.py",
+      "source_sha256": "8640da515e0b33ea4a89cf619d6675e0c6bbd2c026cd6928322269e86c09e539",
+      "sha256": "8640da515e0b33ea4a89cf619d6675e0c6bbd2c026cd6928322269e86c09e539",
+      "modified": false
+    },
+    {
+      "source": "task/RoboDojo/tasks/arrange_tableware_relations.py",
+      "path": "task/CustomBenchmark/tasks/arrange_tableware_relations.py",
+      "source_sha256": "c634ddd8688bf1e4f5fd1890673ea5c40243d7db3b8b2d8d7f6ca809cdada10a",
+      "sha256": "a349e2de25bdb4cdbd72926f13d358f78ea58361cfa611942ac6028cdffe6dc3",
+      "modified": true
+    },
+    {
+      "source": "task/RoboDojo/config/arrange_tableware_relations.yml",
+      "path": "task/CustomBenchmark/config/arrange_tableware_relations.yml",
+      "source_sha256": "e6ead4f0e394a6ee679d08fcd363e0602193c8e322548c2c05a0d7e801db6d40",
+      "sha256": "e6ead4f0e394a6ee679d08fcd363e0602193c8e322548c2c05a0d7e801db6d40",
+      "modified": false
+    },
+    {
+      "source": "scripts/internal/smoke_tableware_task.py",
+      "path": "smoke_tableware.py",
+      "source_sha256": "5eb4d22c532a139da34bc3e4b965b5358e4d10875155970a67223ab38968ecba",
+      "sha256": "0d7ad133e908d7a35887bdc5837e72f1342192a4011044f081653d53a4967f52",
+      "modified": true
+    },
+    {
+      "source": "LICENSE",
+      "path": "LICENSE.RoboDojo",
+      "source_sha256": "7a7bb938b1807b2ba3402792193232c55d1525f9fa5c847020b5698b44106a1f",
+      "sha256": "7a7bb938b1807b2ba3402792193232c55d1525f9fa5c847020b5698b44106a1f",
+      "modified": false
+    }
+  ],
+  "authored_files": [
+    {
+      "path": "env/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/camera_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/camera_manager/capture/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/description_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/global_configs.py",
+      "sha256": "1466ec2d91f6398283cc7a8a48aca6ec8e036f0174cc18d0385d172fc0e5aa47"
+    },
+    {
+      "path": "env/observation_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/reward_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/robot_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/robot_manager/robot_class/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/robot_manager/robot_config/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/scene_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/scene_manager/objects/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env/seed_manager/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env_cfg/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env_cfg/camera/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env_cfg/robot/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env_cfg/scene/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "env_cfg/sim/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "task/CustomBenchmark/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "task/CustomBenchmark/config/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "task/CustomBenchmark/config/_task.yml",
+      "sha256": "fefe77508f69813cccd81e90f73cedbd4309c917f78c6fa926f2ec52732086c0"
+    },
+    {
+      "path": "task/CustomBenchmark/config/assemble_two_level_shelf.yml",
+      "sha256": "25389938ea1f6e7991ef286dcd4accb0763c72f77d117c48a7ca267540727eca"
+    },
+    {
+      "path": "task/CustomBenchmark/config/connect_plates_with_pin.yml",
+      "sha256": "8e2ec28d511096d78efc5b6878e0955b339493e61e1b3fe39d93306761edccba"
+    },
+    {
+      "path": "task/CustomBenchmark/config/insert_slider_into_rail.yml",
+      "sha256": "040cac9af65f9174ed2909d9a3158d67570021b46fd51e04489d338cceeb44d3"
+    },
+    {
+      "path": "task/CustomBenchmark/config/match_containers_and_lids.yml",
+      "sha256": "e8118fd41a9f27e733ca87e036b13943ff20d45fe552af92eb8437de48935852"
+    },
+    {
+      "path": "task/CustomBenchmark/config/partition_pack_close_box.yml",
+      "sha256": "798ebe5c94a3a2612ae17067abae8f0265c24a057f3fe631e98577b73fbaef85"
+    },
+    {
+      "path": "task/CustomBenchmark/config/remembered_order_sorting.yml",
+      "sha256": "00a2db89267a57cc9b4a021982075ed319be6dedfebf1975773d5cc758c51a24"
+    },
+    {
+      "path": "task/CustomBenchmark/config/restore_compartment_positions.yml",
+      "sha256": "f5d9106dd17ce49e32f246929ec96c86f3230bcc98f9e5be65ada11c6cc0fd95"
+    },
+    {
+      "path": "task/CustomBenchmark/config/retrieve_from_storage_rack.yml",
+      "sha256": "0461fc279181ed2fb74e3bc224d9c58252fe12598a7889607ff1d1a690909946"
+    },
+    {
+      "path": "task/CustomBenchmark/config/sort_by_comparative_conditions.yml",
+      "sha256": "377e6bf098d4eb03414f0b11a0286b9930c4e8bf16cb892b3955f8f6f9c70ebd"
+    },
+    {
+      "path": "task/CustomBenchmark/task_registry.py",
+      "sha256": "e171f6912c062377c4689ee613721907aea865323c09423fdb0c9133f0adc0b6"
+    },
+    {
+      "path": "task/CustomBenchmark/tasks/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "task/CustomBenchmark/tasks/procedural.py",
+      "sha256": "94d883d7e9aa08a2dbef60d062e13ddf13abcf014f61e4dcdfa8c1354ee84769"
+    },
+    {
+      "path": "task/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "utils/__init__.py",
+      "sha256": "88e62c178a9e299e5064963a2bdb46070f1d976dbc51a0f306c6bb064876651b"
+    },
+    {
+      "path": "vendor_snapshot.py",
+      "sha256": "8d910aff465e37a69669612670f47b770b2166f079b3ce8a53f5ff0184894ac0"
+    }
+  ]
+}

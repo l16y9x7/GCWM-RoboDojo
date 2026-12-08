@@ -44,7 +44,7 @@ async function main() {
       }
       const actual = await submit();
       const expected = await page.evaluate(({seed, total, standardCount, randomCount}) => {
-        return Object.entries(state.taskGroups).filter(([group]) => group !== 'open').flatMap(([group, tasks]) =>
+        return Object.entries(state.taskGroups).filter(([group]) => ['generalization', 'memory', 'precision', 'long-horizon'].includes(group)).flatMap(([group, tasks]) =>
           tasks.flatMap(task_name => {
             let count = total;
             if (group === 'generalization') count = task_name.endsWith('_random') ? randomCount : standardCount;

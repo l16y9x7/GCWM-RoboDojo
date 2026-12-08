@@ -1,0 +1,3 @@
+# Snapshot and provenance manifests verify exact bytes across Windows and Linux.
+# Preserve authored/vendored line endings instead of rewriting them on checkout.
+** -text

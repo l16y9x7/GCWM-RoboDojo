@@ -195,6 +195,42 @@ class SimExecutionRuntimeTests(unittest.TestCase):
             "test-node-gpu-3-ws-01", "test-node-gpu-3-ws-02",
         ))
 
+    def test_disabled_gpu_requires_positive_container_release_evidence(self):
+        self.service.command({
+            "command_id": "disable-for-handoff", "command_type": "configure_workstations",
+            "node_id": self.settings.node_id,
+            "payload": {"workstations_per_gpu": 1, "pool_sizes": {"test-node-gpu-3": 0}, "revision": "handoff"},
+        })
+        original_status = self.docker.container_status
+        for state in ("exited", "dead", "missing", "unavailable", "unknown", "unmanaged_name_conflict", "created"):
+            with self.subTest(container_state=state):
+                def container_status(gpu):
+                    return ({"container_id": "disabled-gpu", "running": False, "state": state}
+                            if gpu == "3" else original_status(gpu))
+                with patch.object(self.docker, "container_status", side_effect=container_status):
+                    snapshot = self.service.status()
+                process = next(row for row in snapshot["processes"] if row["gpu_index"] == "3")
+                confirmed = state in {"exited", "dead", "missing"}
+                self.assertEqual(process["container_state"], state)
+                self.assertEqual(process["release_confirmed"], confirmed)
+                self.assertEqual(process["state"], "stopped" if confirmed else "error")
+                self.assertEqual(snapshot["ready"], confirmed)
+                self.assertFalse(any(row["gpu_index"] == "3" for row in snapshot["workstations"]))
+        running = next(row for row in self.service.status()["processes"] if row["gpu_index"] == "2")
+        self.assertFalse(running["release_confirmed"])
+        self.assertEqual(running["container_state"], "running")
+
+    def test_stopped_container_with_unresolved_execution_is_not_released(self):
+        self.docker.running_gpus.discard("3")
+        self.service.unresolved["exec-orphan"] = {
+            "gpu_index": "3", "workstation_id": "test-node-gpu-3-ws-01", "execution_id": "exec-orphan",
+        }
+        snapshot = self.service.status()
+        process = next(row for row in snapshot["processes"] if row["gpu_index"] == "3")
+        self.assertEqual(process["container_state"], "exited")
+        self.assertFalse(process["release_confirmed"])
+        self.assertEqual(process["state"], "error")
+
     def test_runtime_capacity_command_resizes_and_drains_busy_station(self):
         command = {
             "command_id": "cmd-capacity-4", "command_type": "configure_workstations",
@@ -1134,9 +1170,41 @@ class SimExecutionRuntimeTests(unittest.TestCase):
         self.assertEqual(event["event_type"], "policy_session_bound")
         self.assertEqual(event["gpu_id"], "2")
         self.assertEqual(event["policy_session_id"], "policy_session_1")
+        self.assertEqual(event["process_id"], "container-container-2")
+        self.assertEqual(execution["identity"]["process_id"], event["process_id"])
 
         self.service._end_policy_session(payload)
         self.assertEqual(calls[-1][0:2], ("POST", "/v1/policy-sessions/policy_session_1/end"))
+
+    def test_shared_process_identity_survives_container_session_binding(self):
+        self.settings.policy_access_url = "http://policy.invalid"
+        command = self.command()
+        payload = command["payload"]
+        payload.pop("policy_session_id")
+        payload.update(node_id=self.settings.node_id, process_id="shared-gpu-2", gpu_id="GPU-test-2")
+        with patch("sim_execution.runtime.threading.Thread.start"):
+            response, status = self.service.command(command)
+        self.assertEqual(status, 202)
+        self.assertTrue(response["accepted"])
+        execution = self.service.active["2"]
+
+        def policy_request(method, path, body=None, **kwargs):
+            self.assertEqual(body["identity"]["process_id"], "shared-gpu-2")
+            self.assertNotIn("container_id", body["identity"])
+            return {
+                "identity": {**body["identity"], "policy_instance_id": "instance-shared", "policy_session_id": "session-shared"},
+                "policy_instance": {"policy_instance_id": "instance-shared"},
+            }
+
+        self.service._policy_request = policy_request
+        self.service._create_policy_session("2", execution, payload)
+        self.assertEqual(payload["process_id"], "shared-gpu-2")
+        self.assertEqual(execution["physical_process_id"], "container-container-2")
+        self.assertEqual(execution["container_id"], "container-2")
+        self.assertEqual(json.loads(self.journal.executions()[0]["identity_json"])["process_id"], "shared-gpu-2")
+        events = self.journal.pending_events()
+        self.assertEqual([row["event_type"] for row in events], ["execution_preparing", "policy_session_bound"])
+        self.assertTrue(all(row["process_id"] == "shared-gpu-2" for row in events))
 
     def test_policy_request_includes_http_error_body(self):
         self.settings.policy_access_url = "http://211.137.21.33:25542"

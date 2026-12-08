@@ -1,14 +1,16 @@
 """63-side node agent. Docker and Isaac lifecycle stay behind RuntimeClient."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
+import math
 import threading
 import time
+import uuid
 from typing import Any
 
 from core.models import NodeState, ProcessState, WorkstationState, utc_now
+from core.benchmark_registry import benchmark_key, supports_execution
 
 from .config import SimNodeConfig
 from .http_client import HttpApiError, RuntimeClient, SchedulerClient
@@ -22,7 +24,7 @@ class SimNodeAgent:
     OUTBOX_BATCH_SIZE = 10
     OUTBOX_MAX_BACKOFF_S = 30.0
     SCHEDULER_EVENTS = {
-        "command_accepted", "execution_preparing", "scene_ready", "execution_started", "resource_stable",
+        "command_accepted", "execution_preparing", "scene_ready", "execution_started", "execution_progress", "resource_stable",
         "execution_finished", "execution_failed", "execution_stopped", "execution_released", "policy_session_bound",
         "node_reconciled",
         "result_registered", "result_artifact_retry", "artifacts_published", "videos_published",
@@ -80,6 +82,7 @@ class SimNodeAgent:
         self._outbox_retry_at = 0.0
         self._outbox_failures = 0
         self._capacity_revision: str | None = None
+        self._capacity_command: dict[str, Any] | None = None
         self._reclaiming: set[str] = set()
         self._refresh_after_reclaim: set[str] = set()
 
@@ -238,24 +241,38 @@ class SimNodeAgent:
                 raise HttpApiError("scheduler workstation config is invalid")
             configured_pools = {f"{self.config.node_id}-gpu-{gpu}" for gpu in self.config.gpu_indices}
             pool_sizes = {key: size for key, size in overrides.items() if key in configured_pools}
+            expected_sizes = {pool: pool_sizes.get(pool, capacity) for pool in configured_pools}
+
+            def effective_sizes(snapshot, default):
+                sizes = snapshot.get("pool_sizes", {})
+                if not isinstance(sizes, dict):
+                    raise HttpApiError("runtime pool capacities are invalid")
+                return {pool: sizes.get(pool, default) for pool in configured_pools}
+
             effective_capacity = self._runtime_status.get("workstations_per_gpu")
             if (revision == self._capacity_revision and effective_capacity == capacity
-                    and self._runtime_status.get("pool_sizes", {}) == pool_sizes):
+                    and effective_sizes(self._runtime_status, effective_capacity) == expected_sizes):
+                self._capacity_command = None
                 return
             payload = {"workstations_per_gpu": capacity, "revision": revision}
             if pool_sizes:
                 payload["pool_sizes"] = pool_sizes
-            revision_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
-            command = {
-                "command_id": f"cmd_capacity_{capacity}_{revision_hash}",
-                "command_type": "configure_workstations",
-                "node_id": self.config.node_id,
-                "payload": payload,
-            }
+            # A recurring value is a new operation (0 -> 1 -> 0). Reusing its
+            # content hash replays a cached response instead of applying it.
+            # Preserve the ID for retries of this operation until observation
+            # confirms it; an agent restart may safely reapply a configuration.
+            if self._capacity_command is None or self._capacity_command["payload"] != payload:
+                self._capacity_command = {
+                    "command_id": f"cmd_capacity_{uuid.uuid4().hex}",
+                    "command_type": "configure_workstations",
+                    "node_id": self.config.node_id,
+                    "payload": payload,
+                }
+            command = self._capacity_command
             response = self.runtime.command(command)
             if response.get("accepted") is not True:
                 raise HttpApiError("runtime did not accept workstation capacity")
-            if response.get("pool_sizes", {}) != pool_sizes:
+            if effective_sizes(response, response.get("workstations_per_gpu", capacity)) != expected_sizes:
                 raise HttpApiError("runtime did not apply per-GPU workstation capacities")
             self._capacity_revision = revision
             log_event(self.logger, logging.INFO, "runtime_capacity_synchronized",
@@ -394,6 +411,10 @@ class SimNodeAgent:
         for reading in self._gpu_readings:
             pool_id = reading.resource_pool_id(self.config.node_id)
             runtime_pool = runtime_pools.get(reading.gpu_index) or runtime_pools.get(reading.gpu_id, {})
+            active_ids = set(active_by_gpu.get(reading.gpu_index, set()))
+            pool_execution_ids = runtime_pool.get("active_execution_ids", [])
+            if isinstance(pool_execution_ids, list):
+                active_ids.update(value for value in pool_execution_ids if isinstance(value, str) and value)
             stable = self._gpu_stable.get(reading.gpu_index, False) and ready
             if (runtime_pool.get("memory_stable") is False or reading.gpu_index in self._reclaiming
                     or reading.gpu_index in self._refresh_after_reclaim):
@@ -406,7 +427,7 @@ class SimNodeAgent:
                 "utilization_percent": reading.utilization_percent,
                 "observed_at": reading.observed_at,
                 "memory_stable": stable,
-                "active_execution_ids": sorted(active_by_gpu.get(reading.gpu_index, set())),
+                "active_execution_ids": sorted(active_ids),
                 "gpu_available": runtime_pool.get("gpu_available", True) is True,
             }
             if runtime_pool.get("gpu_error"):
@@ -557,6 +578,12 @@ class SimNodeAgent:
             expected_pool_id = f"{self.config.node_id}-gpu-{gpu_index}"
             if payload["resource_pool_id"] != expected_pool_id:
                 return "resource_pool_id does not match workstation GPU"
+            try:
+                benchmark_key(payload)
+                if not supports_execution(self._runtime_status, workstation_id, payload, payload["task_name"]):
+                    return "runtime does not support this benchmark version and task"
+            except ValueError as exc:
+                return str(exc)
         return None
 
     def _poll_runtime_events(self) -> None:
@@ -614,7 +641,7 @@ class SimNodeAgent:
         names = (
             "batch_id", "item_id", "execution_id", "simulation_run_id", "workstation_id",
             "resource_pool_id", "process_id", "gpu_id", "policy_id", "policy_instance_id",
-            "policy_session_id",
+            "policy_session_id", "benchmark_id", "benchmark_version",
         )
         return {name: payload[name] for name in names if payload.get(name) is not None}
 
@@ -630,6 +657,10 @@ class SimNodeAgent:
             return
         events = self.journal.pending(limit=self.OUTBOX_BATCH_SIZE)
         for event in events:
+            event = self._release_event_with_gpu_sample(event)
+            if event is None:
+                self._defer_outbox_retry()
+                return
             try:
                 result = self.scheduler.event(self.config.node_id, event)
             except HttpApiError as exc:
@@ -661,6 +692,47 @@ class SimNodeAgent:
         if events:
             self._outbox_failures = 0
             self._outbox_retry_at = 0.0
+
+    def _release_event_with_gpu_sample(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        """Complete cleanup events with measured host memory before delivery.
+
+        Some runtimes own worker cleanup but have no host GPU probe. Their
+        durable release events can omit memory telemetry; a cached heartbeat
+        from before cleanup is not a valid replacement for a fresh sample.
+        """
+        memory_free = event.get("memory_free_mib")
+        if event.get("event_type") != "execution_released" or (
+            not isinstance(memory_free, bool) and isinstance(memory_free, (int, float))
+            and math.isfinite(memory_free) and memory_free >= 0
+        ):
+            return event
+        gpu_index = next((index for index in self.config.gpu_indices
+                          if event.get("resource_pool_id") == f"{self.config.node_id}-gpu-{index}"), None)
+        if gpu_index is None:
+            # Unknown identities still go through scheduler validation. Never
+            # repair a pool identity by choosing another GPU's memory reading.
+            return event
+        try:
+            readings = self.gpu_probe.sample((gpu_index,))
+            for reading in readings:
+                if reading.resource_pool_id(self.config.node_id) != event["resource_pool_id"]:
+                    continue
+                free, total = reading.memory_free_mib, reading.memory_total_mib
+                if (isinstance(free, bool) or isinstance(total, bool)
+                        or not isinstance(free, (int, float)) or not isinstance(total, (int, float))
+                        or not math.isfinite(free) or not math.isfinite(total) or not 0 <= free <= total):
+                    continue
+                return {**event, "memory_free_mib": free, "observed_at": reading.observed_at}
+        except Exception as exc:
+            reason = str(exc)
+        else:
+            reason = "no valid reading for the released execution's GPU"
+        log_event(self.logger, logging.WARNING, "release_gpu_sample_unavailable",
+                  node_id=self.config.node_id, event_id=event.get("event_id"),
+                  resource_pool_id=event.get("resource_pool_id"), reason=reason)
+        # Keep the original journal entry pending, even after runtime ack. A
+        # retry (including after node restart) samples again before forwarding.
+        return None
 
     def _defer_outbox_retry(self) -> None:
         delay = min(2 ** self._outbox_failures, self.OUTBOX_MAX_BACKOFF_S)

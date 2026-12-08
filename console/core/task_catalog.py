@@ -68,7 +68,11 @@ TASK_GROUPS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-TASK_NAMES = frozenset(task for group in TASK_GROUPS.values() for task in group)
+# Independent tasks are registered through benchmark_registry JSON manifests.
+# These aliases remain the legacy RoboDojo catalog for existing callers.
+ALL_TASK_GROUPS = TASK_GROUPS
+OFFICIAL_TASK_NAMES = frozenset(task for group in TASK_GROUPS.values() for task in group)
+TASK_NAMES = OFFICIAL_TASK_NAMES
 
 
 @lru_cache(maxsize=256)
@@ -130,4 +134,4 @@ def agent_evaluation_plan(seed: int = 0) -> list[dict]:
 
 
 def task_catalog() -> dict[str, list[str]]:
-    return {group: list(tasks) for group, tasks in TASK_GROUPS.items()}
+    return {group: list(tasks) for group, tasks in ALL_TASK_GROUPS.items()}

@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "ssh": {
+    "host": "192.168.100.63",
+    "port": 22,
+    "username": "slim"
+  },
+  "remote": {
+    "simulation_project": "/data3/RoboDojoGo/RoboDojo",
+    "custom_root": "/data2/skylar/robodojo-custom-assets",
+    "source_root": "/data2/skylar/robodojo-custom-assets/sources",
+    "generated_root": "/data2/skylar/robodojo-custom-assets/generated",
+    "runtime_assets_root": "/data2/skylar/robodojo-custom-assets/Assets",
+    "base_assets_root": "/data2/skylar/robodojo-sim/Assets"
+  },
+  "policy": {
+    "authoritative_storage": "63",
+    "new_assets": "Generate on 63 or publish to 63 before reporting completion; local output is only temporary working data.",
+    "raw_sources": "Retain meshes, textures, licenses, source URLs and SHA256 manifests under source_root.",
+    "generated_assets": "Write new generated bundles under generated_root, then install only their named assets/layouts into the separate custom runtime_assets_root.",
+    "base_assets": "The existing base_assets_root is read-only input for reused robots, tables and fixtures. Never copy new models/layouts into it or change its global mount for a custom task.",
+    "existing_runtime_files": "Skip identical files. Never silently replace different existing content or delete unrelated assets.",
+    "credentials": "Use SSH keys or interactive prompts; never store passwords in this file."
+  },
+  "superseded_by": "CustomBenchmark/assets.json",
+  "status": "Historical import-source configuration. New custom10 assets use the independent CustomBenchmark project."
+}

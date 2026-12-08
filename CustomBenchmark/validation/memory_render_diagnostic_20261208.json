@@ -1,0 +1,168 @@
+{
+  "kind": "memory_render_diagnostic_summary",
+  "report_path": "/data2/skylar/custom-benchmark/validation/nine-retry-20261208T090733Z/output/restore_compartment_positions/report.json",
+  "report_sha256": "5462c1c068ab76930642d66f12de5f26ccdd6bfa8cc6bd8addda91b2aa06cf77",
+  "baseline_settings": {
+    "/rtx/rendermode": "RaytracedLighting",
+    "/rtx/post/aa/op": 4,
+    "/rtx/post/dlss/execMode": 2,
+    "/rtx-transient/post/dlss/forceParamReset": false,
+    "/rtx-transient/dldenoiser/enabled": true,
+    "/rtx-transient/dlssg/enabled": false,
+    "/rtx/indirectDiffuse/enabled": true,
+    "/rtx/reflections/enabled": true,
+    "/omni/replicator/RTSubframes": 3,
+    "/app/useFabricSceneDelegate": false,
+    "/rtx/hydra/readTransformsFromFabricInRenderDelegate": false
+  },
+  "selected_solution": "force_param_reset_8",
+  "policy_executed": false,
+  "llm_requests": 0,
+  "trials": [
+    {
+      "method": "context_reset_8",
+      "verified": false,
+      "visual_evidence": {
+        "verified": false,
+        "colors": {
+          "red": {
+            "initial_pixels": 435,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 2075
+          },
+          "blue": {
+            "initial_pixels": 462,
+            "old_position_colored_fraction": 0.9978354978354979,
+            "front_pixels": 761
+          },
+          "yellow": {
+            "initial_pixels": 424,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 969
+          },
+          "green": {
+            "initial_pixels": 443,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 632
+          }
+        }
+      }
+    },
+    {
+      "method": "context_reset_32",
+      "verified": false,
+      "visual_evidence": {
+        "verified": false,
+        "colors": {
+          "red": {
+            "initial_pixels": 428,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 2208
+          },
+          "blue": {
+            "initial_pixels": 466,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 755
+          },
+          "yellow": {
+            "initial_pixels": 420,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 975
+          },
+          "green": {
+            "initial_pixels": 440,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 629
+          }
+        }
+      }
+    },
+    {
+      "method": "fence_then_context_reset_8",
+      "verified": false,
+      "visual_evidence": {
+        "verified": false,
+        "colors": {
+          "red": {
+            "initial_pixels": 442,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 2227
+          },
+          "blue": {
+            "initial_pixels": 466,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 754
+          },
+          "yellow": {
+            "initial_pixels": 420,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 983
+          },
+          "green": {
+            "initial_pixels": 447,
+            "old_position_colored_fraction": 1.0,
+            "front_pixels": 633
+          }
+        }
+      }
+    },
+    {
+      "method": "force_param_reset_8",
+      "verified": true,
+      "visual_evidence": {
+        "verified": true,
+        "colors": {
+          "red": {
+            "initial_pixels": 439,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 2156
+          },
+          "blue": {
+            "initial_pixels": 467,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 762
+          },
+          "yellow": {
+            "initial_pixels": 423,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 1000
+          },
+          "green": {
+            "initial_pixels": 446,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 635
+          }
+        }
+      }
+    },
+    {
+      "method": "fxaa_no_dl_denoiser_8",
+      "verified": true,
+      "visual_evidence": {
+        "verified": true,
+        "colors": {
+          "red": {
+            "initial_pixels": 442,
+            "old_position_colored_fraction": 0.004524886877828055,
+            "front_pixels": 3510
+          },
+          "blue": {
+            "initial_pixels": 464,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 794
+          },
+          "yellow": {
+            "initial_pixels": 424,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 1007
+          },
+          "green": {
+            "initial_pixels": 441,
+            "old_position_colored_fraction": 0.0,
+            "front_pixels": 643
+          }
+        }
+      }
+    }
+  ]
+}

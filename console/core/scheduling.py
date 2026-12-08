@@ -76,6 +76,8 @@ class Batch(ModelMixin):
     gpu_safety_reserve_mib: float
     updated_at: str
     config_version: str | None = None
+    benchmark_id: str = "robodojo"
+    benchmark_version: str = "legacy"
 
     def __post_init__(self) -> None:
         for name in ("batch_id", "name"):
@@ -93,6 +95,8 @@ class Batch(ModelMixin):
         _require_timestamp("updated_at", self.updated_at)
         if self.config_version is not None:
             _require_text("config_version", self.config_version)
+        _require_text("benchmark_id", self.benchmark_id)
+        _require_text("benchmark_version", self.benchmark_version)
 
 
 @dataclass(frozen=True)
@@ -117,9 +121,11 @@ class TaskItem(ModelMixin):
     config_version: str | None = None
     attempt_number: int = 0
     requested_workstation_id: str | None = None
+    benchmark_id: str = "robodojo"
+    benchmark_version: str = "legacy"
 
     def __post_init__(self) -> None:
-        for name in ("batch_id", "item_id", "task_name"):
+        for name in ("batch_id", "item_id", "task_name", "benchmark_id", "benchmark_version"):
             _require_text(name, getattr(self, name))
         if self.policy_id is not None:
             _require_text("policy_id", self.policy_id)

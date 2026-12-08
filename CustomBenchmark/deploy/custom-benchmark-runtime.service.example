@@ -1,0 +1,24 @@
+# Example only: installing/enabling this unit is an explicit administrator step.
+[Unit]
+Description=CustomBenchmark isolated runtime API
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data3/CustomBenchmark /data2/skylar/custom-benchmark
+ConditionPathExists=/data2/skylar/custom-benchmark/config/runtime.env
+
+[Service]
+Type=simple
+User=skylar
+WorkingDirectory=/data3/CustomBenchmark
+Environment=PYTHONPATH=/data3/CustomBenchmark/src
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/data2/skylar/custom-benchmark/config/runtime.env
+# Host 63 /usr/bin/python3.11 was inspected as 3.11.14; no simulator imports here.
+ExecStart=/usr/bin/python3.11 -m custom_benchmark.services.runtime
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -29,6 +29,7 @@ Prefer staged calls over composites; keep irreversible actions alone in a cell.
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from typing import Any, Sequence
 
 from .results import Result
@@ -37,6 +38,7 @@ _ARMS = ("left", "right")
 # Match move_to's documented Cartesian arrival tolerance. Stage motions still
 # keep the measured fixed coordinates, rather than correcting them diagonally.
 _TRANSPORT_POSITION_TOL_M = 0.01
+_PUSH_ORIENTATION_TOL_DEG = 5.0
 
 
 def _finite_number(value: Any, name: str, *, nonnegative: bool = False) -> float:
@@ -58,7 +60,26 @@ def _finite_xyz(value: Any, name: str) -> list[float]:
 
 def _transport_rejected(primitive: str, error: str, evidence: str, **data: Any) -> Result:
     return Result(ok=False, primitive=primitive, evidence=evidence, error=error,
-                  action_ok=False, data={"next_stage": None, **data})
+                  action_ok=False, data={"next_stage": None, **data},
+                  status="needs_verification" if error == "observation_required" else None)
+
+
+def _orientation_distance(a: dict[str, float], b: dict[str, float]) -> float:
+    """Rotation distance, including equivalent Euler angles at a vertical wrist.
+
+    The robot uses Rz(90 + yaw) Ry(pitch) Rx(roll). Its fixed world yaw offset
+    cancels in a relative rotation, so ordinary ZYX quaternions suffice here.
+    """
+    def quaternion(angles: dict[str, float]) -> tuple[float, float, float, float]:
+        r, p, y = (math.radians(angles[key]) / 2 for key in ("roll", "pitch", "yaw"))
+        cr, sr = math.cos(r), math.sin(r)
+        cp, sp = math.cos(p), math.sin(p)
+        cy, sy = math.cos(y), math.sin(y)
+        return (cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy)
+
+    dot = abs(sum(x * y for x, y in zip(quaternion(a), quaternion(b))))
+    return math.degrees(2 * math.acos(min(1.0, dot)))
 
 
 def _gripper_feedback_source(value: Any, field: str = "feedback_source") -> str:
@@ -150,6 +171,9 @@ def _summarize_obj(obj: Any) -> dict[str, Any]:
         "score",
         "note",
         "camera",
+        "views",
+        "geometry_quality",
+        "source",
     )
     out: dict[str, Any] = {}
     for key in keys:
@@ -159,6 +183,12 @@ def _summarize_obj(obj: Any) -> dict[str, Any]:
                 out[key] = value
         elif isinstance(obj, dict) and obj.get(key) is not None:
             out[key] = obj[key]
+    # Finding a coordinate must not upgrade an unknown height into a measurement.
+    if not isinstance(out.get("geometry_quality"), dict):
+        out["geometry_quality"] = {"source": "unknown", "height_usable": False,
+                                   "warnings": ["quality_unavailable"]}
+    if not isinstance(out.get("source"), dict):
+        out["source"] = {}
     return out
 
 
@@ -171,6 +201,7 @@ class Skills:
         self.robo = robo
         self.CLEARANCE_M = 0.08
         self.GRASP_OFFSET_M = 0.02
+        self._push_plans: dict[str, dict[str, Any]] = {}
 
     # -- perception ---------------------------------------------------------
 
@@ -186,12 +217,16 @@ class Skills:
         try:
             sight = self.robo.locate(str(query), camera=camera, min_score=float(min_score))
         except Exception as exc:  # noqa: BLE001 - returned to the agent as evidence
+            payload = getattr(exc, "payload", None)
+            summary = _summarize_obj(deepcopy(payload) if isinstance(payload, dict) else {})
+            summary["geometry_quality"]["height_usable"] = False
             return Result(
                 ok=False,
                 primitive="find",
                 evidence="locate raised",
-                error=f"{type(exc).__name__}: {exc}",
-                data={"query": query, "camera": camera},
+                error=getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
+                data={"query": query, "camera": camera, "object": summary,
+                      "needs_observation": True},
             )
         found = bool(getattr(sight, "found", False))
         summary = _summarize_obj(sight)
@@ -204,7 +239,11 @@ class Skills:
                 else f"not found: {query!r} ({summary.get('note') or 'no mask'})"
             ),
             observation=str(summary.get("note") or ""),
-            data={"query": query, "object": summary, "raw": sight},
+            data={"query": query, "object": summary, "raw": sight,
+                  "needs_observation": not (
+                      found and summary.get("center_xyz") is not None
+                      and summary["geometry_quality"].get("height_usable") is True
+                  )},
             error=None if found else "object_not_found",
         )
 
@@ -248,8 +287,10 @@ class Skills:
                 ok=False,
                 primitive="goto",
                 evidence="move_to raised",
-                error=f"{type(exc).__name__}: {exc}",
+                error=getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
                 data={"arm": arm, "xyz": target},
+                action_ok=False,
+                status="needs_verification" if getattr(exc, "code", None) == "observation_required" else None,
             )
         partial = bool(getattr(move, "partial", False))
         try:
@@ -371,9 +412,10 @@ class Skills:
                 ok=False,
                 primitive="close",
                 evidence="set_gripper raised",
-                error=f"{type(exc).__name__}: {exc}",
+                error=getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
                 data={"arm": arm},
                 action_ok=False,
+                status="needs_verification" if getattr(exc, "code", None) == "observation_required" else None,
             )
         source = _gripper_feedback_source(grip)
         reported_holding = getattr(grip, "holding", None)
@@ -428,9 +470,10 @@ class Skills:
                 ok=False,
                 primitive="open",
                 evidence="set_gripper raised",
-                error=f"{type(exc).__name__}: {exc}",
+                error=getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
                 data={"arm": arm},
                 action_ok=False,
+                status="needs_verification" if getattr(exc, "code", None) == "observation_required" else None,
             )
         source = _gripper_feedback_source(grip)
         if not _measured_gripper_feedback(source):
@@ -564,6 +607,7 @@ class Skills:
                 ok=False, primitive="place_at", evidence=motion.evidence,
                 observation=motion.observation, data=details,
                 error=motion.error or "transport_stage_incomplete", action_ok=False,
+                status=motion.status if motion.error == "observation_required" else None,
             )
         return Result(
             ok=False, primitive="place_at",
@@ -625,7 +669,9 @@ class Skills:
                 ok=False,
                 primitive="home",
                 evidence="home raised",
-                error=f"{type(exc).__name__}: {exc}",
+                error=getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
+                action_ok=False,
+                status="needs_verification" if getattr(exc, "code", None) == "observation_required" else None,
             )
         ok = bool(getattr(home, "reached", False))
         return Result(
@@ -642,31 +688,124 @@ class Skills:
         start_xyz: Sequence[float],
         end_xyz: Sequence[float],
         *,
+        stage: str | None = None,
         pitch: float = 90.0,
         yaw: float | None = None,
     ) -> Result:
-        """Contact-style push: go to start (open), then slide to end while closed lightly."""
+        """Execute one explicit push stage, then return for observation.
 
-        arm = _arm(arm)
-        start = _xyz(start_xyz)
-        end = _xyz(end_xyz)
-        pre = self.goto(arm, start, pitch=pitch, yaw=yaw, keep_hold=False)
-        if not pre.ok:
-            pre.primitive = "push_along"
-            return pre
-        # Close enough to make contact / drag; holding may be false for a push.
+        Reuse this Skills instance and the same start/end/pitch/yaw arguments.
+        ``approach`` goes to the start with an open gripper; ``prepare`` only
+        closes it; ``push`` only moves in a line, preserving the prepared grip
+        and orientation. Inspect between stages. No stage silently repairs a
+        displaced start or chains the next action. End-point arrival does not
+        establish that the intended object moved successfully.
+        """
+
         try:
-            self.robo.set_gripper(arm, self.robo.CLOSE)
-        except Exception as exc:  # noqa: BLE001
+            arm = _arm(arm)
+            if stage not in {"approach", "prepare", "push"}:
+                raise ValueError("explicit stage must be 'approach', 'prepare' or 'push'")
+            start = _finite_xyz(start_xyz, "start_xyz")
+            end = _finite_xyz(end_xyz, "end_xyz")
+            if math.dist(start, end) <= 1e-9:
+                raise ValueError("push start and end must differ")
+            pitch = _finite_number(pitch, "pitch")
+            yaw = None if yaw is None else _finite_number(yaw, "yaw")
+            requested = {"start_xyz": start, "end_xyz": end, "pitch": pitch, "yaw": yaw}
+            current = self.robo.state().arm(arm)
+            position = _finite_xyz(current.tcp_pos, "current tcp_pos")
+            orientation = {name: _finite_number(getattr(current, name), name)
+                           for name in ("pitch", "yaw", "roll")}
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            return _transport_rejected("push_along", "invalid_push", str(exc), stage=stage)
+
+        plan = self._push_plans.get(arm)
+        if stage == "approach":
+            plan = {**requested, "orientation": {**orientation, "pitch": pitch,
+                    "yaw": orientation["yaw"] if yaw is None else yaw}, "next_stage": "approach"}
+        else:
+            if plan is None or plan["next_stage"] != stage:
+                return _transport_rejected(
+                    "push_along", "push_stage_not_ready",
+                    "complete and inspect approach, then prepare, before pushing", stage=stage,
+                )
+            if any(plan[key] != value for key, value in requested.items()):
+                return _transport_rejected(
+                    "push_along", "push_plan_changed",
+                    "reuse the same push arguments or explicitly begin a new approach", stage=stage,
+                )
+            if math.dist(position, start) > _TRANSPORT_POSITION_TOL_M:
+                return _transport_rejected(
+                    "push_along", "push_start_not_reached",
+                    "current TCP is no longer at the push start; inspect and re-approach", stage=stage,
+                )
+            if _orientation_distance(orientation, plan["orientation"]) > _PUSH_ORIENTATION_TOL_DEG:
+                return _transport_rejected(
+                    "push_along", "push_orientation_changed",
+                    "current orientation differs from the prepared push; inspect and re-approach",
+                    stage=stage,
+                )
+            if stage == "push":
+                try:
+                    opening = _finite_number(current.gripper, "current gripper")
+                except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+                    return _transport_rejected("push_along", "push_gripper_unavailable",
+                                               str(exc), stage=stage)
+                if abs(opening - plan["opening"]) > 0.02:
+                    return _transport_rejected(
+                        "push_along", "push_gripper_changed",
+                        "gripper feedback changed since prepare; inspect and begin a new approach",
+                        stage=stage,
+                    )
+
+        # Returned data is editable by the generated program; it must not alias
+        # the internal prepared route used to validate subsequent phases.
+        details = deepcopy({"arm": arm, "stage": stage, **requested,
+                            "orientation": plan["orientation"], "actual_start_xyz": position,
+                            "object_motion_verified": False})
+        if stage == "prepare":
+            try:
+                grip = self.robo.set_gripper(arm, self.robo.CLOSE)
+                opening = _finite_number(grip.opening, "prepared gripper")
+            except Exception as exc:  # noqa: BLE001 - preserve the runtime observation boundary
+                return _transport_rejected(
+                    "push_along", getattr(exc, "code", None) or f"{type(exc).__name__}: {exc}",
+                    "push preparation did not complete; inspect before retrying",
+                    next_stage=stage if getattr(exc, "code", None) == "observation_required" else None,
+                    **details,
+                )
+            plan.update(opening=opening, next_stage="push")
+            details.update(next_stage="push", opening=opening,
+                           feedback_source=_gripper_feedback_source(grip))
             return Result(
-                ok=False,
-                primitive="push_along",
-                evidence="close before push failed",
-                error=f"{type(exc).__name__}: {exc}",
+                ok=False, primitive="push_along", action_ok=True, status="needs_verification",
+                evidence="prepare gripper command completed; inspect contact before pushing",
+                data=details,
             )
-        slide = self.goto(arm, end, pitch=pitch, yaw=yaw, keep_hold=True, path="line")
-        slide.primitive = "push_along"
-        return slide
+
+        motion = self.goto(arm, start if stage == "approach" else end,
+                           **plan["orientation"], keep_hold=stage == "push", path="line")
+        reached = bool(motion.ok) and not bool(motion.data.get("partial"))
+        next_stage = ("prepare" if stage == "approach" and reached else
+                      stage if motion.error == "observation_required" else None)
+        if reached and stage == "approach":
+            plan["next_stage"] = next_stage
+            self._push_plans[arm] = plan
+        elif motion.error != "observation_required":
+            self._push_plans.pop(arm, None)
+        details.update(next_stage=next_stage, motion_reached=reached,
+                       actual_end_xyz=motion.data.get("final_xyz"), motion=motion.to_dict())
+        if not reached:
+            return Result(ok=False, primitive="push_along", action_ok=False,
+                          evidence=motion.evidence, observation=motion.observation,
+                          status=motion.status if motion.error == "observation_required" else None,
+                          error=motion.error or "push_stage_incomplete", data=details)
+        return Result(
+            ok=False, primitive="push_along", action_ok=True, status="needs_verification",
+            evidence=f"{stage} reached its waypoint; inspect the object before continuing",
+            data=details,
+        )
 
     # -- evidence helpers ---------------------------------------------------
 

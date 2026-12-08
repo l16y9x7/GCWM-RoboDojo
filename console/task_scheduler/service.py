@@ -23,6 +23,7 @@ from core.scheduling import (
 )
 from core.models import WorkstationState
 from core.task_catalog import TASK_NAMES, agent_evaluation_plan, configured_step_limit, resident_profile
+from core.benchmark_registry import benchmark_identity, benchmark_key, execution_runtime, get_benchmark, supports_execution
 
 
 class SchedulerError(RuntimeError):
@@ -41,13 +42,64 @@ GPU_STARTUP_BUDGET_MIB = 4096
 OCCUPIED_STATION_STATES = {"reserved", "preparing", "scene_ready", "running", "cleaning"}
 
 
-def _wave_task(item: dict[str, Any]) -> tuple[str, bool]:
-    return item["task_name"], "layout_id" in item
+def _wave_task(item: dict[str, Any]) -> tuple:
+    return *benchmark_key(item), item["task_name"], "layout_id" in item
+
+
+def _task_profile(item):
+    benchmark = get_benchmark(*benchmark_key(item))
+    return resident_profile(item["task_name"]) if benchmark.legacy else benchmark.profile(item["task_name"])
+
+
+def _task_limit(item):
+    benchmark = get_benchmark(*benchmark_key(item))
+    return configured_step_limit(item["task_name"]) if benchmark.legacy else benchmark.step_limit(item["task_name"])
 
 
 def _layout_name(item):
     seed = item.get("seed", 0)
     return f"{item['task_name']}:{seed}:{item.get('layout_id', seed)}"
+
+
+def _mixed_startup_count(runtime, pool_id, assignments, candidate):
+    """Reserve all unobserved workers sharing the physical GPU, across backends."""
+    workers = set()
+
+    def reserve(item, execution_id):
+        profile = execution_runtime(runtime, item)
+        identity = benchmark_key(item)
+        if profile.get("resident_stations") is True:
+            if pool_id not in profile.get("warm_worker_pools", []):
+                workers.add(("resident", *identity))
+        elif profile.get("worker_per_execution") is True:
+            workers.add(("execution", *identity, execution_id))
+        else:
+            workers.add(("wave", *identity, item["task_name"], int(item.get("seed", 0))))
+
+    for assignment in assignments:
+        identity = json.loads(assignment["data_json"])
+        execution_id = identity["execution_id"]
+        # A preparing container can already appear in active_execution_ids.
+        # Only its own stable event or a stable sample after execution_started
+        # confirms that its startup footprint is represented by free memory.
+        if identity.get("resources_stable") is not True:
+            reserve(json.loads(assignment["item_json"]), execution_id)
+    reserve(candidate, None)
+    return len(workers)
+
+
+def _mixed_legacy_idle(runtime, assignments, observed_ids):
+    """Other benchmark leases do not keep an unused legacy world alive."""
+    if runtime.get("mixed_benchmark_slots") is not True:
+        return False
+    known = set()
+    for assignment in assignments:
+        identity = json.loads(assignment["data_json"])
+        if benchmark_key(identity) == ("robodojo", "legacy"):
+            return False
+        known.add(identity["execution_id"])
+    # Unknown observed occupancy must be reconciled before any eviction hint.
+    return observed_ids <= known
 
 
 def _reusable_group_size(world, free_slots, first_slot, first_layout, layouts):
@@ -114,6 +166,9 @@ class SchedulerService:
         self._commands_changed = threading.Condition(self._lock)
         self._scene_drains: dict[str, str] = {}
         self._last_reclaim: dict[str, tuple[str, float]] = {}
+        # Artifact cleanup may scan slow storage. Fence only its batch while
+        # releasing the scheduler lock so heartbeats and reads keep working.
+        self._batch_maintenance: set[str] = set()
         self._db = sqlite3.connect(self.database_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -255,6 +310,9 @@ class SchedulerService:
         for column in ("node_id", "resource_pool_id", "process_id", "gpu_id", "config_version"):
             if column not in execution_columns:
                 self._db.execute(f"ALTER TABLE executions ADD COLUMN {column} TEXT")
+        for column, default in (("benchmark_id", "robodojo"), ("benchmark_version", "legacy")):
+            if column not in execution_columns:
+                self._db.execute(f"ALTER TABLE executions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
         workstation_columns = {
             row[1] for row in self._db.execute("PRAGMA table_info(workstations)").fetchall()
         }
@@ -487,6 +545,16 @@ class SchedulerService:
                 if not isinstance(gpu_available, bool):
                     raise SchedulerError("invalid_resource", "gpu_available must be boolean")
                 ResourcePoolSnapshot(pool_id, node_id, self._text(pool, "gpu_id"), now, total, free, stable)
+                # NVIDIA UUIDs identify physical devices across node aliases.
+                # A second runtime must not advertise the same GPU as a new pool.
+                gpu_id = pool["gpu_id"]
+                if gpu_id.startswith("GPU-"):
+                    duplicate = self._db.execute(
+                        "SELECT resource_pool_id,node_id FROM pools WHERE gpu_id=? AND resource_pool_id!=? LIMIT 1",
+                        (gpu_id, pool_id),
+                    ).fetchone()
+                    if duplicate:
+                        raise SchedulerError("duplicate_physical_gpu", "GPU UUID is already registered in another resource pool", 409)
                 pool_ids.add(pool_id)
                 self._db.execute(
                     "INSERT INTO pools(resource_pool_id,node_id,gpu_id,observed_at,memory_total_mib,memory_free_mib,"
@@ -616,6 +684,26 @@ class SchedulerService:
                 (pool_id, node_id),
             )
 
+    def _mixed_resource_barrier(self, node_id, pool_id, *, confirmed=(), sampled_active=(), excluded=()):
+        row = self._db.execute("SELECT metadata_json FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        runtime = json.loads(row[0] or "{}").get("runtime") or {}
+        if not isinstance(runtime, dict) or runtime.get("mixed_benchmark_slots") is not True:
+            return False, None
+        pending = []
+        for assignment in self._db.execute(
+                "SELECT a.execution_id,a.data_json,e.state FROM assignments a JOIN executions e USING(execution_id) "
+                "WHERE a.resource_pool_id=? AND a.state!='released' ORDER BY a.rowid", (pool_id,)).fetchall():
+            execution_id = assignment["execution_id"]
+            if execution_id in excluded:
+                continue
+            identity = json.loads(assignment["data_json"])
+            if (execution_id in confirmed or execution_id in sampled_active and assignment["state"] == "running"):
+                identity["resources_stable"] = True
+                self._db.execute("UPDATE assignments SET data_json=? WHERE execution_id=?", (json.dumps(identity), execution_id))
+            if identity.get("resources_stable") is not True:
+                pending.append(execution_id)
+        return True, pending[-1] if pending else None
+
     def heartbeat(self, node_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         pools = payload.get("resource_pools")
         if not isinstance(pools, list):
@@ -662,6 +750,10 @@ class SchedulerService:
                     ).fetchone()
                     if assignment is None or assignment["state"] == "released":
                         stabilizing = None
+                mixed, barrier = self._mixed_resource_barrier(node_id, pool_id, sampled_active=active if stable else ())
+                if mixed:
+                    stabilizing = barrier
+                    stable = stable and barrier is None
                 self._db.execute(
                     "UPDATE pools SET observed_at=?,memory_free_mib=?,memory_stable=?,active_json=?,"
                     "stabilizing_execution_id=?,gpu_available=? WHERE resource_pool_id=?",
@@ -834,6 +926,10 @@ class SchedulerService:
         return released_batches
 
     def create_batch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            benchmark = get_benchmark(payload.get("benchmark_id"), payload.get("benchmark_version"))
+        except ValueError as exc:
+            raise SchedulerError("invalid_benchmark", str(exc)) from exc
         policy_id = payload.get("policy_id")
         if policy_id is not None and (not isinstance(policy_id, str) or not policy_id.strip()):
             raise SchedulerError("invalid_batch", "policy_id must be a non-empty string when provided")
@@ -842,7 +938,7 @@ class SchedulerService:
             raise SchedulerError("invalid_batch", "allocation_mode must be auto or manual")
         task_plan = payload.get("task_plan")
         if "preset" in payload:
-            if payload["preset"] != "agent_full" or "task_plan" in payload:
+            if not benchmark.legacy or payload["preset"] != "agent_full" or "task_plan" in payload:
                 raise SchedulerError("invalid_batch", "请选择 agent_full 预设或提供自定义 task_plan")
             try:
                 task_plan = agent_evaluation_plan(payload.get("seed", 0))
@@ -859,13 +955,13 @@ class SchedulerService:
                 raise SchedulerError("invalid_batch", "each task_plan entry must be an object")
             try:
                 task_name = plan.get("task_name")
-                if task_name not in TASK_NAMES:
-                    raise ValueError(f"unsupported RoboDojo task: {task_name!r}")
+                for field, expected in benchmark.identity.items():
+                    if field in plan and plan[field] != expected:
+                        raise ValueError("a batch cannot mix benchmark identities or versions")
                 task_model = TaskPlanItem(
                     task_name, plan.get("seed", 0), plan.get("repeat_count", 1), plan.get("layout_id"),
                 )
-                if not 0 <= task_model.seed <= 2:
-                    raise ValueError("seed must be between 0 and 2")
+                benchmark.validate_case(task_name, task_model.seed, task_model.layout_id)
                 plan_models.append(task_model)
             except (TypeError, ValueError) as exc:
                 raise SchedulerError("invalid_batch", str(exc)) from exc
@@ -878,6 +974,7 @@ class SchedulerService:
                 allocation_mode=AllocationMode(mode), state=BatchState.DRAFT, created_at=now,
                 task_plan=tuple(plan_models), gpu_safety_reserve_mib=float(reserve), updated_at=now,
                 config_version=config_version,
+                **benchmark.identity,
             )
         except (TypeError, ValueError) as exc:
             raise SchedulerError("invalid_batch", str(exc)) from exc
@@ -908,6 +1005,7 @@ class SchedulerService:
                     item_id = f"{batch_id}_item_{ordinal:04d}"
                     item = {
                         "item_id": item_id, "batch_id": batch_id, "task_name": task_name,
+                        **benchmark.identity,
                         "policy_id": policy_id, "policy_instance_id": None, "policy_session_id": None,
                         "seed": seed, "repeat_index": repeat_index, "state": ItemState.QUEUED.value,
                         "attempt_number": 0, "execution_id": None, "simulation_run_id": None,
@@ -919,12 +1017,15 @@ class SchedulerService:
                     }
                     if plan_model.layout_id is not None:
                         item["layout_id"] = plan_model.layout_id
+                    if not benchmark.legacy:
+                        item.update(step_limit=benchmark.step_limit(task_name), step_limit_source="manifest")
                     items.append(item)
                     self._db.execute("INSERT INTO items VALUES(?,?,?,?,?)", (
                         item_id, batch_id, ordinal, ItemState.QUEUED.value, json.dumps(item),
                     ))
             config = {
                 "batch_id": batch_id, "name": payload.get("name") or batch_id,
+                **benchmark.identity,
                 "policy_id": policy_id, "allocation_mode": mode,
                 "gpu_safety_reserve_mib": float(reserve), "task_plan": task_plan,
                 "config_version": config_version,
@@ -940,6 +1041,7 @@ class SchedulerService:
 
     def start_batch(self, batch_id: str, policy_id: str | None = None) -> dict[str, Any]:
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             row = self._batch_row(batch_id)
             config = json.loads(row["config_json"])
             bound_policy_id = config.get("policy_id")
@@ -981,6 +1083,7 @@ class SchedulerService:
 
     def stop_batch(self, batch_id: str) -> dict[str, Any]:
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             row = self._batch_row(batch_id)
             if row["state"] in {BatchState.COMPLETED.value, BatchState.STOPPED.value}:
                 raise SchedulerError("invalid_state", f"cannot stop batch in {row['state']}", 409)
@@ -1006,8 +1109,9 @@ class SchedulerService:
                     self._db.execute("UPDATE workstations SET state=CASE WHEN availability_reason IS NULL THEN 'idle' ELSE 'error' END,"
                                      "current_execution_id=NULL WHERE workstation_id=?",
                                      (assignment["workstation_id"],))
-                    self._db.execute("UPDATE pools SET memory_stable=1,stabilizing_execution_id=NULL WHERE resource_pool_id=?",
-                                     (assignment["resource_pool_id"],))
+                    mixed, barrier = self._mixed_resource_barrier(assignment["node_id"], assignment["resource_pool_id"])
+                    self._db.execute("UPDATE pools SET memory_stable=?,stabilizing_execution_id=? WHERE resource_pool_id=?",
+                                     (int(not mixed or barrier is None), barrier, assignment["resource_pool_id"]))
                     self._db.execute("UPDATE executions SET state='cancelled',finished_at=? WHERE execution_id=?",
                                      (utc_now(), assignment["execution_id"]))
                     self._db.execute("UPDATE manual_requests SET state='pending' WHERE batch_id=? AND item_id=? AND state='reserved'",
@@ -1032,7 +1136,7 @@ class SchedulerService:
                            "resource_pool_id": assignment["resource_pool_id"],
                            **{key: identity[key] for key in (
                                "process_id", "gpu_id", "policy_id", "policy_instance_id",
-                               "policy_session_id", "config_version",
+                               "policy_session_id", "config_version", "benchmark_id", "benchmark_version",
                            ) if identity.get(key) is not None}}}
                 self._db.execute("INSERT INTO commands VALUES(?,?,?,'pending',?,NULL,?)", (
                     command_id, assignment["node_id"], "stop_execution", now, json.dumps(payload),
@@ -1043,6 +1147,7 @@ class SchedulerService:
 
     def resume_batch(self, batch_id: str) -> dict[str, Any]:
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             row = self._batch_row(batch_id)
             if row["state"] not in {BatchState.STOPPED.value, BatchState.PAUSED.value}:
                 raise SchedulerError("invalid_state", f"cannot resume batch in {row['state']}", 409)
@@ -1114,20 +1219,8 @@ class SchedulerService:
     ) -> dict[str, Any]:
         """Queue every item again, optionally replacing its stored result records."""
         with self._lock, self._db:
-            row = self._batch_row(batch_id)
-            if row["state"] not in {
-                BatchState.COMPLETED.value, BatchState.FAILED.value, BatchState.STOPPED.value,
-                BatchState.PAUSED.value, BatchState.CANCELLED.value,
-            }:
-                raise SchedulerError("invalid_state", f"cannot restart all tasks in {row['state']}", 409)
-            active = self._db.execute(
-                "SELECT 1 FROM assignments WHERE batch_id=? AND state!='released' LIMIT 1", (batch_id,),
-            ).fetchone()
-            if active:
-                raise SchedulerError("execution_not_released", "all executions must release their workstations before restart", 409)
-            items = self._db.execute("SELECT item_id,item_json FROM items WHERE batch_id=?", (batch_id,)).fetchall()
-            if not items:
-                raise SchedulerError("empty_batch", "batch contains no tasks", 409)
+            self._require_batch_available(batch_id)
+            self._restartable_batch(batch_id)
             if overwrite_existing:
                 if not callable(delete_artifacts):
                     raise SchedulerError(
@@ -1135,29 +1228,63 @@ class SchedulerService:
                         "result storage is required to overwrite existing records",
                         503,
                     )
+            self._batch_maintenance.add(batch_id)
+        try:
+            # Never hold the global lock or a SQLite transaction across archive
+            # cleanup. The batch fence prevents a concurrent resume/retry/delete
+            # from racing this operation; unrelated batches remain available.
+            if overwrite_existing:
                 delete_artifacts()
-            for item_row in items:
-                item = json.loads(item_row["item_json"])
-                item.update({
-                    "state": ItemState.QUEUED.value, "execution_id": None, "simulation_run_id": None,
-                    "node_id": None, "resource_pool_id": None, "workstation_id": None,
-                    "process_id": None, "gpu_id": None, "policy_instance_id": None, "policy_session_id": None,
-                    "started_at": None, "finished_at": None, "duration_seconds": None, "result": None,
-                    "result_id": None, "result_path": None, "report_path": None,
-                    "artifact_status": None, "video_status": None, "artifact_error": None,
-                    "blocked_reason": None,
-                })
-                self._save_item(item["item_id"], item)
-                self._db.execute(
-                    "UPDATE manual_requests SET state='pending',message=NULL WHERE batch_id=? AND item_id=?",
-                    (batch_id, item["item_id"]),
-                )
-            self._apply_batch_workstation_profile(json.loads(row["config_json"]))
-            self._set_batch_state(batch_id, BatchState.QUEUED.value)
-            self._dispatch_locked()
-            self._refresh_batch_state(batch_id)
+            with self._lock, self._db:
+                row, items = self._restartable_batch(batch_id)
+                for item_row in items:
+                    item = json.loads(item_row["item_json"])
+                    item.update({
+                        "state": ItemState.QUEUED.value, "execution_id": None, "simulation_run_id": None,
+                        "node_id": None, "resource_pool_id": None, "workstation_id": None,
+                        "process_id": None, "gpu_id": None, "policy_instance_id": None, "policy_session_id": None,
+                        "started_at": None, "finished_at": None, "duration_seconds": None, "result": None,
+                        "result_id": None, "result_path": None, "report_path": None,
+                        "artifact_status": None, "video_status": None, "artifact_error": None,
+                        "blocked_reason": None,
+                    })
+                    self._save_item(item["item_id"], item)
+                    self._db.execute(
+                        "UPDATE manual_requests SET state='pending',message=NULL WHERE batch_id=? AND item_id=?",
+                        (batch_id, item["item_id"]),
+                    )
+                self._apply_batch_workstation_profile(json.loads(row["config_json"]))
+                self._set_batch_state(batch_id, BatchState.QUEUED.value)
+                self._dispatch_locked()
+                self._refresh_batch_state(batch_id)
+        finally:
+            # On failure keep the persisted batch/item state unchanged and do
+            # not queue an execution. Files already removed cannot be restored.
+            with self._lock:
+                self._batch_maintenance.discard(batch_id)
         self._notify_commands()
         return self.get_batch(batch_id)
+
+    def _restartable_batch(self, batch_id):
+        row = self._batch_row(batch_id)
+        if row["state"] not in {
+            BatchState.COMPLETED.value, BatchState.FAILED.value, BatchState.STOPPED.value,
+            BatchState.PAUSED.value, BatchState.CANCELLED.value,
+        }:
+            raise SchedulerError("invalid_state", f"cannot restart all tasks in {row['state']}", 409)
+        active = self._db.execute(
+            "SELECT 1 FROM assignments WHERE batch_id=? AND state!='released' LIMIT 1", (batch_id,),
+        ).fetchone()
+        if active:
+            raise SchedulerError("execution_not_released", "all executions must release their workstations before restart", 409)
+        items = self._db.execute("SELECT item_id,item_json FROM items WHERE batch_id=?", (batch_id,)).fetchall()
+        if not items:
+            raise SchedulerError("empty_batch", "batch contains no tasks", 409)
+        return row, items
+
+    def _require_batch_available(self, batch_id):
+        if batch_id in self._batch_maintenance:
+            raise SchedulerError("batch_maintenance", "batch artifact cleanup is still in progress", 409)
 
     def batch_status(self, batch_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1187,6 +1314,7 @@ class SchedulerService:
     def delete_batch(self, batch_id: str, *, delete_artifacts=None) -> dict[str, Any]:
         """Permanently delete a terminal batch and its stored artifacts atomically with state checks."""
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             batch = self._db.execute("SELECT state FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
             if batch is not None:
                 if batch["state"] not in {
@@ -1227,6 +1355,7 @@ class SchedulerService:
     def delete_result_artifacts(self, batch_id: str, item_id: str | None, delete_artifacts):
         """Check scheduler state before permanently removing one completed run's output."""
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             batch = self._db.execute("SELECT state FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
             if batch is not None and item_id:
                 item_row = self._db.execute(
@@ -1256,6 +1385,8 @@ class SchedulerService:
     def clear_batch_records(self) -> dict[str, int]:
         """Remove historical batch state, retaining nodes, policies and dedupe events."""
         with self._lock, self._db:
+            if self._batch_maintenance:
+                raise SchedulerError("batch_maintenance", "batch artifact cleanup is still in progress", 409)
             active_batch = self._db.execute(
                 "SELECT batch_id,state FROM batches WHERE state IN ('queued','running','stopping') LIMIT 1",
             ).fetchone()
@@ -1299,6 +1430,7 @@ class SchedulerService:
     def retry_item(self, batch_id: str, item_id: str) -> dict[str, Any]:
         """Explicitly enqueue a failed item again without replacing its prior attempt."""
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             batch = self._batch_row(batch_id)
             if batch["state"] not in {BatchState.COMPLETED.value, BatchState.FAILED.value,
                                       BatchState.QUEUED.value, BatchState.RUNNING.value,
@@ -1346,6 +1478,7 @@ class SchedulerService:
 
     def cancel_batch(self, batch_id: str) -> dict[str, Any]:
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             row = self._batch_row(batch_id)
             if row["state"] not in {BatchState.DRAFT.value, BatchState.QUEUED.value,
                                     BatchState.PAUSED.value}:
@@ -1370,6 +1503,7 @@ class SchedulerService:
         workstation_id = self._text(payload, "workstation_id")
         now = utc_now()
         with self._lock, self._db:
+            self._require_batch_available(batch_id)
             batch = self._batch_row(batch_id)
             if batch["state"] not in {BatchState.DRAFT.value, BatchState.QUEUED.value}:
                 raise SchedulerError("invalid_state", "manual assignment requires a queued batch", 409)
@@ -1435,12 +1569,14 @@ class SchedulerService:
                 command_payload = json.loads(command["payload_json"])["payload"]
                 if payload.get("execution_id") != command_payload.get("execution_id"):
                     raise SchedulerError("identity_mismatch", "command and execution identities differ", 409)
+                if benchmark_key(payload) != benchmark_key(command_payload):
+                    raise SchedulerError("identity_mismatch", "command benchmark identity differs", 409)
                 self._db.execute("UPDATE commands SET state='accepted',accepted_at=? WHERE command_id=? AND state IN ('pending','delivered')",
                                  (received_at, command_id))
                 self._update_execution(node_id, command_payload, "accepted")
             elif event_type == "node_reconciled":
                 self._apply_node_reconciliation(node_id, payload)
-            elif event_type in {"execution_preparing", "scene_ready", "execution_started", "resource_stable", "execution_finished", "execution_failed", "execution_stopped", "execution_released", "policy_session_bound", "result_registered", "result_artifact_retry", "artifacts_published", "videos_published", "result_artifact_publish_exhausted"}:
+            elif event_type in {"execution_preparing", "scene_ready", "execution_started", "execution_progress", "resource_stable", "execution_finished", "execution_failed", "execution_stopped", "execution_released", "policy_session_bound", "result_registered", "result_artifact_retry", "artifacts_published", "videos_published", "result_artifact_publish_exhausted"}:
                 self._apply_execution_event(node_id, event_type, payload, received_at)
             else:
                 raise SchedulerError("unknown_event", f"unsupported event_type: {event_type}")
@@ -1471,6 +1607,7 @@ class SchedulerService:
         command_id = _id("cmd")
         now = utc_now()
         executions = [{
+            **benchmark_identity(json.loads(row["data_json"])),
             "execution_id": row["execution_id"], "batch_id": row["batch_id"],
             "item_id": row["item_id"], "simulation_run_id": json.loads(row["data_json"])["simulation_run_id"],
             "workstation_id": row["workstation_id"], "resource_pool_id": row["resource_pool_id"],
@@ -1538,6 +1675,11 @@ class SchedulerService:
                 # A normal lifecycle event may release an execution after this
                 # reconciliation command was queued. Its delayed report is stale.
                 continue
+            try:
+                if benchmark_key(report) != benchmark_key(json.loads(assignment["data_json"])):
+                    raise ValueError("reconciliation benchmark does not match execution")
+            except ValueError as exc:
+                raise SchedulerError("identity_mismatch", str(exc), 409) from exc
             state = report.get("state")
             cleaned = report.get("cleaned", False)
             if state not in {"preparing", "scene_ready", "running", "succeeded", "failed", "exception", "absent", "unknown"}:
@@ -1662,6 +1804,11 @@ class SchedulerService:
         item_row = self._item_row(assignment["batch_id"], assignment["item_id"])
         item = json.loads(item_row["item_json"])
         assignment_identity = json.loads(assignment["data_json"])
+        try:
+            if benchmark_key(payload) != benchmark_key(assignment_identity):
+                raise ValueError("event benchmark does not match execution")
+        except ValueError as exc:
+            raise SchedulerError("identity_mismatch", str(exc), 409) from exc
         identity_fields = (
             ("batch_id", assignment["batch_id"]),
             ("item_id", assignment["item_id"]),
@@ -1748,11 +1895,30 @@ class SchedulerService:
             item["state"] = ItemState.RUNNING.value
             item["started_at"] = payload.get("started_at") or now
             limit = payload.get("step_limit")
-            item["step_limit"] = limit if type(limit) is int and limit > 0 else None
+            item["step_limit"] = (limit if type(limit) is int and limit > 0 else
+                                  _task_limit(item) if benchmark_key(item) != ("robodojo", "legacy") else None)
+            if type(limit) is int and limit > 0:
+                item["step_limit_source"] = "runtime"
             self._db.execute("UPDATE executions SET state='running',started_at=? WHERE execution_id=?",
                              (item["started_at"], execution_id))
             self._db.execute("UPDATE workstations SET state='running' WHERE workstation_id=? AND current_execution_id=?",
                              (assignment["workstation_id"], execution_id))
+        elif event_type == "execution_progress":
+            # The event has already passed the full execution and benchmark
+            # identity checks. Delayed progress cannot resurrect a finished run.
+            if item["state"] != ItemState.RUNNING.value or item.get("execution_id") != execution_id:
+                return
+            step = payload.get("sim_step", payload.get("step"))
+            if type(step) is not int or step < 0:
+                raise SchedulerError("invalid_progress", "progress step must be a nonnegative integer")
+            previous = item.get("sim_step")
+            if type(previous) is not int or step > previous:
+                item.update(sim_step=step, sim_step_source="runtime", progress_updated_at=now)
+                phase = payload.get("phase")
+                if isinstance(phase, str) and phase:
+                    item["progress_phase"] = phase[:120]
+            # started_at and the authoritative step budget are intentionally
+            # unchanged by progress messages.
         elif event_type == "resource_stable":
             if payload.get("resource_pool_id") != assignment["resource_pool_id"]:
                 raise SchedulerError("identity_mismatch", "resource pool does not match assignment", 409)
@@ -1761,9 +1927,12 @@ class SchedulerService:
                 raise SchedulerError("invalid_resource", "resource_stable requires valid memory_free_mib")
             active = set(json.loads(pool["active_json"]))
             active.add(execution_id)
-            self._db.execute("UPDATE pools SET observed_at=?,memory_free_mib=?,memory_stable=1,active_json=?,"
-                             "stabilizing_execution_id=NULL WHERE resource_pool_id=?",
-                             (payload.get("observed_at") or now, float(memory_free), json.dumps(sorted(active)), assignment["resource_pool_id"]))
+            mixed, barrier = self._mixed_resource_barrier(assignment["node_id"], assignment["resource_pool_id"],
+                                                          confirmed=(execution_id,))
+            self._db.execute("UPDATE pools SET observed_at=?,memory_free_mib=?,memory_stable=?,active_json=?,"
+                             "stabilizing_execution_id=? WHERE resource_pool_id=?",
+                             (payload.get("observed_at") or now, float(memory_free), int(not mixed or barrier is None),
+                              json.dumps(sorted(active)), barrier, assignment["resource_pool_id"]))
         elif event_type == "result_registered":
             result_id = self._text(payload, "result_id")
             if result_id != assignment_identity.get("simulation_run_id"):
@@ -1882,10 +2051,14 @@ class SchedulerService:
                 item["state"] != ItemState.STOPPED.value
                 and payload.get("final_state") != ItemState.STOPPED.value
             )
+            mixed, barrier = self._mixed_resource_barrier(assignment["node_id"], assignment["resource_pool_id"],
+                                                          excluded=(execution_id,))
+            if mixed and barrier is not None:
+                memory_stable = False
             self._db.execute("UPDATE pools SET observed_at=?,memory_free_mib=?,memory_stable=?,active_json=?,"
-                             "stabilizing_execution_id=NULL WHERE resource_pool_id=?",
+                             "stabilizing_execution_id=? WHERE resource_pool_id=?",
                              (payload.get("observed_at") or now, float(memory_free), int(memory_stable),
-                              json.dumps(sorted(active)), assignment["resource_pool_id"]))
+                              json.dumps(sorted(active)), barrier, assignment["resource_pool_id"]))
             self._db.execute("UPDATE workstations SET state=CASE WHEN availability_reason IS NULL THEN 'idle' ELSE 'error' END,"
                              "current_execution_id=NULL WHERE workstation_id=? AND current_execution_id=?",
                              (assignment["workstation_id"], execution_id))
@@ -1992,7 +2165,8 @@ class SchedulerService:
         opening_pools = set()
         drain_requests = {}
         reclaimable = {}
-        wave_commands: dict[tuple[str, str, str, str], list[str]] = {}
+        wave_commands: dict[tuple, list[str]] = {}
+        commands_created = False
         for batch in batches:
             config = json.loads(batch["config_json"])
             batch_id = batch["batch_id"]
@@ -2028,13 +2202,15 @@ class SchedulerService:
                     "policy_id": config["policy_id"],
                     "policy_instance_id": None,
                     "policy_session_id": None,
-                    "step_limit": None,
+                    "step_limit": (_task_limit(item) if benchmark_key(config) != ("robodojo", "legacy") else None),
+                    "sim_step": None, "sim_step_source": None, "progress_phase": None, "progress_updated_at": None,
                     "started_at": None, "finished_at": None, "duration_seconds": None,
                     "result": None, "blocked_reason": None, "retry_pending": False,
                     "last_error": None,
                 })
                 assignment = {
                     "assignment_id": assignment_id, "batch_id": batch_id, "item_id": item["item_id"],
+                    **benchmark_identity(config),
                     "execution_id": execution_id, "simulation_run_id": run_id, "node_id": node_id,
                     "workstation_id": station["workstation_id"], "resource_pool_id": pool["resource_pool_id"],
                     "process_id": station["process_id"], "gpu_id": pool["gpu_id"],
@@ -2048,6 +2224,7 @@ class SchedulerService:
                     "command_id": command_id, "command_type": "start_execution", "node_id": node_id,
                     "created_at": now, "payload": {
                         "batch_id": batch_id, "item_id": item["item_id"], "task_name": item["task_name"],
+                        **benchmark_identity(config),
                         "seed": item["seed"], "execution_id": execution_id, "simulation_run_id": run_id,
                         "workstation_id": station["workstation_id"], "resource_pool_id": pool["resource_pool_id"],
                         "node_id": node_id, "process_id": station["process_id"], "gpu_id": pool["gpu_id"],
@@ -2058,6 +2235,11 @@ class SchedulerService:
                 }
                 if "layout_id" in item:
                     command_payload["payload"]["layout_id"] = item["layout_id"]
+                runtime = execution_runtime(json.loads(station["node_metadata"] or "{}").get("runtime"), config)
+                independent_mixed_worker = (runtime.get("mixed_benchmark_slots") is True
+                                            and runtime.get("worker_per_execution") is True)
+                if independent_mixed_worker:
+                    command_payload["payload"]["target_wave_size"] = 1
                 self._save_item(item_row["item_id"], item)
                 self._db.execute("UPDATE workstations SET state='reserved',current_execution_id=? WHERE workstation_id=? AND state='idle'",
                                  (execution_id, station["workstation_id"]))
@@ -2070,16 +2252,18 @@ class SchedulerService:
                 self._db.execute(
                     "INSERT INTO executions(execution_id,batch_id,item_id,attempt_number,simulation_run_id,"
                     "workstation_id,state,policy_id,policy_instance_id,policy_session_id,node_id,resource_pool_id,"
-                    "process_id,gpu_id,config_version) VALUES(?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?)",
+                    "process_id,gpu_id,config_version,benchmark_id,benchmark_version) VALUES(?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?,?,?)",
                     (execution_id, batch_id, item["item_id"], item["attempt_number"], run_id,
                      station["workstation_id"], config["policy_id"], None, None, node_id,
-                     pool["resource_pool_id"], station["process_id"], pool["gpu_id"], config["config_version"]),
+                     pool["resource_pool_id"], station["process_id"], pool["gpu_id"], config["config_version"], *benchmark_key(config)),
                 )
                 self._db.execute("INSERT INTO commands VALUES(?,?,?,'pending',?,NULL,?)", (
                     command_id, node_id, "start_execution", now, json.dumps(command_payload),
                 ))
-                wave_key = (batch_id, node_id, pool["resource_pool_id"], config["policy_id"])
-                wave_commands.setdefault(wave_key, []).append(command_id)
+                commands_created = True
+                if not independent_mixed_worker:
+                    wave_key = (*benchmark_key(config), batch_id, node_id, pool["resource_pool_id"], config["policy_id"])
+                    wave_commands.setdefault(wave_key, []).append(command_id)
                 self._set_batch_state(batch_id, BatchState.RUNNING.value)
         # Let already queued, compatible work fill free slots across all batches
         # in this pass. Then protect one GPU from new arrivals so a swap can finish.
@@ -2100,7 +2284,11 @@ class SchedulerService:
                     "UPDATE commands SET payload_json=? WHERE command_id=? AND state='pending'",
                     (json.dumps(envelope), command_id),
                 )
-        self._commands_changed.notify_all()
+        # Empty long polls also run dispatch. Notifying without new work makes
+        # concurrent pollers wake each other continuously while holding the
+        # scheduler lock, starving heartbeat and console requests.
+        if commands_created:
+            self._commands_changed.notify_all()
         if reclaim_node and reclaimable:
             return self._idle_reclaim_hint(reclaim_node, reclaimable)
         return None
@@ -2117,12 +2305,25 @@ class SchedulerService:
                 return None
             reclaimable.pop(previous, None)
         for pool_id, hint in reclaimable.items():
-            if self._db.execute(
+            occupied = self._db.execute(
                 "SELECT 1 FROM assignments WHERE resource_pool_id=? AND state!='released' "
                 "UNION ALL SELECT 1 FROM workstations WHERE resource_pool_id=? "
                 "AND (state!='idle' OR current_execution_id IS NOT NULL) LIMIT 1", (pool_id, pool_id),
-            ).fetchone():
-                continue
+            ).fetchone()
+            if occupied:
+                state = self._db.execute("SELECT p.active_json,n.metadata_json FROM pools p JOIN nodes n USING(node_id) "
+                                         "WHERE p.resource_pool_id=?", (pool_id,)).fetchone()
+                runtime = json.loads(state["metadata_json"] or "{}").get("runtime") or {}
+                assignments = self._db.execute("SELECT data_json FROM assignments WHERE resource_pool_id=? AND state!='released'",
+                                                (pool_id,)).fetchall()
+                observed = set(json.loads(state["active_json"] or "[]"))
+                if not _mixed_legacy_idle(runtime, assignments, observed):
+                    continue
+                known = {json.loads(assignment["data_json"])["execution_id"] for assignment in assignments}
+                if any(row[0] not in known for row in self._db.execute(
+                        "SELECT current_execution_id FROM workstations WHERE resource_pool_id=? "
+                        "AND (state!='idle' OR current_execution_id IS NOT NULL)", (pool_id,))):
+                    continue
             self._db.execute("UPDATE pools SET memory_stable=0 WHERE resource_pool_id=?", (pool_id,))
             self._last_reclaim[node_id] = (pool_id, now)
             return hint
@@ -2196,6 +2397,7 @@ class SchedulerService:
         candidates = []
         free_slots = {}
         pool_tasks = {}
+        pool_items = {}
         pool_assignments = {}
         pool_profiles = {}
         node_runtimes = {}
@@ -2205,15 +2407,23 @@ class SchedulerService:
             if not self._fresh(station["node_observed"]) or not self._fresh(station["observed_at"]):
                 continue
             pool_id = station["resource_pool_id"]
+            if station["node_id"] not in node_runtimes:
+                node_runtimes[station["node_id"]] = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
+            runtime = execution_runtime(node_runtimes[station["node_id"]], config)
+            mixed = runtime.get("mixed_benchmark_slots") is True
             if pool_id not in pool_assignments:
                 pool_assignments[pool_id] = self._db.execute(
                     "SELECT a.state,a.batch_id,a.data_json,i.item_json FROM assignments a "
                     "JOIN items i ON i.item_id=a.item_id "
                     "WHERE a.resource_pool_id=? AND a.state!='released' ORDER BY a.rowid", (pool_id,),
                 ).fetchall()
-                pool_tasks[pool_id] = {json.loads(a["item_json"])["task_name"] for a in pool_assignments[pool_id]}
-            active_assignments = pool_assignments[pool_id]
+                pool_items[pool_id] = [json.loads(a["item_json"]) for a in pool_assignments[pool_id]
+                                       if not mixed or benchmark_key(json.loads(a["item_json"])) == benchmark_key(config)]
+                pool_tasks[pool_id] = {item["task_name"] for item in pool_items[pool_id]}
+            active_assignments = [assignment for assignment in pool_assignments[pool_id]
+                                  if not mixed or benchmark_key(json.loads(assignment["item_json"])) == benchmark_key(config)]
             active_execution_ids = set(json.loads(station["active_json"] or "[]"))
+            legacy_idle = _mixed_legacy_idle(runtime, pool_assignments[pool_id], active_execution_ids)
             pending_groups = set()
             for assignment in active_assignments:
                 assignment_data = json.loads(assignment["data_json"])
@@ -2221,14 +2431,18 @@ class SchedulerService:
                     continue
                 active_item = json.loads(assignment["item_json"])
                 pending_groups.add((active_item.get("task_name"), int(active_item.get("seed", 0))))
-            if station["node_id"] not in node_runtimes:
-                node_runtimes[station["node_id"]] = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
-            runtime = node_runtimes[station["node_id"]]
             resident = runtime.get("resident_stations") is True
+            per_execution = runtime.get("worker_per_execution") is True
+            if per_execution:
+                # Each independent container consumes a startup footprint, even
+                # when several executions share task/seed and are dispatched together.
+                pending_groups = {json.loads(assignment["data_json"])["execution_id"]
+                                  for assignment in active_assignments
+                                  if json.loads(assignment["data_json"])["execution_id"] not in active_execution_ids}
             if resident and pool_id not in pool_profiles:
                 # Include reservations made earlier in this dispatch, before the
                 # next heartbeat can advertise the worker's actual scene.
-                pool_profiles[pool_id] = {resident_profile(task) for task in pool_tasks[pool_id]}
+                pool_profiles[pool_id] = {_task_profile(item) for item in pool_items[pool_id]}
             pending_wave = False
             if active_assignments:
                 station_capacity = self._db.execute(
@@ -2245,14 +2459,27 @@ class SchedulerService:
                 )
                 if resident:
                     pending_wave = len(active_assignments) < effective_capacity
-                if not pending_wave:
+                if not pending_wave and not per_execution:
                     continue
-            if (not station["memory_stable"] or station["stabilizing_execution_id"]) and not pending_wave:
+            # A single dispatch may reserve both backends before either worker
+            # is observed. The aggregate startup budget below covers that window;
+            # accepted/preparing workers still require a stable memory sample.
+            pending_mixed_wave = mixed and bool(pool_assignments[pool_id]) and all(
+                assignment["state"] == "reserved"
+                and json.loads(assignment["data_json"])["execution_id"] not in active_execution_ids
+                for assignment in pool_assignments[pool_id])
+            if mixed and any(assignment["state"] != "reserved"
+                             and json.loads(assignment["data_json"]).get("resources_stable") is not True
+                             and benchmark_key(json.loads(assignment["item_json"])) != benchmark_key(config)
+                             for assignment in pool_assignments[pool_id]):
+                pending_wave = False
+                pending_mixed_wave = False
+            if (not station["memory_stable"] or station["stabilizing_execution_id"]) and not (pending_wave or pending_mixed_wave):
                 continue
             if station["memory_free_mib"] < config["gpu_safety_reserve_mib"]:
                 blocker = "gpu_safety_reserve"
-                if (station["node_id"] == reclaim_node and resident and not active_assignments
-                        and not active_execution_ids and pool_id in runtime.get("warm_worker_pools", [])):
+                if (station["node_id"] == reclaim_node and pool_id in runtime.get("warm_worker_pools", [])
+                        and ((not pool_assignments[pool_id] and not active_execution_ids) or legacy_idle)):
                     world = runtime.get("scene_routing", {}).get(pool_id, {})
                     generation = world.get("generation")
                     if generation and world.get("phase") == "ready":
@@ -2261,20 +2488,22 @@ class SchedulerService:
                             "reserve_mib": config["gpu_safety_reserve_mib"],
                         }
                 continue
-            busy = max(len(active_assignments), len(active_execution_ids))
+            cohort_execution_ids = {json.loads(assignment["data_json"])["execution_id"] for assignment in active_assignments}
+            busy = max(len(active_assignments), len(active_execution_ids & cohort_execution_ids)
+                       if mixed else len(active_execution_ids))
             candidates.append((station, runtime, pending_groups, busy))
             free_slots.setdefault(pool_id, []).append(station["workstation_id"])
 
         # Fill an existing group with the smallest worst-case step-limit gap.
         # Unknown limits fall back to plan order and never block admission.
         step_limits = {
-            pool: [limit for name in names if (limit := configured_step_limit(name)) is not None]
-            for pool, names in pool_tasks.items()
+            pool: [limit for item in active if (limit := _task_limit(item)) is not None]
+            for pool, active in pool_items.items()
         }
         profile_demand = {}
         if pool_profiles:
             for name, pending in queued_layouts.items():
-                profile = resident_profile(name)
+                profile = _task_profile({**benchmark_identity(config), "task_name": name})
                 profile_demand[profile] = profile_demand.get(profile, 0) + len(pending)
         selected = None
         considered = set()
@@ -2283,8 +2512,8 @@ class SchedulerService:
             task = item_value["task_name"]
             if task in considered:
                 continue
-            limit = configured_step_limit(task)
-            profile = resident_profile(task) if pool_profiles else None
+            limit = _task_limit(item_value)
+            profile = _task_profile(item_value) if pool_profiles else None
             seed = item_value.get("seed", 0)
             layout = _layout_name(item_value)
             layouts = queued_layouts[task]
@@ -2293,13 +2522,38 @@ class SchedulerService:
             reason = blocker
             for station, runtime, pending_groups, busy in candidates:
                 pool_id = station["resource_pool_id"]
+                if not supports_execution(runtime, station["workstation_id"], config, task):
+                    reason = "benchmark_not_supported"
+                    continue
+                if runtime.get("mixed_benchmark_slots") is not True and any(
+                        benchmark_key(active) != benchmark_key(config) for active in pool_items[pool_id]):
+                    reason = "benchmark_pool_in_use"
+                    continue
                 resident = runtime.get("resident_stations") is True
-                if resident:
+                if runtime.get("mixed_benchmark_slots") is True:
+                    startups = _mixed_startup_count(node_runtimes[station["node_id"]], pool_id,
+                                                     pool_assignments[pool_id], item_value)
+                elif resident:
                     startups = int(pool_id not in runtime.get("warm_worker_pools", []))
+                elif runtime.get("worker_per_execution") is True:
+                    startups = len(pending_groups) + 1
                 else:
                     startups = len(pending_groups) + int((task, seed) not in pending_groups)
                 if station["memory_free_mib"] - startups * GPU_STARTUP_BUDGET_MIB < config["gpu_safety_reserve_mib"]:
                     reason = "gpu_safety_reserve"
+                    # A different benchmark's idle warm scene may be the reason
+                    # a fresh container cannot fit. Reclaim only that idle scene,
+                    # then wait for measured free memory before assigning work.
+                    if (station["node_id"] == reclaim_node and pool_id in runtime.get("warm_worker_pools", [])
+                            and ((not pool_assignments[pool_id] and not json.loads(station["active_json"] or "[]"))
+                                 or _mixed_legacy_idle(runtime, pool_assignments[pool_id],
+                                                       set(json.loads(station["active_json"] or "[]"))))):
+                        world = runtime.get("scene_routing", {}).get(pool_id, {})
+                        if world.get("generation") and world.get("phase") == "ready":
+                            blocked_workers[pool_id] = {
+                                "resource_pool_id": pool_id, "generation": world["generation"],
+                                "reserve_mib": config["gpu_safety_reserve_mib"],
+                            }
                     continue
                 if resident and pool_profiles[pool_id] - {profile}:
                     wait.append((busy, pool_id))
@@ -2390,6 +2644,11 @@ class SchedulerService:
             if row:
                 item = json.loads(row["item_json"])
                 if all(item.get(k) == identity[k] for k in ("execution_id", "simulation_run_id")):
+                    try:
+                        if benchmark_key(identity) != benchmark_key(item):
+                            raise ValueError("result benchmark does not match execution")
+                    except ValueError as exc:
+                        raise SchedulerError("identity_mismatch", str(exc), 409) from exc
                     return item.get("step_limit")
         return None
 
@@ -2401,6 +2660,7 @@ class SchedulerService:
             ).fetchall()]
             now = datetime.now(timezone.utc)
             for item in items:
+                item.update(benchmark_identity(item))
                 if item.get("state") == ItemState.RUNNING.value and item.get("started_at"):
                     try:
                         started = datetime.fromisoformat(item["started_at"].replace("Z", "+00:00"))
@@ -2411,7 +2671,7 @@ class SchedulerService:
                         pass
                 item["attempts"] = [dict(attempt) for attempt in self._db.execute(
                     "SELECT execution_id,attempt_number,simulation_run_id,node_id,resource_pool_id,workstation_id,"
-                    "process_id,gpu_id,policy_id,policy_instance_id,policy_session_id,config_version,state,"
+                    "process_id,gpu_id,policy_id,policy_instance_id,policy_session_id,config_version,benchmark_id,benchmark_version,state,"
                     "started_at,finished_at,duration_seconds,result_json "
                     "FROM executions WHERE item_id=? ORDER BY attempt_number",
                     (item["item_id"],),
@@ -2422,6 +2682,7 @@ class SchedulerService:
                     else:
                         attempt.pop("result_json")
             config = json.loads(row["config_json"])
+            config.update(benchmark_identity(config))
             config.pop("min_concurrency", None)
             config.pop("max_concurrency", None)
             if row["state"] != BatchState.PAUSED.value:

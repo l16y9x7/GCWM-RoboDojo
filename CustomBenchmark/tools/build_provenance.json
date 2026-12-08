@@ -1,0 +1,14 @@
+[
+  {
+    "source": "scripts/prepare_tableware_assets.py",
+    "source_sha256": "5fd5d91773e0a3c1bab9744459a71263cd0a25c22d7b5f1d1cc38a8df37f4dc5",
+    "target": "build_tableware_assets.py",
+    "changes": "Explicit generated output, independent source directory, local metadata validator; support-frame and geometry algorithms unchanged."
+  },
+  {
+    "source": "scripts/prepare_tableware_layouts.py",
+    "source_sha256": "81b9a92575d768f424f6546e8fcd831282375a3b4ef3cda36936b3885f0596b6",
+    "target": "build_tableware_layouts.py",
+    "changes": "Independent asset namespace and explicit reference/output paths; placement sampler unchanged."
+  }
+]

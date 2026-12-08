@@ -1,0 +1,21 @@
+{
+  "score": {
+    "source": "robodojo_env/task/RoboDojo/tasks/_tableware_relations.py",
+    "sha256": "2bfc2a0bdb2592e00e4acacec3c6f7501756cdc3b74d00ee74d9fa2c4a01a3ee",
+    "destination": "src/custom_benchmark/tasks/tableware_relations.py"
+  },
+  "asset_requirements": {
+    "source": "outputs/robodojo_assets_20261207/task_asset_requirements.json",
+    "sha256": "f0c3f3625ee198daabcbf6d7a74591a4c3db022ee063ffaa38146254e75f604a"
+  },
+  "task_design_exports": [
+    {
+      "source": "outputs/robodojo_tasks_20261207/RoboDojo参考任务列表.xlsx.inspect.ndjson",
+      "sha256": "ffb5feba260611dc9efc2846fb496e2484cc59e2afd15fa83546ba527e397499"
+    },
+    {
+      "source": "outputs/robodojo_tasks_20261207/RoboDojo_Task_List_EN.xlsx.inspect.ndjson",
+      "sha256": "22beda72ea655ef7826d95460b5766565bc79a118156b378faa03a85ac244174"
+    }
+  ]
+}

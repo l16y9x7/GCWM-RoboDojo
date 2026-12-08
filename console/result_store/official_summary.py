@@ -13,11 +13,16 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.task_catalog import agent_evaluation_plan
+from core.benchmark_registry import benchmark_key
 from .store import ResultStore, ResultStoreError
 
 
 def official_summary_zip(batch: dict, store: ResultStore) -> bytes:
+    if benchmark_key(batch) != ("robodojo", "legacy"):
+        raise ResultStoreError("wrong_benchmark", "官方成绩汇总仅适用于 RoboDojo legacy", 409)
     items = batch["items"]
+    if any(benchmark_key(item) != ("robodojo", "legacy") for item in items):
+        raise ResultStoreError("wrong_benchmark", "官方成绩汇总不可混入其他 Benchmark", 409)
     if not items or batch["state"] != "completed":
         raise ResultStoreError("batch_incomplete", "请在整批评测完成后导出", 409)
     seed = items[0]["seed"]
@@ -36,6 +41,8 @@ def official_summary_zip(batch: dict, store: ResultStore) -> bytes:
             path, _ = store.artifact_path(batch["batch_id"], item["result_id"], "_result.json")
             report = json.loads(path.read_text(encoding="utf-8"))
             manifest = json.loads((path.parent / "manifest.json").read_text(encoding="utf-8"))
+            if benchmark_key(manifest.get("identity")) != ("robodojo", "legacy"):
+                raise ValueError("原始成绩来自其他 Benchmark")
             source = PurePosixPath(manifest["source_report_path"]).parts
             detail, = report["details"].values()
             score = detail["score"]

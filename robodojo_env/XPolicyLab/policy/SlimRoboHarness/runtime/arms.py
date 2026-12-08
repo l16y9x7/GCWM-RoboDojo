@@ -60,6 +60,9 @@ class ArmResult:
     image_cameras: list[str | None] = field(default_factory=list)
     #: Host-captured checkpoint metadata aligned with images (not model-generated labels).
     image_contexts: list[dict[str, Any] | None] = field(default_factory=list)
+    #: Current post-action cameras that must survive this batch's image cap.
+    #: Host metadata only: the model cannot select or forge these indices.
+    observation_image_indices: list[int] = field(default_factory=list)
 
     @property
     def content_blocks(self) -> list[dict[str, Any]]:
@@ -184,6 +187,88 @@ class ArmToolkit:
             pass
         self._cell_index = 0
         self._skills = skill_library if skill_library is not None else SkillLibrary()
+        self._decision_round_managed = False
+        self._decision_observation_ready = False
+
+    def begin_decision_round(self) -> None:
+        """Share one action slot across every tool call in one model reply.
+
+        Called only after a successful model response, never for HTTP retries.
+        A missing post-action camera image keeps the previous slot occupied;
+        a subsequent read-only Python call can retry collecting that image.
+        """
+        with self._lock:
+            if not isinstance(self.robo, RobotBase):
+                return  # Lightweight non-robot toolkits have no motion dispatch.
+            if (not self._decision_round_managed or self.robo._decision_action is None
+                    or self._decision_observation_ready):
+                self.robo._begin_decision_round()
+                self._decision_observation_ready = False
+            self._decision_round_managed = True
+
+    def _ensure_decision_observation(self, result: ArmResult, moved: bool) -> None:
+        """Always return a current camera observation after a guarded action."""
+        if not self._decision_round_managed or self.robo._decision_action is None:
+            return
+        if moved:
+            self._decision_observation_ready = False
+        if self._decision_observation_ready:
+            return
+        cameras = result.image_cameras or [None] * len(result.images)
+        contexts = result.image_contexts or [None] * len(result.images)
+        current = any(
+            camera in self.robo.CAMERAS and context is None
+            for camera, context in zip(cameras, contexts, strict=True)
+        )
+        if not current:
+            # image_return='none', an empty Bridge frame list, or a restrictive
+            # image policy cannot suppress the observation boundary. Checkpoint
+            # images and display() output do not substitute for current cameras.
+            labels = list(result.result.get("images") or [])
+            labels.extend(f"image_{i}" for i in range(len(labels), len(result.images)))
+            artifact_cameras = {
+                name: camera for (camera, _resolution), name in self.robo.IMAGE_ARTIFACTS.items()
+            }
+            failures = []
+            result.image_cameras = list(cameras)
+            result.image_contexts = list(contexts)
+            for name in self.robo.ON_MOTION_IMAGES:
+                camera = artifact_cameras.get(name)
+                if camera not in self.robo.CAMERAS:
+                    continue
+                try:
+                    png = self.robo.artifact(name)
+                except Exception as exc:  # noqa: BLE001 - report and retain the action lock
+                    failures.append(f"{camera}: {type(exc).__name__}: {exc}")
+                    continue
+                result.images.append(png)
+                result.image_cameras.append(camera)
+                result.image_contexts.append(None)
+                labels.append(f"current_{name}")
+                current = True
+            if current:
+                result.result["images"] = labels
+                result.result["observation_forced"] = True
+            elif failures:
+                result.result["observation_errors"] = failures
+        self._decision_observation_ready = current
+        if current:
+            # Keep the last observation from each camera if image_return='all'
+            # included several intermediate frames. The runner moves these
+            # parts to the end of the batch before applying its global cap.
+            seen = set()
+            contexts = result.image_contexts or [None] * len(result.images)
+            for index in range(len(result.images) - 1, -1, -1):
+                camera = result.image_cameras[index]
+                if camera in self.robo.CAMERAS and contexts[index] is None and camera not in seen:
+                    result.observation_image_indices.append(index)
+                    seen.add(camera)
+            result.observation_image_indices.sort()
+        if not current:
+            result.result["observation_missing"] = (
+                "No current camera image was returned after the action. Further robot "
+                "actions remain blocked; use a read-only Python call to retry observation."
+            )
 
     def reset_skill_context(self) -> None:
         """Start a fresh model transcript without retaining document delivery state."""
@@ -222,7 +307,10 @@ class ArmToolkit:
                 "Returns stdout, stderr, the exception if any, the value of a "
                 "trailing expression, the robot state, and camera images "
                 "according to the configured policy. Set `image_return` to "
-                "`all`, `final` or `none` to override it."
+                "`all`, `final` or `none` to override optional images. One model "
+                "reply may submit at most one stateful robot API call, across all "
+                "Python calls. A current camera observation after that action is "
+                "mandatory; inspect it before acting in a later reply."
             ),
             "input_schema": {
                 "type": "object",
@@ -231,7 +319,7 @@ class ArmToolkit:
                     "image_return": {
                         "type": "string",
                         "enum": list(IMAGE_RETURN_MODES),
-                        "description": "override this call's configured image policy",
+                        "description": "override optional images; post-action camera feedback remains mandatory",
                     },
                 },
                 "required": ["code"],
@@ -293,6 +381,9 @@ class ArmToolkit:
             started = time.perf_counter()
             calls_before = len(self.robo._ledger)
             steps_before = self.robo._backend.env_steps()
+            rejections_before = (
+                self.robo._decision_rejections if self._decision_round_managed else 0
+            )
             try:
                 if name == "finish":
                     result = self._finish(input_dict)
@@ -322,6 +413,25 @@ class ArmToolkit:
                 except Exception as exc:  # noqa: BLE001 - report evidence failure to the policy
                     result.result["milestone_capture_error"] = f"{type(exc).__name__}: {exc}"
             moved_flag = any(r.stateful for r in self.robo._ledger.records[calls_before:])
+            self._ensure_decision_observation(result, moved_flag)
+            if self._decision_round_managed:
+                rejected = self.robo._decision_rejections - rejections_before
+                if rejected:
+                    # Preserve the boundary signal even if policy/primitives
+                    # catch the exception and continue with read-only work.
+                    boundary = {
+                        "code": "observation_required",
+                        "previous_tool": self.robo._decision_action,
+                        "blocked_calls": rejected,
+                        "observation_ready": self._decision_observation_ready,
+                    }
+                    # Put the refusal before potentially long stdout so text
+                    # truncation cannot hide the reason the second action stopped.
+                    result.result = {
+                        "error": result.result.get("error", "observation_required"),
+                        "action_boundary": boundary,
+                        **result.result,
+                    }
             steps_after = self.robo._backend.env_steps()
             steps_delta = (
                 steps_after - steps_before

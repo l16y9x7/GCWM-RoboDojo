@@ -1072,14 +1072,22 @@ class RuntimeService:
                 reclaiming = gpu in self._reclaiming
                 unknowns = {item.get("workstation_id"): item for item in self.unresolved.values()
                             if item.get("gpu_index") == gpu}
+            # A failed Docker probe must never be proof that another runtime
+            # can acquire this GPU. Preserve the physical container verdict.
+            release_confirmed = (container.get("running") is False
+                                 and container.get("state") in {"exited", "dead", "missing"}
+                                 and not active and not unknowns)
             if not active and not unknowns and (not configured_ids[gpu] or gpu not in ready_containers):
                 if not configured or configured_ids[gpu]:
                     state = "starting"
                     all_ready = False
                 else:
-                    state = "stopping" if container["running"] else "stopped"
+                    state = "stopping" if container["running"] else "stopped" if release_confirmed else "error"
+                    if state == "error":
+                        all_ready = False
                 processes.append({"process_id": f"container-{container['container_id']}", "gpu_index": gpu,
-                                  "state": state, "runtime_kind": "managed_container", "container_id": container["container_id"]})
+                                  "state": state, "runtime_kind": "managed_container", "container_id": container["container_id"],
+                                  "container_state": container.get("state"), "release_confirmed": release_confirmed})
                 pools.append({"gpu_id": f"host-gpu-{gpu}", "gpu_index": gpu})
                 continue
             gpu_probe = getattr(self.docker, "gpu_access_status", None)
@@ -1095,6 +1103,7 @@ class RuntimeService:
             )
             processes.append({"process_id": process_id, "gpu_index": gpu, "state": state,
                               "runtime_kind": "managed_container", "container_id": container["container_id"],
+                              "container_state": container.get("state"), "release_confirmed": release_confirmed,
                               "gpu_available": gpu_available, "gpu_error": gpu_error})
             pools.append({"gpu_id": f"host-gpu-{gpu}", "gpu_index": gpu,
                           "gpu_available": gpu_available, "gpu_error": gpu_error,
@@ -2222,7 +2231,13 @@ class RuntimeService:
         if payload.get("policy_session_id"):
             raise RuntimeError("scheduler must not preassign policy_session_id")
         container = self.docker.container_status(gpu)
-        process_id = f"container-{container['container_id']}"
+        physical_process_id = f"container-{container['container_id']}"
+        # A shared router assigns a stable logical process before an idle GPU
+        # changes backend. Keep that assignment identity across session/events.
+        process_id = payload.get("process_id") or physical_process_id
+        execution.update(container_id=container["container_id"], physical_process_id=physical_process_id)
+        LOG.info("policy_session_process execution_id=%s process_id=%s container_id=%s",
+                 payload["execution_id"], process_id, container["container_id"])
         identity = {
             key: value for key, value in {
                 "batch_id": payload.get("batch_id"), "item_id": payload.get("item_id"),
@@ -2257,6 +2272,7 @@ class RuntimeService:
             execution["identity"][field] = value
         payload.update({"node_id": self.settings.node_id, "process_id": process_id,
                         "gpu_id": payload.get("gpu_id") or str(gpu), "policy_instance": instance})
+        execution["identity"].update({key: payload[key] for key in ("node_id", "process_id", "gpu_id")})
         with self.journal.lock, self.journal.db:
             self.journal.db.execute(
                 "UPDATE executions SET identity_json=? WHERE execution_id=?",

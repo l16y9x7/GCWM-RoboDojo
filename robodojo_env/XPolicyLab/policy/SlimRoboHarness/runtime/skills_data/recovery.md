@@ -30,6 +30,21 @@ extends beyond the grasp point; a stopped-short pose can be the intended contact
 effect instead of treating `reached=False` as proof that nothing happened, but stop if obstruction
 or object instability makes continuing uncertain.
 
+`sk.push_along(arm, start_xyz, end_xyz, stage=..., pitch=90, yaw=None)` requires
+an explicit stage. Reuse the same bound `sk` and route arguments throughout:
+`approach` only moves to the start with an open gripper; after inspecting its images,
+`prepare` only closes the gripper; after inspecting contact, `push` only follows the
+line to the end while retaining orientation and the prepared gripper command.
+Stages cannot be skipped. Changed position/orientation/grip does not trigger an
+implicit corrective move: inspect and explicitly restart approach when appropriate.
+Each successful stage is `needs_verification`, including end-point arrival; it does
+not prove the intended object moved. A failed/partial push requires replanning.
+
+Only one state-changing robot API is allowed per model reply, even across several
+Python tool calls. `observation_required` means the additional action was not sent;
+finish recording the previous result, inspect returned images and decide in the next
+reply. Do not record this boundary refusal as a physical failure or try to bypass it.
+
 One read-only diagnostic call:
 ```python
 print(sk.snapshot())

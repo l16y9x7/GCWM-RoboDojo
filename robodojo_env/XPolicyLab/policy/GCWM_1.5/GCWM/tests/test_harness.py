@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib
 import inspect
 import io
-import json
 import re
 import sys
 from pathlib import Path
@@ -16,17 +15,21 @@ from GCWM.evidence import MilestoneRecorder
 from GCWM.harness import build_harness_prompt, seed_workspace
 
 
-def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
+def test_prompt_example_registers_outcomes_with_harness_methods(episode_harness):
     prompt = build_harness_prompt("")
-    blocks = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
-    plan, summary = [json.loads(block) for block in blocks]
-    assert [item["id"] for item in plan] == [1, 2, 3]
-    assert [item["status"] for item in plan] == ["completed", "active", "pending"]
-    assert [(m["id"], m["status"]) for m in plan[:2]] == [(m["id"], m["status"]) for m in summary]
-    assert "only changed milestones" in prompt
-    assert all(m["name"] not in {"survey", "verify"} for m in plan)
-    assert all("target" in m and "evidence" in m for m in plan)
-    assert all(set(m) == {"id", "status"} for m in summary)
+    blocks = re.findall(r"```python\n(.*?)\n```", prompt, re.S)
+    assert len(blocks) == 1
+    namespace = {}
+    exec(blocks[0], namespace)
+    state = namespace["plan"].show()
+    milestones = state["milestones"]
+    assert state["goal"] and milestones
+    assert [item["id"] for item in milestones] == list(range(1, len(milestones) + 1))
+    assert all(item["target"] and item["evidence"] and item["critical"] for item in milestones)
+    assert all(item["status"] in {"pending", "active"} for item in milestones)
+    assert state["next_id"] == milestones[0]["id"]
+    assert isinstance(namespace["verify"], episode_harness.Verify)
+    assert "```json" not in prompt
     assert "observation=" not in prompt
 
 

@@ -167,9 +167,11 @@ def test_snapshot_labels_gripper_sources(primitives):
     assert result.data["right_grip_feedback_source"] == "command_target"
 
 
-def test_push_does_not_require_a_grasp_to_complete(primitives, monkeypatch):
+def test_push_phases_do_not_require_measured_holding(primitives, monkeypatch):
     api, Result = primitives
     robo = make_robo(holding=None)
+    arm_state = robo.state().arm("left")
+    arm_state.pitch, arm_state.yaw, arm_state.roll = 90.0, 0.0, 0.0
     skills = api.Skills(robo)
     moves = []
 
@@ -178,8 +180,10 @@ def test_push_does_not_require_a_grasp_to_complete(primitives, monkeypatch):
         return Result(True, "goto", "synthetic target reached")
 
     monkeypatch.setattr(skills, "goto", goto)
-    result = skills.push_along("left", [0.1, 0.2, 0.3], [0.2, 0.2, 0.3])
-    assert result.ok and result.primitive == "push_along"
+    for stage in ("approach", "prepare", "push"):
+        result = skills.push_along("left", [0.1, 0.2, 0.3], [0.2, 0.2, 0.3], stage=stage)
+        assert result.action_ok and result.needs_verification
+        assert not result.ok and result.primitive == "push_along"
     assert len(robo.calls) == 1 and robo.calls[0][1] == robo.CLOSE
     assert len(moves) == 2 and moves[1][2]["keep_hold"] is True
 

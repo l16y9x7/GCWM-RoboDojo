@@ -1,0 +1,34 @@
+{
+  "source": "src/robodojo",
+  "source_base_commit": "be3ffc2be278bc3e9daf9c9d571ff681d12f4f0a",
+  "source_state": "Local working-tree snapshot, including uncommitted fixes; hashes identify the exact source bytes.",
+  "excluded_entrypoints": [
+    "cli.py",
+    "__main__.py"
+  ],
+  "files": {
+    "__init__.py": "6f0e3bee9ba2d0f7aa745eae2fac358b6baaa174b40ee9d3e45aa0258cd37267",
+    "_backend.py": "4a742b8ae9c09282a3aca5bfe43bedc4ed57d5d8fef50194c4b52ec5508cc04d",
+    "_robot.py": "c9a1ede3da3e3011f64f4f7cc58be49d7a5abfbda36b850a0389be4cf5c7e6de",
+    "arms.py": "1dd46fd40a68e89f7623d6ba4ce39564796a864051f7d239baac52747aab3224",
+    "hosts/__init__.py": "4f9860885db619c8ae5c4c23e25d29d864ccde71b681f3768e63f37d59b179d3",
+    "hosts/common.py": "87b1ae8f02ab9399ecb688a228d3562304ce837d0e61d79badbd2a7a32782967",
+    "hosts/perception_evidence.py": "66876813c3e4f907757a2d999fab1a54d0a14339471fa9061c6dac3f3e3c4b54",
+    "hosts/robodojo_cell.py": "59c6f18b8540e3cab028277820cf0efd5115992962f1c8273ce59718afc53664",
+    "hosts/robodojo_kinematics.py": "89393c33bffa32720e71d3611778047ac4d4f5e23e41144e5bd3d0d5865a5a8f",
+    "hosts/robodojo_native.py": "5cd2eb0069ea40dce30f8dd429780c36def6db091ca0dad0f9784cbca2595206",
+    "hosts/robodojo_sight.py": "1c626d51993e0a25c62ad5fd24f6c139f623d46a9c2ffa03b4fce1be62bb916a",
+    "hosts/robodojo_tools.py": "94938e7b1a7a71bbf0f48a0fadd75888b2fc74f84daf2c31f8a74dcba7a1fc37",
+    "hosts/sam3_local.py": "ee5652abba90e345f78bec9bdce58dbf9bb96f3a949d78fcbb49e031de1e3d3d",
+    "hosts/xpolicylab_bridge.py": "c7ebfe929cd53f6046ad1ef0ebcdb420fa648648271f372903779780b6514619",
+    "hosts/xpolicylab_robodojo.py": "3c00c5243b0aac271f8f3363e0ecabb116633714dbc0f3181b4f10089577108c",
+    "knowledge/robodojo_xpl_rgb.md": "f3d7d15f390d21a2bc721efc887ed033e4717dc677b30b8377752bd2ddec3ccf",
+    "openai_runtime.py": "e0dfa6969113b42a67267c805229c483d2cd18e49285de1b935fff62015ae604",
+    "play.py": "32a573d68093ed3191b7ef5861cdb042fa43db74917be372df242b37f280ed72",
+    "prompt.py": "4559cbec7c8ebcaadb49ea63acb617d0d5a9898f2413ac03ad12f47f5cc6ee18",
+    "robodojo.py": "0e8f57f7e75f61aceb792ed69bca10fec67d0b15c60e3284bdc0bb4d5a8e8996",
+    "robodojo_xpl_rgb.py": "e663c3a29d9fc601ebacde6945552f445bdf4dadec11d7086335d35822d3ca29",
+    "robots.py": "5a00f4a9aed5227e8d2a00f281701cc17700f80b790d9e8d3d8e16303b9e5f86",
+    "sandbox.py": "7d440af2632bb1ff4f3f407d28c805fcc773e82eb8e8b7817cca61303628aa30"
+  }
+}

@@ -178,6 +178,8 @@ class ExecutionIdentity(ModelMixin):
     policy_instance_id: str | None = None
     policy_session_id: str | None = None
     config_version: str | None = None
+    benchmark_id: str | None = None
+    benchmark_version: str | None = None
 
     def __post_init__(self) -> None:
         for field in fields(self):

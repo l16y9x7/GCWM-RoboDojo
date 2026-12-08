@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import copy
 import tempfile
 import threading
 import unittest
@@ -161,6 +162,86 @@ class SimNodeTests(unittest.TestCase):
 
         self.assertEqual(config.gpu_indices, ("3",))
 
+    def test_capacity_cycle_does_not_replay_an_earlier_configuration_response(self):
+        desired = {"workstations_per_gpu": 5, "revision": "zero", "pool_sizes": {
+            "test-node-gpu-2": 5, "test-node-gpu-3": 0}}
+        actual = self.runtime.status()
+        cache = {}
+        calls = []
+        self.scheduler.workstation_config = lambda node_id: copy.deepcopy(desired)
+        self.runtime.status = lambda: copy.deepcopy(actual)
+
+        def configure(command):
+            calls.append(copy.deepcopy(command))
+            key = command["command_id"]
+            if key not in cache:
+                actual.update(copy.deepcopy(command["payload"]))
+                cache[key] = {"accepted": True, "pool_sizes": copy.deepcopy(actual["pool_sizes"])}
+            return copy.deepcopy(cache[key])
+
+        self.runtime.command = configure
+        for size in (0, 1, 0):
+            desired["pool_sizes"]["test-node-gpu-3"] = size
+            desired["revision"] = "one" if size else "zero"
+            self.agent._refresh_runtime(force=True)
+            self.agent._sync_workstation_capacity()
+            self.agent._refresh_runtime(force=True)
+            self.agent._sync_workstation_capacity()
+            self.assertEqual(actual["pool_sizes"]["test-node-gpu-3"], size)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len({command["command_id"] for command in calls}), 3)
+        self.assertEqual(calls[0]["payload"], calls[2]["payload"])
+
+    def test_capacity_timeout_retries_the_same_operation_id(self):
+        desired = {"workstations_per_gpu": 5, "revision": "five", "pool_sizes": {"test-node-gpu-2": 5}}
+        actual = self.runtime.status()
+        calls = []
+        self.scheduler.workstation_config = lambda node_id: copy.deepcopy(desired)
+        self.runtime.status = lambda: copy.deepcopy(actual)
+
+        def configure(command):
+            calls.append(copy.deepcopy(command))
+            actual.update(copy.deepcopy(command["payload"]))
+            if len(calls) == 1:
+                raise HttpApiError("response lost after application")
+            return {"accepted": True, "pool_sizes": copy.deepcopy(actual["pool_sizes"])}
+
+        self.runtime.command = configure
+        self.agent._refresh_runtime(force=True)
+        self.agent._sync_workstation_capacity()
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(calls[0], calls[1])
+        self.agent._refresh_runtime(force=True)
+        self.agent._sync_workstation_capacity()
+        self.assertEqual(len(calls), 2)
+
+    def test_capacity_sync_accepts_effective_maps_and_sparse_overrides(self):
+        desired = {"workstations_per_gpu": 3, "revision": "mixed", "pool_sizes": {"test-node-gpu-2": 1}}
+        actual = self.runtime.status()
+        calls = []
+        self.scheduler.workstation_config = lambda node_id: copy.deepcopy(desired)
+        self.runtime.status = lambda: copy.deepcopy(actual)
+
+        def configure(command):
+            calls.append(copy.deepcopy(command))
+            default = command["payload"]["workstations_per_gpu"]
+            effective = {f"test-node-gpu-{gpu}": command["payload"].get("pool_sizes", {}).get(f"test-node-gpu-{gpu}", default)
+                         for gpu in ("2", "3")}
+            actual.update(workstations_per_gpu=default, pool_sizes=effective)
+            return {"accepted": True, "workstations_per_gpu": default, "pool_sizes": effective}
+
+        self.runtime.command = configure
+        for overrides, revision in (({"test-node-gpu-2": 1}, "mixed"), ({}, "defaults")):
+            desired.update(pool_sizes=overrides, revision=revision)
+            self.agent._refresh_runtime(force=True)
+            self.agent._sync_workstation_capacity()
+            self.assertEqual(self.agent._capacity_revision, revision)
+            self.agent._refresh_runtime(force=True)
+            count = len(calls)
+            self.agent._sync_workstation_capacity()
+            self.assertEqual(len(calls), count)
+        self.assertEqual(actual["pool_sizes"], {"test-node-gpu-2": 3, "test-node-gpu-3": 3})
+
     def test_registers_online_only_when_runtime_and_all_gpus_are_ready(self):
         self.agent._sample_host()
         self.agent._refresh_runtime(force=True)
@@ -189,6 +270,31 @@ class SimNodeTests(unittest.TestCase):
         self.assertEqual(self.agent._gpu_stable["2"], False)
         self.agent._sample_host()
         self.assertEqual(self.agent._gpu_stable["2"], True)
+
+    def test_heartbeat_preserves_pool_and_station_execution_union_per_gpu(self):
+        status = self.runtime.status()
+        status["resource_pools"] = [
+            {"gpu_index": "2", "active_execution_ids": ["pool-only-2", "station-2", "pool-only-2"]},
+            {"gpu_id": "GPU-3", "active_execution_ids": ["pool-only-3"]},
+        ]
+        status["workstations"][0].update(state="running", execution_id="station-2")
+        status["workstations"][1].update(state="running", execution_id="station-3")
+        self.runtime.status = lambda: status
+        self.agent._sample_host()
+        self.agent._refresh_runtime(force=True)
+        self.agent._heartbeat()
+        pools = self.scheduler.heartbeats[-1][1]["resource_pools"]
+        self.assertEqual(pools[0]["active_execution_ids"], ["pool-only-2", "station-2"])
+        self.assertEqual(pools[1]["active_execution_ids"], ["pool-only-3", "station-3"])
+
+    def test_invalid_pool_execution_collection_does_not_expand_string_characters(self):
+        status = self.runtime.status()
+        status["resource_pools"][0]["active_execution_ids"] = "not-an-array"
+        status["workstations"][0].update(state="running", execution_id="station-2")
+        self.runtime.status = lambda: status
+        self.agent._sample_host()
+        self.agent._refresh_runtime(force=True)
+        self.assertEqual(self.agent._snapshot_payload()[0][0]["active_execution_ids"], ["station-2"])
 
     def test_gpu_memory_stability_rejects_slow_drift_across_window(self):
         class DriftingProbe:
@@ -300,6 +406,29 @@ class SimNodeTests(unittest.TestCase):
         self.agent._dispatch_command(command)
         self.assertEqual(len(self.runtime.commands), 1)
 
+    def test_custom_command_requires_matching_runtime_capability_and_echoes_identity(self):
+        identity = {"benchmark_id": "custom10", "benchmark_version": "0.1.0"}
+        command = {
+            "command_id": "cmd-custom", "command_type": "start_execution", "node_id": "test-node",
+            "payload": {**identity, "batch_id": "batch-1", "item_id": "item-1",
+                "task_name": "arrange_tableware_relations", "execution_id": "exec-1", "simulation_run_id": "sim-1",
+                "workstation_id": "test-node-gpu-2-ws-01", "resource_pool_id": "test-node-gpu-2", "policy_id": "policy-1"},
+        }
+        self.agent._refresh_runtime(force=True)
+        self.agent._dispatch_command(command)
+        self.assertEqual(self.runtime.commands, [])
+        status = self.runtime.status()
+        status["benchmark_capabilities"] = [{**identity, "task_ids": ["arrange_tableware_relations"]}]
+        self.runtime.status = lambda: status
+        self.agent._refresh_runtime(force=True)
+        command["command_id"] = "cmd-custom-capable"
+        self.agent._dispatch_command(command)
+        self.assertEqual(self.runtime.commands, [command])
+        self.agent._flush_outbox()
+        event = next(payload for _, payload in self.scheduler.events if payload["event_type"] == "command_accepted")
+        for field, value in identity.items():
+            self.assertEqual(event[field], value)
+
     def test_command_id_reuse_with_different_payload_is_rejected(self):
         command = {
             "command_id": "cmd-collision", "command_type": "start_execution", "node_id": "test-node",
@@ -369,6 +498,79 @@ class SimNodeTests(unittest.TestCase):
         self.assertEqual(forwarded["event_id"], "runtime-event-1")
         self.assertEqual(forwarded["execution_id"], "exec-1")
         self.assertEqual(self.runtime.acked_events, ["runtime-event-1"])
+
+    def test_execution_progress_is_forwarded_with_benchmark_identity(self):
+        event = {"event_id": "progress-event", "event_type": "execution_progress", "step": 12,
+                 "execution_id": "exec-progress", "benchmark_id": "custom10", "benchmark_version": "0.1.0"}
+        self.runtime.events = [event]
+        self.agent._poll_runtime_events()
+        self.agent._flush_outbox()
+        forwarded = self.scheduler.events[0][1]
+        self.assertEqual({key: forwarded[key] for key in event}, event)
+        self.assertEqual(forwarded["node_id"], "test-node")
+        self.assertEqual(self.runtime.acked_events, ["progress-event"])
+
+    def test_custom_release_samples_its_gpu_after_cleanup_instead_of_cached_heartbeat(self):
+        self.agent._sample_host()
+        event = {"event_id": "custom-release", "event_type": "execution_released",
+                 "execution_id": "custom-execution", "resource_pool_id": "test-node-gpu-3",
+                 "benchmark_id": "custom10", "benchmark_version": "0.1.0", "final_state": "failed"}
+        self.runtime.events = [event]
+        self.agent._poll_runtime_events()
+        fresh = GPUReading("GPU-3", "3", 81920, 21920, 60000, 0, "2026-12-08T13:00:00Z")
+        with patch.object(self.agent.gpu_probe, "sample", return_value=(fresh,)) as sample:
+            self.agent._flush_outbox()
+        sample.assert_called_once_with(("3",))
+        forwarded = self.scheduler.events[0][1]
+        self.assertEqual(forwarded["memory_free_mib"], 60000)
+        self.assertEqual(forwarded["observed_at"], fresh.observed_at)
+        self.assertEqual({key: forwarded[key] for key in event}, event)
+        self.assertNotIn("memory_free_mib", event)
+        self.assertEqual(self.journal.pending(), [])
+
+    def test_release_gpu_probe_failure_keeps_acked_event_durable_until_sample_recovers(self):
+        self.runtime.events = [{"event_id": "release-retry", "event_type": "execution_released",
+                                "resource_pool_id": "test-node-gpu-2"}]
+        self.agent._poll_runtime_events()
+        self.assertEqual(self.runtime.acked_events, ["release-retry"])
+        self.agent.gpu_probe = MissingProbe()
+        self.agent._flush_outbox()
+        self.assertEqual(self.scheduler.events, [])
+        self.assertEqual([event["event_id"] for event in self.journal.pending()], ["release-retry"])
+        self.assertEqual(self.journal._db.execute("SELECT COUNT(*) FROM dead_letter_events").fetchone()[0], 0)
+        self.assertGreater(self.agent._outbox_retry_at, 0)
+        self.agent.gpu_probe = FakeProbe()
+        self.agent._outbox_retry_at = 0
+        self.agent._flush_outbox()
+        self.assertEqual(self.scheduler.events[0][1]["memory_free_mib"], 71820)
+        self.assertEqual(self.journal.pending(), [])
+
+    def test_release_does_not_use_invalid_or_other_gpu_samples(self):
+        event = {"event_id": "release-invalid", "event_type": "execution_released",
+                 "resource_pool_id": "test-node-gpu-2"}
+        self.journal.enqueue(event, utc_now())
+        samples = [
+            GPUReading("GPU-3", "3", 81920, 10000, 71820, 0, utc_now()),
+            GPUReading("GPU-2", "2", 81920, 10000, float("nan"), 0, utc_now()),
+            GPUReading("GPU-2", "2", 81920, 10000, float("inf"), 0, utc_now()),
+            GPUReading("GPU-2", "2", 81920, 10000, 90000, 0, utc_now()),
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample), patch.object(self.agent.gpu_probe, "sample", return_value=(sample,)):
+                self.agent._outbox_retry_at = 0
+                self.agent._flush_outbox()
+                self.assertEqual(self.scheduler.events, [])
+                self.assertEqual(self.journal.pending(), [event])
+
+    def test_release_with_existing_runtime_telemetry_is_preserved(self):
+        event = {"event_id": "legacy-release", "event_type": "execution_released",
+                 "resource_pool_id": "test-node-gpu-2", "memory_free_mib": 60000,
+                 "observed_at": "2026-12-08T13:00:00Z"}
+        self.journal.enqueue(event, utc_now())
+        with patch.object(self.agent.gpu_probe, "sample") as sample:
+            self.agent._flush_outbox()
+        sample.assert_not_called()
+        self.assertEqual(self.scheduler.events[0][1], event)
 
     def test_permanent_bad_event_is_dead_lettered_and_later_events_continue(self):
         stale = {"event_id": "stale-event", "event_type": "execution_released", "execution_id": "old"}

@@ -371,6 +371,30 @@ def robot_pixels(
     return hit
 
 
+def mask_has_occluded_rim(
+    mask: np.ndarray, occluder: np.ndarray, *, rim_px: int = 3, min_share: float = 0.15,
+) -> bool:
+    """Known occluders adjoining a mask can hide it without overlapping it.
+
+    A correctly segmented visible fragment excludes the covering robot pixels.
+    Measure their share along the outside rim, as well as the separate overlap
+    check, so a good projection fit of that fragment cannot certify full height.
+    """
+
+    mask = np.asarray(mask, dtype=bool)
+    occluder = np.asarray(occluder, dtype=bool)
+    grown = mask.copy()
+    for _ in range(rim_px):
+        wider = grown.copy()
+        wider[1:] |= grown[:-1]
+        wider[:-1] |= grown[1:]
+        wider[:, 1:] |= grown[:, :-1]
+        wider[:, :-1] |= grown[:, 1:]
+        grown = wider
+    rim = grown & ~mask
+    return bool(rim.any()) and float(occluder[rim].mean()) >= min_share
+
+
 @dataclass
 class Sight:
     """What one camera shows of the object: its mask, and the pixels that cannot tell."""
@@ -380,6 +404,8 @@ class Sight:
     unknown: Any = None
     #: the robot's pixels as given, before the mask was taken out of them
     robot: Any = None
+    #: Identity is provenance only; it never changes mask matching.
+    camera: str | None = None
 
     def __post_init__(self) -> None:
         self.mask = np.asarray(self.mask, dtype=bool)
@@ -839,7 +865,7 @@ def measure(
     mask); or ``None`` when the mask gives no footprint.
     """
 
-    head = Sight(head.view, largest_part(head.mask))
+    head = Sight(head.view, largest_part(head.mask), head.robot, camera=head.camera)
     rows, cols = np.nonzero(head.mask)
     if len(rows) < MIN_PIXELS:
         return None
@@ -1062,6 +1088,8 @@ def measure(
     if got.sum() < MIN_PIXELS:
         return None
     points = head.view.pos + head.view.rays(rows[got], cols[got]) * depth[got, None]
+    used_sights = [head, *(s for s, _ in trusted)]
+    occluded_sights = [s for s in used_sights if mask_has_occluded_rim(s.mask, s.robot)]
     return {
         "points": points,
         "rows": rows[got],
@@ -1074,6 +1102,22 @@ def measure(
         # a height was known and a solid that tall no longer fits the mask
         "outgrown": known is not None and recalled is None,
         "cell_m": grid.cell,
+        "used_cameras": list(dict.fromkeys(
+            s.camera for s in used_sights
+            if isinstance(s.camera, str) and s.camera
+        )),
+        "clipped_view": any(
+            s.mask[0].any() or s.mask[-1].any() or s.mask[:, 0].any() or s.mask[:, -1].any()
+            for s in used_sights
+        ),
+        "robot_overlap": any(bool((s.mask & s.robot).any()) for s in used_sights),
+        "occluded_view": bool(occluded_sights),
+        "occluded_cameras": list(dict.fromkeys(
+            s.camera for s in occluded_sights if isinstance(s.camera, str) and s.camera
+        )),
+        # A selected height at a search boundary is not evidence that the
+        # object ends there. Grid resolution is not measurement accuracy.
+        "search_boundary": level <= 0 or level >= levels.count - 2,
     }
 
 

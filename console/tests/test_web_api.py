@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -7,7 +8,7 @@ import urllib.error
 import urllib.request
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.models import PolicyDefinition
 from policy_xpolicylab.src.access_service import PolicyAccessService
@@ -161,12 +162,15 @@ class WebAPITests(unittest.TestCase):
         status, catalog = self.request("GET", "/api/tasks")
         self.assertEqual(status, 200)
         self.assertEqual(catalog["canonical_count"], 54)
+        self.assertEqual(catalog["available_count"], 54)
         self.assertEqual(sum(map(len, catalog["groups"].values())), 54)
+        self.assertNotIn("arrange_tableware_relations", catalog["layouts"])
         self.assertIn("stack_bowls", catalog["groups"]["generalization"])
         self.assertIn("stack_blocks_random", catalog["groups"]["generalization"])
         official = catalog["official_standard"]
         self.assertEqual(official["episode_count"], 6300)
         self.assertEqual(sum(item["repeat_count"] for item in official["task_plan"]), 6300)
+        self.assertNotIn("arrange_tableware_relations", {item["task_name"] for item in official["task_plan"]})
         self.assertEqual(
             next(item["repeat_count"] for item in official["task_plan"]
                  if item["task_name"] == "stack_blocks" and item["seed"] == 0),
@@ -177,6 +181,40 @@ class WebAPITests(unittest.TestCase):
                  if item["task_name"] == "cover_blocks" and item["seed"] == 0),
             50,
         )
+
+    def test_independent_benchmark_task_catalog_is_versioned_and_ready_only(self):
+        # Explicit mixed-ready fixture keeps draft filtering tested after all
+        # production tasks have been released. Order also differs from task9.
+        fixture = {"benchmark_id": "custom10", "benchmark_version": "0.1.0", "tasks": [
+            {"task_id": "insert_slider_into_rail", "status": "ready", "group": "precision",
+             "step_limit": 1200, "seeds": [0, 1, 2], "layouts": {str(seed): [0, 1, 2] for seed in range(3)}},
+            {"task_id": "arrange_tableware_relations", "status": "ready", "group": "open",
+             "step_limit": 800, "seeds": [0, 1, 2], "layouts": {str(seed): list(range(5)) for seed in range(3)}},
+            {"task_id": "not_released", "status": "draft", "group": "open"}]}
+        manifest = Path(self.temp.name) / "benchmark_fixture.json"
+        manifest.write_text(json.dumps(fixture), encoding="utf-8")
+        configured = patch.dict(os.environ, {"CONSOLE_BENCHMARK_MANIFESTS": str(manifest)})
+        configured.start()
+        self.addCleanup(configured.stop)
+        status, registry = self.request("GET", "/api/benchmarks")
+        self.assertEqual(status, 200)
+        custom = next(row for row in registry["benchmarks"] if row["benchmark_id"] == "custom10")
+        self.assertEqual((custom["benchmark_version"], custom["ready_task_count"], custom["draft_task_count"]),
+                         ("0.1.0", 2, 1))
+        status, catalog = self.request("GET", "/api/tasks?benchmark_id=custom10&benchmark_version=0.1.0")
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["groups"], {"open": ["arrange_tableware_relations"],
+                                              "precision": ["insert_slider_into_rail"]})
+        self.assertNotIn("official_standard", catalog)
+        specs = {task["task_id"]: task for task in catalog["task_specs"]}
+        self.assertEqual(set(specs), {"arrange_tableware_relations", "insert_slider_into_rail"})
+        self.assertEqual(specs["arrange_tableware_relations"]["step_limit"], 800)
+        self.assertEqual(specs["insert_slider_into_rail"]["step_limit"], 1200)
+        self.assertEqual(catalog["layouts"]["arrange_tableware_relations"],
+                         {str(seed): list(range(5)) for seed in range(3)})
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("GET", "/api/tasks?benchmark_id=custom10&benchmark_version=unknown")
+        self.assertEqual(error.exception.code, 400)
 
     def test_node_gateway_requires_scheduler_token_and_proxies_node_api(self):
         with self.assertRaises(urllib.error.HTTPError) as unauthorized:
@@ -447,7 +485,7 @@ class WebAPITests(unittest.TestCase):
         steps.write_text(json.dumps(dict(call, phase="start")) + "\n")
         self.web.result_store = ResultStore(root / "published", agent_results_root=root / "agents")
         url = "/api/batches/batch-live/live-progress/sim-live"
-        with patch.object(self.scheduler_service, "get_batch", return_value={"items": [item]}):
+        with patch.object(self.scheduler_service, "get_batch", return_value={"batch_id": "batch-live", "items": [item]}):
             _, live = self.request("GET", url)
             self.assertFalse(live["registered"])
             self.assertEqual([e["type"] for e in live["replay"]["events"]], ["user", "function_call"])
@@ -764,6 +802,55 @@ class WebAPITests(unittest.TestCase):
         ).fetchone()
         self.assertNotIn("max_concurrency", json.loads(stored[0]))
         self.assertNotIn("min_concurrency", json.loads(stored[0]))
+
+
+class PolicyListingFailureTests(unittest.TestCase):
+    """Do not amplify a scheduler outage through a read-only status refresh."""
+
+    def handler(self, responses):
+        from web.server import _Handler
+        handler = object.__new__(_Handler)
+        handler._upstream = Mock(side_effect=responses)
+        handler._json = Mock()
+        return handler
+
+    def test_unavailable_scheduler_does_not_trigger_policy_sync_writes(self):
+        handler = self.handler([
+            (0, None, "timed out"),
+            (200, {"policies": [{"policy": {"policy_id": name}}
+                                for name in ("SlimAgent", "GCWM_1.5")]}, None),
+        ])
+        handler._list_policies()
+        self.assertEqual(handler._upstream.call_count, 2)
+        self.assertTrue(all(call.args[1] == "GET" for call in handler._upstream.call_args_list))
+        status, payload = handler._json.call_args.args
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["policies"]), 2)
+        self.assertEqual(payload["upstream_status"]["scheduler"], 0)
+
+    def test_ready_policies_are_not_rewritten_during_refresh(self):
+        access = (200, {"policies": [{"policy": {"policy_id": "SlimAgent"}}]}, None)
+        handler = self.handler([
+            (200, {"policies": [{"policy_id": "SlimAgent", "state": "ready"}]}, None),
+            access, access,
+        ])
+        handler._list_policies()
+        self.assertEqual(handler._upstream.call_count, 3)
+        self.assertTrue(all(call.args[1] == "GET" for call in handler._upstream.call_args_list))
+        self.assertEqual(handler._json.call_args.args[1]["policies"][0]["scheduler_state"], "ready")
+
+    def test_policy_sync_stops_at_first_failure(self):
+        access = (200, {"policies": [{"policy": {"policy_id": name}}
+                                     for name in ("SlimAgent", "GCWM_1.5", "robodojo")]}, None)
+        handler = self.handler([
+            (200, {"policies": []}, None), access, access,
+            (0, None, "timed out"),
+        ])
+        handler._list_policies()
+        writes = [call for call in handler._upstream.call_args_list if call.args[1] == "POST"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].args[3]["policy_id"], "SlimAgent")
+        self.assertEqual(len(handler._json.call_args.args[1]["policies"]), 3)
 
 
 if __name__ == "__main__":

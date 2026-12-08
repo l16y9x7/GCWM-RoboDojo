@@ -161,6 +161,8 @@ print(verify.check("A", ok=True, evidence="A visible", observation="at step one"
 print(plan.mark("A", "confirmed", note="A self check retained"))
 plan.set_next("B")
 robo.segment("B prior")
+""",
+        """
 robo.home()
 robo.segment("B head")
 robo.segment("B wrist", camera="cam_left_wrist")
@@ -203,13 +205,13 @@ print(verify.check("A", ok=True, evidence="A reconfirmed", observation="at step 
         sys.path[:] = previous_path
 
     assert result["status"] == "completed"
-    assert len(requests) == 4
+    assert len(requests) == 5
     tool_outputs = [json.loads(message["content"]) for message in requests[-1]["messages"]
                     if message["role"] == "tool"]
-    assert len(tool_outputs) == 3
+    assert len(tool_outputs) == 4
     assert all("exception" not in output and "error" not in output for output in tool_outputs)
     assert "A visible" in tool_outputs[0]["stdout"]
-    assert "latest observation without a new milestone" in tool_outputs[2]["stdout"]
+    assert "latest observation without a new milestone" in tool_outputs[3]["stdout"]
     assert recorder.drain() == []
 
     checkpoints = _json_lines(out_dir / "milestones/checks.jsonl")
@@ -249,7 +251,15 @@ print(verify.check("A", ok=True, evidence="A reconfirmed", observation="at step 
             assert Path(detection["input_image_ref"]).is_file()
             assert Path(detection["result"]["mask_ref"]).is_file()
 
-    first_batch = _request_images(requests[1])
+    # A's post-action views reach a new model request before B's movement.
+    after_a = _request_images(requests[1])
+    assert [ctx["checkpoint_id"] for _, ctx in after_a if ctx] == [
+        checkpoints[1]["checkpoint_id"],
+    ]
+    assert [_pixels(data) for data, context in after_a if context is None] == [
+        _pixels(native.state.load_bytes(f"{camera}.png", step=1)) for camera in CAMERAS
+    ]
+    first_batch = _request_images(requests[2])
     assert [ctx["checkpoint_id"] for _, ctx in first_batch if ctx] == [
         checkpoints[1]["checkpoint_id"], checkpoints[2]["checkpoint_id"],
     ]
@@ -269,7 +279,7 @@ print(verify.check("A", ok=True, evidence="A reconfirmed", observation="at step 
     ]
 
     sidecar = _json_lines(out_dir / "image_manifest.jsonl")
-    assert len(sidecar) == 14  # Initial head, three sets of three views, four checkpoint images.
+    assert len(sidecar) == 17  # Initial head, four sets of three views, four checkpoint images.
     by_ref = {entry["image_ref"]: entry for entry in sidecar}
     assert all(Path(entry["image_ref"]).is_file() for entry in sidecar)
     assert [entry["context"] for entry in sidecar if entry["context"]] == checkpoints

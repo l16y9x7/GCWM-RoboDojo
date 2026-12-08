@@ -1,0 +1,100 @@
+{
+  "source": "XPolicyLab",
+  "scope": "client_server, RGB codec and configuration helpers; no policy packages",
+  "files": [
+    {
+      "path": "client_server/__init__.py",
+      "sha256": "30e246c5ced9b54e28f62c878893f74b96b65c1bce5b1af0f43959380d79a1f8"
+    },
+    {
+      "path": "client_server/tcp/model_client.py",
+      "sha256": "8fef13f9fbfd770f8709f42ed8e54d11ce109bc4af5f4444daef21eb9f6aefd1"
+    },
+    {
+      "path": "client_server/tcp/model_server.py",
+      "sha256": "405e9f1d250331ea008dc7025fc2b126da653f50dc42e4cc43d3406b4d0684e7"
+    },
+    {
+      "path": "client_server/tcp/utils.py",
+      "sha256": "a7ba1cc113af7bb333f99b6a357ed99556579db011c42ab03d44fc58ea5c02e9"
+    },
+    {
+      "path": "client_server/tcp/__init__.py",
+      "sha256": "e2a9b2094cf4b7885d218448c2aff92c290014417aa510dd86aca3c02e5bb1fa"
+    },
+    {
+      "path": "client_server/ws/model_client.py",
+      "sha256": "8e667ea2cef3ea67f2359782a24a468748fa8b47e74918e459657b1cbe91d3c9"
+    },
+    {
+      "path": "client_server/ws/model_server.py",
+      "sha256": "3cbb12dfa0e3379669c103e7468753483bcc4ab9cabfe12ee64b434f0692f95e"
+    },
+    {
+      "path": "client_server/ws/__init__.py",
+      "sha256": "4f803a6eb82dcf89a0a57613fa48f15d30608c0c22d4ce855351b03608aa970e"
+    },
+    {
+      "path": "client_server/ws/__main__.py",
+      "sha256": "2eaab1e122feb53b002b36937d65e56cfd883fedcee391dceed36678f203b74e"
+    },
+    {
+      "path": "client_server/ws/protocol/client.py",
+      "sha256": "665101a8780d988222ccce42c902d66209b6ad0b1ee82be09cc158fa466af582"
+    },
+    {
+      "path": "client_server/ws/protocol/codec.py",
+      "sha256": "339c4cb19379becb7efb5f800f390fa76286bcdd603fcc12b9e1edbe67758e03"
+    },
+    {
+      "path": "client_server/ws/protocol/exceptions.py",
+      "sha256": "f00bb97ed0764e731cb2a513a956880f15b93bb914d99182bcb5c7de87427c6f"
+    },
+    {
+      "path": "client_server/ws/protocol/keepalive.py",
+      "sha256": "4b4498529ba2f44c1576304ba985b94165c245c52c1bcad1562fcf3ae26a1559"
+    },
+    {
+      "path": "client_server/ws/protocol/messages.py",
+      "sha256": "fe08251f08fc025b7ef957ff7a20c1fd58535291ca000f0191138d05aee326d9"
+    },
+    {
+      "path": "client_server/ws/protocol/schemas.py",
+      "sha256": "1a2f57131a25163ab2041059e06e9383dd1e3207e3040a287aed5236956b4afd"
+    },
+    {
+      "path": "client_server/ws/protocol/__init__.py",
+      "sha256": "537dc15ead64a483b92be92aa28063458aca7551ba34c0a871a8952faa6db93c"
+    },
+    {
+      "path": "utils/process_data.py",
+      "sha256": "1fc3e064507b031cebd793e219d4a80a7198bd3da903b3467d9ec50440e8c555"
+    },
+    {
+      "path": "utils/load_file.py",
+      "sha256": "38ea66604d710eacc2b28418c6ae425fae2de1327dff18b484b314183792fe38",
+      "source_sha256": "06338071acfdf19c0eab4134b77b88adf27407d3ec7083c5fd3db4fac4cfbad8",
+      "change": "Lazy import h5py only for dataset IO; RGB/config helpers work without dataset dependencies."
+    },
+    {
+      "path": "model_template.py",
+      "sha256": "be83d55cb3f7389041c8b73ad39e6e432f3852715fb6875bebd0875c4472453b"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6"
+    },
+    {
+      "path": "utils/prompt_capture.py",
+      "sha256": "0cdc93195a84ee1d20ff94e79122ddd8ca2b929551d8931e82d3dc180f1636ea"
+    },
+    {
+      "path": "utils/prompt_archive.py",
+      "sha256": "42d7b1a69660ff0f408f5c45d32a22dd2c852e5c0e71fab9e84856a4dcdb601e"
+    },
+    {
+      "path": "utils/prompt_html.py",
+      "sha256": "4855252c4d63378f255e71367262e1dd9c101f4261aeb970444dbe2f5dbc6d72"
+    }
+  ]
+}

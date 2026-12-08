@@ -22,11 +22,14 @@ at the step limit.  :class:`.robodojo_native.NativeToolkit` binds them to an env
 
 from __future__ import annotations
 
+import hashlib
 import math
 import zlib
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -1081,7 +1084,7 @@ def _scene(primitives: Any, obs: dict[str, Any]) -> dict[str, Any]:
     return scene
 
 
-def _heights(primitives: Any) -> dict[str, tuple[float, str, float | None]]:
+def _heights(primitives: Any) -> dict[str, Any]:
     known = getattr(primitives, "_measured_heights", None)
     if known is None:
         known = {}
@@ -1092,19 +1095,61 @@ def _heights(primitives: Any) -> dict[str, tuple[float, str, float | None]]:
     return known
 
 
+def _geometry_quality(reason: str = "geometry_unavailable") -> dict[str, Any]:
+    """Machine-readable geometry quality; SAM segmentation scores are separate."""
+
+    return {
+        "source": "unavailable", "views": 0, "match": None,
+        "shape_model": None, "remembered": False, "outgrown": False,
+        "warnings": [reason], "occluded_cameras": [], "height_usable": False,
+    }
+
+
+def _geometry_warning(quality: dict[str, Any], reason: str) -> None:
+    if reason not in quality["warnings"]:
+        quality["warnings"].append(reason)
+    quality["height_usable"] = False
+
+
+def _geometry_source(primitives: Any, obs: dict[str, Any], camera: str) -> dict[str, Any]:
+    """Freeze provenance from the observation being measured, before SAM calls."""
+
+    info = (obs.get("additional_info") or {}).get("robodojo") or {}
+    def step(value: Any) -> int | None:
+        return int(value) if isinstance(value, (int, np.integer)) and not isinstance(value, bool) else None
+    return {
+        "measurement_id": f"measurement_{uuid4().hex}",
+        "native_step": step(getattr(primitives, "_geometry_native_step", None)),
+        "observation_step": step(info.get("step")) if isinstance(info, dict) else None,
+        "primary_camera": camera, "used_cameras": [],
+        "geometry_reference": "table_supported", "height_source": None,
+    }
+
+
+def _height_identity(obs: dict[str, Any], camera: str, mask: np.ndarray, view: sight.View) -> str | None:
+    """Conservative reuse: identical primary pixels, mask and calibrated pose.
+
+    A text query is not an object ID. Changed observations must be remeasured;
+    legacy height-only caches cannot establish identity and are not reused.
+    """
+
+    color = ((obs.get("vision") or {}).get(camera) or {}).get("color")
+    if color is None:
+        return None
+    digest = hashlib.sha256(camera.encode("utf-8"))
+    for value in (color, mask, view.pose):
+        array = np.ascontiguousarray(value)
+        digest.update(str((array.shape, array.dtype.str)).encode("ascii"))
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
 def _behind_robot(mask: np.ndarray, outline: np.ndarray) -> bool:
     """Whether the robot's outline runs along the mask's edge: it then hides part of the object."""
 
-    grown = mask.copy()
-    for _ in range(RIM_PX):
-        wider = grown.copy()
-        wider[1:] |= grown[:-1]
-        wider[:-1] |= grown[1:]
-        wider[:, 1:] |= grown[:, :-1]
-        wider[:, :-1] |= grown[:, 1:]
-        grown = wider
-    rim = grown & ~mask
-    return bool(rim.any()) and float(outline[rim].mean()) >= HIDDEN_RIM_SHARE
+    return sight.mask_has_occluded_rim(
+        mask, outline, rim_px=RIM_PX, min_share=HIDDEN_RIM_SHARE,
+    )
 
 
 def _measure_in_colour(
@@ -1114,6 +1159,8 @@ def _measure_in_colour(
     mask: np.ndarray,
     text_prompt: str | None,
     min_score: float,
+    *,
+    source: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """An object's geometry from its mask in ``camera`` and whatever the other cameras show of it.
 
@@ -1125,11 +1172,14 @@ def _measure_in_colour(
 
     state = _shown(obs)
     vision = obs.get("vision") or {}
-    seen: dict[str, Any] = {"views": 1}
+    source = deepcopy(source) if source is not None else _geometry_source(primitives, obs, camera)
+    quality = _geometry_quality()
+    seen: dict[str, Any] = {"views": 1, "geometry_quality": quality, "source": source}
     view = _view(camera, state)
     if view is None:
+        quality["warnings"] = ["camera_pose_unavailable"]
         return None, seen
-    first = sight.Sight(view, mask)
+    first = sight.Sight(view, mask, camera=camera)
     sam3 = getattr(primitives, "sam3_client", None)
     others = []
     spots = sight.seeds(first)
@@ -1163,9 +1213,18 @@ def _measure_in_colour(
                 if res.found:
                     masks.append(np.asarray(res.mask, dtype=bool))
         if masks:
-            others.append([sight.Sight(other, m, robot) for m in masks])
+            others.append([sight.Sight(other, m, robot, camera=name) for m in masks])
     key = " ".join(str(text_prompt or "").lower().split())
-    known = _heights(primitives).get(key) if key else None
+    cached = _heights(primitives).get(key) if key else None
+    identity = _height_identity(obs, camera, mask, view)
+    cache_matches = (
+        isinstance(cached, dict) and identity is not None
+        and cached.get("identity") == identity and isinstance(cached.get("source"), dict)
+    )
+    known = cached.get("height") if cache_matches else None
+    if cached is not None and not cache_matches:
+        source["cache_rejected"] = "object_identity_unmatched"
+        _heights(primitives).pop(key, None)
     _demo_event(
         primitives,
         "robodojo_sight.measure",
@@ -1177,6 +1236,50 @@ def _measure_in_colour(
         _demo_event(primitives, "robodojo_sight.measure", "没有得到足够的桌面候选", "error")
         return None, seen
     seen["views"] = int(res["views"])
+    remembered = bool(res.get("remembered"))
+    match = res.get("match")
+    match = float(match) if match is not None and math.isfinite(float(match)) else None
+    rough = seen["views"] >= 2 and (match is None or match < ROUGH_MATCH)
+    quality.update(
+        source=("cached_height" if remembered else
+                "rough_multiview" if rough else
+                "fresh_multiview" if seen["views"] >= 2 else "single_view"),
+        views=seen["views"], match=match, shape_model=res.get("kind"),
+        remembered=remembered, outgrown=bool(res.get("outgrown")), warnings=[],
+        occluded_cameras=list(res.get("occluded_cameras") or []),
+        height_usable=False,
+    )
+    source["used_cameras"] = list(res.get("used_cameras") or [])
+    source["height_source"] = (
+        deepcopy(cached["source"]["height_source"])
+        if remembered and cache_matches and cached["source"].get("height_source")
+        else {key: deepcopy(source[key]) for key in
+              ("measurement_id", "native_step", "observation_step", "used_cameras")}
+    )
+    if remembered:
+        _geometry_warning(quality, "cached_height")
+    elif seen["views"] < 2:
+        _geometry_warning(quality, "single_view_height_estimate")
+    elif rough:
+        _geometry_warning(quality, "rough_multiview_match")
+    if res.get("outgrown"):
+        _geometry_warning(quality, "previous_height_no_longer_fits")
+    if res.get("search_boundary"):
+        _geometry_warning(quality, "height_search_boundary")
+    if res.get("clipped_view"):
+        _geometry_warning(quality, "view_clipped_at_image_edge")
+    if res.get("robot_overlap"):
+        _geometry_warning(quality, "measured_mask_overlaps_robot")
+    if res.get("occluded_view"):
+        _geometry_warning(quality, "contributing_view_occluded")
+    if len(source["used_cameras"]) != seen["views"]:
+        _geometry_warning(quality, "camera_provenance_incomplete")
+    outline = sight.robot_pixels(view, state, own=_WRISTS.get(camera), scale=1.0, between=False)
+    if _behind_robot(np.asarray(mask, dtype=bool), outline):
+        _geometry_warning(quality, "primary_view_occluded")
+        if camera not in quality["occluded_cameras"]:
+            quality["occluded_cameras"].append(camera)
+    quality["height_usable"] = quality["source"] == "fresh_multiview" and not quality["warnings"]
     _demo_event(
         primitives,
         "robodojo_sight.measure",
@@ -1192,6 +1295,8 @@ def _measure_in_colour(
                 seen["hidden"] = (
                     "the robot's arm hides part of it now (move the arm away and locate again)"
                 )
+                _geometry_warning(quality, "geometry_hidden")
+                quality["source"] = "unavailable"
                 return None, seen
             seen["guess"] = (
                 "one camera sees it and the robot's arm is in front of part of it: its size and "
@@ -1200,11 +1305,6 @@ def _measure_in_colour(
             points = np.asarray(res["points"], dtype=np.float64)
             return object_geometry(points), seen
     if res["views"] >= 2:
-        rough = res["match"] is not None and res["match"] < ROUGH_MATCH
-        if key and not rough:
-            # only what the cameras agreed on well is kept: a rough reading (an object in the
-            # gripper read as a column down to the table) would spoil every later one
-            _heights(primitives)[key] = (float(res["height_m"]), str(res["kind"]), res["match"])
         if rough:
             seen["guess"] = (
                 "the cameras agree only roughly: its height may be centimetres off "
@@ -1224,6 +1324,20 @@ def _measure_in_colour(
         "running",
     )
     geometry = object_geometry(points)
+    if geometry is not None:
+        values = [*geometry.get("center_xyz", []), *(geometry.get(key) for key in
+                  ("top_z", "height_m", "length_m", "width_m"))]
+        if (len(values) != 7 or any(value is None or not math.isfinite(float(value)) for value in values)
+                or any(float(geometry[key]) <= 0 for key in ("height_m", "length_m", "width_m"))):
+            geometry = None
+    if geometry is None:
+        _geometry_warning(quality, "geometry_unavailable")
+        quality["source"] = "unavailable"
+    elif key and identity is not None and quality["height_usable"]:
+        _heights(primitives)[key] = {
+            "height": (float(res["height_m"]), str(res["kind"]), res["match"]),
+            "identity": identity, "source": deepcopy(source),
+        }
     if geometry is not None:
         _demo_event(
             primitives,
@@ -1344,31 +1458,48 @@ def locate(
 ) -> dict[str, Any]:
     """Segment an object by text and measure it in 3D from its masks in the colour cameras."""
 
+    source = _geometry_source(primitives, {}, camera)
+    def unavailable(reason: str, error: str | None = None) -> dict[str, Any]:
+        result = {
+            "camera": camera, "found": False, "text_prompt": text_prompt,
+            "geometry_quality": _geometry_quality(reason), "source": deepcopy(source),
+        }
+        if error:
+            result["error"] = error
+        return result
+
     if not isinstance(text_prompt, str) or not text_prompt.strip():
-        return {"error": "text_prompt must be a non-empty string"}
+        return unavailable("invalid_query", "text_prompt must be a non-empty string")
     _demo_event(
         primitives,
         "robo.locate",
         f"目标提示词：{text_prompt.strip()}；主视角：{camera}",
         "running",
     )
-    obs = _obs(primitives)
+    try:
+        obs = _obs(primitives)
+    except Exception as exc:  # read-only failure still carries unknown provenance
+        return unavailable("observation_unavailable", f"{type(exc).__name__}: {exc}")
+    source = _geometry_source(primitives, obs, camera)
     cam = _camera(obs, camera)
     if cam is None:
-        return {"error": f"camera {camera!r} not in observation"}
+        return unavailable("camera_unavailable", f"camera {camera!r} not in observation")
     color = cam.get("color")
     if color is None:
-        return {"error": "camera color image missing"}
+        return unavailable("image_unavailable", "camera color image missing")
     sam3 = getattr(primitives, "sam3_client", None)
     if sam3 is None:
-        return {"error": "sam3_client not configured"}
+        return unavailable("sam3_unavailable", "sam3_client not configured")
     _demo_event(
         primitives,
         "sam3_local.LocalSam3.segment",
         f"SAM3 文本分割：{text_prompt.strip()}（{camera}）",
         "running",
     )
-    res = sam3.segment(color, text_prompt=text_prompt, min_score=float(min_score))
+    try:
+        res = sam3.segment(color, text_prompt=text_prompt, min_score=float(min_score))
+    except Exception as exc:
+        return unavailable("segmentation_failed", f"{type(exc).__name__}: {exc}")
     _demo_event(
         primitives,
         "sam3_local.LocalSam3.segment",
@@ -1379,7 +1510,7 @@ def locate(
         "done" if res.found else "error",
     )
     if not res.found:
-        return {"camera": camera, "found": False, "text_prompt": text_prompt}
+        return unavailable("object_not_found")
     mask = np.asarray(res.mask, dtype=bool)
     rows, cols = np.nonzero(mask)
     out: dict[str, Any] = {
@@ -1389,6 +1520,7 @@ def locate(
         "score": round(float(res.score), 3),
         "area_px": int(mask.sum()),
         "centroid_rc": [int(rows.mean()), int(cols.mean())] if len(rows) else None,
+        "geometry_quality": _geometry_quality(), "source": source,
     }
     view = _view(camera, _shown(obs))
     if view is not None:
@@ -1401,15 +1533,27 @@ def locate(
         if share >= ROBOT_MASK_SHARE and float(res.score) < ROBOT_MASK_SCORE:
             out["views"] = 1
             out["geometry_error"] = "the mask lies on the robot's own arm or gripper"
+            out["geometry_quality"] = _geometry_quality("mask_on_robot")
             return out
-    geo, seen = _measure_in_colour(primitives, obs, camera, mask, text_prompt, float(min_score))
+    try:
+        geo, seen = _measure_in_colour(
+            primitives, obs, camera, mask, text_prompt, float(min_score), source=source,
+        )
+    except Exception as exc:
+        out["geometry_error"] = f"{type(exc).__name__}: {exc}"
+        out["geometry_quality"] = _geometry_quality("measurement_failed")
+        return out
     out["views"] = seen["views"]
+    out["geometry_quality"] = seen["geometry_quality"]
+    out["source"] = seen["source"]
     if seen.get("guess"):
         out["height_guess"] = seen["guess"]
     if geo is None:
         out["geometry_error"] = (
             seen.get("hidden") or "too little of it above the table (flat, far or hidden)"
         )
+        _geometry_warning(out["geometry_quality"], "geometry_unavailable")
+        out["geometry_quality"]["source"] = "unavailable"
         return out
     x, y = float(geo["center_xyz"][0]), float(geo["center_xyz"][1])
     if not (
@@ -1417,6 +1561,9 @@ def locate(
         and kin.TABLE_Y[0] - OFF_TABLE_M <= y <= kin.TABLE_Y[1] + OFF_TABLE_M
     ):
         out["geometry_error"] = "what the mask shows is not on the table"
+        _geometry_warning(out["geometry_quality"], "outside_table_reference")
+        out["geometry_quality"]["source"] = "unavailable"
+        _heights(primitives).pop(" ".join(text_prompt.lower().split()), None)
         return out
     out.update(geo)
     _demo_event(primitives, "robo.locate", "无深度多视角测量完成", "done")

@@ -1,0 +1,65 @@
+# Custom candidate task; existing official task configurations are unchanged.
+# Layout generation uses the repository's seeded sampler. Cutlery starts on
+# reversed sides and the cup starts in front, so a settled initial layout cannot
+# already satisfy the requested arrangement. No clutter is added in this version.
+Rigid:
+  - common:
+      xlim: [-0.035, 0.035]
+      ylim: [-0.10, -0.06]
+      relative_plane: "Table"
+      rotate_rand: true
+      rotate_deg: [-180, 180]
+      place_tag: "up"
+      margin: 0.015
+    category:
+      - name: "plate"
+        index: [2]
+    select_mode:
+      nums: 1
+      mode: "unique"
+      label: ["plate"]
+  - common:
+      xlim: [-0.04, 0.04]
+      ylim: [-0.30, -0.26]
+      relative_plane: "Table"
+      rotate_rand: true
+      rotate_deg: [-180, 180]
+      place_tag: "up"
+      margin: 0.015
+    category:
+      - name: "cup"
+        index: [6]
+    select_mode:
+      nums: 1
+      mode: "unique"
+      label: ["cup"]
+  - common:
+      xlim: [0.21, 0.27]
+      ylim: [-0.12, -0.06]
+      relative_plane: "Table"
+      rotate_rand: true
+      rotate_deg: [-150, 150]
+      place_tag: "up"
+      margin: 0.015
+    category:
+      - name: "tableware_fork"
+        index: [0]
+    select_mode:
+      nums: 1
+      mode: "unique"
+      label: ["fork"]
+  - common:
+      xlim: [-0.27, -0.21]
+      ylim: [-0.12, -0.06]
+      relative_plane: "Table"
+      rotate_rand: true
+      rotate_deg: [-150, 150]
+      place_tag: "up"
+      margin: 0.015
+    category:
+      - name: "tableware_spoon"
+        index: [0]
+    select_mode:
+      nums: 1
+      mode: "unique"
+      label: ["spoon"]

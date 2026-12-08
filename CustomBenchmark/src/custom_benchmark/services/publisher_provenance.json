@@ -1,0 +1,5 @@
+{
+  "source": "robodojo_env/sim_execution/result_publisher.py",
+  "source_sha256": "cac2de8e2cb3af23ab6a1f5457e57c63250c6cef1dba02d690affc4fe042859a",
+  "changes": "Independent identity, layout metadata, recorder artifacts; transport retained."
+}

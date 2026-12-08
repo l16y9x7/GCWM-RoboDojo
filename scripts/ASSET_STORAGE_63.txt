@@ -1,0 +1,47 @@
+Superseded for the ten custom tasks on 2026-12-08.
+Use CustomBenchmark/assets.json and /data2/skylar/custom-benchmark for new work.
+The paths below are historical import sources, retained for audit/rollback only.
+
+Asset storage convention — user preference recorded 2026-12-08
+
+63 is the authoritative storage location for all downloaded and newly generated
+assets. The machine-readable settings are in scripts/asset_storage_63.json.
+
+SSH: slim@192.168.100.63, port 22. Use a key or an interactive password prompt.
+Simulation checkout: /data3/RoboDojoGo/RoboDojo
+Independent custom asset root: /data2/skylar/robodojo-custom-assets
+Original source packages: /data2/skylar/robodojo-custom-assets/sources
+New generated bundles: /data2/skylar/robodojo-custom-assets/generated
+Custom simulation assets: /data2/skylar/robodojo-custom-assets/Assets
+Existing base assets, read-only reuse: /data2/skylar/robodojo-sim/Assets
+
+Do not mix these custom assets into the existing base asset tree. Reused robots,
+tables and fixtures can be referenced from base_assets_root by a later isolated
+task runner. Synchronization alone does not switch global simulator mounts.
+
+Workflow for future assets
+1. Download source meshes, textures and license/provenance records to source_root.
+2. Run asset generation/conversion on 63 with an explicit output under
+   generated_root/<package>/Assets. If temporary local processing is necessary,
+   publish its outputs to this remote location before declaring completion.
+3. Check units, transforms, metadata, dependencies and SHA256. Keep raw source
+   files and generated bundles separate from installed simulation assets.
+4. Install only the new named Object/RoboDojo/<kind>/<category>/<id> directories
+   and Eval_Layout/RoboDojo/<env_cfg>/<seed>/<task>_<layout>.json files into the
+   separate custom runtime Assets root. A custom task runner must explicitly
+   select this root and resolve reused base assets; existing simulation jobs
+   continue using the original root unchanged.
+5. Skip matching files. Report differing existing files and preserve them. Do
+   not recursively change ownership, permissions or content of the old Assets
+   tree. A model being installed does not mean its physics has been validated.
+
+The tableware conversion tools already accept explicit output arguments:
+  prepare_tableware_assets.py --source <source-package>/tableware \
+    --output <generated-bundle>/Assets/Object/RoboDojo
+  prepare_tableware_layouts.py --reference-layout <reference-layout.json> \
+    --base-assets /data2/skylar/robodojo-sim/Assets \
+    --output-assets <generated-bundle>/Assets
+
+Do not treat the existing local outputs/ folders as the destination for future
+deliverables. They contain historical downloads and development outputs only.
+Asset synchronization does not restart services or start evaluation batches.

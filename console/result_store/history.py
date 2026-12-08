@@ -17,12 +17,13 @@ import threading
 import time
 
 from core.task_catalog import configured_step_limit
+from core.benchmark_registry import benchmark_identity, benchmark_key, get_benchmark
 
 _RECORD = re.compile(r"(.+)_l(\d+)_s(-?\d+)-(\d+)(?:-([A-Za-z0-9_.-]+))?$")
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _RUN_FIELDS = ("simulation_run_id", "evaluation_id", "robodojo_run_id", "run_id")
 _FILES = {
-    "result.json", "_result.json", "robodojo.json", "batch_runtime.json",
+    "result.json", "_result.json", "execution.json", "robodojo.json", "batch_runtime.json",
     "messages.json", "tool_turns.json", "calls.jsonl", "openai_events.jsonl",
     "prompt.txt", "openai_stderr.txt", "last_message.md",
 }
@@ -59,6 +60,37 @@ def contained(path: Path, root: Path) -> bool:
         return True
     except (ValueError, OSError, RuntimeError):
         return False
+
+
+def deletion_records(root: Path, batch_id: str, result_id: str | None = None) -> dict[str, set[str]]:
+    """Read identities only in the selected batch, without building its replay catalog."""
+    if any(not isinstance(value, str) or value in {".", ".."} or not _SAFE.fullmatch(value)
+           for value in (batch_id, *((result_id,) if result_id is not None else ()))):
+        raise ValueError("invalid result identity")
+    batch = root / batch_id
+    results = batch / "results"
+    if (batch.is_symlink() or results.is_symlink() or not contained(results, root)
+            or not results.is_dir()):
+        return {}
+    entries = (results / result_id,) if result_id is not None else results.iterdir()
+    records = {}
+    for directory in entries:
+        if (not directory.is_dir() or directory.is_symlink() or not contained(directory, root)
+                or directory.name in {".", ".."} or not _SAFE.fullmatch(directory.name)):
+            continue
+        names = ("manifest.json", "batch_runtime.json", "execution.json", "robodojo.json", "result.json")
+        documents = [read_json(directory / name) for name in names
+                     if not (directory / name).is_symlink()]
+        if not any(documents) and not any((directory / name).is_file() for name in
+                                        ("result.json", "messages.json", "openai_events.jsonl", "batch_runtime.json")):
+            continue
+        runs = set()
+        for document in documents:
+            for source in (document, document.get("identity"), document.get("robodojo")):
+                if isinstance(source, dict):
+                    runs.update(str(source[key]) for key in _RUN_FIELDS if source.get(key))
+        records[directory.name] = runs
+    return records
 
 
 @lru_cache(maxsize=4096)
@@ -185,7 +217,14 @@ def step_budget(task_name, runtime_limit=None, saved=None):
     limit = (saved or {}).get("step_limit")
     if type(limit) is int and limit > 0:
         return {"step_limit": limit, "step_limit_source": saved.get("step_limit_source") or "runtime"}
-    limit = configured_step_limit(task_name)
+    namespace = (saved or {}).get("identity") or saved or {}
+    if benchmark_key(namespace) == ("robodojo", "legacy"):
+        limit = configured_step_limit(task_name)
+    else:
+        try:
+            limit = get_benchmark(*benchmark_key(namespace)).step_limit(task_name)
+        except ValueError:
+            limit = None
     return {"step_limit": limit, "step_limit_source": "task" if limit else None}
 
 
@@ -248,6 +287,7 @@ class HistoryCatalog:
         self._files: dict[tuple[str, str], dict[str, Path]] = {}
         self._agent_runs: dict[tuple[str, str], tuple[dict[str, dict], dict[str, Path]]] = {}
         self._agent_result_dirs: dict[tuple[str, str], str] = {}
+        self._details = {}
         self._live_dirs = {}
         self._live_index_at = 0.0
 
@@ -255,7 +295,8 @@ class HistoryCatalog:
         index = {}
         if not self.video_root or not self.video_root.is_dir():
             return index
-        for manifest in self.video_root.glob("*/*/*/manifest.json"):
+        for manifest in (*self.video_root.glob("*/*/*/manifest.json"),
+                         *self.video_root.glob("benchmarks/*/*/*/*/*/manifest.json")):
             if not contained(manifest, self.video_root):
                 continue
             value = read_json(manifest)
@@ -314,9 +355,6 @@ class HistoryCatalog:
         videos = self._video_index()
         agent_index = self._agent_run_index()
         for key, directory in agent_index.items():
-            row, files = {"artifacts": []}, {}
-            self._attach_agent_run(row, files, directory)
-            agent_runs[key] = ({artifact["filename"]: artifact for artifact in row["artifacts"]}, files)
             agent_result_dirs[key] = directory.relative_to(self.agent_results_root).as_posix()
         if self.root.is_dir():
             for directory in self.root.glob("*/results/*"):
@@ -329,13 +367,13 @@ class HistoryCatalog:
                            ("result.json", "messages.json", "openai_events.jsonl", "batch_runtime.json")):
                     continue
                 try:
-                    row, files = self._record(directory, batch, videos)
+                    row, files = self._record(directory, batch, videos, include_replay_artifacts=False)
                 except OSError:
                     continue
                 run = row.get("identity", {}).get("simulation_run_id")
                 agent_directory = agent_index.get((batch, str(run))) if run else None
                 if agent_directory is not None:
-                    self._attach_agent_run(row, files, agent_directory)
+                    self._attach_agent_run(row, files, agent_directory, include_replay_artifacts=False)
                     if self.same_execution(row["identity"], read_json(agent_directory / "batch_runtime.json")):
                         row.update(step_usage(row["task_name"], saved=row, directory=agent_directory))
                     row["result"] = _with_provider_error(
@@ -348,6 +386,7 @@ class HistoryCatalog:
             self._records, self._files = records, filemaps
             self._agent_runs = agent_runs
             self._agent_result_dirs = agent_result_dirs
+            self._details.clear()
             self._loaded = True
             self._expires = time.monotonic() + self.cache_seconds
 
@@ -389,11 +428,12 @@ class HistoryCatalog:
 
     def live_items(self, batch_id, items):
         fields = ("item_id", "task_name", "layout_id", "seed", "state", "workstation_id",
-                  "simulation_run_id", "execution_id", "step_limit")
+                  "simulation_run_id", "execution_id", "step_limit", "step_limit_source",
+                  "benchmark_id", "benchmark_version", "sim_step", "sim_step_source", "progress_phase")
         active = [{key: item.get(key) for key in fields} for item in items
                   if item.get("state") in {"assigned", "preparing", "scene_ready", "running"}]
         for row in active:
-            row.update(step_budget(row["task_name"], row["step_limit"]))
+            row.update(step_budget(row["task_name"], saved=row))
         tracing = [row for row in active if row["simulation_run_id"] and row["state"] in {"running", "scene_ready"}]
         if not tracing:
             return active
@@ -405,7 +445,10 @@ class HistoryCatalog:
             if any(metadata.get(key) != row[key] for key in ("item_id", "execution_id", "simulation_run_id")):
                 continue
             try:
-                row.update(_live_trace(directory))
+                trace = _live_trace(directory)
+                if type(row.get("sim_step")) is int and row.get("sim_step_source") == "runtime":
+                    trace.pop("sim_step", None)
+                row.update(trace)
             except OSError:
                 continue  # Artifacts can move while a run is being finalized.
         return active
@@ -438,7 +481,7 @@ class HistoryCatalog:
             row["artifacts"].append(self._artifact(path, path.name, "log"))
         return row["artifacts"], files
 
-    def _attach_agent_run(self, row, files, directory):
+    def _attach_agent_run(self, row, files, directory, *, include_replay_artifacts=True):
         root = self.agent_results_root
         if not self._valid_agent_directory(directory):
             return
@@ -458,6 +501,8 @@ class HistoryCatalog:
             if path.is_file():
                 kind = "result" if name == "result.json" else "other"
                 add(path, name, kind, name)
+        if not include_replay_artifacts:
+            return
         for path in sorted((directory / "workspace").glob("cell_*.py")):
             add(path, path.name, "other", path.relative_to(directory).as_posix())
         for folder in ("images", "card", "steps"):
@@ -471,10 +516,10 @@ class HistoryCatalog:
                 token = "agent_image_" + hashlib.sha256(relative.encode()).hexdigest()[:20] + path.suffix.lower()
                 add(path, token, "image", relative)
 
-    def _record(self, directory, batch, video_index):
+    def _record(self, directory, batch, video_index, *, include_replay_artifacts=True):
         raw = read_json(directory / "result.json")
         runtime = read_json(directory / "batch_runtime.json")
-        native = read_json(directory / "robodojo.json")
+        native = read_json(directory / "execution.json") or read_json(directory / "robodojo.json")
         embedded = raw.get("robodojo") if isinstance(raw.get("robodojo"), dict) else {}
         identity = {}
         for source in (runtime, native, embedded):
@@ -482,13 +527,14 @@ class HistoryCatalog:
                 if value is not None and value != "" and key not in identity:
                     identity[key] = value
         identity = {k: identity[k] for k in ("item_id", "execution_id", "node_id",
-                    "resource_pool_id", "workstation_id", "gpu_id", *_RUN_FIELDS) if k in identity}
+                    "resource_pool_id", "workstation_id", "gpu_id", "benchmark_id", "benchmark_version", *_RUN_FIELDS) if k in identity}
+        identity.update(benchmark_identity(identity))
         identity["batch_id"] = batch
         run = next((identity[k] for k in _RUN_FIELDS if identity.get(k)), None)
         if run:
             identity["simulation_run_id"] = run
         match = _RECORD.fullmatch(directory.name)
-        task = raw.get("task") or runtime.get("task") or (match[1] if match else directory.name)
+        task = raw.get("task") or runtime.get("task") or native.get("task_name") or (match[1] if match else directory.name)
         # Policy seed is often the layout; the directory encodes the eval seed.
         seed = runtime.get("eval_seed", int(match[3]) if match else raw.get("seed"))
         verdict = raw.get("environment_success", raw.get("success"))
@@ -516,9 +562,9 @@ class HistoryCatalog:
                         "log" if path.suffix in {".log", ".txt"} else "other")
                 add(path, path.name, kind, directory)
         # Cell code is a documented replay source when messages omit arguments.
-        for path in sorted((directory / "workspace").glob("cell_*.py")):
+        for path in sorted((directory / "workspace").glob("cell_*.py")) if include_replay_artifacts else ():
             add(path, path.name, "other", directory)
-        for folder in ("images", "card", "steps"):
+        for folder in ("images", "card", "steps") if include_replay_artifacts else ():
             image_root = directory / folder
             if not image_root.is_dir() or image_root.is_symlink():
                 continue
@@ -536,6 +582,8 @@ class HistoryCatalog:
                 continue
             if metadata.get("task") and metadata["task"] != task:
                 continue
+            if benchmark_key(metadata) != benchmark_key(identity):
+                continue
             seen.add(vdir)
             for video in metadata.get("videos", []):
                 if not isinstance(video, dict):
@@ -549,9 +597,10 @@ class HistoryCatalog:
                 token = "video_" + hashlib.sha256(str(path).encode()).hexdigest()[:20] + path.suffix.lower()
                 add(path, token, "video", self.video_root, video.get("camera"))
         return {
+            **benchmark_identity(identity),
             "schema_version": "v1", "source": "legacy_batch", "read_only": True,
             "result_id": directory.name, "identity": identity, "task_name": task,
-            **step_usage(task, result=raw, directory=directory, runtime_limit=runtime.get("step_limit")),
+            **step_usage(task, saved={"identity": identity}, result=raw, directory=directory, runtime_limit=runtime.get("step_limit")),
             "policy_id": runtime.get("policy_id") or raw.get("system") or "unknown",
             "seed": seed, "created_at": created, "updated_at": finish or created,
             "started_at": start, "finished_at": finish, "duration_seconds": duration,
@@ -571,17 +620,50 @@ class HistoryCatalog:
                     for row in self._records.values()]
 
     def get(self, batch_id, result_id):
-        row = self.get_all(batch_id, result_id)
-        if not row:
-            return None
-        return {**row, 'artifacts': [artifact for artifact in row['artifacts']
-                                    if artifact['kind'] in {'video', 'result', 'log'}]}
-
-    def get_all(self, batch_id, result_id):
         self._refresh()
         with self._lock:
             row = self._records.get((batch_id, result_id))
-            return dict(row) if row else None
+            if not row:
+                return None
+            return {**row, 'artifacts': [artifact for artifact in row['artifacts']
+                                        if artifact['kind'] in {'video', 'result', 'log'}]}
+
+    def get_all(self, batch_id, result_id):
+        row, _ = self._full_record(batch_id, result_id)
+        return row
+
+    def _full_record(self, batch_id, result_id):
+        """Enumerate images only for an opened replay, with a bounded detail cache."""
+        self._refresh()
+        key = (batch_id, result_id)
+        with self._lock:
+            generation = self._generation
+            row = self._records.get(key)
+            cached = self._details.get(key)
+            if cached and cached[0] > time.monotonic() and cached[1] == generation:
+                return dict(cached[2]), dict(cached[3])
+            if not row:
+                return None, {}
+            detail = dict(row)
+        directory = Path(detail["record_path"])
+        if directory.is_symlink() or not directory.is_dir() or not contained(directory, self.root):
+            return None, {}
+        full, files = self._record(directory, batch_id, self._video_index())
+        detail["artifacts"] = full["artifacts"]
+        identity = detail.get("identity", {})
+        agent = self.live_directory(batch_id, identity.get("simulation_run_id"), identity=identity)
+        if agent is not None:
+            self._attach_agent_run(detail, files, agent)
+        with self._lock:
+            # A deletion/invalidated refresh during enumeration cannot resurrect
+            # a removed record or publish a stale artifact map.
+            if generation != self._generation or key not in self._records:
+                return None, {}
+            self._details.pop(key, None)
+            self._details[key] = (time.monotonic() + self.cache_seconds, generation, detail, files)
+            while len(self._details) > 16:
+                self._details.pop(next(iter(self._details)))
+        return dict(detail), dict(files)
 
     def agent_artifacts(self, batch_id, simulation_run_id, *, identity=None):
         # A run can finish while the global history scan still has its live file list.
@@ -627,37 +709,24 @@ class HistoryCatalog:
             ]
 
     def artifact_path(self, batch_id, result_id, filename):
-        self._refresh()
-        with self._lock:
-            path = self._files.get((batch_id, result_id), {}).get(filename)
-            if path is None:
-                return None
-            valid_root = (contained(path, self.root) or
-                          (self.video_root and contained(path, self.video_root)) or
-                          (self.agent_results_root and contained(path, self.agent_results_root)))
-            if not valid_root or not path.is_file():
-                return None
-            record = self._records.get((batch_id, result_id))
-            artifact = next((a for a in (record or {}).get("artifacts", []) if a["filename"] == filename), None)
-            if artifact is None:
-                run = (record or {}).get("identity", {}).get("simulation_run_id")
-                artifact = self._agent_runs.get((batch_id, str(run)), ({}, {}))[0].get(filename)
-            if artifact is None:
-                return None
-            return path, dict(artifact)
+        record, files = self._full_record(batch_id, result_id)
+        path = files.get(filename)
+        if path is None:
+            return None
+        valid_root = (contained(path, self.root) or
+                      (self.video_root and contained(path, self.video_root)) or
+                      (self.agent_results_root and contained(path, self.agent_results_root)))
+        if not valid_root or not path.is_file():
+            return None
+        artifact = next((a for a in (record or {}).get("artifacts", []) if a["filename"] == filename), None)
+        return (path, dict(artifact)) if artifact else None
 
     def delete_record(self, batch_id, result_id, *, simulation_run_ids=()):
         """Permanently remove one legacy record and only its run-matched videos."""
-        if not _SAFE.fullmatch(str(batch_id)) or not _SAFE.fullmatch(str(result_id)):
-            raise ValueError("invalid result identity")
+        records = deletion_records(self.root, batch_id, result_id)
         with self._lock:
-            self._refresh()
-            row = self._records.get((batch_id, result_id))
             runs = {str(value) for value in simulation_run_ids if value}
-            if row:
-                run = row.get("identity", {}).get("simulation_run_id")
-                if run:
-                    runs.add(str(run))
+            runs.update(records.get(result_id, ()))
             directory = self.root / batch_id / "results" / result_id
             removed_results = 0
             if directory.is_dir() and not directory.is_symlink() and contained(directory, self.root):
@@ -680,14 +749,11 @@ class HistoryCatalog:
 
     def delete_batch(self, batch_id, *, simulation_run_ids=()):
         """Permanently remove one batch tree and videos tied to its run IDs."""
-        if not _SAFE.fullmatch(str(batch_id)):
-            raise ValueError("invalid batch identity")
+        records = deletion_records(self.root, batch_id)
         with self._lock:
-            self._refresh()
-            rows = [row for (batch, _), row in self._records.items() if batch == batch_id]
             runs = {str(value) for value in simulation_run_ids if value}
-            runs.update(str(row.get("identity", {}).get("simulation_run_id"))
-                        for row in rows if row.get("identity", {}).get("simulation_run_id"))
+            for record_runs in records.values():
+                runs.update(record_runs)
             batch_dir = self.root / batch_id
             removed_results = 0
             if batch_dir.is_dir() and not batch_dir.is_symlink() and contained(batch_dir, self.root):
@@ -702,13 +768,14 @@ class HistoryCatalog:
             self._expires = 0
             self._generation += 1
             return {"result_directories": removed_results, "video_directories": len(videos),
-                    "records": len(rows)}
+                    "records": len(records)}
 
     def _matching_video_dirs(self, runs, *, batch_id, all_batch=False):
         if not self.video_root or not self.video_root.is_dir():
             return []
         matches = []
-        for manifest in self.video_root.glob("*/*/*/manifest.json"):
+        for manifest in (*self.video_root.glob("*/*/*/manifest.json"),
+                         *self.video_root.glob("benchmarks/*/*/*/*/*/manifest.json")):
             directory = manifest.parent
             if directory.is_symlink() or not contained(manifest, self.video_root):
                 continue

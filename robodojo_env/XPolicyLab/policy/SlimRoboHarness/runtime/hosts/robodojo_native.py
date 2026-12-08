@@ -431,6 +431,9 @@ class NativeToolkit:
         if handler is None:
             return {"error": f"this RoboDojo host has no tool {name!r}"}
         with self._lock:
+            # Bound before invoking the handler. Geometry source reads the
+            # observation's own status, never a later live get_status().
+            self._primitives._geometry_native_step = len(self.state.records) - 1
             capture_step = len(self.state.records) if name in STATEFUL else None
             with self._capture_lock:
                 self._capture_step = capture_step

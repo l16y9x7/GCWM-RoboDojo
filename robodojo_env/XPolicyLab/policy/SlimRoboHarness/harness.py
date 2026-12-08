@@ -469,7 +469,7 @@ PRIMITIVES_CONTRACT = textwrap.dedent(
     | `close(arm)` / `open(arm)` | explicit gripper command |
     | `lift(arm, dz=...)` | vertical line; retain orientation and gripper command |
     | `place_at(arm, xyz, stage=...)` / `place_on(arm, support, stage=...)` | one transport stage; never opens |
-    | `push_along(arm, start, end)` | contact push |
+    | `push_along(arm, start, end, stage=...)` | one explicit approach/prepare/push stage |
     | `home(arm="both")` | return to initial joints; check clearance |
     | `holding(arm)` / `snapshot()` | read-only evidence helpers |
 
@@ -486,6 +486,11 @@ PRIMITIVES_CONTRACT = textwrap.dedent(
     Reuse the target and returned `data["transit_z"]`; inspect each completed stage
     before choosing the next. Rotation and release require separate explicit calls.
     A failed or partial stage does not authorize advancing.
+
+    `push_along` requires an explicit `stage`: approach, inspect, prepare, inspect,
+    then push. Reuse the bound `sk` and the same route arguments. Each call does
+    one action; changed start/orientation/grip requires inspection and re-approach.
+    Read the recovery guide for its full contract.
 
     After a single motion primitive, record progress in that same cell, then stop:
 

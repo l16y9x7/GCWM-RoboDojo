@@ -6,6 +6,7 @@ Use --policy-only for the control host; omit it before building the simulator.
 from __future__ import annotations
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,20 +20,70 @@ POLICY_FILES = (
 )
 POLICY_PACKAGES = ("robodojo", "slim")
 
-def prepare_policy():
+def _require_access(path, mode, requirement):
+    if not os.access(path, mode):
+        raise PermissionError(f"Policy adapter {requirement}: {path}. Use the file owner to correct its permissions.")
+
+
+def _require_writable_parent(path):
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir():
+        raise NotADirectoryError(f"Policy adapter parent is not a directory: {parent}")
+    _require_access(parent, os.W_OK | os.X_OK, "parent is not writable/searchable")
+
+
+def prepare_policy(*, check_only=False):
+    # Check every package before copying anything, and allow restart to perform
+    # the same validation before stopping any running service.
+    plans = []
     for package in POLICY_PACKAGES:
         source = ROOT / "console/policy_xpolicylab/package" / package
         target = ENV_ROOT / "XPolicyLab/policy" / package
         if not source.is_dir():
             raise RuntimeError(f"Missing policy package source: {source}")
-        target.mkdir(parents=True, exist_ok=True)
+        if target.exists() and not target.is_dir():
+            raise NotADirectoryError(f"Policy adapter target is not a directory: {target}")
+        files = []
         for name in POLICY_FILES:
             original, copy = source / name, target / name
+            if not original.is_file():
+                raise FileNotFoundError(f"Missing policy adapter source file: {original}")
+            _require_access(original, os.R_OK, "source is not readable")
             if copy.is_symlink():
                 raise RuntimeError(f"Refusing to overwrite symlink: {copy}")
-            if not copy.exists() or copy.read_bytes() != original.read_bytes():
+            exists = copy.exists()
+            if exists:
+                if not copy.is_file():
+                    raise ValueError(f"Policy adapter target is not a regular file: {copy}")
+                _require_access(copy, os.R_OK, "file is not readable")
+                if name.endswith(".sh"):
+                    _require_access(copy, os.X_OK, "script is not executable")
+                changed = copy.read_bytes() != original.read_bytes()
+                if changed:
+                    _require_access(copy, os.W_OK, "file needs updating but is not writable")
+            else:
+                _require_writable_parent(copy)
+                changed = True
+            files.append((original, copy, exists, changed))
+        plans.append((target, files))
+
+    for target, files in plans:
+        if check_only:
+            print(f"Policy adapter permissions checked: {target}")
+            continue
+        target.mkdir(parents=True, exist_ok=True)
+        for original, copy, existed, changed in files:
+            if not existed:
+                # Exclusive creation avoids changing another user's file if it
+                # appeared after preflight. Only files we create get chmod.
+                with original.open("rb") as incoming, copy.open("xb") as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
+                copy.chmod(0o755 if copy.name.endswith(".sh") else 0o644)
+            elif changed:
+                # In-place copying preserves the existing owner/group/mode.
                 shutil.copyfile(original, copy)
-            copy.chmod(0o755 if name.endswith(".sh") else 0o644)
         print(f"Policy adapter ready: {target}")
 
 def prepare_dependencies(source_root=None):
@@ -54,9 +105,12 @@ def prepare_dependencies(source_root=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy-only", action="store_true")
+    parser.add_argument("--check-only", action="store_true", help="With --policy-only, check access without writing files")
     parser.add_argument("--source-root", help="existing directory containing IsaacLab/ and curobo/")
     args = parser.parse_args()
-    prepare_policy()
+    if args.check_only and not args.policy_only:
+        parser.error("--check-only requires --policy-only")
+    prepare_policy(check_only=args.check_only)
     if not args.policy_only:
         prepare_dependencies(args.source_root)
 

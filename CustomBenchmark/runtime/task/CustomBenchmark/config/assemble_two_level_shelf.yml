@@ -1,0 +1,484 @@
+{
+  "Rigid": [
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_base",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "base"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_upper_panel",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "upper_panel"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_lower_load",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "lower_load"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_upper_load",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "upper_load"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_post_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "post_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_cap_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "cap_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_post_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "post_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_cap_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "cap_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_post_2",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "post_2"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_cap_2",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "cap_2"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_post_3",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "post_3"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_assemble_two_level_shelf_cap_3",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "cap_3"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+{
+  "Rigid": [
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_restore_compartment_positions_memory_tray",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "memory_tray"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_restore_compartment_positions_item_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "item_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_restore_compartment_positions_item_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "item_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_restore_compartment_positions_item_2",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "item_2"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_restore_compartment_positions_item_3",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "item_3"
+        ]
+      }
+    }
+  ]
+}

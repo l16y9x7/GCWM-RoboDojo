@@ -5,7 +5,17 @@ import re
 from .store import ResultStoreError
 
 
+def _require_trace_object(trace):
+    if isinstance(trace, list):
+        # Independent benchmarks currently archive action arrays, without the
+        # identity/layout proof required by the legacy command replay service.
+        raise ValueError("该运行的动作记录暂不支持命令回放，仍可查看仿真视频")
+    if not isinstance(trace, dict):
+        raise ValueError("动作记录格式有误，无法按命令回放；仍可查看仿真视频")
+
+
 def boundaries(trace, turns, result):
+    _require_trace_object(trace)
     identity = (result["identity"]["simulation_run_id"], result["task_name"], result["seed"], result.get("layout_id"))
     if (trace.get("simulation_run_id"), trace.get("task"), trace.get("seed"), trace.get("layout")) != identity:
         raise ValueError("动作记录与本次运行的任务、seed、布局或运行编号不一致")
@@ -41,6 +51,9 @@ def result_commands(store, batch, run, cell=None):
             raise ValueError(f"该运行缺少 {name}，无法按命令回放") from exc
         return json.loads(path.read_text(encoding="utf-8"))
     trace = artifact("actions.json")
+    # Check before loading tool turns so an unsupported action format gets a
+    # useful response even when the independent benchmark has no tool archive.
+    _require_trace_object(trace)
     commands = boundaries(trace, artifact("tool_turns.json"), result)
     if cell is None:
         return dict(commands=commands, reason="" if commands else "该运行没有产生动作的 Python 命令")

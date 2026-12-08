@@ -1,0 +1,324 @@
+{
+  "Rigid": [
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_pack_box",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "pack_box"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_pack_lid",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "pack_lid"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_shipping_zone",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "shipping_zone"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_divider_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "divider_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_divider_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "divider_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_part_0",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "part_0"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_part_1",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "part_1"
+        ]
+      }
+    },
+    {
+      "common": {
+        "xlim": [
+          -0.1,
+          0.1
+        ],
+        "ylim": [
+          -0.1,
+          0.1
+        ],
+        "relative_plane": "Table",
+        "rotate_rand": false,
+        "rotate_deg": 0,
+        "place_tag": null,
+        "margin": 0.0
+      },
+      "category": [
+        {
+          "name": "cb_partition_pack_close_box_part_2",
+          "index": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        }
+      ],
+      "select_mode": {
+        "nums": 1,
+        "mode": "unique",
+        "label": [
+          "part_2"
+        ]
+      }
+    }
+  ]
+}

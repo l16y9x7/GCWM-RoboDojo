@@ -99,13 +99,22 @@ function stepUsageText(row) {
   const notes = [];
   if (row.sim_step_source === 'frame') notes.push('最后记录帧');
   if (row.sim_step_source === 'policy') notes.push('策略记录');
-  if (row.step_limit_source === 'task') notes.push('上限取自任务配置');
+  if (['task', 'manifest'].includes(row.step_limit_source)) notes.push('上限取自任务配置');
   return `${row.sim_step ?? '—'} / ${row.step_limit ?? '—'}` + (notes.length ? `（${notes.join('，')}）` : '');
 }
 
 function withRunBudget(row, item) {
-  return row.step_limit_source !== 'runtime' && item?.step_limit > 0
-    ? {...row, step_limit: item.step_limit, step_limit_source: 'runtime'} : row;
+  const result = {...row};
+  if (Number.isSafeInteger(item?.sim_step) && item.sim_step >= 0 &&
+      (!Number.isSafeInteger(row.sim_step) || item.sim_step > row.sim_step)) {
+    result.sim_step = item.sim_step;
+    result.sim_step_source = 'runtime';
+  }
+  if (row.step_limit_source !== 'runtime' && item?.step_limit > 0) {
+    result.step_limit = item.step_limit;
+    result.step_limit_source = item.step_limit_source || 'runtime';
+  }
+  return result;
 }
 
 function pythonUsageText(row) {
@@ -134,9 +143,9 @@ function renderEpisodeLive() {
   if (panel.hidden) return;
   const body = rows.map(row => {
     const source = row.step_limit_source === 'runtime' ? '仿真工位上报的步数上限'
-      : row.step_limit_source === 'task' ? '工位尚未上报，暂用任务代码中的步数上限' : '暂无仿真步数上限';
+      : ['task', 'manifest'].includes(row.step_limit_source) ? '工位尚未上报，暂用任务配置中的步数上限' : '暂无仿真步数上限';
     const step = `<span title="${source}">${escapeHtml(row.sim_step ?? '—')} / ${escapeHtml(row.step_limit ?? '—')}</span>`
-      + (row.step_limit_source === 'task' ? ' <small>任务配置</small>' : '');
+      + (['task', 'manifest'].includes(row.step_limit_source) ? ' <small>任务配置</small>' : '');
     const phase = {start: '执行中', end: '已结束'}[row.tool_phase];
     const open = row.simulation_run_id ? `<button class="text-link" data-live-run="${escapeHtml(row.simulation_run_id)}">查看记录</button>` : '—';
     return `<tr><td>${escapeHtml(row.task_name)}</td><td>${escapeHtml(row.layout_id ?? '—')} / ${escapeHtml(row.seed ?? '—')}</td><td>${escapeHtml(workstationLabel(row))}</td><td>${tag(row.state)}</td><td>${step}</td><td>${escapeHtml(row.tool || '—')}${phase ? ' · ' + phase : ''}</td><td>${open}</td></tr>`;

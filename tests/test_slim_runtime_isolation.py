@@ -239,7 +239,17 @@ def test_private_and_shared_runtimes_coexist_without_rebinding(
         assert shared[3].Bridge is not private[3].Bridge
         assert shared[4].NativeToolkit is not private[4].NativeToolkit
         assert shared[5]._SHARED is not private[5]._SHARED
-        assert shared[0].api_reference() == private[0].api_reference()
+        shared_ref = shared[0].api_reference()
+        private_ref = private[0].api_reference()
+        assert shared_ref == shared[0].api_reference(shared[1].robot_cls)
+        assert private_ref == private[0].api_reference(private[1].robot_cls)
+        # Slim's typed geometry metadata must remain private, regardless of import order.
+        shared_sight = importlib.import_module("robodojo.robodojo_xpl_rgb").ObjectSight
+        private_sight = importlib.import_module(private_prefix + ".robodojo_xpl_rgb").ObjectSight
+        assert "geometry_quality" not in shared_sight.__dataclass_fields__
+        assert "geometry_quality" in private_sight.__dataclass_fields__
+        assert "geometry_quality" in private_ref
+        assert "geometry_quality" not in shared_ref
         assert shared[0].knowledge_text() == private[0].knowledge_text()
 
         private[4].NativeToolkit._isolation_test_marker = True

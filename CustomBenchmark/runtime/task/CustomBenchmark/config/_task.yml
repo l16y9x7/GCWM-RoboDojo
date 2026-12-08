@@ -1,0 +1,8 @@
+common:
+  eval_nums: 15
+  render_interval: 10
+  robot_config: dual_x5
+tasks:
+  arrange_tableware_relations:
+    eval_nums: 15
+    step_lim: 800

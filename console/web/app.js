@@ -41,7 +41,7 @@ const stateClass = value => ({online: 'online', idle: 'idle', ready: 'ready', as
 const stateText = value => stateLabels[value] || value || '未知';
 const tag = value => `<span class="status-text ${stateClass(value)}">${escapeHtml(stateText(value))}</span>`;
 const policyReady = policy => policy.scheduler_state === 'ready' && policy.access_registered;
-const taskGroupLabels = {generalization: '泛化任务', memory: '记忆任务', precision: '精细操作', 'long-horizon': '长时序任务', open: '开放任务'};
+const taskGroupLabels = {generalization: '泛化任务', memory: '记忆任务', precision: '精细操作', 'long-horizon': '长时序任务', open: '开放任务', 'custom-open': '自定义开放任务'};
 
 async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, {
@@ -154,17 +154,18 @@ function renderShell() {
     <section class="section"><div class="section-head"><div><h2>策略详情</h2><p data-slot="policy-detail-title">选择策略</p></div><span data-slot="policy-detail-state"></span></div><div class="section-body" data-slot="policy-detail"></div></section></div>
     <section class="section" style="margin-top:14px"><div class="section-head"><div><h2>可接入策略包</h2><p data-slot="catalog-status">正在扫描策略目录</p></div></div><div class="policy-list" data-slot="policy-catalog"></div></section>`;
   document.getElementById('view-batches').innerHTML = `
-    <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>按 RoboDojo 任务组配置任务计划并启动评测。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
+    <div class="page-head"><div><div class="eyebrow">Task Scheduling</div><h1>创建任务</h1><p>选择 Benchmark 及版本，再配置任务计划。</p></div><button class="button secondary" data-refresh>刷新批次</button></div>
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项共 N 次）</option><option value="non-open">34 个非 Open 任务（完整评测）</option></select></div>
+      <div class="field full"><label for="benchmark-select">Benchmark / 版本</label><select id="benchmark-select"><option value="robodojo/legacy">RoboDojo · legacy</option></select><small>仅列出可运行任务；调度到支持同一 Benchmark 和版本的工位。</small></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项共 N 次）</option><option value="non-open">34 个非 Open 任务（完整评测）</option><option value="all-tasks" hidden disabled>全部任务（每项 N 个布局）</option><option value="all-layouts" hidden disabled>全部任务（全部布局）</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
       <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint" aria-live="polite"></span></div>
       <div class="task-plan-settings hidden" id="sample-options">
-        <label>每项总次数 <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
-        <label><input type="checkbox" id="include-random" checked> 标准版与 random 版分摊次数</label>
+        <label><span id="sample-count-label">每项总次数</span> <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
+        <label id="random-sample-options"><input type="checkbox" id="include-random" checked> 标准版与 random 版分摊次数</label>
       </div>
       <div data-slot="task-rows"></div><button class="add-row" type="button" data-action="add-task">＋ 添加任务</button></div>
       <div class="form-actions"><button class="button" type="submit" data-submit-mode="create">创建批次</button></div></form>
@@ -183,14 +184,59 @@ function renderShell() {
   document.querySelector('.content').style.visibility = 'visible';
 }
 
+function selectedBenchmark() {
+  return {benchmark_id: state.benchmarkId || 'robodojo', benchmark_version: state.benchmarkVersion || 'legacy'};
+}
+
+function benchmarkLabel(value = {}) {
+  return `${value.benchmark_id || 'robodojo'} / ${value.benchmark_version || 'legacy'}`;
+}
+
+function benchmarkTaskNames() {
+  return [...new Set(Object.values(state.taskGroups || {}).flat())];
+}
+
+function taskScopeOptions() {
+  const options = [{value: 'selected', label: '指定任务联调'}];
+  if (selectedBenchmark().benchmark_id === 'robodojo') {
+    return [...options, {value: 'non-open-sample', label: '全任务（每项共 N 次）'},
+      {value: 'non-open', label: '34 个非 Open 任务（完整评测）'}];
+  }
+  const count = benchmarkTaskNames().length;
+  const label = count ? `全部 ${count} 个任务` : '全部任务';
+  return [...options, {value: 'all-tasks', label: `${label}（每项 N 个布局）`},
+    {value: 'all-layouts', label: `${label}（全部布局）`}];
+}
+
 function syncTaskPlanMode() {
   const form = document.getElementById('batch-form');
   if (!form) return;
-  const scope = form.querySelector('[name="task-scope"]').value;
+  const scopeSelect = form.querySelector('[name="task-scope"]');
+  const benchmark = selectedBenchmark();
+  const legacy = benchmark.benchmark_id === 'robodojo';
+  const benchmarkKey = benchmarkLabel(benchmark);
+  const sampleCount = form.querySelector('#sample-count');
+  state.taskPlanCounts ||= {};
+  if (state.taskPlanBenchmark && state.taskPlanBenchmark !== benchmarkKey) {
+    state.taskPlanCounts[state.taskPlanBenchmark] = sampleCount.value;
+    sampleCount.value = state.taskPlanCounts[benchmarkKey] ?? '1';
+  }
+  state.taskPlanBenchmark = benchmarkKey;
+  const allowed = new Map(taskScopeOptions().map(option => [option.value, option.label]));
+  [...scopeSelect.options].forEach(option => {
+    option.disabled = !allowed.has(option.value);
+    option.hidden = option.disabled;
+    if (!option.disabled) option.textContent = allowed.get(option.value);
+  });
+  if (!allowed.has(scopeSelect.value)) scopeSelect.value = 'selected';
+  const scope = scopeSelect.value;
   const selected = scope === 'selected';
-  const sample = scope === 'non-open-sample';
+  const sample = scope === 'non-open-sample' || scope === 'all-tasks';
   form.querySelector('#sample-options').classList.toggle('hidden', !sample);
-  form.querySelector('#sample-count').disabled = !sample;
+  sampleCount.disabled = !sample;
+  form.querySelector('#sample-count-label').textContent = legacy ? '每项总次数' : '每项布局数';
+  form.querySelector('#random-sample-options').classList.toggle('hidden', !legacy);
+  form.querySelector('#include-random').disabled = !legacy || !sample;
   form.querySelector('[data-slot="task-rows"]').classList.toggle('hidden', !selected);
   form.querySelector('[data-action="add-task"]')?.classList.toggle('hidden', !selected);
   form.querySelectorAll('[data-slot="task-rows"] input, [data-slot="task-rows"] select').forEach(input => {
@@ -200,19 +246,24 @@ function syncTaskPlanMode() {
   if (selected) {
     hint.textContent = '为所选 Seed 选择布局编号或取前 N 个布局';
     form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
-  } else if (sample) {
+  } else if (sample || scope === 'all-layouts') {
     if (!state.taskCatalogLoaded) {
       hint.textContent = '正在加载任务和布局…';
       return;
     }
     const seed = Number(form.querySelector('#evaluation-seed').value);
     try {
-      const count = form.querySelector('#sample-count').valueAsNumber;
+      const count = sample ? form.querySelector('#sample-count').valueAsNumber : null;
       const includeRandom = form.querySelector('#include-random').checked;
-      const plan = buildNonOpenLayoutPlan(seed, count, includeRandom);
-      const {standard, random} = pairedLayoutCounts(count);
-      const split = includeRandom ? `配对任务标准 ${standard} 次、random ${random} 次` : '配对任务仅跑标准版';
-      hint.textContent = `Seed ${seed} · ${plan.length / count} 个非 Open 任务，每项 ${count} 次，${split}，共 ${plan.length} 次`;
+      const plan = buildScopeLayoutPlan(scope, seed, count, includeRandom);
+      if (legacy) {
+        const {standard, random} = pairedLayoutCounts(count);
+        const split = includeRandom ? `配对任务标准 ${standard} 次、random ${random} 次` : '配对任务仅跑标准版';
+        hint.textContent = `Seed ${seed} · ${plan.length / count} 个非 Open 任务，每项 ${count} 次，${split}，共 ${plan.length} 次`;
+      } else {
+        const selection = sample ? `每项取前 ${count} 个布局` : '包含此 Seed 的全部已登记布局';
+        hint.textContent = `Seed ${seed} · ${benchmarkTaskNames().length} 个任务，${selection}，共 ${plan.length} 次`;
+      }
     } catch (error) {
       hint.textContent = error.message;
     }
@@ -266,7 +317,7 @@ function buildNonOpenLayoutPlan(seed, sampleCount = null, includeRandom = true) 
   const count = sampleCount ?? 50;
   if (!Number.isSafeInteger(count) || count < 1) throw new Error('每项总次数须为正整数');
   const otherTasks = Object.entries(state.taskGroups)
-    .filter(([group]) => !['generalization', 'open'].includes(group))
+    .filter(([group]) => ['memory', 'precision', 'long-horizon'].includes(group))
     .flatMap(([, names]) => names);
   const tasks = new Set([...otherTasks, ...(state.taskGroups.generalization || [])]);
   const suffix = '_random';
@@ -291,6 +342,37 @@ function buildNonOpenLayoutPlan(seed, sampleCount = null, includeRandom = true) 
     }
   }
   return plans;
+}
+
+function buildBenchmarkLayoutPlan(seed, count = null) {
+  if (!Number.isInteger(seed) || seed < 0 || seed > 2) throw new Error('请选择可用的评测 Seed');
+  const tasks = benchmarkTaskNames();
+  if (!tasks.length) throw new Error('当前 Benchmark 没有可运行任务');
+  if (count !== null && (!Number.isSafeInteger(count) || count < 1)) throw new Error('每项布局数须为正整数');
+  const plans = [];
+  for (const task of tasks) {
+    const catalog = state.layoutCatalog?.[task];
+    try {
+      const size = count ?? catalog?.[seed]?.length;
+      plans.push(...buildLayoutPlan({task, seeds: [seed], catalog, text: '', count: size}));
+      if (plans.length > 10000) throw new Error('任务总数上限为 10000');
+    } catch (error) {
+      throw new Error(`${task}：${error.message}`);
+    }
+  }
+  return plans;
+}
+
+function buildScopeLayoutPlan(scope, seed, count = null, includeRandom = true) {
+  if (!taskScopeOptions().some(option => option.value === scope) || scope === 'selected') {
+    throw new Error('所选任务范围不适用于当前 Benchmark');
+  }
+  if (scope === 'all-tasks' && (!Number.isSafeInteger(count) || count < 1)) {
+    throw new Error('每项布局数须为正整数');
+  }
+  return scope === 'all-tasks' || scope === 'all-layouts'
+    ? buildBenchmarkLayoutPlan(seed, scope === 'all-tasks' ? count : null)
+    : buildNonOpenLayoutPlan(seed, scope === 'non-open-sample' ? count : null, includeRandom);
 }
 
 function updateTaskLayouts(row) {
@@ -658,23 +740,36 @@ async function refreshPolicyCatalog(force = false) {
 
 async function refreshTaskCatalog() {
   if (state.taskCatalogLoaded) return;
+  const request = (state.taskCatalogRequest || 0) + 1;
+  state.taskCatalogRequest = request;
+  const identity = selectedBenchmark();
   try {
-    const result = await api('/tasks');
+    const [registry, result] = await Promise.all([
+      api('/benchmarks'), api(`/tasks?${new URLSearchParams(identity)}`),
+    ]);
+    if (request !== state.taskCatalogRequest) return;
+    if (result.benchmark_id !== identity.benchmark_id || result.benchmark_version !== identity.benchmark_version) {
+      throw new Error('任务目录与所选 Benchmark 版本不一致');
+    }
+    state.benchmarks = registry.benchmarks || [];
+    const benchmarkSelect = document.getElementById('benchmark-select');
+    benchmarkSelect.innerHTML = state.benchmarks.map(item => `<option value="${escapeHtml(`${item.benchmark_id}/${item.benchmark_version}`)}">${escapeHtml(item.name)} · ${escapeHtml(item.benchmark_version)}（${Number(item.ready_task_count)} 个可运行任务）</option>`).join('');
+    benchmarkSelect.value = `${identity.benchmark_id}/${identity.benchmark_version}`;
     state.taskGroups = result.groups || {};
+    state.layoutCatalog = result.layouts || {};
+    state.taskSpecs = result.task_specs || [];
     document.querySelectorAll('[data-slot="task-rows"] .task-item').forEach(row => {
       const select = row.querySelector('[name="task_name"]');
       const selected = select.value || 'stack_bowls';
       const options = Object.entries(state.taskGroups).map(([group, tasks]) => `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${tasks.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')}</optgroup>`).join('');
       select.innerHTML = options;
-      select.value = state.taskGroups && Object.values(state.taskGroups).some(tasks => tasks.includes(selected)) ? selected : (state.taskGroups.generalization?.[0] || '');
+      select.value = Object.values(state.taskGroups).some(tasks => tasks.includes(selected)) ? selected : (Object.values(state.taskGroups).flat()[0] || '');
     });
-    syncTaskPlanMode();
-    const response = await fetch('/layout_catalog.json', {cache: 'no-cache'});
-    if (!response.ok) throw new Error('无法读取布局目录');
-    state.layoutCatalog = await response.json();
     state.taskCatalogLoaded = true;
     syncTaskPlanMode();
-  } catch (error) { toast(`任务目录加载失败：${error.message}`, true); }
+  } catch (error) {
+    if (request === state.taskCatalogRequest) toast(`任务目录加载失败：${error.message}`, true);
+  }
 }
 
 function renderPolicyDetail() {
@@ -776,7 +871,7 @@ function renderBatches() {
     else if (runStatus === 'completed') controls.push(`<button class="button secondary" data-batch-action="restart" data-batch-id="${escapeHtml(selected.batch_id)}">重新运行全部</button>`);
     if (state.batchDataFresh && ['running', 'queued', 'stopping'].includes(selected.state)) controls.push(`<button class="button danger" data-batch-action="stop" data-batch-id="${escapeHtml(selected.batch_id)}">停止批次</button>`);
     const done = completedCount(selected);
-    if (selected.preset === 'agent_full' || items.length === 1700) {
+    if ((selected.benchmark_id || 'robodojo') === 'robodojo' && (selected.preset === 'agent_full' || items.length === 1700)) {
       controls.push(`<button class="button secondary" type="button" data-official-summary="${escapeHtml(selected.batch_id)}" ${runStatus === 'completed' ? '' : 'disabled'}>导出官方成绩汇总</button>`);
     }
     const errorCount = items.filter(item => itemVerdict(item) === 'error').length;
@@ -795,7 +890,7 @@ function renderBatches() {
     const taskRows = !state.batchDataFresh
       ? '<tr><td colspan="7" class="empty">批次任务状态同步中，请稍候刷新。</td></tr>'
       : itemRows || '<tr><td colspan="7" class="empty">该批次暂无任务</td></tr>';
-    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>启动时 GPU 配置</span><strong>${escapeHtml(selected.workstation_profile?.name || '沿用当前全局配置')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>用量 / 上限</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
+    document.querySelector('[data-slot="selected-batch"]').innerHTML = `<div class="detail-kv batch-summary"><div><span>批次名称</span><strong>${escapeHtml(selected.name || '—')}</strong></div><div><span>Benchmark / 版本</span><strong>${escapeHtml(benchmarkLabel(selected))}</strong></div><div><span>策略服务</span><strong>${escapeHtml(selected.policy_id || '启动时选择')}</strong></div><div><span>启动时 GPU 配置</span><strong>${escapeHtml(selected.workstation_profile?.name || '沿用当前全局配置')}</strong></div><div><span>完成进度</span><strong>${done} / ${items.length}</strong></div><div><span>成功</span><strong>${items.filter(item => itemVerdict(item) === 'succeeded').length}</strong></div><div><span>失败</span><strong>${failureCount}</strong></div><div><span>异常</span><strong>${errorCount}</strong></div><div><span>成功率</span><strong>${successRate}</strong></div></div>${state.batchDataError ? `<p class="batch-pause-reason">${escapeHtml(state.batchDataError)}</p>` : ''}${pauseNotice}<div class="form-actions batch-controls">${controls.join('')}</div><div class="batch-task-list table-scroll"><table><thead><tr><th>任务</th><th>Seed</th><th>布局</th><th>工位</th><th>用量 / 上限</th><th>状态</th><th>操作</th></tr></thead><tbody>${taskRows}</tbody></table></div>`;
   } else {
     document.querySelector('[data-slot="selected-batch"]').innerHTML = '<div class="empty batch-empty">创建批次后可在这里查看队列和任务状态。</div>';
   }
@@ -853,7 +948,7 @@ function renderBatches() {
   state.currentItemsPage = Math.max(1, Math.min(state.currentItemsPage, itemPageCount));
   const itemPageStart = (state.currentItemsPage - 1) * itemPageSize;
   document.querySelector('[data-slot="current-batch-caption"]').textContent = current
-    ? `批次名称：${current.name || '未命名批次'} · 批次 ID：${current.batch_id}` +
+    ? `批次名称：${current.name || '未命名批次'} · 批次 ID：${current.batch_id} · ${benchmarkLabel(current)}` +
       (state.batchDataFresh && Array.isArray(current.items) ? ` · 本批已判 ${batchGrades.judged} 局，成功率 ${batchGrades.rate} · 均分 ${batchGrades.average}` : '')
     : '暂无批次';
   const runStatus = batchRunStatus(current);
@@ -971,7 +1066,7 @@ function renderResults() {
     const artifacts = result.artifacts || [];
     const report = artifacts.some(item => item.kind === 'result' || ['_result.json', 'result.json'].includes(item.filename)) ? '已登记' : '未收集';
     const video = result.video_status || (artifacts.some(item => item.kind === 'video') ? 'uploaded' : 'unknown');
-    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}</td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}<span class="sub">仿真步 / 上限 ${escapeHtml(episodeStepUsage(result))}</span>${pythonUsageLine(result)}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
+    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}<span class="sub">${escapeHtml(benchmarkLabel(identity))}</span></td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}<span class="sub">仿真步 / 上限 ${escapeHtml(episodeStepUsage(result))}</span>${pythonUsageLine(result)}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
   }).join('') || '<tr><td colspan="10" class="empty">当前筛选下没有结果</td></tr>';
   const pageWindow = new Set([1, pageCount, ...Array.from({length: Math.min(5, pageCount)}, (_, i) =>
     Math.max(1, Math.min(pageCount, state.resultsPage - 2 + i)))]);
@@ -1368,6 +1463,22 @@ function renderNodes() {
   }).join('') || '<section class="section"><div class="empty">暂无已登记仿真节点。请检查 63 端 sim_node 和到 211 的隧道。</div></section>';
 }
 
+async function refreshQuery(path) {
+  // Bound status reads without imposing a deadline on task mutations.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const result = await api(path, {signal: controller.signal});
+    if (controller.signal.aborted) throw new Error('状态查询超时，请稍后重试');
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('状态查询超时，请稍后重试');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function refreshAll(showMessage = false) {
   if (state.busy) return;
   state.busy = true;
@@ -1381,37 +1492,18 @@ async function refreshAll(showMessage = false) {
     const loadPolicyResources = refreshDue('policyResources', now);
     const loadHealth = refreshDue('health', now);
     const loadResults = needsResults && refreshDue('results', now);
-    const [nodesResult, policiesResult, policyResourcesResult, workstationPoolResult, batchesResult, resultsResult, healthResult] = await Promise.allSettled([
-      api('/nodes'), loadPolicies ? api('/policies') : Promise.resolve(null),
-      loadPolicyResources ? api('/policy-resources') : Promise.resolve(null),
-      api('/workstation-pool'), api('/batches?limit=50'),
-      loadResults ? api('/results?limit=500') : Promise.resolve(null),
-      loadHealth ? api('/health') : Promise.resolve(null),
+    const auxiliaryRequest = Promise.allSettled([
+      loadPolicies ? refreshQuery('/policies') : Promise.resolve(null),
+      loadPolicyResources ? refreshQuery('/policy-resources') : Promise.resolve(null),
+      loadResults ? refreshQuery('/results?limit=500') : Promise.resolve(null),
+      loadHealth ? refreshQuery('/health') : Promise.resolve(null),
     ]);
-    if (!state.selectedBatchId && batchesResult.status === 'fulfilled') {
-      const batches = (batchesResult.value.batches || []).filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id));
-      state.selectedBatchId = batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || batches[0]?.batch_id || null;
-    }
-    const [detailResult, statusResult, metricsResult] = state.selectedBatchId ? await Promise.allSettled([
-      api(`/batches/${encodeURIComponent(state.selectedBatchId)}`),
-      api(`/batches/${encodeURIComponent(state.selectedBatchId)}/status`),
-      api(`/batches/${encodeURIComponent(state.selectedBatchId)}/metrics`),
-    ]) : [];
+    const [nodesResult, workstationPoolResult, batchesResult] = await Promise.allSettled([
+      refreshQuery('/nodes'), refreshQuery('/workstation-pool'), refreshQuery('/batches?limit=50'),
+    ]);
     const errors = [];
     if (nodesResult.status === 'fulfilled') state.nodes = nodesResult.value.nodes || [];
     else errors.push(`节点: ${nodesResult.reason.message}`);
-    if (policiesResult.status === 'fulfilled' && policiesResult.value) {
-      state.policies = policiesResult.value.policies || [];
-      state.refreshAt.policies = Date.now();
-    } else if (policiesResult.status === 'rejected') errors.push(`策略: ${policiesResult.reason.message}`);
-    if (policyResourcesResult.status === 'fulfilled' && policyResourcesResult.value) {
-      state.policyGpuResources = policyResourcesResult.value.gpus || [];
-      state.policyGpuError = policyResourcesResult.value.error || '';
-      if (!policyResourcesResult.value.available && !state.policyGpuError) state.policyGpuError = '策略节点未返回 GPU 资源样本';
-      state.refreshAt.policyResources = Date.now();
-    } else if (policyResourcesResult.status === 'rejected') {
-      state.policyGpuError = policyResourcesResult.reason.message;
-    }
     if (workstationPoolResult.status === 'fulfilled') {
       if (!savingPoolSize && state.workstationPool === previousPoolSnapshot) state.workstationPool = workstationPoolResult.value;
     } else errors.push(`工位池: ${workstationPoolResult.reason.message}`);
@@ -1425,17 +1517,41 @@ async function refreshAll(showMessage = false) {
       state.batchDataError = `批次列表暂不可用：${batchesResult.reason.message}`;
       errors.push(`批次: ${batchesResult.reason.message}`);
     }
+    state.batches.sort(latestFirst);
+    if (!state.batches.some(batch => batch.batch_id === state.selectedBatchId)) {
+      state.selectedBatchId = state.batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || state.batches[0]?.batch_id || null;
+    }
+    state.batchStatuses = {};
+    // Show scheduler data as soon as it arrives. Policy recovery, GPU sampling,
+    // and result metrics must not keep the entire overview on its empty shell.
+    if (activeView === 'overview') { renderMetrics(); renderProcesses(); renderBatches(); }
+    if (activeView === 'batches') { renderWorkstationProfiles(); renderBatches(); }
+    if (activeView === 'settings') renderNodes();
+    const detailRequest = state.selectedBatchId ? Promise.allSettled([
+      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}`),
+      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}/status`),
+      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}/metrics`),
+    ]) : Promise.resolve([]);
+    const [[policiesResult, policyResourcesResult, resultsResult, healthResult],
+      [detailResult, statusResult, metricsResult]] = await Promise.all([auxiliaryRequest, detailRequest]);
+    if (policiesResult.status === 'fulfilled' && policiesResult.value) {
+      state.policies = policiesResult.value.policies || [];
+      state.refreshAt.policies = Date.now();
+    } else if (policiesResult.status === 'rejected') errors.push(`策略: ${policiesResult.reason.message}`);
+    if (policyResourcesResult.status === 'fulfilled' && policyResourcesResult.value) {
+      state.policyGpuResources = policyResourcesResult.value.gpus || [];
+      state.policyGpuError = policyResourcesResult.value.error || '';
+      if (!policyResourcesResult.value.available && !state.policyGpuError) state.policyGpuError = '策略节点未返回 GPU 资源样本';
+      state.refreshAt.policyResources = Date.now();
+    } else if (policyResourcesResult.status === 'rejected') {
+      state.policyGpuError = policyResourcesResult.reason.message;
+    }
     if (needsResults && resultsResult.status === 'fulfilled' && resultsResult.value) {
       setResultIndex(resultsResult.value);
     } else if (needsResults && resultsResult.status === 'rejected') {
       errors.push(`结果: ${resultsResult.reason.message}`);
     }
     else if (Date.now() - state.resultsAt > 30000) refreshResultIndex();
-    state.batches.sort(latestFirst);
-    if (!state.batches.some(batch => batch.batch_id === state.selectedBatchId)) {
-      state.selectedBatchId = state.batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || state.batches[0]?.batch_id || null;
-    }
-    state.batchStatuses = {};
     if (state.selectedBatchId) {
       const detail = detailResult?.status === 'fulfilled' ? detailResult.value : null;
       if (detailResult?.status === 'rejected') {
@@ -1546,6 +1662,7 @@ async function saveWorkstationProfile(form) {
 async function submitBatch(button) {
   const form = document.getElementById('batch-form');
   if (!form.reportValidity()) return;
+  if (!state.taskCatalogLoaded) { toast('请等待所选 Benchmark 的任务目录加载完成', true); return; }
   const scope = form.querySelector('[name="task-scope"]').value;
   const seed = Number(form.querySelector('#evaluation-seed').value);
   const rows = [...form.querySelectorAll('[data-slot="task-rows"] .task-item')];
@@ -1553,10 +1670,10 @@ async function submitBatch(button) {
   if (!Number.isInteger(seed) || seed < 0 || seed > 2) {
     toast('请选择可用的评测 Seed', true); return;
   }
-  if (scope === 'non-open' || scope === 'non-open-sample') {
+  if (scope !== 'selected') {
     try {
-      const count = scope === 'non-open-sample' ? form.querySelector('#sample-count').valueAsNumber : null;
-      taskPlan = buildNonOpenLayoutPlan(seed, count, form.querySelector('#include-random').checked);
+      const count = scope === 'non-open-sample' || scope === 'all-tasks' ? form.querySelector('#sample-count').valueAsNumber : null;
+      taskPlan = buildScopeLayoutPlan(scope, seed, count, form.querySelector('#include-random').checked);
     } catch (error) {
       toast(error.message, true);
       return;
@@ -1581,6 +1698,7 @@ async function submitBatch(button) {
     toast('任务总数上限为 10000', true); return;
   }
   const payload = {
+    ...selectedBenchmark(),
     name: document.getElementById('batch-name').value.trim(),
     allocation_mode: 'auto',
     gpu_safety_reserve_mib: Number(document.getElementById('reserve').value),
@@ -1948,6 +2066,16 @@ document.addEventListener('submit', event => {
   submitBatch(button);
 });
 document.addEventListener('change', event => {
+  if (event.target.id === 'benchmark-select') {
+    [state.benchmarkId, state.benchmarkVersion] = event.target.value.split('/');
+    state.taskCatalogLoaded = false;
+    state.taskGroups = {};
+    state.layoutCatalog = {};
+    document.querySelector('[data-slot="task-rows"]').innerHTML = taskRow();
+    syncTaskPlanMode();
+    refreshTaskCatalog();
+    return;
+  }
   if (event.target.matches('.task-item select')) updateTaskLayouts(event.target.closest('.task-item'));
   if (event.target.matches('[data-frame-camera]')) {
     const player = event.target.closest('[data-frame-player]');

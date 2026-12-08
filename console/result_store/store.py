@@ -18,9 +18,10 @@ import threading
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
-from core.task_catalog import TASK_GROUPS
+from core.task_catalog import ALL_TASK_GROUPS
+from core.benchmark_registry import benchmark_identity, benchmark_key, get_benchmark
 
-from .history import HistoryCatalog, contained, read_json, step_usage
+from .history import HistoryCatalog, contained, deletion_records, read_json, step_usage
 
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -29,6 +30,7 @@ _IDENTITY_FIELDS = ("batch_id", "item_id", "execution_id", "simulation_run_id")
 _OPTIONAL_IDENTITY_FIELDS = (
     "node_id", "resource_pool_id", "workstation_id", "process_id", "gpu_id",
     "policy_id", "policy_instance_id", "policy_session_id", "config_version",
+    "benchmark_id", "benchmark_version",
 )
 
 
@@ -88,6 +90,13 @@ class ResultStore:
         for name in _OPTIONAL_IDENTITY_FIELDS:
             if identity.get(name) is not None:
                 identity_document[name] = self._component(identity[name], name)
+        try:
+            namespace = benchmark_identity(identity)
+            if any(field in body and body[field] != value for field, value in namespace.items()):
+                raise ValueError("result benchmark fields disagree with identity")
+        except ValueError as exc:
+            raise ResultStoreError("identity_conflict", str(exc), 409) from exc
+        identity_document.update(namespace)
         result_id = self._component(body.get("result_id") or identity["simulation_run_id"], "result_id")
         if result_id != identity["simulation_run_id"]:
             raise ResultStoreError("invalid_result", "result_id must equal simulation_run_id")
@@ -107,6 +116,7 @@ class ResultStore:
             "owner": "robodojo_go",
             "result_id": result_id,
             "identity": identity_document,
+            **namespace,
             "task_name": task_name,
             "policy_id": policy_id,
             "seed": seed,
@@ -131,7 +141,8 @@ class ResultStore:
             manifest_path = directory / "manifest.json"
             current = self._read_json(manifest_path)
             if current:
-                if current.get("identity") != metadata["identity"]:
+                old_identity = current.get("identity") or {}
+                if {**old_identity, **benchmark_identity(old_identity)} != metadata["identity"]:
                     raise ResultStoreError("identity_conflict", "result_id is already bound to another execution", 409)
                 if "layout_id" in current or "layout_id" in metadata:
                     if current["seed"] != seed or (
@@ -160,12 +171,15 @@ class ResultStore:
                 metadata = current
             self._record_steps(metadata, runtime_limit)
             self._write_json(manifest_path, metadata)
-            self._write_json(directory / "robodojo.json", {
+            execution_document = {
                 **metadata["identity"], "evaluation_id": result_id, "run_id": result_id,
                 "task_name": task_name, "policy_id": policy_id,
                 "seed": seed, "result_id": result_id,
                 **({"layout_id": metadata["layout_id"]} if "layout_id" in metadata else {}),
-            })
+            }
+            self._write_json(directory / "execution.json", execution_document)
+            if benchmark_key(namespace) == ("robodojo", "legacy"):
+                self._write_json(directory / "robodojo.json", execution_document)
             if metadata.get("result") is not None:
                 self._write_json(directory / "result.json", metadata["result"])
         return self._public(metadata, directory)
@@ -183,7 +197,7 @@ class ResultStore:
         source_name: str | None = None,
         camera: str | None = None,
     ) -> dict[str, Any]:
-        if not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json"}:
+        if not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json", "execution.json"}:
             raise ResultStoreError("invalid_filename", "artifact filename is invalid")
         if kind not in {"result", "video", "log", "sample", "other"}:
             raise ResultStoreError("invalid_artifact", "unsupported artifact kind")
@@ -204,10 +218,13 @@ class ResultStore:
                     raise ResultStoreError("video_storage_unavailable", "VIDEO_STORAGE_DIR is not configured", 503)
                 identity = manifest.get("identity") or {}
                 task = self._component(manifest.get("task_name"), "task_name")
-                group = self._task_group(task)
+                group = self._task_group(task, **benchmark_identity(identity))
                 if Path(filename).suffix.lower() not in {".mp4", ".webm", ".mov", ".mkv"}:
                     raise ResultStoreError("invalid_video_filename", "video artifact must use a supported video extension")
                 video_relative = Path(group) / task / result_id / filename
+                if benchmark_key(identity) != ("robodojo", "legacy"):
+                    namespace = benchmark_identity(identity)
+                    video_relative = Path("benchmarks") / namespace["benchmark_id"] / namespace["benchmark_version"] / video_relative
                 destination = self.history.video_root / video_relative
                 storage_root = self.history.video_root
             else:
@@ -463,15 +480,16 @@ class ResultStore:
     def delete_batch(self, batch_id: str) -> dict[str, int]:
         """Permanently remove all stored records and videos for one batch."""
         batch = self._component(batch_id, "batch_id")
-        rows = self.list_batch(batch)
-        runs = {
-            str(row.get("identity", {}).get(key))
-            for row in rows.get("results", [])
-            for key in ("simulation_run_id", "evaluation_id", "run_id")
-            if row.get("identity", {}).get(key)
-        }
         directory = self.root / batch
         with self._lock:
+            # Deletion needs identities, not replay artifacts. Building the public
+            # catalog here scans every historical run and image before clearing
+            # one batch, and can wait for a global history refresh.
+            records = deletion_records(self.root, batch)
+            historical = (deletion_records(self.history.root, batch)
+                          if self.history and self.history.root != self.root else {})
+            runs = set().union(*records.values(), *historical.values())
+            record_ids = records.keys() | historical.keys()
             removed_results = 0
             if directory.is_dir() and not directory.is_symlink():
                 try:
@@ -481,7 +499,7 @@ class ResultStore:
                 shutil.rmtree(directory)
                 removed_results = 1
             legacy = self.history.delete_batch(batch, simulation_run_ids=runs) if self.history else {}
-        return {"records": len(rows.get("results", [])),
+        return {"records": len(record_ids),
                 "result_directories": removed_results + legacy.get("result_directories", 0),
                 "video_directories": legacy.get("video_directories", 0)}
 
@@ -1071,7 +1089,8 @@ class ResultStore:
                     removed += 1
                 video_root = self.history.video_root
                 if video_root and video_root.is_dir():
-                    for video_manifest in video_root.glob("*/*/*/manifest.json"):
+                    for video_manifest in (*video_root.glob("*/*/*/manifest.json"),
+                                           *video_root.glob("benchmarks/*/*/*/*/*/manifest.json")):
                         if self._read_json(video_manifest).get("owner") != "robodojo_go":
                             continue
                         directory = video_manifest.parent
@@ -1117,8 +1136,11 @@ class ResultStore:
                                        if artifact.get("kind") in {"video", "result", "log"}]}
 
     @staticmethod
-    def _task_group(task_name: str) -> str:
-        return next((group for group, tasks in TASK_GROUPS.items() if task_name in tasks), "open")
+    def _task_group(task_name: str, benchmark_id="robodojo", benchmark_version="legacy") -> str:
+        try:
+            return get_benchmark(benchmark_id, benchmark_version).tasks.get(task_name, {}).get("group", "open")
+        except ValueError:
+            return "open"  # Historical results need not retain a live registration.
 
     @staticmethod
     def _write_video_manifest(video_root: Path, relative: Path, *, identity: dict[str, Any],
@@ -1132,6 +1154,7 @@ class ResultStore:
         videos.append({"camera": camera, "filename": artifact["filename"],
                        "sha256": artifact["sha256"]})
         current.update({
+            **benchmark_identity(identity),
             "run_id": identity.get("simulation_run_id"),
             "simulation_run_id": identity.get("simulation_run_id"),
             "robodojo_run_id": identity.get("simulation_run_id"),
@@ -1149,6 +1172,9 @@ class ResultStore:
     def _public(self, manifest: dict[str, Any], directory: Path) -> dict[str, Any]:
         value = dict(manifest)
         identity = value.get("identity") or {}
+        namespace = benchmark_identity(identity)
+        value.update(namespace)
+        value["identity"] = {**identity, **namespace}
         run_id = identity.get("simulation_run_id")
         agent = self._record_steps(value) if run_id else None
         if self.history and run_id:

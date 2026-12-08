@@ -1,0 +1,40 @@
+policy_name: SlimAgent
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+
+# Robot the programs are written against (RoboDojo colour observation).
+robot: robodojo_xpl_rgb
+primitives: no-vla
+
+# Code-as-harness agent: OpenAI-compatible chat endpoint + model name.
+runtime: openai
+model: null
+max_turns: 100
+budget_s: 3600
+images: on-sim-step
+feedback: pure
+openai_options:
+  max_tokens: 8192
+  max_context_images: 40
+  history_image_cameras: [cam_head]
+  history_milestones_only: true
+  context_max_chars: 48000
+  context_keep_rounds: 8
+  tool_result_max_chars: 3200
+  nudges: 20
+  extra_body:
+    reasoning_effort: high
+
+# get_action answers "wait" within poll_s so the client can re-ask while the model thinks.
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: ./results

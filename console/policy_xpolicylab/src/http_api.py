@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import subprocess
 from datetime import datetime, timezone
@@ -281,6 +282,12 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 self._json_response(HTTPStatus.CREATED, response)
             except (PolicyAccessError, ValueError, KeyError, TypeError) as exc:
                 self._json_error(HTTPStatus.CONFLICT, "session_create_failed", str(exc))
+            except RuntimeError:
+                logging.getLogger(__name__).exception("Policy session runtime initialization failed")
+                self._json_error(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "policy_runtime_unavailable",
+                    "policy runtime is unavailable; check policy-access logs",
+                )
             return
         parts = self._session_parts(path)
         if parts is None:

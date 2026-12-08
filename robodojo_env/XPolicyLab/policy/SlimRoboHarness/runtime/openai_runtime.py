@@ -69,7 +69,7 @@ NUDGE_TEXT = (
     "called `finish`. Continue by calling the `python` tool, or call `finish`."
 )
 #: One message carries every image the turn produced; ``sources`` names the calls they came from.
-IMAGE_NOTE = "Images returned by tool call {sources}; they are not part of the text result."
+IMAGE_NOTE = "Images returned by tools follow; each image has its own source and camera label."
 
 #: ``post(url, json_body, timeout_s) -> (status_code, parsed_json_or_text)``.
 Transport = Callable[[str, dict[str, Any], float], tuple[int, Any]]
@@ -250,6 +250,7 @@ class _ContextImage:
     camera: str | None
     context: dict[str, Any] | None = None
     annotation: dict[str, Any] | None = None
+    label: dict[str, Any] | None = None
 
     def milestone_key(self) -> str | None:
         context = self.context or {}
@@ -302,6 +303,7 @@ class _Transcript:
         self, message: dict[str, Any], images: list[tuple[str, bytes]] | None = None,
         *, image_cameras: list[str | None] | None = None,
         image_contexts: list[dict[str, Any] | None] | None = None,
+        image_tool_calls: list[str | None] | None = None,
     ) -> None:
         """Append a message; a new image batch makes earlier images historical.
 
@@ -322,6 +324,11 @@ class _Transcript:
                 raise ValueError("image_contexts must match the number of images")
             if any(context is not None and not isinstance(context, dict) for context in contexts):
                 raise ValueError("image_contexts must contain checkpoint objects or None")
+            tool_calls = image_tool_calls if image_tool_calls is not None else [None] * len(images)
+            if len(tool_calls) != len(images):
+                raise ValueError("image_tool_calls must match the number of images")
+            if any(call is not None and not isinstance(call, str) for call in tool_calls):
+                raise ValueError("image_tool_calls must contain tool-call IDs or None")
             # Freeze metadata before saving it or exposing it in a future request.
             contexts = json.loads(json.dumps(contexts, ensure_ascii=False, allow_nan=False))
             if self._history_image_cameras is not None or self._history_milestones_only:
@@ -345,7 +352,9 @@ class _Transcript:
             recorded["content"] = parts_recorded
             self.messages.append(sent)
             self.recorded.append(recorded)
-            for (name, data), camera, context in zip(images, cameras, contexts, strict=True):
+            for (name, data), camera, context, tool_call in zip(
+                images, cameras, contexts, tool_calls, strict=True,
+            ):
                 sent_part = image_part(data)
                 image_ref = self._save_image(data, name)
                 recorded_part = {"type": "image_ref", "image_ref": image_ref}
@@ -354,6 +363,13 @@ class _Transcript:
                 if self._history_milestones_only and key is not None:
                     self._remove_images([part for part in self._image_parts
                                          if part.milestone_key() == key])
+                if tool_call is not None:
+                    entry.label = {
+                        "type": "text",
+                        "text": f"Image: tool_call={tool_call}; name={name}; camera={camera or 'display/unknown'}",
+                    }
+                    parts_sent.append(entry.label)
+                    parts_recorded.append(entry.label)
                 if context is not None:
                     recorded_part["context"] = context
                     recorded_part["camera"] = camera
@@ -389,7 +405,8 @@ class _Transcript:
         """Remove live context references while keeping archived PNGs and text."""
         if not parts:
             return
-        annotations = {id(part.annotation) for part in parts if part.annotation is not None}
+        annotations = {id(annotation) for part in parts
+                       for annotation in (part.annotation, part.label) if annotation is not None}
         sent_ids = {id(part.sent) for part in parts} | annotations
         recorded_ids = {id(part.recorded) for part in parts} | annotations
         for transcript, removed_ids in (
@@ -779,6 +796,11 @@ def run_openai_agent(
             choice = response["choices"][0]
             finish_reasons.append(choice.get("finish_reason"))
             message = choice.get("message") or {}
+            begin_round = getattr(arm_toolkit, "begin_decision_round", None)
+            if callable(begin_round):
+                # One slot for the entire assistant reply, including multiple
+                # Python tools. chat() retries happen before this boundary.
+                begin_round()
             calls = message.get("tool_calls") or []
             content = message.get("content")
             # A reply with no tool calls must replay with a string content: providers reject
@@ -831,7 +853,8 @@ def run_openai_agent(
             pending_images: list[tuple[str, bytes]] = []
             pending_cameras: list[str | None] = []
             pending_contexts: list[dict[str, Any] | None] = []
-            image_sources: list[str] = []
+            pending_tool_calls: list[str] = []
+            required_observations: set[int] = set()
             malformed = 0
             reads_skills = any(
                 (call.get("function") or {}).get("name") == "read_skill" for call in calls
@@ -874,9 +897,12 @@ def run_openai_agent(
                         (f"{label}.png" if not label.endswith(".png") else label, png)
                     )
                 if call_images:
-                    image_sources.append(
-                        f"{call_id} ({', '.join(name for name, _ in call_images)})"
+                    required_observations.update(
+                        len(pending_images) + position
+                        for position in getattr(result, "observation_image_indices", [])
+                        if 0 <= position < len(call_images)
                     )
+                    pending_tool_calls.extend([call_id] * len(call_images))
                     pending_images.extend(call_images)
                     cameras = result.image_cameras or [None] * len(call_images)
                     if len(cameras) != len(call_images):
@@ -916,14 +942,23 @@ def run_openai_agent(
                     terminated=arm_toolkit.robo._reported_success(),
                 )
             if pending_images:
+                # Later display/checkpoint images in the same assistant reply
+                # must not evict every post-action camera under the image cap.
+                # Preserve the image/context pairs and keep required cameras last.
+                order = sorted(range(len(pending_images)), key=lambda i: i in required_observations)
+                pending_images = [pending_images[i] for i in order]
+                pending_cameras = [pending_cameras[i] for i in order]
+                pending_contexts = [pending_contexts[i] for i in order]
+                pending_tool_calls = [pending_tool_calls[i] for i in order]
                 transcript.add(
                     {
                         "role": "user",
-                        "content": IMAGE_NOTE.format(sources="; ".join(image_sources)),
+                        "content": IMAGE_NOTE,
                     },
                     pending_images,
                     image_cameras=pending_cameras,
                     image_contexts=pending_contexts,
+                    image_tool_calls=pending_tool_calls,
                 )
                 transcript.enforce_image_limit(max_context_images)
             # `finish` only ends the episode when the toolkit actually recorded it: a call whose

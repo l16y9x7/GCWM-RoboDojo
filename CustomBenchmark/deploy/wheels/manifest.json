@@ -1,0 +1,10 @@
+[
+  {
+    "file": "websockets-14.2-cp311-cp311-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "sha256": "22441c81a6748a53bfcb98951d58d1af0661ab47a536af08920d129b4d1c3473"
+  },
+  {
+    "file": "websockets-15.0.1-cp311-cp311-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "sha256": "8dd8327c795b3e3f219760fa603dcae1dcc148172290a8ab15158cf85a953413"
+  }
+]

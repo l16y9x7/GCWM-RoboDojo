@@ -1,0 +1,41 @@
+{
+  "purpose": "XPolicyLab parent workspace configuration; exact independent runtime snapshot",
+  "source_manifest": "runtime/vendor_manifest.json",
+  "files": [
+    {
+      "path": "env_cfg/arx_x5.yml",
+      "source": "runtime/env_cfg/arx_x5.yml",
+      "sha256": "08734f93016a7e6a46e6a2426e854da1621c612bf8cd0b53be91d9da18987d49"
+    },
+    {
+      "path": "env_cfg/sim/sim_config.yml",
+      "source": "runtime/env_cfg/sim/sim_config.yml",
+      "sha256": "886e120aa993e95552b397263278d63feb5bc74b4e77255803ff9479905dfce4"
+    },
+    {
+      "path": "env_cfg/scene/default.yml",
+      "source": "runtime/env_cfg/scene/default.yml",
+      "sha256": "725ce0896dc9a8e0ae6985eefe6e490165b9313bff9e6ca9e90f606b7c75c0de"
+    },
+    {
+      "path": "env_cfg/robot/dual_x5.yml",
+      "source": "runtime/env_cfg/robot/dual_x5.yml",
+      "sha256": "58786b504343d094b2a37b3afacfd1835ea442ac941cd889c3b1c6b899241b60"
+    },
+    {
+      "path": "env_cfg/robot/_robot_info.json",
+      "source": "runtime/env_cfg/robot/_robot_info.json",
+      "sha256": "ebc8cea2886074b6ad6563d93b5695859802284b671ccf49e754fe75aff41731"
+    },
+    {
+      "path": "env_cfg/camera/camera_config.yml",
+      "source": "runtime/env_cfg/camera/camera_config.yml",
+      "sha256": "279bf3bf3f1135d879fbd030e51a7c6a0cf2c3bee2a32ec0e59791aff463fed3"
+    },
+    {
+      "path": "env_cfg/camera/template.py",
+      "source": "runtime/env_cfg/camera/template.py",
+      "sha256": "8640da515e0b33ea4a89cf619d6675e0c6bbd2c026cd6928322269e86c09e539"
+    }
+  ]
+}

@@ -34,6 +34,12 @@ Integration with the updated repository also carries forward provider-error
 classification and unique request archive numbering, so planner retries preserve
 earlier exchanges and non-retryable quota failures stop promptly.
 
+Subsequent private changes add a model-reply action boundary (including required
+current camera evidence), staged push primitives, and typed multiview geometry
+quality/provenance. These affect only Slim's runtime/API documentation; its
+ObjectSight reference intentionally differs from the shared robot API. The original
+SOURCE.json continues to describe the import baseline, not current private bytes.
+
 Changes to the repository's shared runtime are not automatically picked up here.
 Future SlimRoboHarness runtime fixes must update this private copy and its tests.
 When deliberately refreshing from the shared source, preserve namespace relocation

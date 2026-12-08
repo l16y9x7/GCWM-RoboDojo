@@ -1,0 +1,5 @@
+{
+  "source": "robodojo_env/src/eval_client/policy_access_client.py",
+  "sha256": "63d3680400f68070af30cd91a067ea8f9d25a2b899e5c15aa2580680bb83a8b3",
+  "purpose": "Standalone snapshot of console HTTP transport; legacy control key retained for wire compatibility only."
+}
