@@ -374,7 +374,6 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
     prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
     flat = " ".join(prompt.split())
-    assert "look one milestone ahead" in flat
     assert "shorter independent segment" in flat
     assert "Once its overview arrives, read the original in a later call" in flat
     assert "move the hands out of the handoff area one at a time" not in flat
@@ -391,6 +390,9 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
 
     def post(url, body, timeout_s):
         # Both the opening overview and calibration stay in the prefix.
+        opening = " ".join(part["text"] for part in body["messages"][0]["content"] if part["type"] == "text")
+        assert "When planning or revising" in opening
+        assert "across all ready milestones" in opening
         assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
                    for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]

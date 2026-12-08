@@ -740,18 +740,20 @@ Choose contact, direction, support and an observable effect. Use relevant args.
 
 ## Planning principles
 
-Before motion look one milestone ahead for useful parallel work. Prefer
-`robo.move_both` for independent actions that stay clear in either finish
-order. For coupled actions, choose paired waypoints relative to the object
-and account for whichever arm reaches its waypoint first. On a clear route,
-carry a verified load directly above its destination.
-Pair transport with preparation or retreat with the next approach. For dependencies try a
-shorter independent segment. Reassess after contact, lift, release or transfer.
+Before each motion, look across all ready milestones for work each hand can do.
+If two segments stay clear in either finish order, send both targets in one
+`robo.move_both` call. Pair two approaches, transport with preparation, or a
+retreat with the next approach. If paths converge, pair a shorter independent segment
+where possible. Take turns wherever one action depends on the other or their
+paths conflict. For coupled motion, choose waypoints relative to the object and
+allow either arm to arrive first. On a clear route, carry a verified load directly
+above its destination. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
 
-Use `robo.preview_both` for uncertain reach or separation. Rank candidates by
-clearance and test at most four total before reassessing. Stop at the first suitable
-path. Avoid Cartesian grids. Reuse checks only from unchanged starts.
+For uncertain reach or separation, preview both intended targets together with
+`robo.preview_both`. Rank candidates by clearance and test at most four total
+before reassessing. Stop at the first suitable path. Avoid Cartesian grids.
+Reuse checks only from unchanged starts.
 Inspect both outcomes. Grip commands act at motion start. Use dict(hold=True)
 to hold still. A moving side takes move_to args without arm. A gripper-only side
 takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz.

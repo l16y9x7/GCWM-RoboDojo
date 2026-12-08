@@ -387,23 +387,22 @@ def seed_workspace(workspace: Path) -> list[str]:
 MILESTONE_EXAMPLE = """\
 ## Milestone format
 
-Register the initial outcomes in dependency order. Keep their IDs when revising the plan. Example
-in progress for two placements and a requested final pose
+Keep milestone IDs when revising the plan. Here both placements are active in the
+same stage. The left hand approaches A while the right approaches B. The final pose follows both.
 
 ```json
 [
-  {"id":1,"name":"A placed","target":"A on its support","evidence":"A stays after release","status":"completed"},
+  {"id":1,"name":"A placed","target":"A on its support","evidence":"A stays after release","status":"active"},
   {"id":2,"name":"B placed","target":"B at its destination","evidence":"B stays after release","status":"active"},
   {"id":3,"name":"final pose","target":"requested arm pose","evidence":"measured pose matches","status":"pending"}
 ]
 ```
 
-Report only changed milestones, e.g.
+After Astra accepts A while B is still in progress, report only changed milestones.
 
 ```json
 [
-  {"id": 1, "status": "completed"},
-  {"id": 2, "status": "active"}
+  {"id": 1, "status": "completed"}
 ]
 ```
 
@@ -413,7 +412,11 @@ Report only changed milestones, e.g.
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "After inspecting the scene and any demo, register the requested outcomes before motion. "
+        "After inspecting the scene and any demo, register the requested outcomes in dependency order before motion. "
+        "When planning or revising, group goals whose prerequisites are met into one stage if the two hands "
+        "can advance them together. Give each independently verifiable outcome its own ID and success condition. "
+        "Use one ID for a joint outcome, such as a required relation between two objects. "
+        "Other ready IDs can advance alongside the focus set by `plan.set_next`.\n\n"
         "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"

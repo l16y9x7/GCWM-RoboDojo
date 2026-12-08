@@ -16,18 +16,28 @@ from GCWM.evidence import MilestoneRecorder
 from GCWM.harness import build_harness_prompt, seed_workspace
 
 
-def test_prompt_shows_matching_numbered_plan_and_progress_dictionaries():
+def test_prompt_shows_parallel_milestones_and_independent_completion(episode_harness):
     prompt = build_harness_prompt("")
     blocks = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
     plan, summary = [json.loads(block) for block in blocks]
     assert [item["id"] for item in plan] == [1, 2, 3]
-    assert [item["status"] for item in plan] == ["completed", "active", "pending"]
-    assert [(m["id"], m["status"]) for m in plan[:2]] == [(m["id"], m["status"]) for m in summary]
+    assert [item["status"] for item in plan] == ["active", "active", "pending"]
+    assert summary == [{"id": 1, "status": "completed"}]
     assert "only changed milestones" in prompt
     assert all(m["name"] not in {"survey", "verify"} for m in plan)
     assert all("target" in m and "evidence" in m for m in plan)
-    assert all(set(m) == {"id", "status"} for m in summary)
     assert "observation=" not in prompt
+
+    tracker = episode_harness.Plan()
+    for item in plan:
+        tracker.add_milestone(item["name"], target=item["target"], evidence=item["evidence"], status=item["status"])
+    tracker.set_next(2)
+    episode_harness.Verify().check(1, ok=True, evidence="A stayed on its support after release")
+    progress = tracker.show()
+    assert progress["next_id"] == 2
+    changes = [{"id": new["id"], "status": new["status"]} for old, new in zip(plan, progress["milestones"])
+               if old["status"] != new["status"]]
+    assert changes == summary
 
 
 @pytest.fixture
