@@ -1,0 +1,211 @@
+"""Review a grasp across primitive boundaries, using only observed RGB and jaw state."""
+
+from __future__ import annotations
+
+import math
+
+from . import views
+from .hosts.robodojo_tools import HOLD_MIN_OPENING
+
+
+def openings(state):
+    """Missing measurements must stay unknown. Zero means physically closed."""
+    result = {}
+    for arm in ("left", "right"):
+        value = state.get(f"{arm}_ee_joint_state")
+        try:
+            for _ in range(4):
+                if isinstance(value, (str, bytes)):
+                    break
+                try:
+                    value = next(iter(value))
+                except TypeError:
+                    break
+            value = float(value)
+        except (TypeError, ValueError, StopIteration):
+            continue
+        if math.isfinite(value):
+            result[arm] = round(value, 5)
+    return result
+
+
+def _moved(record):
+    return record.summary.get("steps_used", getattr(record, "env_steps", None)) != 0
+
+
+def _active_grasps(actions):
+    # CLOSE on a carry move maintains the existing grasp. A new explicit
+    # pinch starts a new attempt. A rejected zero-step command changes neither.
+    starts = {}
+    for step, record in actions.items():
+        if not _moved(record):
+            continue
+        kw = getattr(record, "kwargs", {})
+        commands = kw if record.tool == "move_both" else {kw.get("arm"): kw}
+        for arm in ("left", "right"):
+            spec = commands.get(arm) or {}
+            command = spec.get("gripper")
+            if command == -1:
+                starts.pop(arm, None)
+            elif command == 1:
+                if arm not in starts or record.tool == "grip" or (
+                    record.tool == "move_both" and "xyz" not in spec
+                ):
+                    starts[arm] = step
+    return starts
+
+
+def _warning(initial, current):
+    # These are reasons to inspect the images, never a physical failure verdict.
+    if current is None:
+        return None
+    if current <= HOLD_MIN_OPENING:
+        return "nearly closed"
+    if initial is not None and initial - current >= max(0.005, initial * 0.25):
+        return "opening narrowed"
+    return None
+
+
+def _select(capture, frames, starts):
+    """Protect closure and the largest subsequent narrowing before motion sampling."""
+    if not frames:
+        return []
+    required = [0, len(frames) - 1]
+    changes = []
+    for arm, start in starts.items():
+        close = [i for i, f in enumerate(frames) if f["step"] == start]
+        if not close:
+            continue
+        required.append(close[-1])
+        for i in range(close[-1] + 1, len(frames)):
+            a, b = (f["openings"].get(arm) for f in frames[i - 1:i + 1])
+            if a is not None and b is not None and a > b:
+                changes.append((a - b, i))
+    if changes:
+        _, index = max(changes)
+        required.extend([index - 1, index])
+    for start in starts.values():
+        following = next((i for i, f in enumerate(frames) if f["step"] > start), None)
+        if following is not None:
+            required.append(following)
+    keep = set(list(dict.fromkeys(required))[:6])
+    # Bound PNG reads on long carries. Jaw changes were measured over every frame.
+    pool = sorted(keep | {round(i * (len(frames) - 1) / 23) for i in range(24)})
+    wanted = {}
+    for i in pool:
+        f = frames[i]
+        wanted.setdefault(f["step"], set()).add(f["sim_step"])
+    loaded = {}
+    for step, numbers in wanted.items():
+        if None in numbers:
+            loaded[step, None] = dict(images=capture.snapshot(step), endpoint=True)
+        else:
+            for f in capture.candidates(step, numbers=numbers):
+                loaded[step, f["sim_step"]] = f
+    candidates = []
+    for i in pool:
+        f = frames[i]
+        source = loaded.get((f["step"], f["sim_step"]))
+        if source and source["images"]:
+            candidates.append({**source, **f, "keep": i in keep})
+    if len(candidates) <= 1:
+        return candidates
+    return views.review_frames(candidates)
+
+
+def _grasp_state(records, step):
+    actions = {r.summary["step"]: r for r in records
+               if r.stateful and r.summary.get("step") is not None and r.summary["step"] <= step}
+    return actions, _active_grasps(actions)
+
+
+def changed_grasp(capture, records, step, reviewed):
+    """Flag a new change in a held jaw before the next primitive is dispatched."""
+    actions, starts = _grasp_state(records, step)
+    if not starts or not _moved(actions[step]):
+        return None
+    current = openings(capture.records[step].get("state") or {})
+    for arm, start in starts.items():
+        if start >= step:
+            continue
+        initial = openings(capture.records[start].get("state") or {}).get(arm)
+        if initial is None:
+            continue
+        warning = _warning(initial, current.get(arm))
+        last_warning = reviewed.get((arm, start), (None, None))[1]
+        if warning and warning not in (_warning(initial, initial), last_warning):
+            return f"{arm} gripper {warning} after closure; verify object retention"
+    return None
+
+
+def grasp_review(capture, records, step, failed, reviewed):
+    """Return None for ordinary motion, () for an already reviewed grasp, or evidence."""
+    actions, starts = _grasp_state(records, step)
+    if not starts:
+        return None
+
+    def measured(index):
+        return openings(capture.records[index].get("state") or {})
+
+    end = max(i for i, r in actions.items() if _moved(r))
+    current = measured(end)
+    warnings = {arm: _warning(measured(start).get(arm), current.get(arm))
+                for arm, start in starts.items()}
+    if not failed:
+        starts = {arm: start for arm, start in starts.items() if warnings[arm]}
+        if not starts:
+            return None
+    # A failed IK call can arrive after the slip. Do not replay an identical
+    # interval, or keep warning about the same unchanged narrow grip.
+    if all((old := reviewed.get((arm, start))) and
+           (old[0] == end or (not failed and old[1] == warnings[arm]))
+           for arm, start in starts.items()):
+        return ()
+
+    first = min(starts.values())
+    frames, outcomes = [], []
+    for index, record in actions.items():
+        if index < first:
+            continue
+        summary = record.summary
+        reason = summary.get("ik_error") or summary.get("reason") or summary.get("blocked")
+        if not _moved(record):
+            outcome = "no motion"
+        elif summary.get("blocked"):
+            outcome = "blocked within pose tolerance" if summary.get("reached") is True else "blocked"
+        elif summary.get("reached") is not None:
+            outcome = "target reached" if summary["reached"] else "target missed"
+        else:
+            outcome = "executed"
+        if reason and reason is not True:
+            outcome += f" ({str(reason)[:110]})"
+        if index in starts.values() or index in (end, step) or reason or summary.get("reached") is False:
+            outcomes.append(f"step {index} {record.tool} {outcome}")
+        if not _moved(record):
+            continue
+        info = capture.frame_info(index)
+        for number, frame in enumerate(info, 1):
+            frames.append(dict(step=index, sim_step=number, openings=dict(frame.get("openings") or {})))
+        if not info:
+            frames.append(dict(step=index, sim_step=None, openings=measured(index)))
+
+    lines = ["Grasp review. Measured opening ranges from 0 (closed) to 1 (open)."]
+    for arm, start in starts.items():
+        trail = []
+        for index in [start - 1] + [i for i, r in actions.items() if i >= start and _moved(r)]:
+            value = measured(index).get(arm)
+            if value is not None:
+                trail.append(f"step {index} {value:.3f}")
+        if len(trail) > 7:
+            trail = trail[:2] + ["..."] + trail[-4:]
+        note = f" ({warnings[arm]} at step {end})" if warnings[arm] else ""
+        trend = " -> ".join(trail) or "Opening unavailable"
+        lines.append(f"{arm.capitalize()} close command at step {start}. {trend}{note}.")
+    if len(outcomes) > 5:
+        outcomes = outcomes[:3] + ["..."] + outcomes[-2:]
+    lines.append(". ".join(outcomes))
+    selected = _select(capture, frames, starts)
+    sheet = views.review_sheet(selected, step=step)
+    for arm, start in starts.items():
+        reviewed[arm, start] = (end, warnings[arm])
+    return first, end, selected, sheet, "\n".join(lines)

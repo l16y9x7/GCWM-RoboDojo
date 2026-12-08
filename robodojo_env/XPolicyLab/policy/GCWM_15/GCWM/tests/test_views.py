@@ -1,0 +1,853 @@
+"""Exercise the native archive, the Python tool and actual request assembly offline."""
+import base64
+import inspect
+import io
+import json
+from dataclasses import fields
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from GCWM._backend import CallRecord
+from GCWM.arms import ArmResult, ArmToolkit
+from GCWM.evidence import MilestoneRecorder
+from GCWM.execution_review import review_messages, reviewed_plan
+from GCWM.harness import build_harness_prompt, seed_workspace
+from GCWM.hosts.robodojo_native import NativeBackend, Steps
+from GCWM.openai_runtime import _Transcript, run_openai_agent
+from GCWM.play import build_prompt
+from GCWM.prompt import api_reference
+from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
+from GCWM.views import CAMERAS, _review_indices
+
+
+def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypatch):
+    from GCWM.play import _use_workspace
+
+    work, run = tmp_path / "workspace", tmp_path / "run"
+    seed_workspace(work)
+    tools = ArmToolkit(robot, workspace=work, images="on-sim-step", feedback="pure")
+    recorder = MilestoneRecorder(robot, work, run)
+    tools.milestone_recorder, tools.image_context_provider = recorder, recorder.drain
+    monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
+    monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
+    actions = iter([
+        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
+        ("python", {"code": "for _ in range(2):\n    v.check(1, ok=True, evidence='appears stable')"}),
+        ("finish", {"status": "success", "summary": "looks done"}),
+        ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
+        ("finish", {"status": "success", "summary": "edge checked"}),
+    ])
+    reviews, feedback = [], []
+
+    def post(url, body, timeout):
+        if "tools" not in body:
+            assert body["model"] == "gpt-6.2-astra"
+            reviews.append(body["messages"][-1]["content"])
+            decision = ({"verdict": "insufficient_evidence", "reason": "Edge occluded.",
+                         "next_check": "Show the right wrist."} if len(reviews) == 1 else
+                        {"verdict": "approved", "reason": "Edge visibly supported."})
+            message = {"content": json.dumps(decision)}
+            usage = {"prompt_tokens": 12, "completion_tokens": 3}
+        else:
+            feedback[:] = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
+            name, args = next(actions)
+            message = {"content": "", "tool_calls": [{"id": str(len(feedback)), "type": "function",
+                       "function": {"name": name, "arguments": json.dumps(args)}}]}
+            usage = {"prompt_tokens": 20, "completion_tokens": 4}
+        return 200, {"choices": [{"message": message}], "usage": usage}
+
+    with _use_workspace(work):
+        import harness.events
+        harness.events.bind(recorder)
+        stats = run_openai_agent("task", [], tools, model="gpt-6.2-sol", base_url="offline", api_key=None,
+                                 max_turns=7, budget_s=120, out_dir=run, transport=post,
+                                 review_plan=lambda: {"task_instruction": "Secure the load."})
+    assert stats["milestone_review_requests"] == 2 and stats["review_requests"] == 0
+    assert stats["input_tokens"] == 5 * 20 + 2 * 12
+    assert [len(parts) for parts in reviews] == [2, 3]  # text, overview, optional close-up
+    assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
+    assert feedback[2]["pending_milestones"] == [1]
+    assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
+    assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
+    events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+    metered = [e for e in events if e.get("role") == "milestone_verifier"]
+    assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
+    assert all(e["model"] == "gpt-6.2-astra" and e["usage"]["prompt"] == 12 for e in metered)
+
+
+def test_review_compares_to_last_kept_frame_and_preserves_endpoints():
+    # A change in just one channel gives differences of 2/3, 1 and 0
+    # relative to the most recently retained frame at each comparison.
+    frames = [
+        {"images": {"cam_head": Image.new("RGB", (640, 480), (red, 0, 0))}}
+        for red in (0, 2, 3, 3, 3)
+    ]
+    assert _review_indices(frames) == [0, 2, 4]
+    for frame in frames:
+        frame["images"]["cam_left_wrist"] = frame["images"]["cam_head"]
+        frame["images"]["cam_head"] = Image.new("RGB", (640, 480))
+    assert _review_indices(frames) == [0, 2, 4]
+
+
+@pytest.fixture
+def robot(tmp_path):
+    steps = Steps(tmp_path)
+    images = {c: np.full((480, 640, 3), color, dtype=np.uint8)
+              for c, color in zip(CAMERAS, [(255, 0, 0), (0, 255, 0), (0, 0, 255)])}
+    obs = {"state": {}, "vision": {c: {"color": a} for c, a in images.items()}}
+    steps.record(obs, {})
+    steps.record(obs, {})
+    for i in range(8):
+        images["cam_head"][0, 0] = i
+        steps.record_sim_frame(1, {"seq": i, "images": images}, tool="move_pose")
+    backend = NativeBackend(SimpleNamespace(state=steps, solved=lambda: False, _status=lambda: {}))
+    return RobodojoOfficialColourRobot(backend)
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp_path, monkeypatch, lost_response):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    original = robot._backend.execute_tool
+    dispatched = []
+
+    def simulate(name, args):
+        if name not in ("wait", "move_pose", "grip"):
+            return original(name, args)
+        dispatched.append(name)
+        outcome = {"steps_used": args.get("steps", 1)}
+        if name == "move_pose":
+            if lost_response:
+                raise TimeoutError("no motion acknowledgement")
+            outcome.update(reached=False, blocked=True, reason="path obstructed")
+        return {"step": 1, "state": {}, "log": {"result": outcome}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    code = """if robo.wait(1)['steps_used'] == 1:
+    try:
+        move = robo.move_to([0, 0, 1])
+        print(move.reached)
+    finally:
+        robo.set_gripper('right', robo.OPEN)"""
+    finish = {"status": "success", "summary": "done"}
+    turns = iter([
+        [("chain", "python", {"code": code, "image_return": "none"}), ("stale", "finish", finish)],
+        [("resume", "python", {"code": "if robo.wait(2)['steps_used'] == 2:\n    robo.wait(1)"})],
+        [("done", "finish", finish)],
+    ])
+    reviews, replies = [], []
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            replies.append(body["messages"])
+            calls = [{"id": key, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                     for key, name, args in next(turns)]
+            message = {"tool_calls": calls}
+        else:
+            assert body["model"] == "gpt-6.2-astra"
+            assert dispatched == ["wait", "move_pose"]
+            reviews.append(body["messages"][-1]["content"])
+            message = {"content": "Inspect the obstruction before continuing."}
+        return 200, {"choices": [{"message": message}]}
+
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             out_dir=tmp_path / "run", max_turns=4, budget_s=60, transport=post,
+                             execution_reviewer=True, execution_reviewer_model="gpt-6.2-astra")
+    assert stats["status"] == "completed" and stats["review_requests"] == len(reviews) == 1
+    assert dispatched == ["wait", "move_pose", "wait", "wait"]
+    feedback = {m["tool_call_id"]: json.loads(m["content"]) for m in replies[1] if m["role"] == "tool"}
+    pause = feedback["chain"]["motion_pause"]
+    assert pause["action"] == "move_pose"
+    assert pause["reason"] == ("TimeoutError: no motion acknowledgement" if lost_response else "path obstructed")
+    assert feedback["stale"]["skipped_after"] == "chain"
+    assert "execution_review" in feedback["chain"]
+    assert json.loads(reviews[0][0]["text"])["stopped_action"] == pause
+    assert any(part["type"] == "image_url" for part in reviews[0]) == (not lost_response)
+
+
+def test_grasp_change_interrupts_later_motion(robot, tmp_path, monkeypatch):
+    tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step", feedback="pure")
+    capture = robot._backend._capture
+    sent = []
+
+    def simulate(name, args):
+        sent.append(name)
+        opening = 0.20 if name == "grip" else 0.08
+        state = {"left_ee_joint_state": [opening]}
+        pixels = np.zeros((12, 16, 3), dtype=np.uint8)
+        capture.record({"state": state, "vision": {c: {"color": pixels} for c in CAMERAS}}, {})
+        return {"step": len(capture.records) - 1, "state": {"state": state},
+                "log": {"result": {"steps_used": 1, "opening": opening}}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    result = tools.execute_tool("python", {"code": "robo.set_gripper('left', robo.CLOSE)\n"
+                                             "robo.wait(1)\nrobo.set_gripper('left', robo.OPEN)"})
+    assert sent == ["grip", "wait"]
+    assert "opening narrowed" in result.result["motion_pause"]["reason"]
+    assert result.review_images[3].startswith("grasp_")
+    resumed = tools.execute_tool("python", {"code": "robo.wait(1)\nrobo.wait(1)"})
+    assert "motion_pause" not in resumed.result and sent == ["grip", "wait", "wait", "wait"]
+
+
+def test_caught_invalid_motion_still_stops_the_cell(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    result = tools.execute_tool("python", {"code": "try:\n    robo.wait(0)\nexcept ValueError:\n"
+                                             "    robo.set_gripper('left', robo.OPEN)"})
+    assert result.result["motion_pause"]["action"] == "wait"
+    assert not [r for r in robot._ledger.records if r.stateful]
+
+
+def test_lookup_and_failure_review(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
+    record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1, "reached": False})
+    result = tools._attach_images({}, True, {}, [record])
+    assert result.result["images"] == [
+        "step_0001_sim_008_overview.jpg", "step_0001_error_review.jpg",
+    ]
+    assert result.review_images == {1: "step_0001_error_review.jpg"}
+    assert result.image_cameras == [None, None]
+    overview, review = result.images
+    sheet = Image.open(io.BytesIO(overview))
+    assert sheet.size == (960, 528)
+    for point, channel in [((320, 200), 0), ((800, 100), 1), ((800, 400), 2)]:
+        assert sheet.getpixel(point)[channel] >= 250
+    # These eight frames differ by just one pixel. Only the endpoints survive.
+    review_image = Image.open(io.BytesIO(review))
+    assert review_image.size == (960, 288)
+    for offset in (0, 480):
+        for x, y, channel in [(160, 120, 0), (400, 80, 1), (400, 220, 2)]:
+            assert review_image.getpixel((offset + x, y))[channel] >= 250
+    # Human debugging retains the full archive, even before the first request.
+    folder = tmp_path / "steps" / "0001"
+    assert len(list(folder.glob("sim_*/*.png"))) == 8 * len(CAMERAS)
+    assert robot.sim_frames(1) == []
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_head", step=1, sim_step=1)
+    transcript = _Transcript(tmp_path)
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   on_sent=result.on_sent)
+    transcript.publish()
+    frames = robot.sim_frames(1)
+    assert [f["sim_step"] for f in frames] == [1, 8]
+    assert set(frames[0]["images"]) == set(CAMERAS)
+    assert set(frames[1]["images"]) == set(CAMERAS)
+    assert robot.image("cam_head", step=1)[0, 0].tolist() == [7, 7, 7]
+    assert (folder / "sim_004/cam_head.png").is_file()
+    assert (folder / "sim_001/cam_left_wrist.png").is_file()
+    assert len(json.loads((folder / "frames.json").read_text())) == 8
+    robot.show("cam_head", step=1, sim_step=1)
+    assert len(robot._take_show_requests()) == 1
+    robot.show("cam_left_wrist", step=1, sim_step=1)
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_head", step=1, sim_step=4)
+    with pytest.raises(IndexError, match="unavailable"):
+        robot.sim_frames(1, sim_step=4)
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.artifact("../sim_004/cam_head.png", step=1)
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show(step=1, sim_step=99)
+
+
+@pytest.mark.parametrize("crop_key", ["bbox", "box"])
+def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, tmp_path, crop_key):
+    capture = robot._backend._capture
+    capture.on_delivery([{"step": 0, "images": {"cam_head": None}},
+                         {"step": 1, "sim_step": 2, "images": {"cam_left_wrist": None}}])()
+    tools = ArmToolkit(robot, workspace=tmp_path / "inspect", images="on-sim-step", feedback="pure")
+    panels = [{"camera": "cam_head", "step": 0, crop_key: [10, 20, 90, 80], "marks": [49.5, 49.5]},
+              {"camera": "cam_left_wrist", "sim_step": 2},
+              {"camera": "cam_right_wrist", "sim_step": 2}]
+    result = tools.execute_tool("python", {"code": f"robo.inspect_views({panels!r})"})
+    assert result.ok and "cam_right_wrist" in result.result["value"] and "'shown': 2" in result.result["value"]
+    assert "motion" not in result.result and len(result.images) == 1
+    sheet = Image.open(io.BytesIO(result.images[0]))
+    assert sheet.format == "JPEG" and sheet.size == (960, 408)
+    assert sheet.getpixel((90, 90))[0] > 245 and sheet.getpixel((700, 150))[1] > 245
+    red, green, blue = sheet.getpixel((240, 228))
+    assert red < 50 and min(green, blue) > 200
+    assert robot.image("cam_head", step=0)[50, 50].tolist() == [255, 0, 0]
+    denied = robot.inspect_views([{"camera": "cam_right_wrist", "sim_step": 2}])
+    assert denied["shown"] == 0 and not robot._take_show_requests()
+    with pytest.raises(ValueError, match="Recent delivered endpoint steps for cam_head: 0"):
+        robot.image("cam_head", step=1)
+    with pytest.raises(ValueError, match="one crop"):
+        robot.inspect_views([{"camera": "cam_head", "box": [0, 0, 10, 10], "bbox": [5, 5, 15, 15]}])
+
+
+def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_path):
+    capture = robot._backend._capture
+    # Make the final snapshot match the last simulator frame exactly.
+    last = capture.candidates(1, last_only=True)[0]
+    for camera, data in last["images"].items():
+        capture.artifact_path(camera + ".png", 1).write_bytes(data)
+    recorder = MilestoneRecorder(
+        SimpleNamespace(state=lambda: SimpleNamespace(step=1), _backend=robot._backend),
+        tmp_path, tmp_path / "result",
+    )
+    plan = {"milestones": [{"name": "hold", "status": "completed"},
+                           {"name": "place", "status": "pending"}]}
+    recorder("verify.check", {"record": {"milestone": "hold", "ok": True, "evidence": "lifted"},
+                              "plan": plan})
+    recorder("plan.mark", {"name": "hold", "status": "completed", "plan": plan})
+    tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
+    tools.image_context_provider = recorder.drain
+    record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1})
+    tools._python = lambda code: tools._attach_images({}, True, {}, [record])
+    result = tools.execute_tool("python", {"code": "pass"})
+    transcript = _Transcript(tmp_path, history_milestones_only=True, history_image_cameras=["cam_head"])
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   image_contexts=result.image_contexts, image_cameras=result.image_cameras,
+                   on_sent=result.on_sent)
+    caption, picture = transcript.messages[0]["content"]
+    assert transcript._image_parts[0].context["plan_remaining"] == 1
+    assert transcript._image_parts[0].context["plan_total"] == 2
+    assert "lifted" in caption["text"] and "sim frame 8" in caption["text"]
+    assert caption["text"].startswith("Milestone 1 | hold | completed\nstep 1 | sim frame 8")
+    assert picture["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_right_wrist", step=1)
+    # A default lookup immediately after motion points to the new, unsent step.
+    with pytest.raises(ValueError, match="unavailable at step=1"):
+        robot.image("cam_right_wrist")
+    transcript.publish()
+    assert robot.image("cam_right_wrist").shape == (480, 640, 3)
+    original = robot.image("cam_head").copy()
+    overlay = robot.check_projection([-.18, 0, .8], observed=[195, 240], overlay=True)
+    assert overlay["in_frame"] and not np.array_equal(overlay["image"], original)
+    np.testing.assert_array_equal(robot.image("cam_head"), original)
+    for camera in CAMERAS:
+        robot.show(camera, step=1)
+        robot.show(camera, step=1, sim_step=8)
+    transcript.add({"role": "user"}, [("display_0.png", b"next")], caption_views=True)
+    assert transcript.messages[0]["content"] == [caption, picture]
+
+
+def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp_path):
+    full = api_reference(type(robot))
+    compact = api_reference(type(robot), compact=True)
+    prompt = build_prompt(SimpleNamespace(render=lambda: "Offline task"),
+                          images="on-sim-step", feedback="pure")
+    assert compact in prompt and len(compact) < len(full) / 2
+    skills, primitives = compact.split("Motion, sensing and state:")
+    for name in ("transfer", "insert", "home"):
+        assert f"robo.{name}(" in skills and f"robo.{name}(" not in primitives
+    assert "robo.handoff(" not in compact and "robo.preview_home(" not in compact
+    assert "robo.move_to(" in primitives
+    assert "robo.move_both(left, right) -> DualMove" in compact
+    assert "robo.wait(" in compact and "speed=" in compact
+    assert "*, step=-1, sim_step=None" in compact
+    assert "robo.intrinsics ->" in compact and "robo.KEEP = 0" in compact
+    assert "robo.world_map(" not in compact and "robo.backend" not in compact
+    for cls in robot.RESULT_TYPES:
+        line = next(s for s in compact.splitlines() if s.startswith(f"class {cls.__name__}("))
+        assert line == f"class {cls.__name__}(" + ", ".join(f.name for f in fields(cls)) + ")"
+
+    # Exercise the actual Python tool, including the import guard and output path.
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    detail = inspect.getdoc(robot.move_to)
+    assert detail.splitlines()[-1] in full and detail.splitlines()[-1] not in prompt
+    lookup = tools.execute_tool("python", {
+        "code": "import inspect\nprint(inspect.getdoc(robo.move_to))"
+    })
+    assert lookup.result["stdout"].strip() == detail
+    assert not tools.turns[-1]["moved"] and not tools.turns[-1]["sandbox_flags"]
+    assert "terminated=true" not in str(tools.get_tools_spec())
+
+
+def test_python_call_limit_allows_long_runs_and_stops_at_configured_boundary(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", max_turns=300)
+    for used in (100, 299):
+        tools._cell_index = used
+        result = tools.execute_tool("python", {"code": "x = 42"})
+        assert result.result["cell"] == used + 1
+        assert not tools.turn_budget_exhausted
+    refused = tools.execute_tool("python", {"code": "x = 43"})
+    assert "call budget exhausted" in refused.result["error"]
+    assert tools.turn_budget_exhausted
+    assert not (tmp_path / "work" / "cell_301.py").exists()
+
+
+def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
+    prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
+    flat = " ".join(prompt.split())
+    assert "shorter independent segment" in flat
+    assert "Once its overview arrives, read the original in a later call" in flat
+    assert "move the hands out of the handoff area one at a time" not in flat
+    for removed in ("max_context_images", "human debugging", "policy self-checks",
+                    "np.linalg.lstsq", "Scene facts / unresolved questions", "Boundary of this call",
+                    "Plan follows planning principles", "Action follows motion rules", "Module 2"):
+        assert removed not in prompt
+    for camera, meta in robot.intrinsics.items():
+        assert f"{camera}  shape={meta['shape']}  K={meta['intrinsic_matrix']}" in prompt
+    initial = [tmp_path / "steps/0000" / (c + ".png") for c in CAMERAS]
+    calls = [("python", {"code": "robo.show('cam_right_wrist', step=0)", "image_return": "none"}),
+             ("finish", {"status": "success", "summary": "offline check"})]
+    seen = []
+
+    def post(url, body, timeout_s):
+        # Both the opening overview and calibration stay in the prefix.
+        opening = " ".join(part["text"] for part in body["messages"][0]["content"] if part["type"] == "text")
+        assert "When planning or revising" in opening
+        assert "across all ready milestones" in opening
+        assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
+                   for m in body["messages"]) == 1
+        seen.append([part["image_url"]["url"] for msg in body["messages"]
+                     if isinstance(msg.get("content"), list) for part in msg["content"]
+                     if part["type"] == "image_url"])
+        name, args = calls.pop(0)
+        call = {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        return 200, {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": "", "tool_calls": [call]}}]}
+
+    run_openai_agent(prompt, initial, tools, model="offline", base_url="http://localhost/v1",
+                     api_key=None, max_turns=3, budget_s=10, out_dir=tmp_path / "run",
+                     transport=post, nudges=0, initial_image_cameras=list(CAMERAS),
+                     history_image_cameras=["cam_head"], history_milestones_only=True)
+    assert list(map(len, seen)) == [1, 2]
+    assert seen[0][0].startswith("data:image/jpeg;base64,")
+    assert seen[1][0] == seen[0][0]
+    assert seen[1][1].startswith("data:image/png;base64,")
+    assert base64.b64decode(seen[1][1].split(",")[1]) == initial[2].read_bytes()
+    robot.show("cam_left_wrist", step=0)
+
+
+def test_rejected_request_does_not_expose_opening(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    initial = [tmp_path / "steps/0000" / (c + ".png") for c in CAMERAS]
+    run = tmp_path / "run"
+    result = run_openai_agent(
+        "test", initial, tools, model="offline", base_url="http://localhost/v1",
+        api_key=None, max_turns=1, budget_s=10, out_dir=run,
+        transport=lambda *_: (400, "rejected"), initial_image_cameras=list(CAMERAS),
+    )
+    assert result["errors"]
+    assert initial[0].is_file()
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_head", step=0)
+
+
+def test_request_limit_grants_only_the_delivered_review(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    checkpoint = {"checkpoint_id": "check_1", "source": {"native_step": 1},
+                  "milestone": {"name": "grasp", "status": "failed"}}
+    pending = [("check.png", robot._backend._capture.snapshot(1)["cam_head"], "cam_head", checkpoint)]
+    tools.image_context_provider = lambda: [pending.pop()] if pending else []
+    calls = [("python", {"code": "pass"}),
+             ("python", {"code": "robo.show('cam_head', step=1, sim_step=1)"}),
+             ("finish", {"status": "success", "summary": "offline check"})]
+    images = []
+
+    def post(url, body, timeout_s):
+        images.append([part["image_url"]["url"] for msg in body["messages"]
+                       if isinstance(msg.get("content"), list) for part in msg["content"]
+                       if part["type"] == "image_url"])
+        name, args = calls.pop(0)
+        call = {"id": str(len(images)), "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+        return 200, {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": "", "tool_calls": [call]}}]}
+
+    run_openai_agent("test", [], tools, model="offline", base_url="http://localhost/v1",
+                     api_key=None, max_turns=4, budget_s=10, out_dir=tmp_path / "run",
+                     transport=post, nudges=0, max_context_images=1)
+    assert list(map(len, images)) == [0, 1, 1]
+    assert images[1][0].startswith("data:image/jpeg;base64,")
+    assert images[2][0].startswith("data:image/png;base64,")
+    assert [f["sim_step"] for f in robot.sim_frames(1)] == [1, 8]
+    robot.show("cam_right_wrist", step=1, sim_step=8)
+
+
+def test_failed_verification_reviews_once_without_motion(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    checkpoint = {"checkpoint_id": "check_1", "source": {"native_step": 1},
+                  "milestone": {"name": "grasp", "status": "failed"}}
+    tools.image_context_provider = lambda: [
+        ("check.png", robot._backend._capture.snapshot(1)["cam_head"], "cam_head", checkpoint)
+    ]
+    first = tools.execute_tool("python", {"code": "pass"})
+    assert first.result["images"] == ["check.png", "step_0001_error_review.jpg"]
+    assert first.review_images == {1: "step_0001_error_review.jpg"}
+    assert first.image_contexts == [checkpoint, None]
+    transcript = _Transcript(tmp_path)
+    transcript.add({"role": "user"}, list(zip(first.result["images"], first.images)),
+                   image_contexts=first.image_contexts, image_cameras=first.image_cameras,
+                   on_sent=first.on_sent)
+    # The budget drops the milestone before transmission. Only the review survives.
+    transcript.enforce_image_limit(1)
+    transcript.publish()
+    assert len(list((tmp_path / "images").iterdir())) == 2
+    # The dropped checkpoint cannot grant access to a distinct final snapshot.
+    assert robot.image("cam_head", step=1)[0, 0].tolist() == [7, 7, 7]
+    assert robot.image("cam_right_wrist", step=1)[0, 0].tolist() == [0, 0, 255]
+    assert [f["sim_step"] for f in robot.sim_frames(1)] == [1, 8]
+    again = tools.execute_tool("python", {"code": "pass"})
+    assert again.result["images"] == ["check.png"]
+
+
+def _motion(robot, name, kwargs, samples, **summary):
+    capture = robot._backend._capture
+    state = dict(capture.records[-1]["state"])
+    step = len(capture.records)
+    for index, opening in enumerate(samples):
+        state["left_ee_joint_state"] = [opening]
+        images = {camera: np.full((12, 16, 3), index * 8, dtype=np.uint8) for camera in CAMERAS}
+        capture.record_sim_frame(step, dict(seq=index, images=images, gripper_state=state), tool=name)
+    capture.record({"state": state}, {})
+    record = robot._ledger.open(name, kwargs, stateful=True)
+    record.summary.update(step=step, steps_used=len(samples), **summary)
+    return record
+
+
+def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    close = _motion(robot, "grip", dict(arm="left", gripper=1), [.9, .6, .3, .12, .027])
+    ordinary = tools._attach_images({}, True, {}, [close])
+    assert len(ordinary.images) == 1 and ordinary.review_images == {}
+    lift = _motion(robot, "move_pose", dict(arm="left", gripper=1, xyz=[0, 0, 1]),
+                   [.027, .026, .025, 0, 0, 0, 0], reached=True)
+    result = tools._attach_images({}, True, {}, [lift])
+    assert result.result["images"][-1] == "grasp_0002_0003_review.jpg"
+    assert result.review_images == {3: "grasp_0002_0003_review.jpg"}
+    assert len(result.images) == 2
+    assert Image.open(io.BytesIO(result.images[-1])).size == (960, 864)
+    transcript = _Transcript(tmp_path)
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   image_contexts=result.image_contexts, on_sent=result.on_sent, caption_views=True)
+    parts = transcript.messages[-1]["content"]
+    assert parts[-1]["type"] == "image_url"
+    caption = parts[-2]["text"]
+    assert "step 2 0.027 -> step 3 0.000" in caption and "target reached" in caption
+    assert "likely cause" not in caption  # Guidance lives in the prompt; captions carry observations.
+    assert robot.sim_frames(2) == []
+    transcript.publish()
+    assert [f["sim_step"] for f in robot.sim_frames(2)] == [1, 5]
+    assert [f["sim_step"] for f in robot.sim_frames(3)] == [1, 3, 4, 7]
+    assert all(set(f["images"]) == set(CAMERAS) for f in robot.sim_frames(3))
+    blocked = _motion(robot, "move_pose", dict(arm="left", gripper=1), [], reached=False)
+    assert not tools._attach_images({}, True, {}, [blocked]).images
+    assert tools._error_review(4, {}, {}) is None
+
+
+@pytest.mark.parametrize("mode", ["advice", "timeout", "empty", "disabled"])
+def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, monkeypatch, mode):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    execute = tools.execute_tool
+    slip = {}
+
+    def action(name, args):
+        if name == "python" and args["code"] == "lift":
+            _motion(robot, "grip", dict(arm="left", gripper=1), [.6, .2, .027])
+            lift = _motion(robot, "move_pose", dict(arm="left", xyz=[0, 0, 1]),
+                           [.027, .026, 0, 0], reached=True)
+            result = tools._attach_images({}, True, {}, [lift])
+            slip["label"] = result.review_images[3]
+            return result
+        result = execute(name, args)
+        if name == "python" and result.images:
+            # A later verification can return an overview of the same failed step.
+            # Include a fresh, real montage alongside the requested original.
+            montage = robot._backend._capture.candidates(3, last_only=True)[0]
+            from GCWM.views import overview
+            result.images.append(overview(montage["images"], step=3))
+            result.image_cameras.append(None)
+            result.result["images"].append("recheck.jpg")
+            result.review_images[3] = "recheck.jpg"
+        return result
+
+    monkeypatch.setattr(tools, "execute_tool", action)
+    actions = iter([("python", {"code": "lift"}),
+                    ("python", {"code": "robo.show('cam_left_wrist', step=3, sim_step=1)"}),
+                    ("finish", {"status": "success", "summary": "checked"})])
+    actor, reviewer = [], []
+    intent = "Lift straight and keep the wrist angle fixed."
+    advice = "The fingers close further on the lift. Check whether the edge slips before changing contact."
+
+    def post(url, body, timeout_s):
+        if "tools" not in body:
+            reviewer.append((body, timeout_s, robot.sim_frames(3)))
+            if mode == "timeout":
+                raise TimeoutError("offline")
+            return 200, {"choices": [{"message": {"content": advice if mode == "advice" else ""}}],
+                         "usage": {"prompt_tokens": 12, "completion_tokens": 7,
+                                   "prompt_tokens_details": {"cached_tokens": 2}}}
+        assert body["model"] == "offline"
+        actor.append(json.loads(json.dumps(body["messages"])))
+        name, args = next(actions)
+        call = {"id": str(len(actor)), "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+        return 200, {"choices": [{"message": {"content": intent, "tool_calls": [call]}}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 3}}
+
+    run = tmp_path / "run"
+    reviewer_model = "offline-review" if mode in ("advice", "disabled") else None
+    stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline", base_url="offline",
+                             api_key=None, max_turns=4, budget_s=120, out_dir=run, transport=post,
+                             execution_reviewer_model=reviewer_model, execution_reviewer_max_tokens=4096,
+                             execution_reviewer_reasoning_effort="high" if mode == "advice" else None,
+                             execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "medium"},
+                             review_plan=lambda: {"goal": "lift the load", "milestone_hint": "pickup",
+                                                  "milestone_target": "clear the support"})
+    assert len(actor) == 3 and stats["errors"] == [] and stats["status"] == "completed"
+    assert len(reviewer) == stats["review_requests"] == (mode != "disabled")
+    assert stats["requests"] == len(actor) + len(reviewer)
+    assert stats["models"] == (["offline", "offline-review"] if mode == "advice" else ["offline"])
+    assert stats["input_tokens"] == (72 if mode in ("advice", "empty") else 60)
+    assert stats["output_tokens"] == (16 if mode in ("advice", "empty") else 9)
+    assert stats["cached_input_tokens"] == (2 if mode in ("advice", "empty") else 0)
+    feedback = json.loads(next(m["content"] for m in actor[1] if m["role"] == "tool"))
+    if mode == "advice":
+        assert feedback["execution_review"] == {"step": 3, "advice": advice}
+    else:
+        assert "execution_review" not in feedback
+        assert "Measured opening" in str(actor[1][-1]["content"])
+    assert any(p.get("image_url", {}).get("url", "").startswith("data:image/png")
+               for p in actor[2][-1]["content"])
+    if reviewer:
+        body, timeout, visible = reviewer[0]
+        assert visible == [] and 30 < timeout <= 60 and body["model"] == (reviewer_model or "offline")
+        assert body["reasoning_effort"] == ("high" if mode == "advice" else "medium")
+        assert body["max_tokens"] == 4096
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        context, image = body["messages"][1]["content"]
+        evidence = json.loads(context["text"])
+        assert evidence["actor_intent"] == intent and evidence["milestone_target"] == "clear the support"
+        assert [a["action"] for a in evidence["recent_actions"]] == ["grip", "move_pose"]
+        assert "0.027" in evidence["motion_evidence"] and "ACTOR_PRIVATE_HISTORY" not in str(body)
+        assert image == actor[1][-1]["content"][-1]
+        events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+        logged = [e for e in events if e.get("role") == "execution_reviewer"]
+        assert len(logged) == 1 and logged[0]["image"] == slip["label"]
+        assert logged[0]["model"] == body["model"]
+        assert logged[0]["reasoning_effort"] == body["reasoning_effort"]
+        assert logged[0]["ok"] == (mode == "advice")
+        if mode == "empty":
+            assert logged[0]["choice_count"] == 1 and logged[0]["content_chars"] == 0
+            assert logged[0]["has_tool_calls"] is False
+
+
+@pytest.mark.parametrize(("entry", "outcome"), [
+    ("give_up", "approved"), ("finish:stuck", "denied"), ("finish:failure", "approved"),
+    ("give_up", "malformed"), ("give_up", "timeout"), ("give_up", "blocked_home"),
+    ("give_up", "truncated_home"), ("give_up", "no_image"), ("give_up", "episode_over"),
+    ("finish:stuck", "mixed"), ("give_up", "mixed"),
+])
+def test_give_up_requires_independent_astra_approval_and_measured_home(robot, tmp_path, monkeypatch, entry, outcome):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    reason = "The load is out of reach after the alternative approach."
+    task = "Move the load to the support."
+    avoid = [[[.1, .2, .3], [.2, .3, .4]]]
+    state = {"step": 1, "truncated": False, "left_gripper": .6}
+    plan = {"milestone_id": 1, "milestones": [{"id": 1, "name": "support", "status": "active"}]}
+    monkeypatch.setattr(robot, "_summary_dict", lambda: state)
+    monkeypatch.setattr(robot, "_last_state", SimpleNamespace(task=task))
+    if outcome == "no_image":
+        monkeypatch.setattr(robot._backend._capture, "snapshot", lambda step: {})
+    sequence, reviews, actor_feedback = [], [], []
+    external_stop = False
+
+    def home(*, arm, avoid):
+        sequence.append(("home", arm, avoid))
+        return SimpleNamespace(reached=outcome != "blocked_home", blocked=outcome == "blocked_home",
+                               truncated=outcome == "truncated_home", reason=None, steps_used=5)
+
+    monkeypatch.setattr(robot, "home", home)
+
+    def post(url, body, timeout):
+        nonlocal external_stop
+        if "tools" not in body:
+            sequence.append("review")
+            reviews.append((body, timeout))
+            if outcome == "timeout":
+                raise TimeoutError
+            if outcome == "episode_over":
+                external_stop = True
+            verdict = {"approved": outcome != "denied", "reason": "Inspect the far edge."}
+            if outcome == "malformed":
+                verdict["approved"] = "true"
+            return 200, {"choices": [{"message": {"content": json.dumps(verdict)}}],
+                         "usage": {"prompt_tokens": 11, "completion_tokens": 5}}
+        if sequence:
+            actor_feedback.extend(json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool")
+            external_stop = True  # The environment ends our test after the actor receives the decision.
+            return 200, {"choices": [{"message": {"content": "Inspect the scene again."}}]}
+        sequence.append("actor")
+        name, _, status = entry.partition(":")
+        payload = {"summary": reason, "status": status} if status else {"reason": reason}
+        payload["avoid"] = avoid
+        calls = [{"id": "request-stop", "type": "function",
+                  "function": {"name": name, "arguments": json.dumps(payload)}}]
+        if outcome == "mixed":
+            calls.append({"id": "premature-finish", "type": "function", "function": {
+                "name": "finish", "arguments": json.dumps({"status": "success", "summary": "done"})}})
+        return 200, {"choices": [{"message": {"content": "", "tool_calls": calls}}]}
+
+    stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline-actor", base_url="offline",
+                             api_key=None, max_turns=3, budget_s=240, out_dir=tmp_path / "run",
+                             transport=post, retries=0, should_stop=lambda: external_stop, review_plan=lambda: plan,
+                             execution_reviewer=False, execution_reviewer_model="another-model",
+                             execution_reviewer_reasoning_effort="high", execution_reviewer_max_tokens=4096,
+                             extra_body={"max_completion_tokens": 8192, "reasoning_effort": "low"})
+    expected_review = outcome not in ("no_image", "mixed")
+    assert len(reviews) == stats["give_up_requests"] == int(expected_review)
+    assert stats["review_requests"] == 0 and not stats["errors"]
+    if expected_review:
+        body, timeout = reviews[0]
+        assert body["model"] == "gpt-6.2-astra" and body["reasoning_effort"] == "high"
+        assert body["max_completion_tokens"] == 4096 and "max_tokens" not in body and timeout == 90
+        context, image = body["messages"][1]["content"]
+        evidence = json.loads(context["text"])
+        assert evidence["state"] == state and evidence["plan"] == plan and evidence["task"] == task
+        assert evidence["give_up_reason"] == reason and evidence["home_avoid"] == avoid
+        assert image["image_url"]["url"].startswith("data:image/jpeg") and "ACTOR_PRIVATE_HISTORY" not in str(body)
+        assert sequence[:2] == ["actor", "review"]
+    expected_home = outcome in ("approved", "blocked_home", "truncated_home")
+    assert [item for item in sequence if isinstance(item, tuple)] == ([("home", "both", avoid)] if expected_home else [])
+    if outcome == "approved":
+        assert tools.finish["status"] == "abandoned" and tools.finish["home"]["reached"]
+        assert tools.finish["give_up_review"]["approved"] and tools.finish["summary"] == reason
+        assert stats["requests"] == 2 and stats["input_tokens"] == 11 and stats["output_tokens"] == 5
+    else:
+        assert tools.finish is None
+        if outcome == "mixed":
+            assert len(actor_feedback) == 2 and all("alone" in f["error"] for f in actor_feedback)
+        elif outcome != "episode_over":
+            feedback = actor_feedback[0]
+            assert feedback["give_up_review"]["approved"] is expected_home
+            if outcome == "denied":
+                assert feedback["give_up_review"]["reason"] == "Inspect the far edge."
+            if expected_home:
+                assert "error" in feedback and "home" in feedback
+
+
+def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.3, .12])
+    move = _motion(robot, "move_pose", dict(arm="left", gripper=0), [.09, .04],
+                   reached=True, blocked="arm stopped short")
+    result = tools._attach_images({}, True, {}, [move])
+    caption = result.image_contexts[-1]["grasp_review"]
+    assert "blocked within pose tolerance (arm stopped short)" in caption
+    assert "target reached" not in caption
+    assert "Measured opening" in caption
+
+
+def test_expert_remembers_only_observed_failures_for_the_active_milestone(robot, tmp_path, monkeypatch):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    actions = iter(["first", "repeat", "unclear", "switch", "other", "return", "finish"])
+    plan = {"milestone_id": 1}
+    steps = {"first": 1, "repeat": 2, "unclear": 3, "other": 4}
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, "PNG")
+    feedback, expert_inputs = [], []
+
+    def execute(name, args):
+        if name == "finish":
+            tools.finish = {"status": "stuck"}
+            return ArmResult({})
+        action = args["code"]
+        if action in ("switch", "return"):
+            plan["milestone_id"] = 2 if action == "switch" else 1
+            return ArmResult({})
+        return ArmResult({"images": ["view.png"]}, [buffer.getvalue()],
+                         review_images={steps[action]: "view.png"})
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            previous = [m for m in body["messages"] if m["role"] == "tool"]
+            if previous:
+                feedback.append(json.loads(previous[-1]["content"]))
+            action = next(actions)
+            fn = {"name": "finish" if action == "finish" else "python",
+                  "arguments": json.dumps({"code": action})}
+            reply = {"content": "test intent", "tool_calls": [{"id": action, "type": "function", "function": fn}]}
+        else:
+            context = json.loads(body["messages"][1]["content"][0]["text"])
+            expert_inputs.append(context)
+            step = context["step"]
+            failure = {"approach": "same contact" if step != 2 else "rephrased contact",
+                       "evidence": "object stayed on support", "retry_if": "contact changes",
+                       "repeat_of": 1 if step == 2 else None}
+            reply = {"content": json.dumps({"advice": "inspect contact",
+                                             "failure": None if step == 3 else failure})}
+        return 200, {"choices": [{"message": reply}]}
+
+    monkeypatch.setattr(tools, "execute_tool", execute)
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             max_turns=12, budget_s=60, out_dir=tmp_path / "run", transport=post,
+                             execution_reviewer=True, review_plan=lambda: dict(plan))
+    assert stats["review_requests"] == 4
+    assert [len(item.get("prior_failures", [])) for item in expert_inputs] == [0, 1, 1, 0]
+    assert feedback[0]["execution_review"]["failed_approach"]["attempts"] == 1
+    assert feedback[1]["execution_review"]["failed_approach"]["attempts"] == 2
+    assert "failed_approach" not in feedback[2]["execution_review"]
+    assert "prior_failed_approaches" not in feedback[3]
+    recalled = feedback[5]["prior_failed_approaches"]
+    assert recalled["milestone_id"] == 1 and [e["step"] for e in recalled["entries"]] == [1]
+    saved = json.loads((tools.workspace / "harness/failed_approaches.json").read_text())
+    assert [e["last_step"] for e in saved["1"]] == [2]
+    assert [e["step"] for e in saved["2"]] == [4]
+
+
+def test_late_failed_check_uses_its_milestone_even_after_switch():
+    previous, current = {"milestone_id": 1}, {"milestone_id": 2}
+    result = ArmResult({}, image_contexts=[{"source": {"native_step": 9},
+                                            "milestone": {"id": 1, "issue": "failed"}}])
+    assert reviewed_plan(result, 9, previous, current)["milestone_id"] == 1
+    assert reviewed_plan(result, 10, previous, current).get("milestone_id") is None
+
+
+def test_paired_review_uses_only_the_milestone_linked_to_the_blocked_arm():
+    arms = {"left": {"reached": True, "blocked": True}, "right": {"reached": True}}
+    record = CallRecord(0, "move_both", {"left": {"xyz": [0, 0, 1]}, "right": {"xyz": [1, 0, 1]}},
+                        0, 1, True, True, summary={"step": 3, "blocked": True, "arms": arms})
+    current = {"milestone_id": 4}
+    result = ArmResult({})
+    assert "milestone_id" not in reviewed_plan(result, 3, current, current, [record])
+    result.image_contexts.append({"source": {"native_step": 3}, "milestone": {
+        "id": 5, "issue": "failed", "verification": {"ok": False, "arm": "left"},
+    }})
+    plan = reviewed_plan(result, 3, current, current, [record])
+    messages = review_messages(result, 3, "view.jpg", {}, "place", plan, [record], [])
+    evidence = json.loads(messages[-1]["content"][0]["text"])
+    assert evidence["milestone_id"] == evidence["checks"][0]["id"] == 5
+    assert evidence["checks"][0]["arm"] == "left"
+    assert evidence["recent_actions"][0]["outcome"]["arms"] == arms
+
+
+def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "move_both", dict(left=dict(gripper=1), right=dict(gripper=-1)), [.6, .2])
+    lift = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.2, .2], reached=True)
+    assert len(tools._attach_images({}, True, {}, [lift]).images) == 1
+    _motion(robot, "move_pose", dict(arm="left", gripper=-1), [], reached=False, ik_error="unreachable")
+    checkpoint = {"checkpoint_id": "check_1", "source": {"native_step": 4},
+                  "milestone": {"name": "lift", "status": "active", "verification": {"ok": False}}}
+    tools.image_context_provider = lambda: [("check.png", b"checkpoint", "overview", checkpoint)]
+    result = tools.execute_tool("python", {"code": "pass"})
+    assert result.result["images"] == ["check.png", "grasp_0002_0003_review.jpg"]
+    text = result.image_contexts[-1]["grasp_review"]
+    assert "Left close command at step 2" in text and "step 4 move_pose no motion (unreachable)" in text
+    assert "Right close command" not in text
+    release = _motion(robot, "grip", dict(arm="left", gripper=-1), [.4, 1])
+    assert len(tools._attach_images({}, True, {}, [release]).images) == 1
+    assert tools._error_review(5, {}, {})[0] == "step_0005_error_review.jpg"
+
+
+def test_regrasp_resets_history_and_narrowing_during_other_arm_motion_triggers_review(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.04, 0])
+    _motion(robot, "grip", dict(arm="left", gripper=-1), [.5, 1])
+    _motion(robot, "grip", dict(arm="left", gripper=1), [.5, .24])
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.19, .15], reached=True)
+    result = tools._attach_images({}, True, {}, [move])
+    assert result.result["images"][-1] == "grasp_0004_0005_review.jpg"
+    assert "opening narrowed" in result.image_contexts[-1]["grasp_review"]
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.15, .14], reached=True)
+    assert len(tools._attach_images({}, True, {}, [move]).images) == 1
+    tools._image_return_override = "none"
+    move = _motion(robot, "move_pose", dict(arm="right", gripper=0), [.12, 0], reached=True)
+    assert tools._attach_images({}, True, {}, [move]).images == []

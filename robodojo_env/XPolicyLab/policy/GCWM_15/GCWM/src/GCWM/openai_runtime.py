@@ -1,0 +1,1462 @@
+# Copyright 2026 PyRUA-Lean Contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+"""The agent loop: an OpenAI chat-completions conversation that calls the robot's tools.
+
+The loop talks to *any* OpenAI-compatible ``/v1/chat/completions`` endpoint (a gateway, a
+local SGLang / vLLM server) with function calling, and executes the tools in-process through
+:class:`GCWM.arms.ArmToolkit` (no subprocess).
+
+Protocol (one episode):
+
+1. The first user message carries the full prompt text and the task card
+   images as ``image_url`` data URIs.
+2. Each assistant reply may carry ``tool_calls``; they are executed in order
+   through ``ArmToolkit.execute_tool`` and answered with one ``tool`` message
+   each.  Images returned by a tool (``on-motion`` or ``robo.show()``) cannot
+   travel in a ``tool`` message under the OpenAI schema, so they follow in one
+   extra ``user`` message that names the tool call they belong to.
+3. The actor reports success with ``finish`` or requests ``give_up``. An approved
+   early stop finishes after homing. The environment, decision budget, deadline
+   and provider or protocol errors can also end the episode.
+
+Everything the model saw and said is written to ``messages.json`` (images
+replaced by references to PNG files under ``images/``), every request to
+``openai_events.jsonl``, and the ``generation`` record (``input_tokens`` includes cached
+tokens) goes into
+``result.json`` by :mod:`GCWM.play`.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
+from .execution_review import (
+    ASTRA_MODEL, GIVE_UP_MODEL, GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
+    parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
+)
+from .milestone_status import milestone_status, review_reason
+from .views import frame_label
+
+#: Retries of one chat request on transport / 5xx / 429 errors (env override).
+DEFAULT_RETRIES = int(os.environ.get("GCWM_OPENAI_RETRIES", "10"))
+#: A rate limit (HTTP 429) is waited out, not counted against ``retries``: backoff doubling from
+#: 5 s to RATE_LIMIT_MAX_WAIT_S, with jitter, for as long as the episode's own time allows.  With
+#: many episodes sharing one gateway key, counting 429s against ``retries`` ended episodes at
+#: their first request.
+RATE_LIMIT_MAX_WAIT_S = float(os.environ.get("GCWM_RATE_LIMIT_MAX_WAIT_S", "120"))
+#: Seconds one chat request may take (a 40-call episode on a slow model needs it).
+DEFAULT_TIMEOUT_S = float(os.environ.get("GCWM_OPENAI_TIMEOUT_S", "180"))
+#: Reminders sent when the model replies without a tool call before the episode is over.
+DEFAULT_NUDGES = 2
+NUDGE_TEXT = (
+    "The episode is not over: the simulator has not reported success and you have not "
+    "called `finish`. Continue with `python`, report observed success with `finish`, "
+    "or request an independently reviewed stop with `give_up`."
+)
+
+#: ``post(url, json_body, timeout_s) -> (status_code, parsed_json_or_text)``.
+Transport = Callable[[str, dict[str, Any], float], tuple[int, Any]]
+
+
+class OpenAIRuntimeError(RuntimeError):
+    """The provider failed for good (after the retries)."""
+
+
+# -- images ---------------------------------------------------------------------
+
+
+def _resize_png(data: bytes, max_side: int) -> tuple[bytes, float]:
+    """Downscale ``data`` so its longer side is ``max_side``; returns (png, scale)."""
+
+    if not max_side:
+        return data, 1.0
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data))
+    longest = max(image.size)
+    if longest <= max_side:
+        return data, 1.0
+    scale = max_side / longest
+    resized = image.resize(
+        (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+    )
+    buffer = io.BytesIO()
+    resized.save(buffer, format="PNG")
+    return buffer.getvalue(), scale
+
+
+def image_part(data: bytes) -> dict[str, Any]:
+    """Preserve the preview or original's actual media type in the outgoing request."""
+
+    mime = "image/jpeg" if data.startswith(b"\xff\xd8") else "image/png"
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")},
+    }
+
+
+def openai_tools(spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert the toolkit's tool specs (``input_schema``) to OpenAI ``tools``."""
+
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["input_schema"],
+            },
+        }
+        for tool in spec
+    ]
+
+
+# -- transport ------------------------------------------------------------------
+
+
+def httpx_transport(api_key: str | None) -> Transport:
+    """The default transport: one ``httpx`` client, bearer auth, JSON in and out."""
+
+    import httpx
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    client = httpx.Client(headers=headers, timeout=None, trust_env=True)
+
+    def post(url: str, body: dict[str, Any], timeout_s: float) -> tuple[int, Any]:
+        response = client.post(url, json=body, timeout=timeout_s)
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = response.text
+        return response.status_code, payload
+
+    return post
+
+
+def _is_image_policy_block(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error", payload)
+    if not isinstance(error, dict) or error.get("code") != "content_policy_violation":
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and message.casefold().startswith("image processing blocked")
+
+
+# -- the loop -------------------------------------------------------------------
+
+
+def _milestone_caption(context: dict[str, Any]) -> str:
+    """Only task evidence belongs next to the image. Keep archive metadata on disk."""
+    milestone = context["milestone"]
+    source = context.get("source") or {}
+    step = source.get("native_step")
+    status = milestone_status(milestone["status"])
+    number = milestone.get("id")
+    heading = f"Milestone {number}" if number is not None else "Milestone"
+    lines = [f"{heading} | {milestone['name']} | {status}"]
+    if context.get("also_action"):
+        lines.append(_view_caption(context["also_action"]))
+    elif step is not None:
+        lines.append(frame_label(step))
+    if issue := review_reason(milestone):
+        lines.append(f"Check — {issue}")
+    verification = milestone.get("verification") or {}
+    decision = verification.get("acceptance") or {}
+    evidence_label = "Sol claim" if decision else ("Evidence" if verification else "Criterion")
+    seen = set()
+    for label, value in (
+        ("Target", milestone.get("target")),
+        (evidence_label, verification.get("evidence") or milestone.get("evidence")),
+        (f"Astra ({decision.get('verdict')})", decision.get("reason")),
+        ("Next check", decision.get("next_check")),
+        ("Note", milestone.get("note")),
+    ):
+        text = " ".join(str(value or "").split())
+        if text and text not in seen:
+            lines.append(f"{label} — {text}")
+            seen.add(text)
+    return "\n".join(lines)
+
+
+def _view_caption(name: str) -> str:
+    match = re.fullmatch(r"step_(\d+)_(?:sim_(\d+)|final)_overview\.jpg", name)
+    if match:
+        return frame_label(*match.groups())
+    match = re.fullmatch(r"step_(\d+)_error_review\.jpg", name)
+    if match:
+        return frame_label(match[1])
+    match = re.fullmatch(r"original_step_(\d+)_(initial|final|sim_\d+)_cam_(.+)\.png", name)
+    if match:
+        camera = match[3].replace("_", " ").upper()
+        frame = match[2][4:] if match[2].startswith("sim_") else None
+        return f"{camera} | {frame_label(match[1], frame)}"
+    return f"Tool image | {name}"
+
+
+@dataclass
+class _ContextImage:
+    sent: dict[str, Any]
+    recorded: dict[str, Any]
+    camera: str | None
+    context: dict[str, Any] | None = None
+    annotation: dict[str, Any] | None = None
+    on_sent: Callable[[], None] | None = None
+    opening: bool = False
+    action_frame: tuple[int, str] | None = None
+
+    def milestone_key(self) -> int | str | None:
+        context = self.context or {}
+        milestone = context.get("milestone")
+        if not isinstance(milestone, dict) or not context.get("checkpoint_id"):
+            return None
+        name = milestone.get("name")
+        if (
+            self.camera in {"overview", "cam_head"} and isinstance(name, str) and name.strip()
+            and milestone.get("status") in {"active", "completed", "confirmed", "failed", "blocked"}
+        ):
+            return milestone.get("id") or name
+        return None
+
+    def merge_same_frame(self, previous: _ContextImage) -> bool:
+        """A plan mark can follow verification of the exact same observation."""
+        old, new = previous.context or {}, self.context or {}
+        before, after = old.get("source") or {}, new.get("source") or {}
+        if (
+            before.get("native_step") != after.get("native_step")
+            or milestone_status(old["milestone"]["status"]) != milestone_status(new["milestone"]["status"])
+            or review_reason(old["milestone"]) != review_reason(new["milestone"])
+            or self.sent != previous.sent
+        ):
+            return False
+        milestone = dict(new["milestone"])
+        for field in ("verification", "note", "target"):
+            if not milestone.get(field):
+                milestone[field] = old["milestone"].get(field)
+        self.context = {**new, "milestone": milestone}
+        return True
+
+
+class _Transcript:
+    """The messages the model sees, plus a copy with images swapped for file references."""
+
+    def __init__(
+        self, out_dir: Path, *, history_image_cameras: list[str] | tuple[str, ...] | None = None,
+        history_milestones_only: bool = False,
+    ) -> None:
+        if history_image_cameras is not None and (
+            not isinstance(history_image_cameras, (list, tuple))
+            or any(not isinstance(camera, str) or not camera for camera in history_image_cameras)
+        ):
+            raise ValueError("history_image_cameras must be a list of camera names or None")
+        self.messages: list[dict[str, Any]] = []  # what is sent to the model
+        self.recorded: list[dict[str, Any]] = []  # same, images as {"image_ref": path}
+        self.images_dir = out_dir / "images"
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self._image_index = 0
+        self._history_image_cameras = (
+            frozenset(history_image_cameras) if history_image_cameras is not None else None
+        )
+        self._history_milestones_only = history_milestones_only
+        self._image_parts: list[_ContextImage] = []
+
+    def _save_image(self, data: bytes, name: str) -> str:
+        self._image_index += 1
+        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
+        path = self.images_dir / f"{self._image_index:03d}_{safe}"
+        if data.startswith(b"\xff\xd8"):
+            path = path.with_suffix(".jpg")
+        elif not path.suffix or path.suffix in (".jpg", ".jpeg"):
+            path = path.with_suffix(".png")
+        path.write_bytes(data)
+        return str(path)
+
+    def publish(self) -> None:
+        """Allow lookup only for views that survived filtering in a successful request."""
+        for image in self._image_parts:
+            if image.on_sent is not None:
+                image.on_sent()
+                image.on_sent = None
+
+    def add(
+        self, message: dict[str, Any], images: list[tuple[str, bytes]] | None = None,
+        *, image_cameras: list[str | None] | None = None,
+        image_contexts: list[dict[str, Any] | None] | None = None,
+        caption_views: bool = False,
+        captions: dict[str, str] | None = None,
+        overview_sources: dict[tuple[int, str], str] | None = None,
+        on_sent: dict[str, Callable[[], None]] | None = None,
+        opening: bool = False,
+        image_limit: int | None = None,
+    ) -> None:
+        """Append ``message``; ``images`` (name, png) become content parts of a user message."""
+
+        sent = dict(message)
+        recorded = dict(message)
+        superseded: list[_ContextImage] = []
+        if images:
+            parts_sent: list[dict[str, Any]] = []
+            parts_recorded: list[dict[str, Any]] = []
+            text = message.get("content")
+            if isinstance(text, str) and text:
+                parts_sent.append({"type": "text", "text": text})
+                parts_recorded.append({"type": "text", "text": text})
+            elif isinstance(text, list):
+                parts_sent.extend(text)
+                parts_recorded.extend(text)
+            cameras = image_cameras if image_cameras is not None else [None] * len(images)
+            contexts = image_contexts if image_contexts is not None else [None] * len(images)
+            if any(len(values) != len(images) for values in (cameras, contexts)):
+                raise ValueError("image metadata must match the number of images")
+            previous_count = len(self._image_parts)
+            frames = {name: key for key, name in (overview_sources or {}).items()}
+            # Only point back to an earlier picture when this request cannot
+            # evict it for capacity. Keep the original wire prefix unchanged.
+            reuse = self._history_milestones_only and (
+                image_limit is None or previous_count + len(images) <= image_limit
+            )
+            latest = {}
+            history = self._latest_checkpoints() if self._history_milestones_only else {}
+            completion = None
+            if not self._history_milestones_only:
+                for part in self._image_parts:
+                    if (self._history_image_cameras is not None
+                            and part.camera not in self._history_image_cameras):
+                        superseded.append(part)
+                    elif (key := part.milestone_key()) is not None:
+                        latest[key] = part
+            # The latest diagnosed view also survives a one-image context limit.
+            diagnosed = captions if not opening and captions else {}
+            batch = zip(images, cameras, contexts, strict=True)
+            for (name, data), camera, context in sorted(
+                batch, key=lambda item: (item[0][0] in diagnosed,
+                                         bool((item[2] or {}).get("grasp_review")), item[2] is None)
+            ):
+                sent_part = image_part(data)
+                if (reuse and name.startswith("official_demo_") and
+                        any(p.opening and p.sent == sent_part for p in self._image_parts)):
+                    note = {"type": "text", "text": "Same official demo grid as in the opening message."}
+                    parts_sent.append(note)
+                    parts_recorded.append(note)
+                    continue
+                recorded_part = {"type": "image_ref"}
+                entry = _ContextImage(sent_part, recorded_part, camera, context,
+                                      on_sent=(on_sent or {}).get(name), opening=opening,
+                                      action_frame=frames.get(name))
+                key = entry.milestone_key()
+                if key is not None:
+                    if key in latest and entry.merge_same_frame(latest[key]):
+                        superseded.append(latest[key])
+                    elif key not in latest and key in history:
+                        # Carry verification into a repeated mark without editing
+                        # the previously sent message during an active stage.
+                        entry.merge_same_frame(history[key])
+                    latest[key] = entry
+                    if milestone_status(context["milestone"]["status"]) == "completed":
+                        completion = context
+                    source = context.get("source") or {}
+                    frame = (source.get("native_step"), source.get("frame_sha256"))
+                    if reuse and frame[1] and (key not in history or history[key].action_frame == frame):
+                        prior = next((p for p in reversed(self._image_parts[:previous_count])
+                                      if p.action_frame == frame and p.milestone_key() in (None, key)
+                                      and p.on_sent is None), None)
+                        if prior is not None:
+                            # Same observed pixels, even if the JPEG step labels
+                            # differ. Retain that view as the milestone picture.
+                            prior.context = entry.context
+                            prior.camera = camera
+                            prior.on_sent = entry.on_sent
+                            latest[key] = prior
+                            caption = _milestone_caption(entry.context)
+                            note = {"type": "text", "text": caption + "\nView above at step " + str(frame[0]) + "."}
+                            parts_sent.append(note)
+                            parts_recorded.append(note)
+                            continue
+                recorded_part["image_ref"] = self._save_image(data, name)
+                if context is not None:
+                    recorded_part["context"] = entry.context
+                    recorded_part["camera"] = camera
+                review = (context or {}).get("grasp_review")
+                label = (captions or {}).get(name)
+                if key is not None or caption_views or review or label:
+                    caption = (
+                        _milestone_caption(entry.context)
+                        if key is not None and entry.context is not None
+                        else label or review or _view_caption(name)
+                    )
+                    entry.annotation = {"type": "text", "text": caption}
+                    parts_sent.append(entry.annotation)
+                    parts_recorded.append(entry.annotation)
+                parts_recorded.append(recorded_part)
+                parts_sent.append(sent_part)
+                self._image_parts.append(entry)
+            if self._history_milestones_only and completion is not None:
+                # Near the end, rewriting earlier messages can lose the cached prefix
+                # for the last few calls. Only defer with a known multi-stage plan.
+                total = completion.get("plan_total", 0)
+                remaining = completion.get("plan_remaining", total)
+                defer = (total >= 2 and remaining <= 2 and remaining * 3 <= total
+                         and image_limit is not None and len(self._image_parts) <= image_limit)
+                superseded.extend(self._finished_stage_images(previous_count, defer=defer))
+            sent["content"] = parts_sent
+            recorded["content"] = parts_recorded
+        self.messages.append(sent)
+        self.recorded.append(recorded)
+        # Now both transcripts contain this batch, including any same-call duplicates.
+        self._remove_images(superseded)
+
+    def _latest_checkpoints(self) -> dict[int | str, _ContextImage]:
+        return {
+            key: part for part in self._image_parts if (key := part.milestone_key()) is not None
+        }
+
+    def _finished_stage_images(self, previous_count: int, *, defer: bool = False) -> list[_ContextImage]:
+        """Discard old previews while keeping this call's new action feedback."""
+        latest = self._latest_checkpoints()
+        opening = [part.sent for part in self._image_parts if part.opening]
+        discard = []
+        for index, part in enumerate(self._image_parts):
+            if defer and index < previous_count:
+                continue
+            key = part.milestone_key()
+            if key is None:
+                if index < previous_count and not part.opening:
+                    discard.append(part)
+            elif latest[key] is not part:
+                discard.append(part)
+            elif (
+                index >= previous_count and part.annotation is not None
+                and ((part.context or {}).get("source") or {}).get("native_step") == 0
+                and part.sent in opening
+            ):
+                # The opening cameras are already published. Keep the evidence
+                # as text without resending an identical overview every turn.
+                part.annotation["text"] += "\nView — same as the opening image."
+                part.annotation = None
+                discard.append(part)
+        return discard
+
+    def enforce_image_limit(self, limit: int) -> int:
+        """Make room in batches so a long stage does not rewrite history every turn."""
+        parts = self._image_parts
+        if len(parts) <= limit:
+            return 0
+        if not self._history_milestones_only or limit <= 0:
+            dropped = parts[:len(parts) - max(0, limit)]
+        else:
+            # Under an unusually small hard limit the newest observation must
+            # remain visible. Then prefer the opening and recent checkpoints.
+            checkpoints = self._latest_checkpoints()
+            protected = [parts[-1], *(p for p in parts if p.opening)]
+            protected.extend(p for p in reversed(parts) if checkpoints.get(p.milestone_key()) is p)
+            # Keep a large new batch (e.g. explicitly requested frames) up to
+            # the hard limit even when it exceeds the usual post-trim target.
+            current = self.messages[-1].get("content")
+            if isinstance(current, list):
+                current_ids = {id(item) for item in current}
+                protected.extend(p for p in reversed(parts) if id(p.sent) in current_ids)
+            keep = set()
+            for part in protected:
+                if len(keep) >= limit:
+                    break
+                keep.add(id(part))
+            target = max(len(keep), limit * 3 // 5)
+            for part in reversed(parts):
+                if len(keep) >= target:
+                    break
+                keep.add(id(part))
+            dropped = [part for part in parts if id(part) not in keep]
+        self._remove_images(dropped)
+        return len(dropped)
+
+    def _remove_images(self, parts: list[_ContextImage]) -> None:
+        if not parts:
+            return
+        sent_ids = {id(part.sent) for part in parts}
+        recorded_ids = {id(part.recorded) for part in parts}
+        annotation_ids = {id(part.annotation) for part in parts if part.annotation is not None}
+        for transcript, removed in (
+            (self.messages, sent_ids | annotation_ids),
+            (self.recorded, recorded_ids | annotation_ids),
+        ):
+            for message in transcript:
+                content = message.get("content")
+                if isinstance(content, list):
+                    content[:] = [part for part in content if id(part) not in removed]
+            transcript[:] = [
+                m for m in transcript if not (m.get("role") == "user" and m.get("content") == [])
+            ]
+        self._image_parts[:] = [part for part in self._image_parts if id(part.sent) not in sent_ids]
+
+    def request_manifest(self, request: int, attempt: int) -> dict[str, Any]:
+        """Describe this request's transcript without copying message or image data."""
+
+        messages = []
+        for index, message in enumerate(self.recorded):
+            content = message.get("content")
+            images = []
+            if isinstance(content, list):
+                images = [
+                    {"part": part_index, "image_ref": part["image_ref"]}
+                    for part_index, part in enumerate(content)
+                    if isinstance(part, dict) and part.get("type") == "image_ref"
+                ]
+            messages.append(
+                {
+                    "index": index,
+                    "role": message.get("role"),
+                    "images": images,
+                }
+            )
+        return {
+            "request": request,
+            "attempt": attempt,
+            "recorded_at": time.time(),
+            "messages": messages,
+        }
+
+def _usage_fields(usage: dict[str, Any] | None) -> dict[str, int]:
+    usage = usage or {}
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    cached = int(((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0)
+    reasoning = int(((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0)
+    return {"prompt": prompt, "completion": completion, "cached": cached, "reasoning": reasoning}
+
+
+_TRACEBACK = "Traceback (most recent call last):"
+_FILE_PATH = re.compile(
+    r"""(?P<quote>['"])(?:[A-Za-z]:[\\/]|[/\\]|\.\.?[/\\]|[\w.-]+[/\\])"""
+    r"""[^\r\n]*?(?P=quote)|(?<![\w/])(?:[A-Za-z]:[\\/]|\\\\|/|\.\.?[/\\])[^\s'"),;]+"""
+)
+
+
+def _compact_python_error(text: str) -> str:
+    """Keep the final exception and the innermost line in the agent's Python code."""
+    if _TRACEBACK in text:
+        trace = text.rsplit(_TRACEBACK, 1)[1]
+        cells = re.findall(r'(?m)^[ \t]*File "<cell \d+>", line (\d+)', trace)
+        # Frame locations, source excerpts and caret markers are indented.
+        # The exception starts at column zero and may span several lines.
+        frames = list(re.finditer(r'(?m)^[ \t]+File ".+?", line \d+.*$', trace))
+        tail = trace[frames[-1].end():] if frames else trace
+        error = re.search(r"(?m)^[\w.]+(?::|$)", tail)
+        text = tail[error.start():].strip() if error else tail.strip()
+        if cells:
+            text = f"line {cells[-1]} | {text}"
+    text = re.sub(r"\(<cell \d+>, line (\d+)\)", r"(line \1)", text)
+    return _FILE_PATH.sub("<path>", text)
+
+
+def _tool_result_text(result: ArmResult) -> str:
+    """Send compact feedback. The event log keeps the original tool payload."""
+    payload = dict(result.result)
+    payload.pop("cell", None)
+    payload.pop("elapsed_s", None)
+    for stream in ("stdout", "stderr"):
+        if payload.get(stream) == "":
+            del payload[stream]
+        elif isinstance(payload.get(stream), str) and _TRACEBACK in payload[stream]:
+            before, _, trace = payload[stream].partition(_TRACEBACK)
+            payload[stream] = before + _compact_python_error(_TRACEBACK + trace)
+    if isinstance(payload.get("stderr"), str):
+        payload["stderr"] = _FILE_PATH.sub("<path>", payload["stderr"])
+    for key in ("exception", "error", "milestone_capture_error"):
+        if isinstance(payload.get(key), str):
+            payload[key] = _compact_python_error(payload[key])
+    if result.images:
+        payload.pop("images", None)
+    text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+    return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n[truncated]"
+
+
+def _execute_with_deadline(
+    arm_toolkit: ArmToolkit,
+    name: str,
+    arguments: dict[str, Any],
+    remaining_s: float,
+    on_timeout: Callable[[], None] | None,
+) -> ArmResult:
+    """Run one tool call, stopping the episode if it is still running at the deadline.
+
+    A cell can loop over primitives for minutes; this loop *is* the host thread, so without a
+    timer the wall-clock budget would only be noticed after the cell returned.  The timer fires
+    ``on_timeout``, which makes the next primitive raise ``EpisodeFinished``.
+    """
+
+    if on_timeout is None:
+        return arm_toolkit.execute_tool(name, arguments)
+    if remaining_s <= 0:
+        # Already out of budget: stop first, so the cell's very first primitive raises instead of
+        # running unbounded (a timer with a non-positive delay is the same as none at all).
+        on_timeout()
+        return arm_toolkit.execute_tool(name, arguments)
+    timer = threading.Timer(remaining_s, on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        return arm_toolkit.execute_tool(name, arguments)
+    finally:
+        timer.cancel()
+
+
+def _parse_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if isinstance(raw, dict):
+        return raw, None
+    if raw is None or raw == "":
+        return {}, None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        return None, f"tool arguments are not valid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, "tool arguments must be a JSON object"
+    return parsed, None
+
+
+def _requests_give_up(call: dict) -> bool:
+    function = call.get("function") or {}
+    if function.get("name") == "finish":
+        arguments, _ = _parse_arguments(function.get("arguments"))
+        return (arguments or {}).get("status") in ("failure", "stuck")
+    return function.get("name") == "give_up"
+
+
+def run_openai_agent(
+    prompt_text: str,
+    image_paths: list[str | Path],
+    arm_toolkit: ArmToolkit,
+    *,
+    model: str,
+    base_url: str,
+    api_key: str | None,
+    max_turns: int | None,
+    budget_s: float,
+    out_dir: str | Path,
+    temperature: float | None = None,
+    max_tokens: int | None = 4096,
+    extra_body: dict[str, Any] | None = None,
+    tool_choice: str = "auto",
+    image_max_side: int = 0,
+    max_context_images: int = 40,
+    history_image_cameras: list[str] | tuple[str, ...] | None = None,
+    history_milestones_only: bool = False,
+    execution_reviewer: bool = False,
+    execution_reviewer_model: str | None = None,
+    execution_reviewer_reasoning_effort: str | None = None,
+    execution_reviewer_max_tokens: int | None = None,
+    execution_reviewer_timeout_s: float = 90.0,
+    review_plan: Callable[[], dict[str, Any]] | None = None,
+    initial_image_cameras: list[str | None] | None = None,
+    opening_demo: tuple[str, bytes] | None = None,
+    nudges: int = DEFAULT_NUDGES,
+    retries: int = DEFAULT_RETRIES,
+    request_timeout_s: float = DEFAULT_TIMEOUT_S,
+    transport: Transport | None = None,
+    on_timeout: Callable[[], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    should_stop: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Run one episode's agent loop; returns the ``generation`` record.
+
+    ``status`` is ``completed`` (the agent finished, stopped calling tools, or
+    spent its decision budget), ``timeout`` (``budget_s`` expired:
+    ``on_timeout`` is called first) or ``error`` (the provider failed after
+    ``retries``); ``returncode`` is 0 clean, 2 after a provider error, ``None`` on
+    timeout.  ``extra_body`` is merged into
+    every actor request (``reasoning_effort``, ``chat_template_kwargs`` ...).
+    ``tool_choice`` is OpenAI's: ``auto`` lets the model answer in text,
+    ``required`` makes every reply a tool call (``python`` or ``finish``),
+    which small thinking models need (they otherwise think and emit nothing).
+    ``image_max_side`` downscales every image the model receives (0 keeps the
+    native 1024 px that the prompt's pixel coordinates refer to).
+    ``max_context_images`` bounds images retained in each request. In milestone
+    mode, append within a stage and prune on completion or capacity overflow.
+    Near the end of a known plan, preserve the existing prefix up to the limit.
+    ``should_stop`` is asked between requests, between retries and during a rate
+    limit's wait: once it answers true the loop ends there (``completed``) without
+    another request.  It is how a host says that whoever owns the environment has
+    ended the episode, so that nothing the model could still write would count.
+    """
+
+    out_dir = Path(out_dir)
+    if max_context_images < 1:
+        raise ValueError("max_context_images must be at least 1")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    events_path = out_dir / "openai_events.jsonl"
+    request_log_dir = out_dir / "request_log"
+    request_log_dir.mkdir(parents=True, exist_ok=True)
+    request_log_path = request_log_dir / "requests.jsonl"
+    url = base_url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    post = transport or httpx_transport(api_key)
+    reviewer_model = execution_reviewer_model or model
+    extra = extra_body or {}
+    reviewer_effort = execution_reviewer_reasoning_effort or extra.get("reasoning_effort")
+    reviewer_token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
+    reviewer_tokens = (extra.get(reviewer_token_field, max_tokens) if execution_reviewer_max_tokens is None
+                       else execution_reviewer_max_tokens)
+    if execution_reviewer_timeout_s <= 0 or (reviewer_tokens is not None and reviewer_tokens < 0):
+        raise ValueError("Review timeout must be positive and token limit non-negative.")
+    # The deadline can be noticed by the tool timer and again by the loop; the robot is stopped
+    # once either way, so make the hook itself fire once.
+    timeout_fired = False
+
+    def stop_once() -> None:
+        nonlocal timeout_fired
+        if timeout_fired or on_timeout is None:
+            return
+        timeout_fired = True
+        on_timeout()
+
+    tools = openai_tools(arm_toolkit.get_tools_spec())
+    has_give_up = any(tool["function"]["name"] == "give_up" for tool in tools)
+    transcript = _Transcript(
+        out_dir, history_image_cameras=history_image_cameras,
+        history_milestones_only=history_milestones_only,
+    )
+    started = time.perf_counter()
+
+    def event(kind: str, **fields: Any) -> None:
+        with open(events_path, "a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        # ``t`` is kept as the compact monotonic offset used by
+                        # existing replays.  ``wall_time`` lets a live viewer
+                        # calculate an in-progress tool duration without
+                        # confusing that offset with an epoch timestamp.
+                        "t": round(time.perf_counter() - started, 3),
+                        "wall_time": time.time(),
+                        "type": kind,
+                        **fields,
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+                + "\n"
+            )
+
+    # 1. The prompt + the card images, as one user message.
+    card_images: list[tuple[str, bytes]] = []
+    scales: list[float] = []
+    capture = getattr(getattr(arm_toolkit.robo, "_backend", None), "_capture", None)
+    opening_sent = {}
+    for path in image_paths:
+        original_data = Path(path).read_bytes()
+        data, scale = _resize_png(original_data, image_max_side)
+        card_images.append((Path(path).name, data))
+        scales.append(scale)
+    from .views import CAMERAS, overview
+
+    if (initial_image_cameras and set(initial_image_cameras).issubset(CAMERAS)
+            and len(initial_image_cameras) == len(card_images)):
+        original = dict(zip(initial_image_cameras, (data for _, data in card_images)))
+        card_images = [("step_0000_overview.jpg", overview(original, step=0))]
+        if capture is not None:
+            opening_sent["step_0000_overview.jpg"] = capture.on_delivery([dict(step=0, images=original)])
+        initial_image_cameras = [None]
+    text = prompt_text
+    if any(s != 1.0 for s in scales):
+        factor = min(scales)
+        text += (
+            f"\n\nNote: live opening images are downscaled by {factor:.3f} "
+            "(multiply pixel coordinates you read off an image by "
+            f"{1 / factor:.3f} before using them as 1024x1024 coordinates)."
+        )
+    captions = {}
+    if opening_demo and len(card_images) < max_context_images:
+        # The reference has its own timeline. Only live cameras get a delivery
+        # callback for step 0, even when both images persist through cleanup.
+        captions = {name: "LIVE opening scene (step 0)." for name, _ in card_images}
+        captions[opening_demo[0]] = (
+            "OFFICIAL DEMO (example 1). Study this sequence before writing milestones. "
+            "Its frames and poses belong to a separate episode."
+        )
+        card_images.append(opening_demo)
+        if initial_image_cameras is not None:
+            initial_image_cameras = [*initial_image_cameras, None]
+    transcript.add(
+        {"role": "user", "content": text}, card_images,
+        image_cameras=initial_image_cameras, captions=captions, on_sent=opening_sent, opening=True,
+    )
+    transcript.enforce_image_limit(max_context_images)
+
+    totals = {"prompt": 0, "completion": 0, "cached": 0, "reasoning": 0}
+    request_profile: list[int] = []
+    request_latency: list[float] = []
+    tool_calls: dict[str, int] = {}
+    tool_requests: list[dict[str, Any]] = []
+    request_rounds = 0
+    errors: list[str] = []
+    warnings: list[str] = []
+    requests = 0
+    review_requests = 0
+    give_up_requests = 0
+    milestone_requests = 0
+    recorder = getattr(arm_toolkit, "milestone_recorder", None)
+    last_declines: dict[int, tuple[bytes, dict]] = {}
+    used_models = [model]
+    require_action = False
+    reviewed_steps: set[int] = set()
+    failures = FailedApproaches(arm_toolkit.workspace) if execution_reviewer else None
+    nudges_left = max(0, nudges)
+    malformed_streak = 0
+    max_malformed_streak = 3
+    status = "completed"
+    returncode: int | None = 0
+    last_text = ""
+    finish_reasons: list[str | None] = []
+    #: Replies allowed after the decision budget ended the episode on the robot
+    #: (the refused call told the model to call ``finish``; give it one reply to do so).
+    post_budget_replies = 1
+
+    def remaining() -> float:
+        return budget_s - (time.perf_counter() - started)
+
+    def over() -> bool:
+        return bool(should_stop is not None and should_stop())
+
+    def account_usage(raw: dict | None) -> dict[str, int]:
+        usage = _usage_fields(raw)
+        for key in totals:
+            totals[key] += usage[key]
+        request_profile.append(totals["prompt"])
+        return usage
+
+    def current_plan() -> dict:
+        try:
+            return review_plan() if review_plan else {}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            event("review_plan_unavailable", error=type(exc).__name__)
+            return {}
+
+    active_plan = current_plan() if failures is not None else {}
+
+    def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
+                   milestone_id: int | None = None):
+        nonlocal review_requests, give_up_requests, milestone_requests
+        timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
+        if timeout <= 0 or over():
+            return "", None
+        if milestone_id is not None:
+            expert_model, role, start_event = ASTRA_MODEL, "milestone_verifier", "milestone_review_start"
+            parse = parse_milestone
+            milestone_requests += 1
+        elif give_up:
+            expert_model, role, start_event = GIVE_UP_MODEL, "give_up_reviewer", "give_up_review_start"
+            parse = parse_give_up
+            give_up_requests += 1
+        else:
+            expert_model, role, start_event = reviewer_model, "execution_reviewer", "execution_review_start"
+            parse = parse_review
+            review_requests += 1
+        if expert_model not in used_models:
+            used_models.append(expert_model)
+        body = {"model": expert_model, "messages": messages}
+        if reviewer_tokens:
+            body[reviewer_token_field] = reviewer_tokens
+        if reviewer_effort:
+            body["reasoning_effort"] = reviewer_effort
+        metadata = dict(model=expert_model, reasoning_effort=reviewer_effort, request_round=request_rounds,
+                        step=step, call_id=call_id, image=label)
+        if milestone_id is not None:
+            metadata["milestone_id"] = milestone_id
+        event(start_event, **metadata, token_limit=reviewer_tokens, timeout_s=timeout)
+        started_review = time.perf_counter()
+        code, advice, error, usage = 0, "", None, {}
+        detail = None
+        try:
+            code, payload = post(url, body, timeout)
+            if code == 200 and isinstance(payload, dict):
+                usage = account_usage(payload.get("usage"))
+                choices = payload.get("choices") or []
+                choice = choices[0] if choices else {}
+                reply = choice.get("message", {})
+                content = reply.get("content")
+                if (isinstance(content, str) and not reply.get("tool_calls") and not reply.get("refusal")
+                        and choice.get("finish_reason") not in ("length", "content_filter")):
+                    advice, detail = parse(content)
+                if not advice:
+                    error = "invalid review response"
+                    metadata.update(choice_count=len(choices), finish_reason=choice.get("finish_reason"),
+                                    content_chars=len(content) if isinstance(content, str) else None,
+                                    has_tool_calls=bool(reply.get("tool_calls")))
+            else:
+                error = f"HTTP {code}"
+        except Exception as exc:
+            error = type(exc).__name__
+        elapsed = time.perf_counter() - started_review
+        if (give_up or milestone_id is not None) and elapsed > timeout:
+            advice, detail, error = "", None, "review deadline exceeded"
+        elapsed = round(elapsed, 3)
+        if code == 200:
+            request_latency.append(elapsed)
+        if give_up:
+            metadata["approved"] = detail
+        if milestone_id is not None and detail:
+            metadata.update(detail)
+        event("request", role=role, **metadata, latency_s=elapsed, status_code=code,
+              ok=bool(advice), error=error, usage=usage, advice=advice)
+        return advice, detail
+
+    def assess_milestone(payload: dict, *, call_id: str, reports: list) -> dict:
+        from .views import snapshot
+
+        item = payload["milestone"]
+        decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "verdict": "insufficient_evidence",
+                    "reason": "No valid Astra decision.", "next_check": "Retry verification with a current view."}
+        robo = arm_toolkit.robo
+        try:
+            state = robo._summary_dict()
+            step = state["step"]
+            cameras = snapshot(robo, step)
+            if not cameras or state["truncated"] or over() or remaining() <= 0:
+                raise ValueError("A current live camera observation is required.")
+            context = {"task": current_plan().get("task_instruction") or robo.task, "goal": payload.get("goal"),
+                       "milestone": {k: item.get(k) for k in ("id", "name", "target", "evidence")},
+                       "actor_claim": payload.get("claim"), "state": state, "live_cameras": list(cameras),
+                       "recent_actions": recent_actions(robo._ledger.records, step)}
+            measurements = current_measurements(robo._ledger.records)
+            if measurements:
+                context["current_rgb_measurements"] = measurements
+            panels = payload.get("panels")
+            extra = None
+            if panels is not None:
+                info, extra = robo._inspection_sheet(panels)
+                if extra is None or info.get("unavailable"):
+                    raise ValueError(f"Use available, previously shown panels: {info}")
+                context["additional_panels"] = panels
+            live = overview(cameras, step=step)
+            messages = visual_request(MILESTONE_PROMPT, context, image_part(live))
+            if extra is not None:
+                messages[-1]["content"].append(image_part(extra))
+            # Only reuse an actual decline for identical evidence. Service failures can be retried.
+            digest = hashlib.sha256(messages[-1]["content"][0]["text"].encode())
+            digest.update(live)
+            if extra is not None:
+                digest.update(extra)
+            signature = digest.digest()
+            previous = last_declines.get(item["id"])
+            if previous and previous[0] == signature:
+                decision = previous[1]
+            else:
+                reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
+                                            milestone_id=item["id"])
+                if detail and not over() and remaining() > 0:
+                    decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "step": step,
+                                "reason": reason, **detail}
+                    if detail["verdict"] == "approved":
+                        last_declines.pop(item["id"], None)
+                    else:
+                        last_declines[item["id"]] = signature, decision
+        except (TypeError, ValueError, IndexError) as exc:
+            decision["reason"] = str(exc)[:400]
+        except Exception as exc:
+            event("milestone_review_unavailable", call_id=call_id, milestone_id=item["id"], error=type(exc).__name__)
+        reports.append(decision)
+        return decision
+
+    def assess_give_up(reason: str, avoid: list | None, *, call_id: str) -> dict:
+        from .views import snapshot
+
+        robo = arm_toolkit.robo
+        decision = {"model": GIVE_UP_MODEL, "approved": False}
+        try:
+            state = robo._summary_dict()
+            step = state["step"]
+            task = robo.task
+            cameras = snapshot(robo, step)
+            if not task or not cameras or state["truncated"]:
+                return {**decision, "reason": "A current task and live camera observation are required."}
+            plan = current_plan()
+            context = {
+                "task": task, "give_up_reason": reason, "plan": plan, "state": state,
+                "recent_actions": recent_actions(robo._ledger.records, step),
+                "prior_failures": failures.entries(plan.get("milestone_id"))[-5:] if failures else [],
+                "home_avoid": avoid or [],
+            }
+            messages = visual_request(GIVE_UP_PROMPT, context, image_part(overview(cameras, step=step)))
+            advice, approved = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg", give_up=True)
+        except Exception as exc:
+            event("give_up_review_unavailable", call_id=call_id, error=type(exc).__name__)
+            return {**decision, "reason": "Could not verify the current scene. Continue or inspect it again."}
+        if over() or remaining() <= 0:
+            return {**decision, "reason": "The episode ended during review."}
+        return {**decision, "approved": approved is True, "reason": advice or "No valid decision from Astra."}
+
+    def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
+                 call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
+        if (result.result.get("episode_finished") or getattr(arm_toolkit.robo, "_truncated", False)
+                or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
+                or arm_toolkit.robo._reported_success() or over()):
+            return None
+        records = arm_toolkit.robo._ledger.records
+        pause = result.result.get("motion_pause")
+        if pause:
+            step = pause.get("step")
+            label = result.review_images.get(step)
+            if step is None:
+                # Use the last observation as a timeline anchor only. The failed call returned no frame.
+                step = next((r.summary["step"] for r in reversed(records)
+                             if r.stateful and r.summary.get("step") is not None), 0)
+            elif step in reviewed_steps and pause["action"] in ("verify.check", "plan.mark"):
+                return None
+        else:
+            candidates = result.review_images.keys() - reviewed_steps
+            if not candidates:
+                return None
+            step = max(candidates)
+            label = result.review_images[step]
+        if label:
+            reviewed_steps.add(step)
+        try:
+            plan = reviewed_plan(result, step, before, after, records)
+            milestone_id = plan.get("milestone_id")
+            data = dict(images).get(label)
+            messages = review_messages(result, step, label, image_part(data) if data else None, intent, plan,
+                                       records, failures.entries(milestone_id))
+        except Exception as exc:
+            event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
+            return None
+        advice, failure = ask_expert(messages, step, call_id, label or "")
+        if not advice:
+            if pause:
+                result.result["execution_review"] = {"step": step, "status": "unavailable",
+                                                     "next": "Inspect the outcome before retrying."}
+            return None
+        feedback = {"step": step, "advice": advice}
+        if failure and type(milestone_id) is int:
+            entry = failures.remember(milestone_id, step, failure)
+            feedback.update(milestone_id=milestone_id, failed_approach=entry)
+            try:
+                failures.save()
+            except OSError as exc:
+                event("review_memory_write_failed", step=step, error=type(exc).__name__)
+        result.result = {"execution_review": feedback, **result.result}
+        return (label, f"Execution review | step {step}") if label else None
+
+    def wait(seconds: float) -> None:
+        """Sleep, in slices short enough to notice that the episode has been ended."""
+
+        if should_stop is None:
+            sleep(seconds)
+            return
+        until = time.perf_counter() + seconds
+        while not over():
+            left = until - time.perf_counter()
+            if left <= 0:
+                break
+            sleep(min(1.0, left))
+
+    def chat() -> dict[str, Any] | None:
+        """One chat request with retries; ``None`` when the provider is down for good."""
+
+        nonlocal requests, request_rounds
+        request_rounds += 1
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": transcript.messages,
+            "tools": tools,
+            "tool_choice": tool_choice,
+        }
+        if temperature is not None:
+            body["temperature"] = temperature
+        if max_tokens:  # 0 / None: do not send the field at all (o-series reject max_tokens)
+            body["max_tokens"] = max_tokens
+        if extra_body:
+            body.update(extra_body)
+        if require_action:
+            body["tool_choice"] = "required"
+        attempt = 0
+        transport_attempt = 0
+        limited = 0
+        image_block_retried = False
+        while True:
+            attempt += 1
+            left = remaining()
+            if left <= 0 or over():
+                return None
+            transport_attempt += 1
+            with request_log_path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        transcript.request_manifest(request_rounds, transport_attempt),
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                handle.flush()
+            t0 = time.perf_counter()
+            try:
+                code, payload = post(url, body, min(request_timeout_s, left))
+            except Exception as exc:  # noqa: BLE001 - transport errors are retried
+                code, payload = 0, f"{type(exc).__name__}: {exc}"
+            latency = time.perf_counter() - t0
+            requests += 1
+            ok = code == 200 and isinstance(payload, dict) and payload.get("choices")
+            event(
+                "request",
+                model=body["model"],
+                request_round=request_rounds,
+                transport_attempt=transport_attempt,
+                attempt=attempt,
+                status_code=code,
+                latency_s=round(latency, 3),
+                messages=len(transcript.messages),
+                ok=bool(ok),
+                error=None if ok else str(payload)[:2000],
+            )
+            if ok:
+                transcript.publish()
+                request_latency.append(round(latency, 3))
+                return payload
+            message = f"request {requests} attempt {attempt}: HTTP {code}: {str(payload)[:500]}"
+            if code == 429:
+                # rate limited: wait it out (only the episode's time limit ends this)
+                if limited < 5:
+                    warnings.append(message)
+                limited += 1
+                attempt -= 1
+                pause = min(RATE_LIMIT_MAX_WAIT_S, 5.0 * 2.0 ** min(limited - 1, 5))
+                wait(max(0.0, min(pause * (0.5 + random.random()), remaining())))
+                continue
+            retryable = code in (0, 408, 409, 425) or code >= 500
+            # Replay the unchanged request once for this specific image-processing error.
+            if code == 400 and not image_block_retried and _is_image_policy_block(payload):
+                image_block_retried = True
+                retryable = True
+            if not retryable or attempt > retries:
+                # Fatal: the episode ends on a provider failure (``errors`` is
+                # what play.py judges as planner_error).
+                errors.append(message)
+                return None
+            # Recovered by a retry: recorded, but not held against the episode.
+            warnings.append(message)
+            wait(max(0.0, min(60.0, 2.0 * attempt, remaining())))
+
+    try:
+        while True:
+            if remaining() <= 0:
+                status, returncode = "timeout", None
+                break
+            if over():
+                break  # the episode was ended from outside: nothing more to write
+            if arm_toolkit.turn_budget_exhausted and arm_toolkit.finish is None:
+                if post_budget_replies <= 0:
+                    break
+                post_budget_replies -= 1
+            response = chat()
+            if response is None:
+                if over():
+                    pass  # ended from outside while a request was being retried
+                elif remaining() <= 0:
+                    status, returncode = "timeout", None
+                else:
+                    status, returncode = "error", 2
+                break
+            usage = account_usage(response.get("usage"))
+            choice = response["choices"][0]
+            finish_reasons.append(choice.get("finish_reason"))
+            message = choice.get("message") or {}
+            calls = message.get("tool_calls") or []
+            content = message.get("content")
+            # A reply with no tool calls must replay with a string content: providers reject
+            # {"role": "assistant", "content": null} without tool_calls (a thinking model that
+            # spent its whole budget reasoning produces exactly that).
+            assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": content if (calls or isinstance(content, str)) else "",
+            }
+            if calls:
+                assistant["tool_calls"] = calls
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            recorded_extra = {"reasoning_content": reasoning} if reasoning else {}
+            transcript.messages.append(assistant)
+            transcript.recorded.append({**assistant, **recorded_extra})
+            if isinstance(assistant["content"], str) and assistant["content"]:
+                last_text = assistant["content"]
+            event(
+                "assistant",
+                model=model,
+                tool_calls=[c.get("function", {}).get("name") for c in calls],
+                tool_call_ids=[c.get("id") for c in calls],
+                text_chars=len(assistant["content"] or "")
+                if isinstance(assistant["content"], str)
+                else 0,
+                reasoning_chars=len(reasoning or ""),
+                reasoning_content=reasoning or "",
+                finish_reason=choice.get("finish_reason"),
+                usage=usage,
+            )
+            if not calls:
+                if tool_choice == "required":
+                    warnings.append(
+                        f"request {requests}: no tool call despite tool_choice=required "
+                        f"(finish_reason={choice.get('finish_reason')!r})"
+                    )
+                done = (
+                    arm_toolkit.finish is not None
+                    or arm_toolkit.robo._reported_success()
+                    or arm_toolkit.turn_budget_exhausted
+                )
+                if done:
+                    break
+                if nudges_left == 0:
+                    if not has_give_up:
+                        break
+                    if require_action or tool_choice == "required":
+                        errors.append("Actor returned no action after a required tool request.")
+                        status, returncode = "malformed", 2
+                        break
+                    require_action = True
+                else:
+                    nudges_left -= 1
+                transcript.add({"role": "user", "content": NUDGE_TEXT})
+                event("nudge", left=nudges_left)
+                continue
+            # Images cannot ride in a `tool` message, and a `tool` message may not be separated
+            # from its `tool_calls` by another role, so every call's images wait until the last
+            # tool reply has been appended and then travel together in one `user` message.
+            pending_images: list[tuple[str, bytes]] = []
+            pending_cameras: list[str | None] = []
+            pending_contexts: list[dict[str, Any] | None] = []
+            pending_callbacks = {}
+            pending_overviews = {}
+            review_captions = {}
+            malformed = 0
+            mixed_give_up = len(calls) > 1 and any(_requests_give_up(call) for call in calls)
+            stopped_call = None
+            for index, call in enumerate(calls):
+                function = call.get("function") or {}
+                name = function.get("name") or ""
+                call_id = call.get("id") or f"call_{requests}_{index}"
+                call["id"] = call_id  # the replayed assistant message must carry the id we answer
+                tool_calls[name] = tool_calls.get(name, 0) + 1
+                event("tool_start", tool=name, call_id=call_id)
+                arguments, problem = _parse_arguments(function.get("arguments"))
+                t0 = time.perf_counter()
+                if mixed_give_up:
+                    malformed += 1
+                    result = ArmResult({"error": "Send the give_up request alone so Astra can review the current scene."})
+                elif stopped_call is not None:
+                    result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
+                elif problem:
+                    malformed += 1
+                    result = ArmResult({"error": problem})
+                else:
+                    if has_give_up:
+                        arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id)
+                    reports = []
+                    if recorder is not None:
+                        recorder.review_completion = partial(assess_milestone, call_id=call_id, reports=reports)
+                    result = _execute_with_deadline(
+                        arm_toolkit, name, arguments or {}, remaining(), stop_once
+                    )
+                    if reports:
+                        result.result = {"milestone_reviews": reports, **result.result}
+                if pause := result.result.get("motion_pause"):
+                    result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
+                if stopped_call is None and (result.images or not result.ok or pause or result.review_images):
+                    stopped_call = call_id
+                elapsed = time.perf_counter() - t0
+                tool_requests.append(
+                    {"request": requests, "tool": name, "elapsed_s": round(elapsed, 3)}
+                )
+                names = result.result.get("images") or []
+                call_images: list[tuple[str, bytes]] = []
+                call_cameras: list[str | None] = []
+                call_contexts: list[dict[str, Any] | None] = []
+                cameras = result.image_cameras or [None] * len(result.images)
+                contexts = result.image_contexts or [None] * len(result.images)
+                if len(cameras) != len(result.images) or len(contexts) != len(result.images):
+                    raise ValueError("tool image metadata must match the number of images")
+                for position, data in enumerate(result.images):
+                    label = names[position] if position < len(names) else f"image_{position}"
+                    # Explicit original requests keep the camera's native pixel coordinates.
+                    png = data if label.startswith("original_step_") else _resize_png(data, image_max_side)[0]
+                    call_images.append(
+                        (label if label.endswith((".png", ".jpg")) else f"{label}.png", png)
+                    )
+                    call_cameras.append(cameras[position])
+                    call_contexts.append(contexts[position])
+                if failures is not None and name == "python":
+                    before, active_plan = active_plan, current_plan()
+                    active_id = active_plan.get("milestone_id")
+                    if active_id != before.get("milestone_id") and (prior := failures.entries(active_id)):
+                        recent = sorted(prior, key=lambda e: e["last_step"], reverse=True)[:5]
+                        reminder = {"milestone_id": active_id, "total": len(prior),
+                                    "entries": [{k: e[k] for k in ("step", "approach", "retry_if")} for e in recent]}
+                        result.result = {"prior_failed_approaches": reminder, **result.result}
+                    if result.review_images or result.result.get("motion_pause"):
+                        intent = content if isinstance(content, str) else ""
+                        caption = diagnose(result, call_images, intent, call_id, before, active_plan)
+                        if caption:
+                            review_captions[caption[0]] = caption[1]
+                transcript.add(
+                    {"role": "tool", "tool_call_id": call_id, "content": _tool_result_text(result)}
+                )
+                if call_images:
+                    pending_callbacks.update(result.on_sent)
+                    pending_overviews.update(result.overview_sources)
+                    result.on_sent.clear()
+                    pending_images.extend(call_images)
+                    pending_cameras.extend(call_cameras)
+                    pending_contexts.extend(call_contexts)
+                event(
+                    "tool",
+                    tool=name,
+                    call_id=call_id,
+                    elapsed_s=round(elapsed, 3),
+                    ok=result.ok,
+                    images=len(call_images),
+                    terminated=arm_toolkit.robo._reported_success(),
+                )
+                # Keep the completed tool payload available before the final
+                # messages.json flush.  The web console can therefore render
+                # stdout and image references during a live run.
+                event(
+                    "tool_result",
+                    tool=name,
+                    call_id=call_id,
+                    content=result.text,
+                    # ``names`` is the authoritative list of image names
+                    # returned by the primitive.  ``attached`` was never
+                    # defined here and caused the whole episode to end with a
+                    # NameError after the first successful tool call.
+                    images=names,
+                    elapsed_s=round(elapsed, 3),
+                    ok=result.ok,
+                    terminated=arm_toolkit.robo._reported_success(),
+                )
+            if pending_images:
+                transcript.add(
+                    {"role": "user"},
+                    pending_images,
+                    image_cameras=pending_cameras,
+                    image_contexts=pending_contexts,
+                    caption_views=True,
+                    captions=review_captions,
+                    on_sent=pending_callbacks,
+                    overview_sources=pending_overviews,
+                    image_limit=max_context_images,
+                )
+                pending_callbacks.clear()
+                transcript.enforce_image_limit(max_context_images)
+            # `finish` only ends the episode when the toolkit actually recorded it: a call whose
+            # arguments did not parse never reached the tool, and the agent must see the error.
+            if arm_toolkit.finish is not None:
+                break
+            if malformed and malformed == len(calls):
+                malformed_streak += 1
+                if malformed_streak > max_malformed_streak:
+                    warnings.append(
+                        f"{malformed_streak} consecutive replies whose tool arguments did not parse"
+                    )
+                    status, returncode = "malformed", 2
+                    break
+            else:
+                malformed_streak = 0
+    finally:
+        if recorder is not None:
+            recorder.review_completion = None
+        if has_give_up:
+            arm_toolkit.review_give_up = None
+        if status == "timeout":
+            stop_once()
+        (out_dir / "messages.json").write_text(
+            json.dumps(transcript.recorded, indent=1, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+        (out_dir / "last_message.md").write_text(last_text or "", encoding="utf-8")
+
+    return {
+        "runtime": "openai",
+        "model": model,
+        "models": used_models,
+        "base_url": base_url,
+        "input_tokens": totals["prompt"],
+        "cached_input_tokens": totals["cached"],
+        "output_tokens": totals["completion"],
+        "reasoning_output_tokens": totals["reasoning"],
+        "total_tokens": totals["prompt"] + totals["completion"],
+        "requests": requests + review_requests + give_up_requests + milestone_requests,
+        "milestone_review_requests": milestone_requests,
+        "review_requests": review_requests,
+        "give_up_requests": give_up_requests,
+        "request_profile": request_profile,
+        "request_latency_s": request_latency,
+        "finish_reasons": finish_reasons,
+        "turns": len(arm_toolkit.turns),
+        "tool_calls": tool_calls,
+        "tool_requests": tool_requests,
+        "errors": errors,
+        "warnings": warnings,
+        "compactions": 0,
+        "max_turns_hit": False,
+        "status": status,
+        "returncode": returncode,
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "messages": len(transcript.recorded),
+        "images_sent": transcript._image_index,
+        "options": {
+            "model": model,
+            "max_turns": max_turns,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "extra_body": extra_body or {},
+            "tool_choice": tool_choice,
+            "execution_reviewer": execution_reviewer,
+            "execution_reviewer_model": reviewer_model if execution_reviewer else None,
+            "execution_reviewer_reasoning_effort": reviewer_effort,
+            "execution_reviewer_max_tokens": reviewer_tokens,
+            "execution_reviewer_timeout_s": execution_reviewer_timeout_s,
+            "image_max_side": image_max_side,
+            "max_context_images": max_context_images,
+            "history_image_cameras": (
+                list(history_image_cameras) if history_image_cameras is not None else None
+            ),
+            "history_milestones_only": history_milestones_only,
+            "context_images_retained": len(transcript._image_parts),
+            "nudges": nudges,
+            "retries": retries,
+            "request_timeout_s": request_timeout_s,
+            "images": len(image_paths),
+        },
+    }
+
+
+__all__ = [
+    "DEFAULT_NUDGES",
+    "DEFAULT_RETRIES",
+    "DEFAULT_TIMEOUT_S",
+    "NUDGE_TEXT",
+    "OpenAIRuntimeError",
+    "httpx_transport",
+    "image_part",
+    "openai_tools",
+    "run_openai_agent",
+]
