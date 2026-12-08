@@ -327,6 +327,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             try:
                 entry = self._entrance(target, camera, min_score, plane_point, axis, detections)
             except ValueError as exc:
+                if not preview:
+                    self._ledger.pause_motion("insert", str(exc))
                 return dict(primitive="insert", preview=preview, status="needs_verification", feasible=False,
                             reached=False, steps_used=0, reason=str(exc), detections=detections)
         else:

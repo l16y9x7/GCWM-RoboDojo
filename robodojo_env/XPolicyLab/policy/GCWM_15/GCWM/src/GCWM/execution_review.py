@@ -192,13 +192,13 @@ def recent_actions(records: list[CallRecord], step: int) -> list[dict]:
     return list(reversed(recent))
 
 
-def visual_request(prompt: str, context: dict, image: dict) -> list[dict]:
+def visual_request(prompt: str, context: dict, image: dict | None) -> list[dict]:
+    parts = [{"type": "text", "text": json.dumps(context, ensure_ascii=False, default=str)}]
+    if image is not None:
+        parts.append(image)
     return [
         {"role": "system", "content": prompt},
-        {"role": "user", "content": [
-            {"type": "text", "text": json.dumps(context, ensure_ascii=False, default=str)},
-            image,
-        ]},
+        {"role": "user", "content": parts},
     ]
 
 
@@ -218,7 +218,7 @@ def current_measurements(records: list[CallRecord]) -> list[dict]:
     return list(reversed(found))
 
 
-def review_messages(result: ArmResult, step: int, label: str, image: dict, intent: str,
+def review_messages(result: ArmResult, step: int, label: str | None, image: dict | None, intent: str,
                     plan: dict, records: list[CallRecord], prior: list[dict]) -> list[dict[str, Any]]:
     """Use the current plan, recent physical commands and one existing composite."""
     labels = result.result.get("images", [])
@@ -241,6 +241,10 @@ def review_messages(result: ArmResult, step: int, label: str, image: dict, inten
         "actor_intent": intent[-700:], "recent_actions": recent_actions(records, step),
         "checks": checks[-2:], "motion_evidence": evidence[:1000],
     }
+    if pause := result.result.get("motion_pause"):
+        current["stopped_action"] = pause
+        if image is None:
+            current["visual_evidence"] = "No image for this failure. Use the returned error or request an observation."
     if prior:
         current["prior_failures"] = {entry["step"]: entry["approach"] for entry in prior}
     return visual_request(REVIEW_PROMPT, current, image)

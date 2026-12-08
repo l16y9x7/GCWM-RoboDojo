@@ -158,6 +158,9 @@ class MilestoneRecorder:
                 preview = data
             except Exception as exc:  # noqa: BLE001 - evidence failure is recorded
                 checkpoint["capture_error"] = f"{type(exc).__name__}: {exc}"
+            if issue := review_reason(milestone):
+                reason = milestone["note"] or milestone["evidence"] or issue
+                self.robo._ledger.pause_motion(kind, reason, checkpoint["source"]["native_step"])
             serialized = json.dumps(checkpoint, ensure_ascii=False)
             for path in (self.archive / "checks.jsonl", self.workspace / "harness/checkpoints.jsonl"):
                 path.parent.mkdir(parents=True, exist_ok=True)

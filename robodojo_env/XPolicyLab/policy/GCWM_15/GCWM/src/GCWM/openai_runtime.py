@@ -1010,24 +1010,41 @@ def run_openai_agent(
 
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
                  call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
-        candidates = result.review_images.keys() - reviewed_steps
-        if (not candidates or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
+        if (arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
                 or arm_toolkit.robo._reported_success() or over()):
             return None
-        step = max(candidates)
-        label = result.review_images[step]
-        reviewed_steps.add(step)
+        records = arm_toolkit.robo._ledger.records
+        pause = result.result.get("motion_pause")
+        if pause:
+            step = pause.get("step")
+            label = result.review_images.get(step)
+            if step is None:
+                # Use the last observation as a timeline anchor only. The failed call returned no frame.
+                step = next((r.summary["step"] for r in reversed(records) if r.summary.get("step") is not None), 0)
+            elif step in reviewed_steps and pause["action"] in ("verify.check", "plan.mark"):
+                return None
+        else:
+            candidates = result.review_images.keys() - reviewed_steps
+            if not candidates:
+                return None
+            step = max(candidates)
+            label = result.review_images[step]
+        if label:
+            reviewed_steps.add(step)
         try:
-            records = arm_toolkit.robo._ledger.records
             plan = reviewed_plan(result, step, before, after, records)
             milestone_id = plan.get("milestone_id")
-            messages = review_messages(result, step, label, image_part(dict(images)[label]), intent, plan,
+            data = dict(images).get(label)
+            messages = review_messages(result, step, label, image_part(data) if data else None, intent, plan,
                                        records, failures.entries(milestone_id))
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
-        advice, failure = ask_expert(messages, step, call_id, label)
+        advice, failure = ask_expert(messages, step, call_id, label or "")
         if not advice:
+            if pause:
+                result.result["execution_review"] = {"step": step, "status": "unavailable",
+                                                     "next": "Inspect the outcome before retrying."}
             return None
         feedback = {"step": step, "advice": advice}
         if failure and type(milestone_id) is int:
@@ -1038,7 +1055,7 @@ def run_openai_agent(
             except OSError as exc:
                 event("review_memory_write_failed", step=step, error=type(exc).__name__)
         result.result = {"execution_review": feedback, **result.result}
-        return label, f"Execution review | step {step}"
+        return (label, f"Execution review | step {step}") if label else None
 
     def wait(seconds: float) -> None:
         """Sleep, in slices short enough to notice that the episode has been ended."""
@@ -1230,6 +1247,7 @@ def run_openai_agent(
             review_captions = {}
             malformed = 0
             mixed_give_up = len(calls) > 1 and any(_requests_give_up(call) for call in calls)
+            stopped_call = None
             for index, call in enumerate(calls):
                 function = call.get("function") or {}
                 name = function.get("name") or ""
@@ -1239,7 +1257,9 @@ def run_openai_agent(
                 event("tool_start", tool=name, call_id=call_id)
                 arguments, problem = _parse_arguments(function.get("arguments"))
                 t0 = time.perf_counter()
-                if mixed_give_up:
+                if stopped_call is not None:
+                    result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
+                elif mixed_give_up:
                     malformed += 1
                     result = ArmResult({"error": "Send the give_up request alone so Astra can review the current scene."})
                 elif problem:
@@ -1256,6 +1276,8 @@ def run_openai_agent(
                     )
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
+                if result.result.get("motion_pause") or result.result.get("exception") or result.review_images:
+                    stopped_call = call_id
                 elapsed = time.perf_counter() - t0
                 tool_requests.append(
                     {"request": requests, "tool": name, "elapsed_s": round(elapsed, 3)}
@@ -1285,7 +1307,7 @@ def run_openai_agent(
                         reminder = {"milestone_id": active_id, "total": len(prior),
                                     "entries": [{k: e[k] for k in ("step", "approach", "retry_if")} for e in recent]}
                         result.result = {"prior_failed_approaches": reminder, **result.result}
-                    if result.review_images:
+                    if result.review_images or result.result.get("motion_pause"):
                         intent = content if isinstance(content, str) else ""
                         caption = diagnose(result, call_images, intent, call_id, before, active_plan)
                         if caption:

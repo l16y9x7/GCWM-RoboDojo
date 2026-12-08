@@ -63,6 +63,10 @@ class ToolError(RuntimeError):
         self.payload = payload or {}
 
 
+class MotionPaused(BaseException):
+    """A failed action stopped further motion in the current Python call."""
+
+
 class EpisodeFinished(BaseException):  # noqa: N818 - deliberate BaseException
     """The episode is over; the policy should return.
 
@@ -136,6 +140,23 @@ class CallRecord:
         return record
 
 
+def motion_failure(record: CallRecord) -> str | None:
+    """Describe a failed command using its measured outcome."""
+    if error := getattr(record, "error", None):
+        return str(error)
+    summary = record.summary
+    outcomes = {"": summary, **(summary.get("arms") or {})}
+    for arm, outcome in outcomes.items():
+        if outcome.get("ik_error") or outcome.get("blocked") or any(
+            outcome.get(key) is False for key in ("reached", "feasible", "success")
+        ):
+            reason = outcome.get("ik_error") or outcome.get("reason")
+            if not reason:
+                reason = "blocked" if outcome.get("blocked") else "command did not reach its target"
+            return f"{arm}: {reason}" if arm else str(reason)
+    return None
+
+
 class Ledger:
     """Append-only record of every library call in an episode."""
 
@@ -145,6 +166,7 @@ class Ledger:
         self._records: list[CallRecord] = []
         self._live_hook = live_hook
         self._context: dict[str, Any] = {}
+        self.motion_pause: dict[str, Any] | None = None
 
     @property
     def current_cell(self) -> int | None:
@@ -153,6 +175,11 @@ class Ledger:
     def set_context(self, **context: Any) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
+        self.motion_pause = None
+
+    def pause_motion(self, action: str, reason: str, step: int | None = None) -> None:
+        if self.current_cell is not None and self.motion_pause is None:
+            self.motion_pause = {"action": action, "reason": reason, "step": step}
 
     def _emit(self, phase: str, record: CallRecord) -> None:
         if self._live_hook is None:
@@ -174,6 +201,8 @@ class Ledger:
         return list(self._records)
 
     def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool) -> CallRecord:
+        if stateful and self.motion_pause is not None:
+            raise MotionPaused()
         record = CallRecord(
             index=len(self._records),
             tool=tool,
@@ -189,6 +218,8 @@ class Ledger:
 
     def commit(self, record: CallRecord) -> None:
         """Publish the final state of a call to the optional live hook."""
+        if record.stateful and self.current_cell is not None and (reason := motion_failure(record)):
+            self.pause_motion(record.tool, reason, record.summary.get("step"))
         self._emit("end", record)
 
     def stateful_calls(self) -> int:

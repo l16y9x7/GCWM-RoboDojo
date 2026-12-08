@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ._backend import EpisodeFinished
+from ._backend import EpisodeFinished, MotionPaused, motion_failure
 from ._robot import RobotBase
 from .milestone_status import review_reason
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
@@ -161,9 +161,7 @@ def _state_dict(robo: RobotBase) -> dict[str, Any]:
 
 
 def _motion_issue(record) -> bool:
-    summary = record.summary
-    return bool(getattr(record, "error", None) or summary.get("ik_error") or summary.get("blocked")
-                or summary.get("reached") is False or summary.get("success") is False)
+    return motion_failure(record) is not None
 
 
 def _motion_outcome(record, *, measurements: bool) -> dict:
@@ -358,7 +356,7 @@ class ArmToolkit:
                             if capture is not None and step is not None:
                                 cameras = context["source"].get("cameras", [camera])
                                 result.on_sent[label] = capture.on_delivery([dict(step=step, images=cameras)])
-                            if (review_reason(milestone) and step
+                            if (review_reason(milestone) and step is not None
                                     and self._image_return_override is None
                                     and self.images == "on-sim-step"):
                                 if camera == "overview":
@@ -452,6 +450,9 @@ class ArmToolkit:
         records = self.robo._ledger.records[calls_before:]
         moved = any(r.stateful for r in records)
         result: dict[str, Any] = dict(extra)
+        if self.robo._ledger.motion_pause and "episode_finished" not in result:
+            result["motion_pause"] = self.robo._ledger.motion_pause
+            self._image_return_override = None
         if self.feedback == "pure":
             actions = [r for r in records if r.stateful]
             if actions:
@@ -662,11 +663,15 @@ class ArmToolkit:
                     )
                     if value is not None:
                         extra["value"] = _trim(repr(value), 4000)
+        except MotionPaused:
+            pass  # _feedback reports the first failed action and its observation.
         except EpisodeFinished as exc:
             extra["episode_finished"] = exc.reason
         except SystemExit as exc:
             extra["exception"] = f"SystemExit: {exc}"
-        except Exception:  # noqa: BLE001 - reported to the agent
+            self.robo._ledger.pause_motion("python", extra["exception"])
+        except Exception as exc:  # noqa: BLE001 - reported to the agent
+            self.robo._ledger.pause_motion("python", f"{type(exc).__name__}: {exc}")
             extra["exception"] = _trim(traceback.format_exc(), 4000)
         extra["stdout"] = _trim(stdout.getvalue())
         extra["stderr"] = _trim(stderr.getvalue())
@@ -690,12 +695,10 @@ Each reply pairs a decision with its Python call.
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","entry":"down","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"across rim"},"check":"pads straddle rim"}`
    On continuation give ID, skill, phase, changed args and next check. For
    queries, state the purpose. Use world metres or Python variables.
-3. Use the latest overview first. Batch independent measurements and any needed
-   crops (`robo.inspect_views`) from the same observation. Reuse stable measurements.
-   When the evidence is clear, combine geometry, path checks and safe motion in one call.
-   If a numeric check alone decides a known next move, branch on its actual result
-   in Python. End the call for visual confirmation, a required review or an
-   outcome the branch did not cover.
+3. Reuse measured geometry. In one Python call, chain reads, path checks and
+   motions while their return values determine the next action. Branch on the
+   measured result. End the call when the next decision needs a new image,
+   e.g. after a test lift or before releasing a precisely placed object.
 
 ## Skills
 
@@ -806,13 +809,10 @@ Recheck the grasp after a rotation, contact or visible load shift.
 
 ### Unexpected outcomes
 
-For any skill, if the expected change is missing, pause even when reached=True.
-Use an automatic review immediately. For a newly observed mismatch without
-a review, call `verify.check(milestone_id, ok=False, evidence=...)` once.
-Use the same check to reopen a completed outcome when it visibly regresses.
-Omit image_return. End the call to inspect the review before moving again.
-When the montage confirms the reviewer's diagnosis, revise the contradicted
-assumption and test the proposed action. If the check passed, continue.
+Execution stops further motion on a failed return. Read Astra's diagnosis
+before choosing the next action. If a new image contradicts the expected
+change, even with reached=True, report `verify.check(milestone_id, ok=False,
+evidence=...)` and end the call. This also reopens a regressed milestone.
 If uncertain, find the first sign of trouble by step
 and frame or use `robo.show` for the specific original. For grasps compare
 object motion with pad contact and measured opening. Retry a failed approach only
@@ -900,7 +900,7 @@ IMAGE_NOTES = {
         "and later motion. L/R are measured openings. Similar frames may be skipped. "
         "Use the labelled step and sim frame, e.g. "
         "`robo.show('cam_left_wrist', step=2, sim_step=3)`. "
-        "Explicit image_return overrides can suppress automatic reviews."
+        "Execution failures request review even with image_return='none'."
     ),
     "on-demand": (
         "Images are NOT attached automatically. Call {show_examples} "

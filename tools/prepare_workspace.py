@@ -6,6 +6,7 @@ Use --policy-only for the control host; omit it before building the simulator.
 from __future__ import annotations
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,9 +31,17 @@ def prepare_policy():
             original, copy = source / name, target / name
             if copy.is_symlink():
                 raise RuntimeError(f"Refusing to overwrite symlink: {copy}")
-            if not copy.exists() or copy.read_bytes() != original.read_bytes():
+            existed = copy.exists()
+            is_script = name.endswith(".sh")
+            mode = 0o755 if is_script else 0o644
+            required_access = os.R_OK | (os.X_OK if is_script else 0)
+            # Shared files may be usable even when this user cannot chmod them.
+            if existed and not os.access(copy, required_access):
+                copy.chmod(mode)
+            if not existed or copy.read_bytes() != original.read_bytes():
                 shutil.copyfile(original, copy)
-            copy.chmod(0o755 if name.endswith(".sh") else 0o644)
+            if not existed:
+                copy.chmod(mode)
         print(f"Policy adapter ready: {target}")
 
 def prepare_dependencies(source_root=None):
