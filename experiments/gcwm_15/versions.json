@@ -1,0 +1,3176 @@
+{
+  "release": "GCWM_15_versions_20261208",
+  "date": "2026-12-08",
+  "validation_scope": "own-simulator evaluation pending",
+  "digest_format": "sha256 of UTF-8 lines sorted by relative path: octal-mode<TAB>file-sha256<TAB>relative-path<LF>; Git LF representation",
+  "packaging": [
+    "unique XPolicyLab policy_name and log_path",
+    "disjoint suggested port ranges",
+    "server launcher loads the selected package GCWM/src",
+    "console launcher reads GCWM_TEST_BENCH and GCWM_TEST_TASK",
+    "server launcher uses only GCWM_TEST_DEMO_DIR for demos; empty by default"
+  ],
+  "versions": [
+    {
+      "id": "P00",
+      "policy_name": "GCWM_15_P00",
+      "source_kind": "git_tree",
+      "base_commit": "a6cd476e31e735ff81c21cbe641f183318193f2a",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM",
+      "base_git_tree": "0a283b0cfa95f863028ebe0948aa38b3a196ed81",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "73cb685557ff0efc802f66683cfc7cd8d32e640864ad488f01bffa26bdb830fd",
+      "packaged_tree_sha256": "347d484e2941fb771b6d44270ed13ceba7232109168a51f435ced19611897193",
+      "file_count": 49,
+      "port_range": [
+        54000,
+        54029
+      ],
+      "change": "团队基础策略。主模型根据 RGB 和实测状态写 Python，调用定位、移动、夹爪、归位",
+      "experiment_question": "一次操作通常需要几轮模型调用",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "2876e3324b20f03b7725fd3544bd7fbe0af34457ced658ca97be5cfae6986918"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "1cf9a0990ae5e33766d0cbca7e80e48d8b16d0050035a7775d3ed925f362d2f7"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "26da572f94fc7fb8c45acc2315c7f3b1a5488e3d50d4375b9fac77c2a7972a09"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "aece28f59aec487d516d505d8ccd01794c3b9fa0440cc30016355d4dcdb56935"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "1c1f20c361fc05c6b2e80c9670320f228a5665eb4c51877dca398c5a74b57f81"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "73f66decfa2ae5405bd79fc1cc977d756966ac678f4ca18ac310846a16fe0b72"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "47df13b2ee2c592f9bd32a7a4b5bcc77e7c4432ccb3af01bea572a080e449352"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b67ecc31783c84994fb3f57c8e519fce2f8ff931b90547aeab1b86dc3fddf98c"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "044e87fc688ce57887eb01fa46cf456b23cf409af01763b1825f4976a684b1ef"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "f592bb112f13e68563b58885becf97d8d44c10d108e286563a1dc6e0d0bd870a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "8d766417a0f4b13fe509591284f9d6c7b7e864ed2a1860fcb9ec2ab2007d45ab"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "ddc95be9c7793c355dd0f3fc1b49f1cc6b19b58b416817bcb68cb39195f4a01d"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "00f4d460813aa841d1937be8cd40b8bd33abe3298ea416830bfc9dc0152455e4"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "2678e055281767a7e14defd826c8bfb9fac2850d93315261aa5725080adebe59"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "ff906f6faed91d6b3c0defce2ba407c21053cf24bc382dbefb3964a2fd2a752c"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "31ed3a1a97e65fe8db7840935a22872f9c4816e2ad8d505ca9aa37058ab380bc"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "d23d4b06831c11881c84ed26bf6c6723eaed16d1f96a2ad54113b6251f2a4b8c"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "22f679b8e2dbea75b1a0bccef59808e1aadeb25a03eb6ec9b3e72ff67a3aad66"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "c392777eb26967c7cbab10b42f7b4c7fd22120917c90b4426c9557396253ca2e"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "b70f9af5339f5c1f315ab9ad79fc5da6b4fa2c413e47664747d96040a3881fc8"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "d95e623e99fb9be885a223516cc85989027d36578fa92a00243f51fc3c806b72"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "a8a338ddbb4854e838bb5fe4e02b19395370a66d0475563b367f8b0008a30efe"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "ca666b1356403d59f6f8e0407e1d11994abb70dd24e02e52379d80dc01378384"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ebddf9c1fdfbccc31374a70c72db19aa76094373e0b80f5f0a9d02c81d0a66cd"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "9bbdd45c0f1013ed22259bc5a534d1a916b081df185a63f5e74b5b34738d9532"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "1d8f5c4a8f6f20ab786800bd5f5f2037e6cfcca6f4fc32e7a86397c618fc346b",
+          "packaged_sha256": "ce0bc03213e97642489707bbc0a74c33648a561cdec6c6dac49bd930ae574cc1"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "e92f27b338696f6ad3ecf2f9e4255f089f40996274700c28879959842d616770"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "429c7ec090019010903a98f9b8ed7a407ab293a82cbd8423d37c017443e25aa0",
+          "packaged_sha256": "9c5a269b24b347c84bb8d4b21466bf89dc72a909bf1035b358390fcad48a024d"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "d389f62f71e101a69fa505f19961c064815593b4b7460f6325cadd5e961fa553",
+          "packaged_sha256": "a827263fe8eb97579ddf2cb300c99f595213166e61b13b1b61a9c020377b5dfa"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "a61d6b224480e298b30c650f37a7495b91a95c1aacbc81376b94e5570a7db859"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "1e772db5b549d8e68d77c731865dd85577a554fe9943524fe8acd3e647b6d5c0",
+          "packaged_sha256": "54b060f0df2c80b17ffd6cbbbd5c8891f0096c8daeb79b65b41fd65319043175"
+        }
+      ]
+    },
+    {
+      "id": "P01",
+      "policy_name": "GCWM_15_P01",
+      "source_kind": "git_tree",
+      "base_commit": "a6cd476e31e735ff81c21cbe641f183318193f2a",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_copy",
+      "base_git_tree": "cd1e73832173bc48691c6406464a8f8132906859",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "045acd567933c851c93ea149cca5feac92474fb526b31c2cb5f89633ce6b2e5f",
+      "packaged_tree_sha256": "b2c2618b0b9868caa3be4765d077cfd71a7cac5042dc2b4ac793af8907fce806",
+      "file_count": 53,
+      "port_range": [
+        54050,
+        54079
+      ],
+      "change": "引入 harness.Plan / Verify，把里程碑和检查点图片留在本局上下文",
+      "experiment_question": "计划能否跨轮延续，模型能否找到先前证据",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "339733ec206df5c6fc2aa8bbbdf7167679d0413607e236150797b17299626e8e"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "1cf9a0990ae5e33766d0cbca7e80e48d8b16d0050035a7775d3ed925f362d2f7"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "26da572f94fc7fb8c45acc2315c7f3b1a5488e3d50d4375b9fac77c2a7972a09"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "26be77038b449ab88a3be64a67ba0a4cf37bf9bb5fbf6d1ba3a9c140a26b70c8"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "3dac3da2483caea9ec9f868998f495a9f976d94896b6d0c3a94e2da608933557"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "e6b474925f94e886112464da995a7e6edf23efe89be27920cf81689b2ca762e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "3381485472f1b9449307c8e021bed8218d73586dce980e79950f7cfeb872e338"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "73f66decfa2ae5405bd79fc1cc977d756966ac678f4ca18ac310846a16fe0b72"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "47df13b2ee2c592f9bd32a7a4b5bcc77e7c4432ccb3af01bea572a080e449352"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b67ecc31783c84994fb3f57c8e519fce2f8ff931b90547aeab1b86dc3fddf98c"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "044e87fc688ce57887eb01fa46cf456b23cf409af01763b1825f4976a684b1ef"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "f592bb112f13e68563b58885becf97d8d44c10d108e286563a1dc6e0d0bd870a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "8d766417a0f4b13fe509591284f9d6c7b7e864ed2a1860fcb9ec2ab2007d45ab"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "ddc95be9c7793c355dd0f3fc1b49f1cc6b19b58b416817bcb68cb39195f4a01d"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "1e01c6adfe9c91b1713eddb2d501f5a56f27a4aec45c67d424977b5e3087b5c6"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "664497a03f7e01c0cae331f11de1e859474fbf05c36ae859a100f19cfcff5b4c"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "ff906f6faed91d6b3c0defce2ba407c21053cf24bc382dbefb3964a2fd2a752c"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "31ed3a1a97e65fe8db7840935a22872f9c4816e2ad8d505ca9aa37058ab380bc"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "d23d4b06831c11881c84ed26bf6c6723eaed16d1f96a2ad54113b6251f2a4b8c"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "22f679b8e2dbea75b1a0bccef59808e1aadeb25a03eb6ec9b3e72ff67a3aad66"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "d15418b66d1468c4b310585eb5048877730494c3cb3f9a215a4c458448ba9ba1"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "822bd1f07e8328c88be164d9e7ab44fc66bbc63c9d85ebb5f883cd4db271edd4"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "473bf9242ea383064b5f2101ddb950b65028b12baed24ed292f462dbfe975534"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "d95e623e99fb9be885a223516cc85989027d36578fa92a00243f51fc3c806b72"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "a8a338ddbb4854e838bb5fe4e02b19395370a66d0475563b367f8b0008a30efe"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "ca666b1356403d59f6f8e0407e1d11994abb70dd24e02e52379d80dc01378384"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "c433547338def9d296360f97d36293129d4b6091c75c77ab18dd77ed4413b529"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ebddf9c1fdfbccc31374a70c72db19aa76094373e0b80f5f0a9d02c81d0a66cd"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "fb01d546ce8312f50aa7b0438b4b53344a277300a3ee177a257fc950450b27da"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "1711253b72ade9ccb01dc16a5859036dc2027acde5924f9a1c93536797fc24bd",
+          "packaged_sha256": "54536d8e78b8467e0c3619025a07ec8ec860027f024ad80b89fdcae7864e2217"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "814e131d4df45cd76d5689e3f5e72a48f4edc820c389e4dffe709300c30bb90c"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "b402a56f653315b841f18f6b3c4096adb37349f4f92ef5d654919e4079c18da9",
+          "packaged_sha256": "60ef4f24053cf2d32b02ebde17cd018c7a18513f395c1eb25c1b93b0bbfb3908"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "d6983bd88a93220f2b95c83c1660dad69700a8856945cf60a6a24610db1c2ab9",
+          "packaged_sha256": "8852fdb95bf8b4068499528484df1696196421d9e968b2ae34a086c82f47d2e8"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "0d841869fe1a281335555f8ee4421c3fef623990e402ecb5d1af8723667d6e2d"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "7cd04e7ca7c802fcb844011e16710bc4cfabaab07c287b8cd31273f6e35bf712",
+          "packaged_sha256": "254d6b9582cf0392fb0ac979df9053f7af6194bd3f496855d0c5c1148efd453e"
+        }
+      ]
+    },
+    {
+      "id": "V01",
+      "policy_name": "GCWM_15_V01",
+      "source_kind": "git_tree",
+      "base_commit": "6e98cf79c9e59b0c25eead8b7c5b704c00deefae",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "63fd1ee337d285d711a6c7863dd36df713328cb8",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "a2710ca27ff3af93992b55867fdc0aad35ef470cf74f36a97e1ebba3f7b97574",
+      "packaged_tree_sha256": "cc507cb0f53ef41141f1c52236a9d84aaa00dddc067c8ae918032efe1a1b097c",
+      "file_count": 55,
+      "port_range": [
+        54100,
+        54129
+      ],
+      "change": "1.5 第一版。头部与双腕拼成一张概览图，动作失败时附最多六帧头部回看；可回查已展示的帧",
+      "experiment_question": "从概览图能否看出失败，何时需要查原图",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "22f774a80155c2f61c4f5d23767d89a6a1bf045dd2e9626791831161e860fc24"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "9af0c85f377a5957b7bd02caf6859cc270c6db673a10861f57ee465bc549f0f6"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "9853fb1d0539df2b672509b24adbc2507c7896262dd09c2ad75a979cf821308b"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "b3551c58adaa4620f91797500156dbfa288c28a3b32ae8662b0895ae4c207705"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "6f41d5d046886181471d1acca489c1498ada6f48093e41695db33e7bbaf2ecfa"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "37932fdc467c74865e079e73e1123eff471c0ec7de969f82e67667e66501fcc0"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "73f66decfa2ae5405bd79fc1cc977d756966ac678f4ca18ac310846a16fe0b72"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "aadf16f53321e8ffc32fd4c3479f18f90d6fd6fec0f98626feca550f0650dae8"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b67ecc31783c84994fb3f57c8e519fce2f8ff931b90547aeab1b86dc3fddf98c"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "044e87fc688ce57887eb01fa46cf456b23cf409af01763b1825f4976a684b1ef"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "f592bb112f13e68563b58885becf97d8d44c10d108e286563a1dc6e0d0bd870a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "524021f1aa737fc8d5f0592f432b8ac299d84c7d22df7537cc94af45b70d2b7d"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "ddc95be9c7793c355dd0f3fc1b49f1cc6b19b58b416817bcb68cb39195f4a01d"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "c4dfcac765dc9dbb2af7fcd40f37b0bcbfda30a9450188225836d8e68d55c2d5"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "664497a03f7e01c0cae331f11de1e859474fbf05c36ae859a100f19cfcff5b4c"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "c26dd760e73d0c242d59a88895c7391f7589341762d1ee37bc592aaed14faaba"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "1452599c13568c8151168f7fa22bc4566fbb16b285cfdfd727f3151aa61fed14"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "d23d4b06831c11881c84ed26bf6c6723eaed16d1f96a2ad54113b6251f2a4b8c"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "39a68a6267888160210d94d8ce1a81e3bddb12e4c7c01d4cac5fb5acd109d031"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "3ba8f82a2d082bdbe99390c45e0c85f358c6e8d468109a110ed7797269d2ef10"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "d15418b66d1468c4b310585eb5048877730494c3cb3f9a215a4c458448ba9ba1"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "c5afb826290087f2d9f12e3665caa259c3d7c773b56709986ce2cb1be0ec4910"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "473bf9242ea383064b5f2101ddb950b65028b12baed24ed292f462dbfe975534"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "9a28ef5abd049a97c96547a018f25bf210815998cb17dcf2702cf134799c5da0"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "a8a338ddbb4854e838bb5fe4e02b19395370a66d0475563b367f8b0008a30efe"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "ca666b1356403d59f6f8e0407e1d11994abb70dd24e02e52379d80dc01378384"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "71eb8964e7e9d5a9d1750a57cdcf0a6b4a31f633c4d8dab0cae5ce2759aee498"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "659ffe89e864edff7aff17aaeea462952eb307609459f8b55d65b06a49750463"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ebddf9c1fdfbccc31374a70c72db19aa76094373e0b80f5f0a9d02c81d0a66cd"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "d64accacb9a52469ee5d498741c86237c2d8888a98f41c7767de00ff678f27af"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "3325f47a78535868d88b6e0f2b0f09b985385eab7ff0f8b4e70a150e9b14cbc1",
+          "packaged_sha256": "572694f135aae62d6a5c02485551d2d49bf94b8719c4e9ac0eece7b225cba31d"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "55aa2b041ff0b68abd679e1786db35897dbc322fdb151a5edea0109c0bdef196"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "2ee7fd8ae276c51b5feebaecba323e4f9464cad699817dcdedd3d7d0f5e9861f",
+          "packaged_sha256": "1fd4e736aeff8053f98b6fde2b4b31ea0d52dbc0b5cf17bc4772b567bf36388a"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "6b40b20e0486a38e2e681fbf95475785b72583d9139a3f5f4fc2f6c93a2ccdee"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "f83f132375e7c0b527ce013dc7482f14949bc3c7ffcf502fbf16db63b97ec60c"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V02",
+      "policy_name": "GCWM_15_V02",
+      "source_kind": "git_tree",
+      "base_commit": "fea918fbc90a33cddef567c29f1744e128a1b547",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "00b4311123edb779a024f1e20e3bb07ec4851b22",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "0f5c7389c9e8a07d0cf677806b5a5b37d33003a553a5966184034c6ff31095e9",
+      "packaged_tree_sha256": "35c395a84dc748ee268ee5546ed5a8413968e03fa7a9900dd81271cad878b5d1",
+      "file_count": 56,
+      "port_range": [
+        54150,
+        54179
+      ],
+      "change": "里程碑编号、三种状态、三视角检查点；按阶段清理历史图，压缩文字反馈",
+      "experiment_question": "输入 token、缓存命中率和关键图保留情况",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "22f774a80155c2f61c4f5d23767d89a6a1bf045dd2e9626791831161e860fc24"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "9af0c85f377a5957b7bd02caf6859cc270c6db673a10861f57ee465bc549f0f6"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "b53c5790798ce2f52b4c1a7cfa0a56df6b4b9987f5db18afb5dd76e32dca53d5"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "b3551c58adaa4620f91797500156dbfa288c28a3b32ae8662b0895ae4c207705"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "8181bd829411eb142083d9f4a95c87b4f3a5a9d45232e80efa18d093635dc44c"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "767a4b817a320b03cc76d687869e12f33f29e0965d0c3930d013011d6ca6e446"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "6573159e7ef46a370504eb0bf66d1f743899e32e0d98dcd0b55ef4a6d243dd0e"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "6770b7139eebf303cf3e1859e9ea193c7516ad9dd41647dbbc2c6f65c2ac11cc"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "044e87fc688ce57887eb01fa46cf456b23cf409af01763b1825f4976a684b1ef"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "f592bb112f13e68563b58885becf97d8d44c10d108e286563a1dc6e0d0bd870a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "524021f1aa737fc8d5f0592f432b8ac299d84c7d22df7537cc94af45b70d2b7d"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "4952aca7e0cdf56e1de168d04c1fd30592fbb872276eb1022ee5dabc62c7037f"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "dc1906f49a9f3b4f1c8cae6cacf52760bdceccf4964cb9e10aefb6970cb38ba7"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "54e5f192492a793c508c2079f1070da3d04982cd2610fa0f464aca1c36655cbb"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "01bc64c3da29f88c43d20eca35230dd2879d3a71a923721518e4fc7ae3405508"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "c26dd760e73d0c242d59a88895c7391f7589341762d1ee37bc592aaed14faaba"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "1452599c13568c8151168f7fa22bc4566fbb16b285cfdfd727f3151aa61fed14"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "c06de102a6cab28d0793befb3175e019f3c906a7eaba5b792f15737f3c0f7fb8"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "5b0ed79ebb50d9ffcfe00a432e0f970f82064c8afbc4fd76473dce40bd404705"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "d54377424db5b2a93df75ce155d197e3c5ec883115bea497d0f99e3244e99db5"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "0da71054360a8172c4b5b7dfc2549ccecc5090b46f58fc8f4f102d9d2321a7d4"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "095b11da916ef2c73e897b3ba88ac0d52e872ef6a6b203bff4be8ceb72675880"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "99f066157f7513a7b1afd4817cf6d40eb57c05cc530760c5746a0e997edbe870"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "a8a338ddbb4854e838bb5fe4e02b19395370a66d0475563b367f8b0008a30efe"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "5d994ccaf1f9acde319e1fcb5884e40b56b864b0c6eab0d1d7572dc7ec2ac7e1"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "779262f89573f895133389ed00cb4d6dfec0714531acf2f985dc76748c2f4104"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ebddf9c1fdfbccc31374a70c72db19aa76094373e0b80f5f0a9d02c81d0a66cd"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "93f58d619e7031e8d2c060118d678a70f89feb391baa1d02eaee340d3cbe69e5"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "aeb78476738e90c35ce1471b78417f9626ee93fb584f74b6b6e997cfd5d3bd0d",
+          "packaged_sha256": "15182c72920726848a69770cfa817467b8dbeadc6de57a9f797475afd9b22741"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "84204bbc50127c2cf379370f2317c251fc5017e786663075d259847899768f10"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "2ee7fd8ae276c51b5feebaecba323e4f9464cad699817dcdedd3d7d0f5e9861f",
+          "packaged_sha256": "a131d6c6caba8f414c38fc5e429f3eb99a553c7877e2092e2bd09e5b8bfd1f9c"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "22e39ca233ea0f3037970601e7beea30f0178ba139fad9a434f8b319ed36d001"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "f83f132375e7c0b527ce013dc7482f14949bc3c7ffcf502fbf16db63b97ec60c"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V03",
+      "policy_name": "GCWM_15_V03",
+      "source_kind": "git_tree",
+      "base_commit": "16fc1301bda16cc1a1dceaf0559744cd3b9f6f56",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "6da39e901ef36fabc928e759a177b3d6ea1fba6e",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "7d4183fee06c4600e76ad3c57ccf63565513d18897b20fea099e0291a71bd638",
+      "packaged_tree_sha256": "307b6903668a41da606f91cce38f4a86ac6c34c7ceecc577bb32245b978ca172",
+      "file_count": 57,
+      "port_range": [
+        54200,
+        54229
+      ],
+      "change": "双臂同时运动、碰撞检查与只读预演，加入投影、平面求交和三角测量",
+      "experiment_question": "双臂重叠工作是否减少仿真步，预演次数是否上升",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "22f774a80155c2f61c4f5d23767d89a6a1bf045dd2e9626791831161e860fc24"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "9af0c85f377a5957b7bd02caf6859cc270c6db673a10861f57ee465bc549f0f6"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "24f41e25ff2dc0724bd58069c9452e5d6bbed750a74588605c12468689e7d5da"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "4e6860ce977fac79393e6d4bf32e8d1a8acd062b45774783c14811db7a256b8e"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "b74889e9ff0c4ff67dfa4d42916cfb06f4147435c1cf096f0289bde7c7668082"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "767a4b817a320b03cc76d687869e12f33f29e0965d0c3930d013011d6ca6e446"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "4069d51800cb8882c89889ffc100446899f3e8e983a195b5f0e09f4fa6526a42"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "7f904bece8d76651869bc99c2ca856c0c052430d1792cd28f8a937205ea41d06"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "18cdbc469326823307381adced217f21b6437da86783c1a8680ef3342c65027d"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "f592bb112f13e68563b58885becf97d8d44c10d108e286563a1dc6e0d0bd870a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "d1163a308246e113a7791241667e922cf0e6f36083187986591f18be647e8d61"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "dc1906f49a9f3b4f1c8cae6cacf52760bdceccf4964cb9e10aefb6970cb38ba7"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "1a6627de3c3b4084bbc7905e3da9a699c0860bfd29aa215b365838157f5d3da6"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "b9488ed78ba2f7a7e87dc964d70a7f46fae6a0d90190befad9149793af15db83"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "774b61fefcf1e6fe4ac087ff4f078ce9b1e9f19de89a50cc98e8a10bf8ef7866"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "35b6bfec8f5e4dca560c68cc3e94fc802d2fe8c26245ab48bf0d2928e98b1665"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "fe1fee4d97b10bb18a6e3e9a1e8a42df3d2d0ae6f0d5dacf532aaa78c93da15f"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "5b0ed79ebb50d9ffcfe00a432e0f970f82064c8afbc4fd76473dce40bd404705"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "d54377424db5b2a93df75ce155d197e3c5ec883115bea497d0f99e3244e99db5"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "d114dc395b74564312b254df67fc77c18f9acff752b7737ce1561f16cfaa2472"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "49afd74680e798b8c1c3107b18e8f1d98552ef8c7504fa3b7b9ea9ef5b9c084e"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "3889aab52ee5c45fe26427fa3a47234694e5aa481f591750fc34de1ca7fea905"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "9caa93a2cf9dfedb296a3122bec7de01e34177f4351c2ac8b42ff18da35b21a1"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "2934d42c5bf35a2eaf0ca4a226ab14246f519e76dc9c2332f1bd620bb9dc7969"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "779262f89573f895133389ed00cb4d6dfec0714531acf2f985dc76748c2f4104"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ebddf9c1fdfbccc31374a70c72db19aa76094373e0b80f5f0a9d02c81d0a66cd"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "75ec57f277416be696aff860d1b7c5a83b86c0a882345e958c1a604a52916ee8"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "aeb78476738e90c35ce1471b78417f9626ee93fb584f74b6b6e997cfd5d3bd0d",
+          "packaged_sha256": "6707db956f696d9ff0d05e1aec9ae17edca214a10e2e4531fc840c884796ab64"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "84204bbc50127c2cf379370f2317c251fc5017e786663075d259847899768f10"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "2ee7fd8ae276c51b5feebaecba323e4f9464cad699817dcdedd3d7d0f5e9861f",
+          "packaged_sha256": "d995ee7f07ff338ce0d8281ecf7eefad686ceaad2b2cfd6a05bf9c9047ef3c1a"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "54acf283b66fee61a9301bd6b92eb1d0c2820f11d3f9589778d75fa9f9fa4e08"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "f83f132375e7c0b527ce013dc7482f14949bc3c7ffcf502fbf16db63b97ec60c"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V04",
+      "policy_name": "GCWM_15_V04",
+      "source_kind": "git_tree",
+      "base_commit": "3b182f269f0d927f5eb9014005bee3737ecc3780",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "ad523e929468f8c7fe8d3643d14a114c8d71ea3d",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "8d2496f863cf7bbc71af6cd4f0f66ac9f86470734b4143502a077f3669318fb8",
+      "packaged_tree_sha256": "c73391f2d2da3ecd6a522dd645ec4e92edacb8473057b47c70dad1e46a2234e3",
+      "file_count": 61,
+      "port_range": [
+        54250,
+        54279
+      ],
+      "change": "抓取回看覆盖闭合到试提，附实测开度；增加分阶段交接和按需查询示范",
+      "experiment_question": "滑移能否及时识别，模型是否主动查看自建示范",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "e9423e2328f24df751b054b7d61c2793aa76aada061246b45fb68340e527932e"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "c8cfa016c3266ecb46dba7aa8086b33278aebc8805aa55d38025a7b3e53e9e11"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "7548ecea83062c8d6c6ad05d3c01e78f0ea0cd625c6075827bf26416e74a3a37"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "4e6860ce977fac79393e6d4bf32e8d1a8acd062b45774783c14811db7a256b8e"
+        },
+        {
+          "path": "GCWM/src/GCWM/demo_reader.py",
+          "mode": "644",
+          "sha256": "1933aec86b4d11a31c81a0ee7a581d4d64c12486525821b763c4c4e89fd79115"
+        },
+        {
+          "path": "GCWM/src/GCWM/demonstrations.py",
+          "mode": "644",
+          "sha256": "1e551103d9d7df6e534b27f909ced815ec85087838d2ed7a007e81e0d0fd5011"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "b74889e9ff0c4ff67dfa4d42916cfb06f4147435c1cf096f0289bde7c7668082"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/grasp_review.py",
+          "mode": "644",
+          "sha256": "28d169a26e8976c83b336ac598ad934e011650bcd14f5a2f0247d2b213f94a4a"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "0a5f07420776e57f25b63ba5174f8f04d17b99e6e40cc6bcfb9cdd704d72c7ea"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "f060c7212f8756280270c14b74d7ffac56b028ce71e37ce8c50adacbac15b03f"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "424c5fc75c356a7de201ccfa44cba54f6a9628ae5390d639f94afa54fdadbca0"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "ce72fe2ce666d6c152fb44b2738e3244dbbbed7391866f36f9e44a0d9f2d52ad"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "1d60fd66395c751919236db308a10af26845c4b0e9e36a53a8f46749db27b9e9"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "ddaac60e7ccfdcaa2d989996e2f7eb4ad6fdf7ab46b6b2eaa51fc061a1df0241"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "dc1906f49a9f3b4f1c8cae6cacf52760bdceccf4964cb9e10aefb6970cb38ba7"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "c0be8d77abb5d9eec20a70963d718aee0693dc1258edf15b99cf8dc5da72d32a"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "04e3883abda97670aa9c1f8b93b5a24de83b0bdc4287c4f89bbecf248724b42e"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "384521b1ea96a96e9576da1f69f75172fa8be7098341dd9874310f9d1d1993d4"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "079d4912609b4e232053c83c3e4f76116f433f83ddfdf51479f4a6f2c6692186"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "a43fa197921c7da888e0ec14d6918cfcce2afdd24611e8bb121c06e9b789eff7"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "11ed060b82290ab1345406b3756a50f90f5f30191e8df16c8ef2ffda27c46a60"
+        },
+        {
+          "path": "GCWM/tests/test_demo.py",
+          "mode": "644",
+          "sha256": "4dc87dc040665ab7311d3161740334f5d24c004e1cdc72e87c27d0921e2205e3"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "d54377424db5b2a93df75ce155d197e3c5ec883115bea497d0f99e3244e99db5"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "d114dc395b74564312b254df67fc77c18f9acff752b7737ce1561f16cfaa2472"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "6c90e4a0397d0be46ad6c68929e916521693eafdd5e13b9338735a8c44cb9a4f"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "3d47ddc93291ecba263b530126b4b2d99d492469f4ff6d74bc9490f177e59d53"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "05215ef1f7ee567bfa7bcc7ee84c83725cebfe94c7a1a949f88c601a4bdf7533"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "f859d90f5b2e00f71f34ab7cf1661949736c10a47ec05772af0542adf6efd354"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "779262f89573f895133389ed00cb4d6dfec0714531acf2f985dc76748c2f4104"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "267924ea2a1e02476b91039a951d80d616bfe841d6defc339226a9913facb5a4"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "8923b276ac45c45782f5a25ee8631a674edcf0513eb3af0107bc35b66f56020b"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "059620355bdab23e272cd0fd1a4d9322201c9abc6f52a2190cb3b9a7f0df7df7",
+          "packaged_sha256": "d6bfccc558aac1cedf42e1d66780cae4929c7b8bd4feb8bb832ff77c3ef2601d"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "9623a5e4576e14294d848129e1c6a017f4e5dc4265bbd6b89bbda43ae8aeadaa"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "f449a00d2f09d5b2f2d388ab42356304f4a73766d616bdbe6c703df8d1b409ea",
+          "packaged_sha256": "68baa8a6b4ee0d4a4e99108610716c09a0c9f9a5e19b9e18fa51bc27a092acd8"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "f920629b62ae7a94eecaabab380898fd54e87d61d112eba06d56ecb6d68e43bf"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "baabe7cf069b2e9f695927530900766edc4aa6c93216aa523857b34192d76fe3"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V05",
+      "policy_name": "GCWM_15_V05",
+      "source_kind": "git_tree",
+      "base_commit": "d9ee01d07da2e8fd1e35eb29e089a7dfd63d2e82",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "870c30c03135e164a30f34fdbf89162c31148dd0",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "d3f315456b03a384be4718fd2d3750b54742379555287bb7cc08ee6c4a232aa7",
+      "packaged_tree_sha256": "3dcb258374e1ea67e74bfe05f0315dbc2feda30445b9a571effb244fe52af539",
+      "file_count": 61,
+      "port_range": [
+        54300,
+        54329
+      ],
+      "change": "规划前展示可用示范；用技能字典表达阶段、参数和验证条件，底层调用负责实际执行；形成 Transfer、Insert 等接口",
+      "experiment_question": "第一版计划是否可执行，选择的技能是否对应实际动作",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "e9423e2328f24df751b054b7d61c2793aa76aada061246b45fb68340e527932e"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "c8cfa016c3266ecb46dba7aa8086b33278aebc8805aa55d38025a7b3e53e9e11"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "8fd72bf051e39b77f67eaa7bba3ff6d802fa0cf3c71adbe90aa2582593959598"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "4e6860ce977fac79393e6d4bf32e8d1a8acd062b45774783c14811db7a256b8e"
+        },
+        {
+          "path": "GCWM/src/GCWM/demo_reader.py",
+          "mode": "644",
+          "sha256": "1933aec86b4d11a31c81a0ee7a581d4d64c12486525821b763c4c4e89fd79115"
+        },
+        {
+          "path": "GCWM/src/GCWM/demonstrations.py",
+          "mode": "644",
+          "sha256": "3d6853306990ccd7459a942a75d21e314c9dd9f1aec550bda9cc087b824ffb4e"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "b74889e9ff0c4ff67dfa4d42916cfb06f4147435c1cf096f0289bde7c7668082"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/grasp_review.py",
+          "mode": "644",
+          "sha256": "28d169a26e8976c83b336ac598ad934e011650bcd14f5a2f0247d2b213f94a4a"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "af39d8e6920fdcbe60710e737c475a6ca84fc68606a96b094087bc60f677c3ac"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "2fc647ba5aa7468c06f96ce8fd94ed038b44c46dcc4d52ee0ad1623acd7a3527"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "e274645878e345d6e47234f5075776cce272b6dc84cc06f40f59b63c597ef690"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "4f3acda570c390cbab4d8deb0aef5ef0d5d46fe621862e489c80b5b4f09fcdb8"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "1d60fd66395c751919236db308a10af26845c4b0e9e36a53a8f46749db27b9e9"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "1000be73c5a98d1bc38851df2eaca4428006b0f41b444219bf11cb329cd8bbc4"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "dc1906f49a9f3b4f1c8cae6cacf52760bdceccf4964cb9e10aefb6970cb38ba7"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "b2b19a66bcb6d718eb2cfeb6eae8d0407a09b9ece75b8113f909355c4511c141"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "b87e34f2331095ff6ffa4bb97020e02512f17670c3af5a050ca3b08508e32572"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "c7c8b76f4f2d646c969f628ffed2e88d275b497ae2fefe7a8dffd71b7df0e0b9"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "2129c85802829b6ee69c36712b155831db77ca8619ee862d504ef51d35e4412d"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "4020a28e9c41e3f07fb9ef0ee5e11fac46e6ee9bb21e96c0913f9cd293eac21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "11ed060b82290ab1345406b3756a50f90f5f30191e8df16c8ef2ffda27c46a60"
+        },
+        {
+          "path": "GCWM/tests/test_demo.py",
+          "mode": "644",
+          "sha256": "4dc87dc040665ab7311d3161740334f5d24c004e1cdc72e87c27d0921e2205e3"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "7c76dbf6bb7bf9e1e90b33d7d19b7e219a77fbfa769b5362d205fdb6acc7ab0a"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "66b31aa9ce7e5d922466d8b3d68d5976e989c2de7a26790c2571fe4d4854065e"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "ab112917ab0920b0e1ade2fcb1590a28c1e68c49f8eb6bf853ca2d8ce047575f"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "96748a27920ed51373c646ce8157c77aa0ae15ceb032e68854b87ab777916f12"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "c354298e7ca9ec1dd5cfd8fb5ee484c31e19624e693425c341f0e2534223d886"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "47182c3a27cdfb22bf4257a6b610f3dbd3510df9f821c3a66eca4889d91c0f01"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "f146616248b7becee037127656552fc95b29fa324ee278373df1a2bed30d1a22"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "c5dab06ccdb3c1d7ddf0dd02a0e542059ced0916e6dcd7fe04ab615c6213afba"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "2417730e54b03f88fdae351d83e1a65178e8e05d4521f7e6e58679bcc5c7e70d"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "3765fcec5038b9bcf3f0cb9fbf63666fd36d3439e1e77912d96dc0fdc68b7f27",
+          "packaged_sha256": "1b6cf5fbdd2bbb02b5e729746cfde8d451c65d8b5b6204f5dd8e5ef8018f5b2d"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "9623a5e4576e14294d848129e1c6a017f4e5dc4265bbd6b89bbda43ae8aeadaa"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "f449a00d2f09d5b2f2d388ab42356304f4a73766d616bdbe6c703df8d1b409ea",
+          "packaged_sha256": "0e1ce5855d4526676aa6f8f1afadc771495552a33c9749a5e6beaa6280694da2"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "558e9f532411645dd781e36c5fa83a94c51bdea1aa89d43f121dd2650cfd9566"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "401d7a7a7317ec1ec4a6cb7fcfca9ed2dcf01ce29aedd9a8300177e9243caf24"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V06",
+      "policy_name": "GCWM_15_V06",
+      "source_kind": "git_tree",
+      "base_commit": "ff4ed3fdf083bf60dbd4ffc9c83dbb8c4eb48de9",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_1.5",
+      "base_git_tree": "f9e424580baf37103372bd80bdd8179a2eda7824",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "d4ef387fe39796f2c200a04ab31092c2a6007114d64727bcfa04dc70e5ba263e",
+      "packaged_tree_sha256": "acb1513a21a8782b4c0984781d2978d6422cbfb811a1d089b93b9e277d042026",
+      "file_count": 62,
+      "port_range": [
+        54350,
+        54379
+      ],
+      "change": "执行异常交给 Astra 复核。当前局、当前里程碑保存失败做法和重试条件",
+      "experiment_question": "同一失败是否重复出现，调用一次 Astra 后能否恢复",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "290cef41d8ec3b9d7ed54921dc4f16c2703edbb5308e72ce92b6418d0db2ddab"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "aa2d5b82ebc6f1962ac0ff7eec8ab8c99e34eafd50279bbef2e0dfffb41453ca"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "e9423e2328f24df751b054b7d61c2793aa76aada061246b45fb68340e527932e"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "c8cfa016c3266ecb46dba7aa8086b33278aebc8805aa55d38025a7b3e53e9e11"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "d99d2cd6e659701bb0a306ba20f3ab2ba59461ba083db9b2e6b0142d26f41fac"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "4e6860ce977fac79393e6d4bf32e8d1a8acd062b45774783c14811db7a256b8e"
+        },
+        {
+          "path": "GCWM/src/GCWM/demo_reader.py",
+          "mode": "644",
+          "sha256": "1933aec86b4d11a31c81a0ee7a581d4d64c12486525821b763c4c4e89fd79115"
+        },
+        {
+          "path": "GCWM/src/GCWM/demonstrations.py",
+          "mode": "644",
+          "sha256": "3d6853306990ccd7459a942a75d21e314c9dd9f1aec550bda9cc087b824ffb4e"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "f820119c34d2c6b71403b45b5ae8a14e4550bf9c167159446d49e8cbf5c24568"
+        },
+        {
+          "path": "GCWM/src/GCWM/execution_review.py",
+          "mode": "644",
+          "sha256": "0b521cf994df4bff4ad793d09ab11f2ee39c3727da8b042e761f9c1922f0344c"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/grasp_review.py",
+          "mode": "644",
+          "sha256": "b4269d1e910db80c980eab5df5af26f15e4e8bca6e18c3681ca79f27431ad054"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "80622379d7de0f10426f8bcfdfbeea0cb691d14d4d2feb34e09f9aed474f3e0a"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "2fc647ba5aa7468c06f96ce8fd94ed038b44c46dcc4d52ee0ad1623acd7a3527"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "e274645878e345d6e47234f5075776cce272b6dc84cc06f40f59b63c597ef690"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "4f3acda570c390cbab4d8deb0aef5ef0d5d46fe621862e489c80b5b4f09fcdb8"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "1d60fd66395c751919236db308a10af26845c4b0e9e36a53a8f46749db27b9e9"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "0bf24c6b970f0f87b18d6cbfec11fdf20dff7e4363b2477acd49825b5cb021a0"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "dc1906f49a9f3b4f1c8cae6cacf52760bdceccf4964cb9e10aefb6970cb38ba7"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "4e3e32bc70d90efdb67d07d6ab079d77d7926838ca4ae30be62a20d98f429199"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "6904e3020f38b912cfcd0572d3d8902e73cd2cc5c6f73fc646bfd77c4a2ecaa0"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "c7c8b76f4f2d646c969f628ffed2e88d275b497ae2fefe7a8dffd71b7df0e0b9"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "f2f074a22a140428ef25de44b655b0786a98b90a011034621a7875ef58bc3564"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "4020a28e9c41e3f07fb9ef0ee5e11fac46e6ee9bb21e96c0913f9cd293eac21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "11ed060b82290ab1345406b3756a50f90f5f30191e8df16c8ef2ffda27c46a60"
+        },
+        {
+          "path": "GCWM/tests/test_demo.py",
+          "mode": "644",
+          "sha256": "4dc87dc040665ab7311d3161740334f5d24c004e1cdc72e87c27d0921e2205e3"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "8c71ace44ccd1ab8d74b02cec2f6b884fff1b8013e9b1e1cf1a1dd95ec4fec59"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "66b31aa9ce7e5d922466d8b3d68d5976e989c2de7a26790c2571fe4d4854065e"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "faae6a19e26130d42436540ec186a164bcec3d6c4067679cb0fe31eda346fdf4"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "96748a27920ed51373c646ce8157c77aa0ae15ceb032e68854b87ab777916f12"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "c354298e7ca9ec1dd5cfd8fb5ee484c31e19624e693425c341f0e2534223d886"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "6d14e2879b904bb272f58614751af33aea612a539858a133347347d4724b1980"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "f146616248b7becee037127656552fc95b29fa324ee278373df1a2bed30d1a22"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "c5dab06ccdb3c1d7ddf0dd02a0e542059ced0916e6dcd7fe04ab615c6213afba"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "2417730e54b03f88fdae351d83e1a65178e8e05d4521f7e6e58679bcc5c7e70d"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "dc4ad508f386bec221d51da7f91b0223aa57945f2b8663c0d7794c8df9b9bf64",
+          "packaged_sha256": "b130a922932d20d7fbd49278bdb0ee3d44bb7f9bfcc7f460ba905c57f4979859"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "9623a5e4576e14294d848129e1c6a017f4e5dc4265bbd6b89bbda43ae8aeadaa"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "f449a00d2f09d5b2f2d388ab42356304f4a73766d616bdbe6c703df8d1b409ea",
+          "packaged_sha256": "39afde0836c110d0c2e0123707016acf317c80a72f4ec84484efd9799412d351"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "59e4521b97a641c049f11d48eab799a1037ee5473a66f3bc400be2e3ed181f84",
+          "packaged_sha256": "e0d3dcb320e9c67bef3d2fc2083e8ae16c9dd1062eeed3ac786e91d9b7a4afdf"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "401d7a7a7317ec1ec4a6cb7fcfca9ed2dcf01ce29aedd9a8300177e9243caf24"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "8be27fca3a3439ed1adbf036b6520a224196c5ff40f6596ea1c64964afa65f63",
+          "packaged_sha256": "ee6d722ad81f8ebb5fd4cfd1905df5ea1807dde0862fd9df55546e9bbb6aba78"
+        }
+      ]
+    },
+    {
+      "id": "V07",
+      "policy_name": "GCWM_15_V07",
+      "source_kind": "git_tree",
+      "base_commit": "ece4591807430fc884dca47c3d36ee21c9cb7c70",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_15",
+      "base_git_tree": "720bd533dc321383a75cbcbe2c98fdb624ce9596",
+      "worktree_changes_from_base": [],
+      "source_tree_sha256": "c30dca7830ec3bd1db2abd5f5e00d1c111204cd5e6a2d7504a4853b3bf99338a",
+      "packaged_tree_sha256": "52e7e39d277f431c1726907b8313c68fb7bad3b23cbe45176d6a4a3355375252",
+      "file_count": 64,
+      "port_range": [
+        54400,
+        54429
+      ],
+      "change": "关键里程碑由 Astra 验收，放弃前须批准并归位；支持前置里程碑、扶持手、抓取深度与按手记录。Sol 已可按数值返回分支",
+      "experiment_question": "验收、纠错各花多少次调用，哪些动作仍需逐轮确认",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "AGENT_TRACK_COMPLIANCE_REVIEW.md",
+          "mode": "644",
+          "sha256": "0481fa0dde03c1f04bc1af51ede0357ece438a0423464c0f5c5791eadf460bda"
+        },
+        {
+          "path": "AGENT_TRACK_RULE.md",
+          "mode": "644",
+          "sha256": "e56840070811071c529faa1891378f418576b7d10b5239308c31ebbff1207363"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "95a6e01c77327dd24d9335dd1332f5f7d2d953912e758f9f1eba0b0d8748fd0b"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "988e27b10167142c32173e5585a725f0bf735ab40a1ddfd1fa0bf44de42f6409"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "e9423e2328f24df751b054b7d61c2793aa76aada061246b45fb68340e527932e"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "f16f5ececce4881a0c323d9e96b8b07d02c5af6ddba98d9a9b943b36697cb546"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "81a37bc0fc8ecca83ea7bc8418f0c93b673d600446d5e03f2c7d5b0dd8554c45"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "aaf467dbd28e2feb9087bf149ba46853c47f9619d7a88adcc31963787475ee0b"
+        },
+        {
+          "path": "GCWM/src/GCWM/demo_reader.py",
+          "mode": "644",
+          "sha256": "1933aec86b4d11a31c81a0ee7a581d4d64c12486525821b763c4c4e89fd79115"
+        },
+        {
+          "path": "GCWM/src/GCWM/demonstrations.py",
+          "mode": "644",
+          "sha256": "3d6853306990ccd7459a942a75d21e314c9dd9f1aec550bda9cc087b824ffb4e"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "08c5a9def73252a6750be2702cc533b294b86ea5a7a57f8442ced1794b3c9966"
+        },
+        {
+          "path": "GCWM/src/GCWM/execution_review.py",
+          "mode": "644",
+          "sha256": "d9da8536687c86d061bcf1bf8c3133ec64dacce9d8b3a43849bb85528b43d89a"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/grasp_review.py",
+          "mode": "644",
+          "sha256": "b4269d1e910db80c980eab5df5af26f15e4e8bca6e18c3681ca79f27431ad054"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "2734d991f01f3bb3c1bea60b71feaed73263d7bfaa8433ecd706843bbf6f27d1"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "2fc647ba5aa7468c06f96ce8fd94ed038b44c46dcc4d52ee0ad1623acd7a3527"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "f4f0da5f1c0aec86e2862cf36a5ddd4344e7a6d5f8662c57c967b1c86288747c"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "41e0f3dd17fabf5a737c4f8ca962ebcf69175fa5bd8416d9332a98a938ac750f"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "1d60fd66395c751919236db308a10af26845c4b0e9e36a53a8f46749db27b9e9"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "eae263487af72fc3125667c1c45f6519152381e80f517a7516971985f964f089"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "bdb00e1d296bb3e57009bdabf60c8589a3bd0249ea42dd941fbcb5c51c89f36e"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "e66764295cd1599c42ff048c8e76f9bddd89986255c649e948319b0d041359f1"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "996da4373af2bb5ec1cfbf5d9414bde0aa4c41cc7434926ef7fb3ee33b2b9022"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "650e4b79436cc9630fe6def46f2d04d88b119549b7811b914a4bb239e4cfec79"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "3bf59429e87ea9f066c27c45d4edfb25db125da659c138425864e6ebb8cd7ad6"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "704edc7fcf2b5e95b3ced75dd3b1c572186d6cb3ef8cf4426473e7e99a2157cc"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "a8fabfa8655dd2718f70e827490456bbd4978b484217912cef010e1a9f6ccb3b"
+        },
+        {
+          "path": "GCWM/tests/test_demo.py",
+          "mode": "644",
+          "sha256": "4dc87dc040665ab7311d3161740334f5d24c004e1cdc72e87c27d0921e2205e3"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "113acbdef452d3743e451e89170c881d7a3b6dc5edf6069ef46dd583d742f59a"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "41d337e72096e4bc45e72d931896f0c7e5df598f717532f0538415406c773472"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "fa51a5e427110dcff0255e8b940e40a9d7f471598eed72837c3978e55e9a2a08"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "221d80878b2f27d955fa6e129f8213797e850a05a4613654512726ba049cd0fd"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "cf5c5ee43ee4e8372e655db3186c5546dcd73bf2531b85fc16d7cff88aa06b07"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "c9cb4661ae2ec076c19f1e0374528e705fadec541ff1de70f345389361a15a99"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "0cd95f47a26eac6a7d9acd7aebdbc98d96f0f7e54d5fdaf2ca5916f081b3037c"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ae32c52764aee74279b8a9e1d8431026ae5733ce303b9356737c763fa5757c14"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "15b06cde7b209bd0eb0401f5a53d2c17c0fe59bd91e0ddabd20af257c8a09289"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "95b2e8a047060321eb20937da0939094d0573ed8c48339220c415249897a46ae",
+          "packaged_sha256": "5dc32c1104b8cb285071c77f0e7bee808a80bd0a39d9d0728ef4b001a6478ee4"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "422edf11803b3dd19ef640361054524323ca2a378000d078efa046f19e642e74"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "8a0bb144d5c096f9d796f046d77723882f13b759372e1611d8faa8f61fad540e",
+          "packaged_sha256": "f330c36d195383090939dc6f11343b47c84656ab1a5f7a77db6aa6ef2aeaa321"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "c9066ae32c7dcdbbd662ad2e4854035133c76bbd41ba46cebb9b77ea91bd2d3d",
+          "packaged_sha256": "b8e331e4b1299becd7bbe6f9873b0920b925f00f83b5877dbade3312d7a5e8e3"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "4c2d1329ad552a29686097b8fb8d9ba5475c221ed9a28d3e6480cd03113c5ad6"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "331926f0c8250e28439da933a815217b49c1464dee165231a9844ec081255884",
+          "packaged_sha256": "4b53533ea8285548b2ca6a4465ebc14a07d538dda237873d76eaa9bc43e69f42"
+        }
+      ]
+    },
+    {
+      "id": "V08",
+      "policy_name": "GCWM_15_V08",
+      "source_kind": "worktree_snapshot",
+      "base_commit": "1565dbc686ffdf3eb4878c6496e6d28c296a93bd",
+      "source_directory": "robodojo_env/XPolicyLab/policy/GCWM_15",
+      "base_git_tree": "b64e32b3132e9763aad7e30e0362518e0d1e0286",
+      "worktree_changes_from_base": [
+        "DEVELOPMENT_AND_EVALUATION_LOG.md",
+        "GCWM/src/GCWM/_backend.py",
+        "GCWM/src/GCWM/_robot.py",
+        "GCWM/src/GCWM/arms.py",
+        "GCWM/src/GCWM/grasp_review.py",
+        "GCWM/src/GCWM/openai_runtime.py",
+        "GCWM/src/GCWM/robodojo.py",
+        "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+        "GCWM/tests/test_robodojo_colour.py",
+        "GCWM/tests/test_views.py"
+      ],
+      "source_tree_sha256": "1fd6dfa84724c788436473f741ae57184306ae4295249bfa4bbd01a8216390d7",
+      "packaged_tree_sha256": "525d872f0c21a2362a1f4933000098f92446e3b6ce18d51110ecaeabf49b147e",
+      "file_count": 64,
+      "port_range": [
+        54450,
+        54479
+      ],
+      "change": "Sol 默认按返回值连续执行。需要看图时结束当前调用；执行异常会截断尚未下发的动作和同一回复里的后续工具调用，交 Astra 复核",
+      "experiment_question": "每个 Sol 动作轮执行了几个原语，失败后的下一条运动是否等到新决策",
+      "source_files": [
+        {
+          "path": ".gitignore",
+          "mode": "644",
+          "sha256": "b175b4a7367db83b3e852363dbbefa865cf450f72066e03a2a4d47cbde925d9e"
+        },
+        {
+          "path": "AGENT_TRACK_COMPLIANCE_REVIEW.md",
+          "mode": "644",
+          "sha256": "0481fa0dde03c1f04bc1af51ede0357ece438a0423464c0f5c5791eadf460bda"
+        },
+        {
+          "path": "AGENT_TRACK_RULE.md",
+          "mode": "644",
+          "sha256": "e56840070811071c529faa1891378f418576b7d10b5239308c31ebbff1207363"
+        },
+        {
+          "path": "DEVELOPMENT_AND_EVALUATION_LOG.md",
+          "mode": "644",
+          "sha256": "1d27f8d7bcd48bd1573e0c05cd3288f44cc586af38cfcf73c01931404d66a8af"
+        },
+        {
+          "path": "GCWM/LICENSE",
+          "mode": "644",
+          "sha256": "4135cedb444c19860a53c85dc984b9c0a9644cba632c8ef44c45cbb1f88699b2"
+        },
+        {
+          "path": "GCWM/NOTICE",
+          "mode": "644",
+          "sha256": "f52a603806ba29688c7740dd95b054181755bf41681fcbb32a11cafeda06ec23"
+        },
+        {
+          "path": "GCWM/README.md",
+          "mode": "644",
+          "sha256": "988e27b10167142c32173e5585a725f0bf735ab40a1ddfd1fa0bf44de42f6409"
+        },
+        {
+          "path": "GCWM/pyproject.toml",
+          "mode": "644",
+          "sha256": "d4b870c14e7a954e3514cd415d08295815bf87ed667dd8acdff15c796c25a056"
+        },
+        {
+          "path": "GCWM/src/GCWM/__init__.py",
+          "mode": "644",
+          "sha256": "30d9f2e25b80f63a52324b5365afda632585bc2550e00302a32e9c7471f6d21f"
+        },
+        {
+          "path": "GCWM/src/GCWM/__main__.py",
+          "mode": "644",
+          "sha256": "250ffb6ffe1b57bb284284964375e475147269a480bd2c8216476d1f5c7a0915"
+        },
+        {
+          "path": "GCWM/src/GCWM/_backend.py",
+          "mode": "644",
+          "sha256": "b8983356b559d3748b2e3fac08d21276d2b01a157e872ec4d4ef83b0887d7718"
+        },
+        {
+          "path": "GCWM/src/GCWM/_robot.py",
+          "mode": "644",
+          "sha256": "d955f70761eb2c558a83125e7f4fb8d5061e1a72839b500405d4b0af52c9f24f"
+        },
+        {
+          "path": "GCWM/src/GCWM/arms.py",
+          "mode": "644",
+          "sha256": "61bc352947d845b5dd714861993e3af4997d14f3327c7953ef844b307fe23ef6"
+        },
+        {
+          "path": "GCWM/src/GCWM/cli.py",
+          "mode": "644",
+          "sha256": "aaf467dbd28e2feb9087bf149ba46853c47f9619d7a88adcc31963787475ee0b"
+        },
+        {
+          "path": "GCWM/src/GCWM/demo_reader.py",
+          "mode": "644",
+          "sha256": "1933aec86b4d11a31c81a0ee7a581d4d64c12486525821b763c4c4e89fd79115"
+        },
+        {
+          "path": "GCWM/src/GCWM/demonstrations.py",
+          "mode": "644",
+          "sha256": "3d6853306990ccd7459a942a75d21e314c9dd9f1aec550bda9cc087b824ffb4e"
+        },
+        {
+          "path": "GCWM/src/GCWM/evidence.py",
+          "mode": "644",
+          "sha256": "46fb72a262f576919b44557ed3fc3163c50f8f5daa6ce774bb83dda7a126f2f3"
+        },
+        {
+          "path": "GCWM/src/GCWM/execution_review.py",
+          "mode": "644",
+          "sha256": "90b73ea469e5cd17a0a79a9377c46c11c2b4391b4628ad740f89bf006ec77ac5"
+        },
+        {
+          "path": "GCWM/src/GCWM/geometry.py",
+          "mode": "644",
+          "sha256": "66545b72e0939a38cd37f498c0bcbf51e44ef7e282209b11909c35d490b146e6"
+        },
+        {
+          "path": "GCWM/src/GCWM/grasp_review.py",
+          "mode": "644",
+          "sha256": "138b731f95de6821d9393b2b2b83f1c14e44f773866a81a00319951d61766ebf"
+        },
+        {
+          "path": "GCWM/src/GCWM/harness.py",
+          "mode": "644",
+          "sha256": "2734d991f01f3bb3c1bea60b71feaed73263d7bfaa8433ecd706843bbf6f27d1"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/__init__.py",
+          "mode": "644",
+          "sha256": "825feda21bd284591f3919335a5de5de168130c4a2f9b34b466893fb20d709f4"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/common.py",
+          "mode": "644",
+          "sha256": "9263eeec778e1f31d5bf24d7ca501287d80f1ab5156642f10955b9d0ff091ba6"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_cell.py",
+          "mode": "644",
+          "sha256": "30d3627626c755a8f6a1ea46e3f956651ae4d4f8a5012f9f72ca8c529437e585"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_kinematics.py",
+          "mode": "644",
+          "sha256": "2fc647ba5aa7468c06f96ce8fd94ed038b44c46dcc4d52ee0ad1623acd7a3527"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_native.py",
+          "mode": "644",
+          "sha256": "f4f0da5f1c0aec86e2862cf36a5ddd4344e7a6d5f8662c57c967b1c86288747c"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_sight.py",
+          "mode": "644",
+          "sha256": "fec5e7cc63a05b0a9b69842c9e1f1bb0739fe56d95936de2e0f2a9610019d929"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/robodojo_tools.py",
+          "mode": "644",
+          "sha256": "41e0f3dd17fabf5a737c4f8ca962ebcf69175fa5bd8416d9332a98a938ac750f"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/sam3_local.py",
+          "mode": "644",
+          "sha256": "32e8c127e65ffea2b4196113e237bd7128281f76a5c45a81634d111d78aec967"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_bridge.py",
+          "mode": "644",
+          "sha256": "1d60fd66395c751919236db308a10af26845c4b0e9e36a53a8f46749db27b9e9"
+        },
+        {
+          "path": "GCWM/src/GCWM/hosts/xpolicylab_robodojo.py",
+          "mode": "644",
+          "sha256": "637ea5dcd6c443dc8c2db67244ebfebf0b0f7ebed7174ea5d0053374277c36fe"
+        },
+        {
+          "path": "GCWM/src/GCWM/knowledge/robodojo_xpl_rgb.md",
+          "mode": "644",
+          "sha256": "eae263487af72fc3125667c1c45f6519152381e80f517a7516971985f964f089"
+        },
+        {
+          "path": "GCWM/src/GCWM/milestone_status.py",
+          "mode": "644",
+          "sha256": "bdb00e1d296bb3e57009bdabf60c8589a3bd0249ea42dd941fbcb5c51c89f36e"
+        },
+        {
+          "path": "GCWM/src/GCWM/openai_runtime.py",
+          "mode": "644",
+          "sha256": "d3b829f843f09042a18d423fea8545dcba48ec75fac6df4732387dad5eb9dc78"
+        },
+        {
+          "path": "GCWM/src/GCWM/play.py",
+          "mode": "644",
+          "sha256": "996da4373af2bb5ec1cfbf5d9414bde0aa4c41cc7434926ef7fb3ee33b2b9022"
+        },
+        {
+          "path": "GCWM/src/GCWM/prompt.py",
+          "mode": "644",
+          "sha256": "650e4b79436cc9630fe6def46f2d04d88b119549b7811b914a4bb239e4cfec79"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo.py",
+          "mode": "644",
+          "sha256": "9a202aefcdf9159cd49c0e41b6ec0fb5f1125bea2b3b9e39cbd000f92379396f"
+        },
+        {
+          "path": "GCWM/src/GCWM/robodojo_xpl_rgb.py",
+          "mode": "644",
+          "sha256": "d7bb6b2accd4dea48ea9ac120084e5a9c1e71464f69c2fa0161037b1eaeaf6f0"
+        },
+        {
+          "path": "GCWM/src/GCWM/robots.py",
+          "mode": "644",
+          "sha256": "ed10a96135d7d68bd7ed5e47d4fb9fabbc1586f93ba6d18e46442b34e384e7fa"
+        },
+        {
+          "path": "GCWM/src/GCWM/sandbox.py",
+          "mode": "644",
+          "sha256": "0ce388b9533d50bd12017a3be18e25e7286ef39d918c0e55cb146db277ecad5b"
+        },
+        {
+          "path": "GCWM/src/GCWM/views.py",
+          "mode": "644",
+          "sha256": "a8fabfa8655dd2718f70e827490456bbd4978b484217912cef010e1a9f6ccb3b"
+        },
+        {
+          "path": "GCWM/tests/test_demo.py",
+          "mode": "644",
+          "sha256": "4dc87dc040665ab7311d3161740334f5d24c004e1cdc72e87c27d0921e2205e3"
+        },
+        {
+          "path": "GCWM/tests/test_harness.py",
+          "mode": "644",
+          "sha256": "113acbdef452d3743e451e89170c881d7a3b6dc5edf6069ef46dd583d742f59a"
+        },
+        {
+          "path": "GCWM/tests/test_openai_runtime.py",
+          "mode": "644",
+          "sha256": "41d337e72096e4bc45e72d931896f0c7e5df598f717532f0538415406c773472"
+        },
+        {
+          "path": "GCWM/tests/test_play.py",
+          "mode": "644",
+          "sha256": "fa51a5e427110dcff0255e8b940e40a9d7f471598eed72837c3978e55e9a2a08"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_colour.py",
+          "mode": "644",
+          "sha256": "b60f26abedf7e5496b0e383e46944f3e6a1159bf85b71e6ad0f2025ba33db28b"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_motion.py",
+          "mode": "644",
+          "sha256": "cf5c5ee43ee4e8372e655db3186c5546dcd73bf2531b85fc16d7cff88aa06b07"
+        },
+        {
+          "path": "GCWM/tests/test_robodojo_sight.py",
+          "mode": "644",
+          "sha256": "b73c341d94124f3c998a8b74a79e911a82e5c7ab9730309f790c7f5ea737b7ad"
+        },
+        {
+          "path": "GCWM/tests/test_views.py",
+          "mode": "644",
+          "sha256": "1f155d17aba149e1652498e7a55019e678cc3d8e70f593601342f48a9aa43343"
+        },
+        {
+          "path": "GCWM/uv.lock",
+          "mode": "644",
+          "sha256": "46de6a3881ec753e69e6f606155ac9741aa7102c6527b414d29cbcbab7e12959"
+        },
+        {
+          "path": "GCWM/模型上下文说明.md",
+          "mode": "644",
+          "sha256": "0cd95f47a26eac6a7d9acd7aebdbc98d96f0f7e54d5fdaf2ca5916f081b3037c"
+        },
+        {
+          "path": "GENERAL_SKILL_LIBRARY.md",
+          "mode": "644",
+          "sha256": "ae32c52764aee74279b8a9e1d8431026ae5733ce303b9356737c763fa5757c14"
+        },
+        {
+          "path": "README.md",
+          "mode": "644",
+          "sha256": "15b06cde7b209bd0eb0401f5a53d2c17c0fe59bd91e0ddabd20af257c8a09289"
+        },
+        {
+          "path": "__init__.py",
+          "mode": "644",
+          "sha256": "f09aeafb575ca72e375b379a623d29514872f0d3daf5cdac497f187eca289cdc"
+        },
+        {
+          "path": "deploy.py",
+          "mode": "644",
+          "sha256": "66c51720a58ac2a4789c842a865a3e10077b21d7720a78d74a134f62b8aa20b3"
+        },
+        {
+          "path": "deploy.yml",
+          "mode": "644",
+          "sha256": "95b2e8a047060321eb20937da0939094d0573ed8c48339220c415249897a46ae",
+          "packaged_sha256": "fc801e42a0b63e21c6522b9ffd581dc543ed57e4f3f231833f39606cd78ac72d"
+        },
+        {
+          "path": "download_assets.sh",
+          "mode": "644",
+          "sha256": "fffcb662bbfc63274d4c8777922995420afa9afc3ecdb362c2de82ef6c4f37e1"
+        },
+        {
+          "path": "eval.sh",
+          "mode": "644",
+          "sha256": "daae036dc45b13f90f1b5b5c9e813262d62585aba467534e2402d4933e8dd97c"
+        },
+        {
+          "path": "install.sh",
+          "mode": "644",
+          "sha256": "422edf11803b3dd19ef640361054524323ca2a378000d078efa046f19e642e74"
+        },
+        {
+          "path": "launch.json",
+          "mode": "644",
+          "sha256": "8a0bb144d5c096f9d796f046d77723882f13b759372e1611d8faa8f61fad540e",
+          "packaged_sha256": "e20974c7ed2f381d69f062f8c2febddf7591120dfdc8c298f9d66dc469c27092"
+        },
+        {
+          "path": "manifest.json",
+          "mode": "644",
+          "sha256": "c9066ae32c7dcdbbd662ad2e4854035133c76bbd41ba46cebb9b77ea91bd2d3d",
+          "packaged_sha256": "cc6c2ab16fd33114425a4b79d4dab73323d7cca1ad9ebe20a0c69d0895953f7f"
+        },
+        {
+          "path": "model.py",
+          "mode": "644",
+          "sha256": "4c2d1329ad552a29686097b8fb8d9ba5475c221ed9a28d3e6480cd03113c5ad6"
+        },
+        {
+          "path": "setup_eval_env_client.sh",
+          "mode": "644",
+          "sha256": "c6fbb992406cf4a9ba31ac3a933082ab79e2f8f673c874c3e48338087d7310c8"
+        },
+        {
+          "path": "setup_eval_policy_server.sh",
+          "mode": "644",
+          "sha256": "331926f0c8250e28439da933a815217b49c1464dee165231a9844ec081255884",
+          "packaged_sha256": "4b53533ea8285548b2ca6a4465ebc14a07d538dda237873d76eaa9bc43e69f42"
+        }
+      ]
+    }
+  ]
+}

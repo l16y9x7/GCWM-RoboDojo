@@ -167,15 +167,18 @@ class Ledger:
         self._live_hook = live_hook
         self._context: dict[str, Any] = {}
         self.motion_pause: dict[str, Any] | None = None
+        self._check_motion: Callable[[CallRecord], str | None] | None = None
 
     @property
     def current_cell(self) -> int | None:
         return self._context.get("cell")
 
-    def set_context(self, **context: Any) -> None:
+    def set_context(self, *, check_motion: Callable[[CallRecord], str | None] | None = None,
+                    **context: Any) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
         self.motion_pause = None
+        self._check_motion = check_motion
 
     def pause_motion(self, action: str, reason: str, step: int | None = None) -> None:
         if self.current_cell is not None and self.motion_pause is None:
@@ -218,8 +221,12 @@ class Ledger:
 
     def commit(self, record: CallRecord) -> None:
         """Publish the final state of a call to the optional live hook."""
-        if record.stateful and self.current_cell is not None and (reason := motion_failure(record)):
-            self.pause_motion(record.tool, reason, record.summary.get("step"))
+        if record.stateful and self.current_cell is not None:
+            reason = motion_failure(record)
+            if not reason and self._check_motion is not None:
+                reason = self._check_motion(record)
+            if reason:
+                self.pause_motion(record.tool, reason, record.summary.get("step"))
         self._emit("end", record)
 
     def stateful_calls(self) -> int:

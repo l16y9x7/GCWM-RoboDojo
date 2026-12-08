@@ -25,6 +25,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from ._robot import motion_command
 from .robodojo import (
     ArmState,
     DualMove,
@@ -285,6 +286,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         info = {"shown": len(tiles), **({"unavailable": unavailable} if unavailable else {})}
         return info, inspection_sheet(tiles) if tiles else None
 
+    @motion_command
     def insert(
         self, target, direction, depth: float, *, arm: str = "right",
         tip_offset=(0., 0., 0.), plane_point=None, camera: str = "cam_head",

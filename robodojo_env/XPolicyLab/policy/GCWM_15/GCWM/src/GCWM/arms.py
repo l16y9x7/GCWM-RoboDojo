@@ -97,7 +97,7 @@ class ArmResult:
     @property
     def ok(self) -> bool:
         """Did the tool run without an error? Physical outcomes are tracked separately."""
-        return "error" not in self.result and "exception" not in self.result
+        return not any(key in self.result for key in ("error", "exception", "skipped_after"))
 
     @property
     def text(self) -> str:
@@ -318,7 +318,7 @@ class ArmToolkit:
             # executing.  The ledger hook uses this context to associate each
             # primitive with its cell before the final calls.jsonl is written.
             next_cell = self._cell_index + 1 if name == "python" else None
-            self.robo._ledger.set_context(cell=next_cell, tool=name)
+            self.robo._ledger.set_context(cell=next_cell, tool=name, check_motion=self._changed_grasp)
             started = time.perf_counter()
             calls_before = len(self.robo._ledger)
             steps_before = self.robo._backend.env_steps()
@@ -333,6 +333,8 @@ class ArmToolkit:
                     result = ArmResult({"error": f"unknown tool: {name}"})
             except Exception as exc:  # noqa: BLE001 - never crash the server
                 result = ArmResult({"error": f"{type(exc).__name__}: {exc}"})
+                if self.robo._ledger.motion_pause:
+                    result.result["motion_pause"] = self.robo._ledger.motion_pause
             provider = getattr(self, "image_context_provider", None)
             if provider is not None:
                 try:
@@ -451,7 +453,7 @@ class ArmToolkit:
         moved = any(r.stateful for r in records)
         result: dict[str, Any] = dict(extra)
         if self.robo._ledger.motion_pause and "episode_finished" not in result:
-            result["motion_pause"] = self.robo._ledger.motion_pause
+            result = {"motion_pause": self.robo._ledger.motion_pause, **result}
             self._image_return_override = None
         if self.feedback == "pure":
             actions = [r for r in records if r.stateful]
@@ -485,6 +487,16 @@ class ArmToolkit:
         )
         result["state"] = _state_dict(self.robo)
         return self._attach_images(result, moved, result, records)
+
+    def _changed_grasp(self, record):
+        from .grasp_review import changed_grasp
+
+        capture = getattr(self.robo._backend, "_capture", None)
+        step = record.summary.get("step")
+        if (self.images == "on-sim-step" and step is not None
+                and 0 <= step < len(getattr(capture, "records", ()))):
+            return changed_grasp(capture, self.robo._ledger.records, step, self._reviewed_grasps)
+        return None
 
     def _error_review(self, step, result, on_sent, *, failed=True):
         """A failed verification may arrive in a later, motion-free Python call."""
@@ -557,7 +569,10 @@ class ArmToolkit:
             for record in actions:
                 step = int(record.summary["step"])
                 motion_issue = _motion_issue(record)
-                failed = motion_issue or (record is actions[-1] and bool(result.get("exception")))
+                pause = result.get("motion_pause")
+                stopped_here = pause is not None and pause.get("step") == step
+                failed = (motion_issue or stopped_here
+                          or (not pause and record is actions[-1] and bool(result.get("exception"))))
                 send = record is actions[-1] or image_return == "all" or policy == "on-primitive"
                 if send:
                     frames = []
@@ -581,7 +596,7 @@ class ArmToolkit:
                             preview = views.overview(frame["images"], step=step, sim_step=index)
                             label = f"step_{step:04d}_{source}_overview.jpg"
                             attach(label, preview)
-                            if motion_issue:
+                            if motion_issue or stopped_here:
                                 review_images[step] = label
                             if image_return != "all":
                                 overview_sources[step, views.frame_digest(frame["images"])] = label
@@ -594,7 +609,7 @@ class ArmToolkit:
                     if review:
                         label, strip, context = review
                         attach(label, strip)
-                        if motion_issue or not failed:  # Motion error or a measured grasp warning.
+                        if motion_issue or stopped_here or not failed:
                             review_images[step] = label
                         if context:
                             review_contexts[label] = context

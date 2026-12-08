@@ -852,11 +852,13 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
         "right=dict(xyz=[0.25, 0.0, 0.95], pitch=45))"
         if paired else "robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)"
     )
-    cell = f"seen = robo.locate('the cube')\nmoved = {motion}\nprint(seen.found, moved.reached)\n"
+    cell = ("import harness\np = harness.Plan()\np.add_milestone('approach', target='gripper reaches approach pose')\n"
+            f"seen = robo.locate('the cube')\nmoved = {motion}\nprint(seen.found, moved.reached)\n")
     if paired:
         cell += "assert moved.reached and moved.left.reached and moved.right.reached\n"
     replies = [
         reply("python", {"code": cell}, "c1"),
+        reply("python", {"code": "harness.Verify().check(1, ok=True, evidence='Gripper reached the observed pose.')"}, "verify"),
         reply("finish", {"status": "success", "summary": "moved"}, "c2"),
     ]
     sent: list[dict[str, Any]] = []
@@ -866,7 +868,10 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
         def post(url, body, timeout_s):
             if "tools" not in body:
                 assert body["model"] == "gpt-6.2-astra"
-                verdict = json.dumps({"approved": True, "reason": "The obstruction prevents further progress."})
+                context = json.loads(body["messages"][1]["content"][0]["text"])
+                verdict = json.dumps({"verdict": "approved", "reason": "Gripper is at the approach pose."}
+                                     if "actor_claim" in context else
+                                     {"approved": True, "reason": "The obstruction prevents further progress."})
                 return 200, {"choices": [{"message": {"content": verdict}, "finish_reason": "stop"}]}
             openings.append(list(body["messages"][0]["content"]))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
@@ -923,7 +928,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert result["environment_success"] is False and result["status"] == "completed"
     assert result["env_steps"] == task_env.take_action_cnt[0] > 0
     (turn,) = [
-        t for t in json.loads((out / "tool_turns.json").read_text()) if t["tool"] == "python"
+        t for t in json.loads((out / "tool_turns.json").read_text()) if t["tool"] == "python" and t["moved"]
     ]
     assert turn["ok"] is True and turn["moved"] is True
     # the next episode of the same server: SAM3 is the one already loaded
@@ -1437,10 +1442,16 @@ robo.move_both(left=dict(hold=True), right=dict(xyz=[10, 0, 1]))
 r = robo.move_both(left=dict(gripper=robo.OPEN, opening=.5), right=dict(xyz=[.25, 0, .95], pitch=45))
 """})
     assert reply.ok and reply.images
+    assert [r.tool for r in robot._ledger.records] == ["move_both"]
+    assert reply.result["motion_pause"]["step"] == 1 and reply.result["motion"]["blocked"]
+    reply = toolkit.execute_tool("python", {"code": """
+r = robo.move_both(left=dict(gripper=robo.OPEN, opening=.5), right=dict(xyz=[.25, 0, .95], pitch=45))
+"""})
+    assert reply.ok and reply.images
     assert [r.tool for r in robot._ledger.records] == ["move_both", "move_both"]
     motion = reply.result["motion"]
     assert motion["step"] == 2 and motion["reached"] and not motion["blocked"]
-    assert motion["earlier_issues"][0]["step"] == 1 and motion["earlier_issues"][0]["blocked"]
+    assert "motion_pause" not in reply.result
     state = robot.state()
     assert motion["arms"]["left"]["opening"] == pytest.approx(.5)
     assert motion["arms"]["right"]["tcp_xyz"] == pytest.approx(state.right.tcp_pos, abs=.0001)
@@ -1551,16 +1562,18 @@ def test_handoff_zero_gap_needs_later_visual_confirmation(world, tmp_path):
     robo._ledger.set_context(cell=2)
     with pytest.raises(ValueError, match="confirmed"):
         robo.handoff("left", "release", evidence="no contact")
+    robo._ledger.set_context(cell=3)
     with pytest.raises(ValueError, match="release"):
         robo.handoff("left", "withdraw", dict(xyz=[-.2, 0, .95]))
     assert scene.step_count == before
     # The giver starts open in this fixture. Closing it requires a new receiver close.
-    robo.set_gripper("left", robo.CLOSE)
-    robo._ledger.set_context(cell=3)
-    assert robo.handoff("left", "close").reached
     robo._ledger.set_context(cell=4)
+    robo.set_gripper("left", robo.CLOSE)
+    assert robo.handoff("left", "close").reached
+    robo._ledger.set_context(cell=5)
     with pytest.raises(ValueError, match="evidence"):
         robo.handoff("left", "release", confirmed=True)
+    robo._ledger.set_context(cell=6)
     assert robo.handoff("left", "release", confirmed=True, evidence="both pads visibly seated").reached
 
 

@@ -113,11 +113,34 @@ def _select(capture, frames, starts):
     return views.review_frames(candidates)
 
 
-def grasp_review(capture, records, step, failed, reviewed):
-    """Return None for ordinary motion, () for an already reviewed grasp, or evidence."""
+def _grasp_state(records, step):
     actions = {r.summary["step"]: r for r in records
                if r.stateful and r.summary.get("step") is not None and r.summary["step"] <= step}
-    starts = _active_grasps(actions)
+    return actions, _active_grasps(actions)
+
+
+def changed_grasp(capture, records, step, reviewed):
+    """Flag a new change in a held jaw before the next primitive is dispatched."""
+    actions, starts = _grasp_state(records, step)
+    if not starts or not _moved(actions[step]):
+        return None
+    current = openings(capture.records[step].get("state") or {})
+    for arm, start in starts.items():
+        if start >= step:
+            continue
+        initial = openings(capture.records[start].get("state") or {}).get(arm)
+        if initial is None:
+            continue
+        warning = _warning(initial, current.get(arm))
+        last_warning = reviewed.get((arm, start), (None, None))[1]
+        if warning and warning not in (_warning(initial, initial), last_warning):
+            return f"{arm} gripper {warning} after closure; verify object retention"
+    return None
+
+
+def grasp_review(capture, records, step, failed, reviewed):
+    """Return None for ordinary motion, () for an already reviewed grasp, or evidence."""
+    actions, starts = _grasp_state(records, step)
     if not starts:
         return None
 

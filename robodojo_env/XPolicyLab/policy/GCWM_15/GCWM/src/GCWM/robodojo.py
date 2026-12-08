@@ -41,7 +41,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from ._robot import RobotBase
+from ._robot import RobotBase, motion_command
 
 #: ``move_to`` has arrived when the grasp point is this close (metres) ...
 MOVE_TOL_M = 0.01
@@ -908,6 +908,7 @@ class RobodojoRobot(RobotBase):
 
     # -- motion -------------------------------------------------------------
 
+    @motion_command
     def move_to(
         self,
         xyz: Sequence[float],
@@ -965,6 +966,7 @@ class RobodojoRobot(RobotBase):
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
+    @motion_command
     def hold(self, arm: str, *, active: bool = True) -> dict:
         """Support an object at rest or in motion alongside the working hand. Call once.
         For coordinated motion give both arms targets in move_both and use KEEP
@@ -985,6 +987,7 @@ class RobodojoRobot(RobotBase):
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
         return self._readonly("preview_both", specs)
 
+    @motion_command
     def move_both(self, left: dict, right: dict) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
         its own speed, omit arm), a gripper command with optional opening,
@@ -1020,6 +1023,7 @@ class RobodojoRobot(RobotBase):
 
         return self._stateful("move_both", specs, build)
 
+    @motion_command
     def transfer(
         self, giver: str, stage: str, pose: dict | None = None, *,
         opening: float | None = None, evidence: str = "", confirmed: bool = False,
@@ -1107,6 +1111,7 @@ class RobodojoRobot(RobotBase):
     # Keep saved Python cells working without advertising a second skill.
     handoff = transfer
 
+    @motion_command
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
 
@@ -1147,6 +1152,7 @@ class RobodojoRobot(RobotBase):
             truncated=state.truncated,
         )
 
+    @motion_command
     def wait(self, steps: int = 1) -> dict:
         """Hold both arms and their grip commands for positive integer simulation
         steps. Use briefly to observe settling. Returns steps_used and truncated.
@@ -1165,6 +1171,7 @@ class RobodojoRobot(RobotBase):
         """
         return self.home(arm, avoid=avoid, preview=True)
 
+    @motion_command
     def home(self, arm: str = "both", *, avoid=None, preview: bool = False) -> Home | dict:
         """Return left, right or both arms to initial joints while retaining grip commands.
 

@@ -107,6 +107,98 @@ def robot(tmp_path):
     return RobodojoOfficialColourRobot(backend)
 
 
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp_path, monkeypatch, lost_response):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    original = robot._backend.execute_tool
+    dispatched = []
+
+    def simulate(name, args):
+        if name not in ("wait", "move_pose", "grip"):
+            return original(name, args)
+        dispatched.append(name)
+        outcome = {"steps_used": args.get("steps", 1)}
+        if name == "move_pose":
+            if lost_response:
+                raise TimeoutError("no motion acknowledgement")
+            outcome.update(reached=False, blocked=True, reason="path obstructed")
+        return {"step": 1, "state": {}, "log": {"result": outcome}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    code = """if robo.wait(1)['steps_used'] == 1:
+    try:
+        move = robo.move_to([0, 0, 1])
+        print(move.reached)
+    finally:
+        robo.set_gripper('right', robo.OPEN)"""
+    finish = {"status": "success", "summary": "done"}
+    turns = iter([
+        [("chain", "python", {"code": code, "image_return": "none"}), ("stale", "finish", finish)],
+        [("resume", "python", {"code": "if robo.wait(2)['steps_used'] == 2:\n    robo.wait(1)"})],
+        [("done", "finish", finish)],
+    ])
+    reviews, replies = [], []
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            replies.append(body["messages"])
+            calls = [{"id": key, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                     for key, name, args in next(turns)]
+            message = {"tool_calls": calls}
+        else:
+            assert body["model"] == "gpt-6.2-astra"
+            assert dispatched == ["wait", "move_pose"]
+            reviews.append(body["messages"][-1]["content"])
+            message = {"content": "Inspect the obstruction before continuing."}
+        return 200, {"choices": [{"message": message}]}
+
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             out_dir=tmp_path / "run", max_turns=4, budget_s=60, transport=post,
+                             execution_reviewer=True, execution_reviewer_model="gpt-6.2-astra")
+    assert stats["status"] == "completed" and stats["review_requests"] == len(reviews) == 1
+    assert dispatched == ["wait", "move_pose", "wait", "wait"]
+    feedback = {m["tool_call_id"]: json.loads(m["content"]) for m in replies[1] if m["role"] == "tool"}
+    pause = feedback["chain"]["motion_pause"]
+    assert pause["action"] == "move_pose"
+    assert pause["reason"] == ("TimeoutError: no motion acknowledgement" if lost_response else "path obstructed")
+    assert feedback["stale"]["skipped_after"] == "chain"
+    assert "execution_review" in feedback["chain"]
+    assert json.loads(reviews[0][0]["text"])["stopped_action"] == pause
+    assert any(part["type"] == "image_url" for part in reviews[0]) == (not lost_response)
+
+
+def test_grasp_change_interrupts_later_motion(robot, tmp_path, monkeypatch):
+    tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step", feedback="pure")
+    capture = robot._backend._capture
+    sent = []
+
+    def simulate(name, args):
+        sent.append(name)
+        opening = 0.20 if name == "grip" else 0.08
+        state = {"left_ee_joint_state": [opening]}
+        pixels = np.zeros((12, 16, 3), dtype=np.uint8)
+        capture.record({"state": state, "vision": {c: {"color": pixels} for c in CAMERAS}}, {})
+        return {"step": len(capture.records) - 1, "state": {"state": state},
+                "log": {"result": {"steps_used": 1, "opening": opening}}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    result = tools.execute_tool("python", {"code": "robo.set_gripper('left', robo.CLOSE)\n"
+                                             "robo.wait(1)\nrobo.set_gripper('left', robo.OPEN)"})
+    assert sent == ["grip", "wait"]
+    assert "opening narrowed" in result.result["motion_pause"]["reason"]
+    assert result.review_images[3].startswith("grasp_")
+    resumed = tools.execute_tool("python", {"code": "robo.wait(1)\nrobo.wait(1)"})
+    assert "motion_pause" not in resumed.result and sent == ["grip", "wait", "wait", "wait"]
+
+
+def test_caught_invalid_motion_still_stops_the_cell(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    result = tools.execute_tool("python", {"code": "try:\n    robo.wait(0)\nexcept ValueError:\n"
+                                             "    robo.set_gripper('left', robo.OPEN)"})
+    assert result.result["motion_pause"]["action"] == "wait"
+    assert not [r for r in robot._ledger.records if r.stateful]
+
+
 def test_lookup_and_failure_review(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
     record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1, "reached": False})

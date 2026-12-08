@@ -1010,7 +1010,8 @@ def run_openai_agent(
 
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
                  call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
-        if (arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
+        if (result.result.get("episode_finished") or getattr(arm_toolkit.robo, "_truncated", False)
+                or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
                 or arm_toolkit.robo._reported_success() or over()):
             return None
         records = arm_toolkit.robo._ledger.records
@@ -1020,7 +1021,8 @@ def run_openai_agent(
             label = result.review_images.get(step)
             if step is None:
                 # Use the last observation as a timeline anchor only. The failed call returned no frame.
-                step = next((r.summary["step"] for r in reversed(records) if r.summary.get("step") is not None), 0)
+                step = next((r.summary["step"] for r in reversed(records)
+                             if r.stateful and r.summary.get("step") is not None), 0)
             elif step in reviewed_steps and pause["action"] in ("verify.check", "plan.mark"):
                 return None
         else:
@@ -1257,11 +1259,11 @@ def run_openai_agent(
                 event("tool_start", tool=name, call_id=call_id)
                 arguments, problem = _parse_arguments(function.get("arguments"))
                 t0 = time.perf_counter()
-                if stopped_call is not None:
-                    result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
-                elif mixed_give_up:
+                if mixed_give_up:
                     malformed += 1
                     result = ArmResult({"error": "Send the give_up request alone so Astra can review the current scene."})
+                elif stopped_call is not None:
+                    result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
                 elif problem:
                     malformed += 1
                     result = ArmResult({"error": problem})
@@ -1276,7 +1278,9 @@ def run_openai_agent(
                     )
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
-                if result.result.get("motion_pause") or result.result.get("exception") or result.review_images:
+                if pause := result.result.get("motion_pause"):
+                    result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
+                if stopped_call is None and (result.images or not result.ok or pause or result.review_images):
                     stopped_call = call_id
                 elapsed = time.perf_counter() - t0
                 tool_requests.append(

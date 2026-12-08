@@ -29,9 +29,27 @@ from __future__ import annotations
 import io
 import time
 from collections.abc import Callable
+from functools import wraps
 from typing import Any, ClassVar
 
-from ._backend import Backend, EpisodeFinished, Ledger, ToolError, raise_for_error, unwrap
+from ._backend import Backend, EpisodeFinished, Ledger, MotionPaused, ToolError, raise_for_error, unwrap
+
+
+def motion_command(method):
+    """Keep a rejected motion latched even if the cell catches its validation error."""
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        preview = kwargs.get("preview", False)
+        if not preview and self._ledger.motion_pause is not None:
+            raise MotionPaused()
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as exc:
+            if not preview:
+                self._ledger.pause_motion(method.__name__, f"{type(exc).__name__}: {exc}")
+            raise
+
+    return checked
 
 
 class RobotBase:
