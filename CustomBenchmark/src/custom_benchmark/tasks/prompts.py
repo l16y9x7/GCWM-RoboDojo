@@ -62,8 +62,9 @@ TASK_PROMPTS = {
         "Arrange the tableware from the robot's viewpoint: place the fork to the left of the "
         "plate, the spoon to its right, and the upright cup behind the plate, farther from the "
         "robot. Center the fork and spoon beside the plate with 1.5-5.5 cm edge gaps; center the "
-        "cup behind it with a 2-6 cm edge gap. Keep the fork and spoon parallel, flat, with their "
-        "handles pointing toward the robot. Leave every item resting separately on the tabletop, "
+        "cup behind it with a 2-6 cm edge gap. Lay the fork and spoon flat and parallel, both "
+        "face up: the fork rests on its back and the spoon's bowl opens upward. Point both "
+        "handles toward the robot. Leave every item resting separately on the tabletop, "
         "fully open both grippers, and pause to check stability.",
         "- 25 points each for correctly placing the fork, spoon and cup relative to an upright "
         "plate.\n- The final 25 points require all four items to satisfy the complete arrangement "
@@ -75,7 +76,8 @@ TASK_PROMPTS = {
         "Use the white open reference cup to compare object heights. Put objects {outside_height} "
         "than that cup AND initially outside the grey tray into the red tray (Zone A). Put "
         "objects {inside_height} than the cup AND initially inside the grey tray into the blue "
-        "tray (Zone B). Leave every other object, including the reference cup, at its original "
+        "tray (Zone B). Stand each sorted cylinder upright on a circular end. "
+        "Leave every other object, including the reference cup, at its original "
         "position. Finish by opening both grippers, and wait for stability.",
         "60 points divided over selected items in the correct trays; 100 for completing all "
         "conditions together.",

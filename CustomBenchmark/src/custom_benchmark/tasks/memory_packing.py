@@ -155,11 +155,16 @@ def _packing(seed, layout):
     center = [-.205 + rng.uniform(-.02, .02), .10 + .015 * layout, .002]
     width, depth, height, floor = .324, .214, .075, .008
     box = _tray(width, depth, height, color="gray", floor=floor)
-    # Each divider has two real side guides: the gap is 8mm for a 6mm panel.
+    # Local (distance from slot center, height above floor). Each rail is one
+    # convex collider. The top 12 mm opens from an 8 mm slot to a 16 mm mouth.
+    guide_profile = [(.004, 0), (.012, 0), (.012, .060), (.008, .060), (.004, .048)]
     for x in (-.052, .052):
         for sign in (-1, 1):
             for side in (-1, 1):
-                box.append(_box([.008, .014, .060], [x + sign * .008, side * .093, .038], "gray"))
+                box.append(dict(type="convex", position=[x, side * .093, floor],
+                                vertices=[[sign * dx, dy, z] for dx, z in guide_profile
+                                          for dy in (-.007, .007)],
+                                color=COLORS["gray"], collision=True))
     # Permanent colored rim marks identify the three categories, not the hidden
     # memory task goals. The task instruction explains left-to-right matching.
     for x, color in zip((-.104, 0, .104), ("red", "blue", "yellow")):

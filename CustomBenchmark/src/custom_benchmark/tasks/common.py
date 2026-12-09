@@ -59,6 +59,10 @@ def part_vertices(part):
     kind=part['type']
     if kind=='box':
         vertices=box_vertices(part['size'])
+    elif kind=='convex':
+        vertices=np.asarray(part['vertices'],dtype=float)
+        if vertices.ndim!=2 or vertices.shape[1]!=3 or len(vertices)<4:
+            raise ValueError('A convex part needs at least four 3D vertices')
     elif kind=='cylinder':
         r,h=float(part['radius']),float(part['height'])
         vertices=np.asarray([[r*math.cos(a),r*math.sin(a),z] for a in np.linspace(0,2*math.pi,32,endpoint=False) for z in (-h/2,h/2)])

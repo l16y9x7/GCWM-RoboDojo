@@ -121,7 +121,7 @@ def _build_shelf(seed,layout_id,rng):
     base_parts=[box_part((.21,.17,.018),(0,0,.009),BLUE)]
     for x,y in holes:
         base_parts += [{**p,'position':[p['position'][0]+x,p['position'][1]+y,p['position'][2]]}
-                       for p in _ring((.044,.044),(.026,.026),.018,.032,BLUE)]
+                       for p in _ring((.044,.044),(.022,.022),.018,.032,BLUE)]
     post_parts=[box_part((.020,.020,.035),(0,0,.0175),ORANGE),
                 box_part((.034,.034,.140),(0,0,.105),ORANGE),
                 box_part((.020,.020,.040),(0,0,.195),ORANGE)]
