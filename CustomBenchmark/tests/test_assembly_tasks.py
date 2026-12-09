@@ -102,6 +102,49 @@ class AssemblyTaskTests(unittest.TestCase):
                 points=part_vertices(part);lo,hi=points.min(0),points.max(0)
                 self.assertFalse(lo[0]<0<hi[0] and lo[1]<0<hi[1])
 
+    def test_rail_gate_uses_clearance_at_the_crossing(self):
+        spec=build_task(TASKS[0],0,1)  # rail aligned with world axes
+        origin=np.asarray(spec.objects['rail']['position'])+[0,spec.metadata['entry_y'],0]
+        def score_path(samples):
+            evaluator=make_evaluator(spec)
+            for stamp,(x,y,z,yaw) in enumerate(samples):
+                half=math.radians(yaw)/2
+                pose={'position':origin+[x,y,z],'quaternion':[math.cos(half),0,0,math.sin(half)]}
+                result=evaluator.evaluate(states_for(spec,{'slider':pose}),EvalContext(stamp))
+            return result['score']
+
+        for x,z,yaw,expected in [(0,.016,0,30), (0,.010,12,30), (.005,.010,7,0),
+                                 (0,.025,0,0), (0,.010,90,0)]:
+            with self.subTest(x=x,z=z,yaw=yaw):
+                self.assertEqual(score_path([(x,-.01,z,yaw),(x,.01,z,yaw)]),expected)
+        # Finishes centering before the crossing versus lowering from above after it.
+        self.assertEqual(score_path([(.008,-.040,.010,0),(0,.002,.010,0)]),30)
+        self.assertEqual(score_path([(0,-.002,.060,0),(0,.035,.010,0)]),0)
+
+    def test_rail_entry_credit_survives_withdrawal_but_full_score_requires_valid_reentry(self):
+        spec=build_task(TASKS[0],0,2)  # rotated rail
+        rail=spec.objects['rail']
+        origin=np.asarray(rail['position'])
+        rotation=rotation_matrix(rail['quaternion'])
+        entry=spec.metadata['entry_y']
+        terminal=spec.metadata['terminal_y']
+        evaluator=make_evaluator(spec)
+        def score(t,y,z=.010,phase='execution'):
+            pose={'position':origin+rotation@[0,y,z],'quaternion':rail['quaternion']}
+            return evaluator.evaluate(states_for(spec,{'slider':pose}),EvalContext(t,phase))['score']
+
+        self.assertEqual(score(0,entry-.02),0)
+        self.assertEqual(score(1,entry+.01),30)
+        self.assertEqual(score(2,entry+.02,.016),30)
+        self.assertEqual(score(3,entry-.04),30)
+        self.assertEqual(score(4,terminal,.080),30)
+        self.assertEqual(score(5,terminal),30)
+        self.assertEqual(score(6,entry-.02),30)
+        self.assertEqual(score(7,entry+.01),30)
+        self.assertEqual(score(8,terminal,.016),30)
+        self.assertEqual(score(9,terminal),100)
+        self.assertEqual(score(0,terminal),0)
+
     def test_shelf_scores_each_distinct_seated_post_and_all_four_supports(self):
         spec=build_task(TASKS[2],2,2)
         self.assertEqual(set(spec.objects),{'base','upper_panel',*(f'post_{i}' for i in range(4))})

@@ -12,7 +12,7 @@ import random
 import numpy as np
 
 from .prompts import public_prompt
-from .common import SceneSpec, box_part, quiet, rotation_matrix, upright, validate_spec
+from .common import SceneSpec, box_part, part_vertices, quiet, rotation_matrix, upright, validate_spec
 
 
 TASKS = ("insert_slider_into_rail", "connect_plates_with_pin", "assemble_two_level_shelf")
@@ -22,6 +22,7 @@ ORANGE = (0.94, 0.47, 0.13)
 GRAY = (0.47, 0.52, 0.57)
 GREEN = (0.20, 0.68, 0.39)
 RED = (0.84, 0.20, 0.23)
+RAIL_LIP_THICKNESS = .012
 
 
 def _yaw(degrees):
@@ -76,7 +77,7 @@ def _build_rail(seed, layout_id, rng):
     rail_parts = [box_part((.090,length+.08,.010),(0,-.04,.005),GRAY)]
     rail_parts += [box_part((.011,length,.050),(s*.0395,0,.035),GRAY) for s in (-1,1)]
     # The 34 mm top opening cannot admit the slider's 56 mm lower flange.
-    rail_parts += [box_part((.017,length,.012),(s*.0255,0,.040),BLUE) for s in (-1,1)]
+    rail_parts += [box_part((.017,length,RAIL_LIP_THICKNESS),(s*.0255,0,.040),BLUE) for s in (-1,1)]
     rail_parts += [box_part((.090,.012,.060),(0,length/2,.030),BLUE)]
     slider_parts = [box_part((.056,.052,.016),(0,0,.008),ORANGE),
                     box_part((.024,.035,.054),(0,0,.043),ORANGE)]
@@ -175,12 +176,34 @@ def _result(checks,partial_score,reasons,metrics=None):
 class RailEvaluator:
     def __init__(self,spec):
         self.spec=spec
+        flange,handle=spec.objects['slider']['parts']
+        self.flange=part_vertices(flange)
+        # Each pair spans one vertical edge of the handle box.
+        self.handle_edges=part_vertices(handle).reshape(4,2,3)
         self.reset()
 
     def reset(self):
         self.previous=None
         self.last_time=None
         self.entered=False
+        self.in_track_from_front=False
+
+    def _gate_geometry(self,p,r):
+        m=self.spec.metadata
+        flange=self.flange@r.T+p
+        tolerance=.0005  # half a millimetre for physics contact and pose noise
+        if (r[2,2]<=0 or abs(r[1,1])<abs(r[0,1])
+                or np.max(np.abs(flange[:,0]))>m['channel_width']/2+tolerance
+                or flange[:,2].min()<m['floor_z']-tolerance
+                or flange[:,2].max()>m['lip_bottom_z']+tolerance):
+            return flange,False
+        # Only the handle section at the retaining lips has to fit the top slot.
+        edges=self.handle_edges@r.T+p
+        bottom,delta=edges[:,0],edges[:,1]-edges[:,0]
+        heights=np.array([m['lip_bottom_z'],m['lip_bottom_z']+RAIL_LIP_THICKNESS])
+        fraction=np.clip((heights-bottom[:,2,None])/delta[:,2,None],0,1)
+        handle_x=bottom[:,0,None]+fraction*delta[:,0,None]
+        return flange,bool(np.max(np.abs(handle_x))<=m['top_opening']/2+tolerance)
 
     def evaluate(self,states,ctx):
         m=self.spec.metadata
@@ -190,27 +213,41 @@ class RailEvaluator:
         try:
             rail,slider=states['rail'],states['slider']
             p,r=_relative(slider,rail)
-            aligned=_aligned(r,8,2) and abs(p[0])<=.006 and abs(p[2]-m['floor_z'])<=.005
+            flange,fits=self._gate_geometry(p,r)
             if self.last_time is not None and ctx.physics_time<self.last_time:
                 self.reset()
             if self.last_time!=ctx.physics_time:
                 if self.previous is not None:
-                    prev,prev_aligned=self.previous
-                    crossed=prev[1]<m['entry_y']<=p[1]
-                    # Require an observed, aligned end crossing, not appearance at the goal.
-                    if crossed and aligned and prev_aligned and 0<float(p[1]-prev[1])<=.08:
-                        self.entered=True
-                    if p[1]<m['entry_y']-.030 or not aligned:
-                        self.entered=False
-                self.previous=(p.copy(),aligned)
+                    prev,prev_q=self.previous
+                    advance=p[1]-prev[1]
+                    if fits and prev[1]<m['entry_y']<=p[1] and advance<=.08:
+                        fraction=(m['entry_y']-prev[1])/advance
+                        q=slider.quaternion
+                        if np.dot(prev_q,q)<0:
+                            q=-q
+                        gate_r=rotation_matrix(rail.quaternion).T@rotation_matrix(prev_q+fraction*(q-prev_q))
+                        _,passed=self._gate_geometry(prev+fraction*(p-prev),gate_r)
+                        if passed:
+                            self.entered=True
+                            self.in_track_from_front=True
+                # The entry milestone is historical. Only a physical exit
+                # invalidates the front-entry path used for final seating.
+                if (flange[:,1].max()<m['entry_y'] or flange[:,1].min()>m['rail_length']/2
+                        or flange[:,0].min()>m['channel_width']/2 or flange[:,0].max()<-m['channel_width']/2
+                        or flange[:,2].min()>m['lip_bottom_z']+RAIL_LIP_THICKNESS
+                        or flange[:,2].max()<m['floor_z']):
+                    self.in_track_from_front=False
+                self.previous=(p.copy(),np.array(slider.quaternion,copy=True))
                 self.last_time=ctx.physics_time
-            inside=aligned and m['entry_y']+.026<=p[1]<=m['terminal_y']+.008
+            inside=fits and flange[:,1].min()>=m['entry_y']-.0005 and p[1]<=m['terminal_y']+.008
             terminal=inside and abs(p[1]-m['terminal_y'])<=.010
-            supported=_resting(slider,'rail') and upright(rail) and ctx.grippers_open
-            checks={'entered_from_end':self.entered,'inside_channel':inside,
+            on_floor=abs(flange[:,2].min()-m['floor_z'])<=.005
+            supported=on_floor and _resting(slider,'rail') and upright(rail) and ctx.grippers_open
+            checks={'entered_from_end':self.entered,'current_entry_from_end':self.in_track_from_front,'inside_channel':inside,
                     'at_rear_stop':terminal,'released_supported':supported}
             return _result(checks,30 if self.entered else 0,
                 dict(entered_from_end='slider has not crossed the open end while aligned inside the channel',
+                     current_entry_from_end='current placement needs a continuous path from the open front end',
                      inside_channel='slider flange or heading is outside the retained channel',
                      at_rear_stop='slider has not reached the rear positioning zone',
                      released_supported='slider must be quiet, released, supported by rail and grippers open'),
