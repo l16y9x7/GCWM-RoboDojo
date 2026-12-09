@@ -153,7 +153,7 @@
       "name": "记忆格位复原",
       "name_en": "Restore Remembered Compartment Positions",
       "group": "memory",
-      "status": "ready",
+      "status": "draft",
       "description": "先观察四件物品在四格托盘中的排列；环境随后移走并打乱物品。机器人根据记忆将物品放回原格，执行阶段不再显示原始排列。",
       "asset_readiness": "custom10-alltasks-20261208T081340Z",
       "asset_requirements": "1 个准确的 2×2 四格托盘、4 个可区分且可抓取的物体；格位标签可由贴图或场景标记生成。",
