@@ -117,7 +117,7 @@ class NativeBoundaryTests(unittest.TestCase):
     def test_phase_instruction_replaces_cached_description_without_private_metadata(self):
         native=self.native('preview')
         first=native.observation()
-        self.assertIn('PREVIEW ONLY',first['instruction'])
+        self.assertIn('After 3 seconds',first['instruction'])
         native.env.phase='execution'
         second=native.observation()
         self.assertEqual(second['instruction'],native.env.spec.instruction)
@@ -129,7 +129,7 @@ class NativeBoundaryTests(unittest.TestCase):
         self.assertNotIn('metadata',json.dumps(second))
         self.assertEqual(set(second['vision']),{'cam_head','cam_left_wrist','cam_right_wrist'})
 
-    def test_preview_acknowledgment_does_not_execute_joint_command(self):
+    def test_three_second_preview_advances_without_robot_actions(self):
         native=self.native('preview')
         native.env.dt=.01
         native.env.begin_execution=Mock(return_value=True)
@@ -137,10 +137,10 @@ class NativeBoundaryTests(unittest.TestCase):
         native.env.sim_step=Mock()
         native.diagnostics=Mock(return_value={'complete':False,'score':0,'success':False})
         with patch('custom_benchmark.simulation.native.control_sequence') as sequence:
-            native.apply_action({'left_arm_joint_state':[1]*6})
+            native.finish_preview(3.0)
             sequence.assert_not_called()
-        self.assertEqual(native.env.sim_step.call_count,50)
-        self.assertEqual(native.actions_executed,1)
+        self.assertEqual(native.env.sim_step.call_count,350)
+        self.assertEqual(native.actions_executed,0)
         native.env.begin_execution.assert_called_once()
 
     def test_missing_view_or_physics_advancement_is_rejected(self):
@@ -297,33 +297,30 @@ class ProceduralHostTests(unittest.TestCase):
 
 
 class EpisodePreviewTests(unittest.TestCase):
-    def test_preview_ack_discards_old_chunk_before_policy_sees_execution(self):
+    def test_preview_transitions_before_first_action_request(self):
         def command(value):
             return {'left_arm_joint_state':[value]*6,'right_arm_joint_state':[value]*6,
                     'left_ee_joint_state':[1.0],'right_ee_joint_state':[1.0]}
 
-        stale_first,stale_second,fresh=map(command,(.1,.2,.3))
+        fresh=command(.3)
         applied=[];seen=[];requests=[]
         native=Mock(actions_executed=0)
         phase=['preview']
         native.physics_time.side_effect=lambda:float(native.actions_executed)
-        native.observation.side_effect=lambda:{'phase':phase[0]}
+        native.observation.side_effect=lambda:{'additional_info':{'custom_benchmark':{'phase':phase[0]}}}
+        native.finish_preview.side_effect=lambda seconds:phase.__setitem__(0,'execution')
         native.diagnostics.side_effect=lambda:{'score':100 if native.actions_executed>=2 else 0,
                                                'success':native.actions_executed>=2}
 
         def apply(action):
             applied.append(action)
             native.actions_executed+=1
-            if native.actions_executed==1:
-                phase[0]='execution'
-                return {'score':0,'success':False,'preview_acknowledged':True}
             return {'score':100,'success':True}
 
         native.apply_action.side_effect=apply
         policy=Mock(probe_kind=None)
-        policy.update_obs.side_effect=lambda obs:seen.append(obs['phase'])
-        responses=iter([PolicyResponse('actions',[stale_first,stale_second]),
-                        PolicyResponse('actions',[fresh])])
+        policy.update_obs.side_effect=lambda obs:seen.append(obs['additional_info']['custom_benchmark']['phase'])
+        responses=iter([PolicyResponse('actions',[fresh])])
 
         def get_action():
             requests.append(list(seen))
@@ -343,11 +340,11 @@ class EpisodePreviewTests(unittest.TestCase):
                  patch('custom_benchmark.simulation.episode.EpisodeRecorder',return_value=recorder):
                 result=run_episode(config,policy,app=object())
             self.assertTrue(result['success'],result.get('reason'))
-            self.assertEqual(result['executed_action_steps'],2)
-            self.assertEqual(applied,[stale_first,fresh])
+            self.assertEqual(result['executed_action_steps'],1)
+            self.assertEqual(applied,[fresh])
             self.assertEqual(seen,['preview','execution','execution'])
-            self.assertEqual(requests,[['preview'],['preview','execution']])
-            self.assertEqual(recorder.begin_action.call_count,2)
+            self.assertEqual(requests,[['preview','execution']])
+            self.assertEqual(recorder.begin_action.call_count,1)
 
 
 class AuthoredColliderTests(unittest.TestCase):

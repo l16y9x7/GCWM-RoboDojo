@@ -12,6 +12,7 @@ from typing import Mapping
 
 import numpy as np
 
+from .prompts import public_prompt
 from .common import SceneSpec, rotation_matrix
 
 
@@ -107,16 +108,7 @@ def _matching(seed, layout_id):
     for i, size in enumerate(((0.075, 0.075), (0.177, 0.075))):
         objects[f"distractor_lid_{i}"] = _body([(-1 if i == 0 else 1)*0.47, -0.02, 0.002],
                                                _lid(*size, color="grey"), mass=0.055)
-    instruction = (
-        "Match the three separate lids to the three open containers by the size and shape of their openings; "
-        "colors do not identify a pair. Put each lid's locating skirt inside the matching opening and seat "
-        "its cap flat on the rim. The square, wide rectangular and deep rectangular containers each have "
-        "one fitting lid. Leave the two grey distractor lids where they are. Keep every container upright "
-        "on the table, release all lids, open both grippers, and allow the three closed containers to settle. "
-        "A lid balanced on one edge, merely hovering over a mouth, or covering the wrong container does not count. "
-        "Scoring: 25 points per correctly seated lid; 25 further points for the complete stable arrangement "
-        "with the distractor lids undisturbed."
-    )
+    instruction = public_prompt(task_id)
     return SceneSpec(task_id=task_id, objects=objects, instruction=instruction, step_limit=1600,
                      metadata={"pairs": pairs, "protected": ["distractor_lid_0", "distractor_lid_1"],
                                "seed": seed, "layout_id": layout_id, "wall": 0.006})
@@ -155,15 +147,7 @@ def _rack(seed, layout_id):
     target = f"rack_item_{target_index}"
     entry = initial[target]
     location = ("upper" if entry["row"] else "lower") + " " + ("left", "middle", "right")[entry["col"]]
-    instruction = (
-        f"Retrieve the {entry['color']} {entry['shape']} from the {location} compartment of the white storage rack "
-        "and place it entirely inside the blue receiving tray in front of the rack. Pull it out through "
-        "the open front of its compartment without dislodging its neighbors. Leave all other items in their "
-        "original compartments and positions (within 2 cm), with none dropped, held or removed. Release the "
-        "target onto the tray floor, open both grippers, and wait for stability. Left and right are from "
-        "the robot's viewpoint. Scoring: 50 points for the target delivered, 25 for preserving all neighbors, "
-        "25 for the complete released and stable result."
-    )
+    instruction = public_prompt(task_id, color=entry["color"], shape=entry["shape"], location=location)
     return SceneSpec(task_id=task_id, objects=objects, instruction=instruction, step_limit=1000,
                      metadata={"target": target, "protected": [n for n in cargo_names if n != target],
                                "initial": initial, "tray": "receiving_tray", "tray_inner": [0.268, 0.168],
@@ -204,18 +188,7 @@ def _comparative(seed, layout_id):
         initial[name] = {"inside_source": inside, "height": height, "color": colors[i], "shape": shape}
     protected = [name for name in initial if name not in assignments]+["reference_cup"]
     high_a, high_b = ("taller", "shorter") if outside_taller else ("shorter", "taller")
-    instruction = (
-        f"Use the white open reference cup to compare object heights. Put objects {high_a} than that cup "
-        f"AND initially outside the grey tray into the red tray (Zone A). Put objects {high_b} than the cup "
-        "AND initially inside the grey tray into the blue tray (Zone B). Leave every other object, including "
-        "the reference cup, at its original position (within 2 cm). Decide inside/outside from the initial "
-        "scene, not after moving an item. Compare each object's own upright height, not its top's absolute "
-        "elevation above the table. The reference cup and the trays are fixtures for the comparison, not "
-        "items to sort. Place selected items separately on the proper tray floor, release them, open both "
-        "grippers, and wait for stability. Scoring: 60 points divided over selected items in the correct "
-        "trays, 20 for preserving the reference and all non-selected objects, and 20 for completing all "
-        "conditions together."
-    )
+    instruction = public_prompt(task_id, outside_height=high_a, inside_height=high_b)
     return SceneSpec(task_id=task_id, objects=objects, instruction=instruction, step_limit=1600,
                      metadata={"assignments": assignments, "initial": initial, "protected": protected,
                                "reference_height": reference_height, "outside_taller": outside_taller,
@@ -347,11 +320,13 @@ class GeneralizationEvaluator:
                 score = self._rack(states, checks, metrics)
             else:
                 score = self._comparative(states, checks, metrics)
-            checks['grippers_open'] = bool(ctx.grippers_open)
+            if self.spec.task_id != 'retrieve_from_storage_rack':
+                checks['grippers_open'] = bool(ctx.grippers_open)
             complete = bool(checks and all(checks.values()))
+            partial = float(score)
             if complete:
                 score = 100.0
-            return {'complete':complete,'checks':checks,'score':float(score),
+            return {'complete':complete,'checks':checks,'score':float(score),'progress_score':partial,'completion_bonus':float(score)-partial,
                     'reasons':[name+' not satisfied' for name, ok in checks.items() if not ok], 'metrics':metrics}
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
             return {'complete':False,'checks':{},'score':0.0,'reasons':['invalid_state: '+str(exc)],'metrics':{}}
@@ -397,7 +372,7 @@ class GeneralizationEvaluator:
             for name in meta['protected']])
         metrics['selected_count'] = len(meta['assignments'])
         metrics['reference_height_m'] = meta['reference_height']
-        return 60.0*sum(checks[name+'_sorted'] for name in meta['assignments'])/len(meta['assignments'])+20.0*checks['non_targets_preserved']
+        return 60.0*sum(checks[name+'_sorted'] for name in meta['assignments'])/len(meta['assignments'])
 
 
 def make_evaluator(spec):

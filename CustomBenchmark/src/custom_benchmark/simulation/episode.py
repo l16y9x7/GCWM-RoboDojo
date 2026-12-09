@@ -91,6 +91,17 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
 
     def observe():
         observation = native.observation()
+        if (observation.get("additional_info") or {}).get("custom_benchmark", {}).get("phase") == "preview":
+            # Deliver the actual opening image before starting the timer. Camera frames are
+            # archived once; the video holds this stationary image for its real duration.
+            seconds = 3.0
+            policy.update_obs(observation)
+            deadline = time.monotonic() + seconds
+            recorder.capture(observation, native.actions_executed, preview_seconds=seconds)
+            native.finish_preview(seconds)
+            time.sleep(max(0.0, deadline - time.monotonic()))
+            event("preview_finished", step=native.actions_executed, duration_seconds=seconds)
+            observation = native.observation()
         recorder.capture(observation, native.actions_executed)
         policy.update_obs(observation)
 
@@ -172,10 +183,6 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
                 observe()
                 event("execution_progress", step=native.actions_executed,
                       physics_time_seconds=native.physics_time())
-                if diagnostic.get('preview_acknowledged'):
-                    # Discard the rest of a chunk planned from the preview image.
-                    # The next policy request must use the shuffled/hidden scene.
-                    break
                 if diagnostic["success"]:
                     result.update(success=True, status="succeeded", reason="environment_success")
                     break

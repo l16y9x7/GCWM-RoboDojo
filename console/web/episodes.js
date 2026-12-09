@@ -477,7 +477,7 @@ function renderOpeningPreview(replay) {
   const first = replay?.events?.[0];
   if (first?.type !== 'user' || first.source === 'prompt.txt') return '';
   const task = String(first.text || '').split(/^## Task[ \t]*\r?$/m).pop().trim();
-  if (!/^PREVIEW ONLY:/i.test(task)) return '';
+  if (!/^(?:PREVIEW ONLY:|First memorize (?:the order on the white card|the tray arrangement)\b)/i.test(task)) return '';
   const images = renderReplayImages(first.images);
   if (!images) return '';
   return `<details class="episode-prompt-fold" open><summary>开场预览 · 模型首轮输入</summary><div class="episode-tui-entry"><p>${escapeHtml(task)}</p>${images}</div></details>`;

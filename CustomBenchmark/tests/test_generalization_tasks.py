@@ -68,7 +68,7 @@ class GeneralizationTaskTests(unittest.TestCase):
                     states=states_for(spec,True)
                     states[target]=replace(states[target],**change)
                     self.assertFalse(assess(spec,states)['complete'])
-            self.assertFalse(assess(spec,states_for(spec,True),grippers_open=False)['complete'])
+            self.assertEqual(assess(spec,states_for(spec,True),grippers_open=False)['complete'], task == TASK_IDS[1])
 
     def test_matching_rejects_wrong_lid_orientation_height_and_pair(self):
         spec=build_task(TASK_IDS[0],0,0)

@@ -1,10 +1,19 @@
-"""All-object contact evidence for independent task evaluators."""
+"""Current-physics-step contact evidence for independent task evaluators.
+
+Unlike the shared action-window monitor, support and grasp evidence expires on
+every physics substep. The evaluator runs only after that step's contacts have
+been collected, so transient violations cannot disappear between policy actions.
+"""
 from collections import defaultdict
 import numpy as np
 from env.scene_manager.placement_monitor import PlacementContactMonitor
 
 
 class TaskContactMonitor(PlacementContactMonitor):
+    def __init__(self, *args, after_substep=None, **kwargs):
+        self.after_substep = after_substep
+        super().__init__(*args, **kwargs)
+
     def _clear_state(self):
         super()._clear_state()
         self.contacts=[defaultdict(set) for _ in range(self.num_envs)]
@@ -15,6 +24,10 @@ class TaskContactMonitor(PlacementContactMonitor):
 
     def record_substep(self):
         if not self._active:return
+        for idx in self._active:
+            self.contacts[idx].clear()
+            self._held[idx].clear()
+            self._support_points[idx].clear()
         from omni.physx import get_physx_simulation_interface
         from pxr import PhysicsSchemaTools
         headers,data=get_physx_simulation_interface().get_contact_report()
@@ -38,3 +51,9 @@ class TaskContactMonitor(PlacementContactMonitor):
                         self._support_points[idx].setdefault(label,[]).extend(point-self._origins[idx] for point in points)
         for (idx,label,_),fingers in pads.items():
             if len(fingers)>=2:self._held[idx].add(label)
+
+    def _on_post_physics_step(self):
+        super()._on_post_physics_step()
+        if self.after_substep is not None:
+            for idx in sorted(self._active):
+                self.after_substep(idx)

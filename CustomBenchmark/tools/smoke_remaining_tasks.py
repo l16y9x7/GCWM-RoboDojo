@@ -328,12 +328,12 @@ def main(argv=None):
             from PIL import Image
             initial_visibility=_preview_visibility(native)
             report['initial']['preview_visibility']=initial_visibility
-            switched = env.begin_execution()
+            native.finish_preview(3.0)
             after = _advance(native, .6)
             after["images"] = _images(native, args.output, "after_preview")
             after["phase"] = env.phase
             report["after_preview"] = after
-            report["checks"]["preview_acknowledgement_switches_phase"] = bool(switched and env.phase == "execution")
+            report["checks"]["timed_preview_switches_phase"] = env.phase == "execution"
             report["checks"]["execution_not_already_successful"] = not bool(after["diagnostic"]["stable_complete"])
             public = _execution_public_contract(native)
             after["public_contract"] = public

@@ -388,7 +388,7 @@
       "source": "task/RoboDojo/tasks/arrange_tableware_relations.py",
       "path": "task/CustomBenchmark/tasks/arrange_tableware_relations.py",
       "source_sha256": "c634ddd8688bf1e4f5fd1890673ea5c40243d7db3b8b2d8d7f6ca809cdada10a",
-      "sha256": "a349e2de25bdb4cdbd72926f13d358f78ea58361cfa611942ac6028cdffe6dc3",
+      "sha256": "b3892e2322810958ff3192d43a846c25a617f4492a8715b68dd18cb8608b1e17",
       "modified": true
     },
     {
@@ -544,7 +544,7 @@
     },
     {
       "path": "task/CustomBenchmark/tasks/procedural.py",
-      "sha256": "94d883d7e9aa08a2dbef60d062e13ddf13abcf014f61e4dcdfa8c1354ee84769"
+      "sha256": "6821a724632c2405703921aabb752c14f494fa77b11f4b8495008f51f1170fd0"
     },
     {
       "path": "task/__init__.py",

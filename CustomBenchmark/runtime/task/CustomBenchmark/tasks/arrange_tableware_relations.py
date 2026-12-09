@@ -1,6 +1,8 @@
 """Custom task: arrange four tableware items from explicit spatial relations."""
 import numpy as np
 
+from custom_benchmark.simulation.task_contacts import TaskContactMonitor
+from custom_benchmark.tasks.prompts import TASK_PROMPTS, public_prompt
 from env.environment.task_env import TaskEnv
 from env.reward_manager.reward_manager import RewardManager
 from env.scene_manager.contact_monitor import to_numpy
@@ -18,6 +20,9 @@ class ArrangeTablewareRelationsCommon:
         self.step_lim = 800
         self.scene_manager.set_physics_overrides(PHYSICS_OVERRIDES)
         self.enable_placement_monitor({label: "table" for label in LABELS})
+        self.placement_monitor.stop()
+        self.placement_monitor = TaskContactMonitor(
+            self.num_envs, {label: "table" for label in LABELS}, after_substep=self._assess)
         self._reset_placement_state()
 
     def _reset_placement_state(self):
@@ -138,35 +143,10 @@ class ArrangeTablewareRelationsCommon:
             [25, 25, 25, 25], score_mode="paired")
 
     def gen_instruction(self, env_idx):
-        return [
-            "Arrange the tableware from the robot's viewpoint: place the fork to the left of the plate, "
-            "the spoon to its right, and the upright cup behind the plate, farther from the robot. "
-            "Center the fork and spoon beside the plate with 1.5-5.5 cm edge gaps; center the cup "
-            "behind it with a 2-6 cm edge gap. Keep the fork and spoon parallel, flat, with their "
-            "handles pointing toward the robot. Leave every item resting separately on the tabletop, "
-            "release them, fully open both grippers, and pause to check stability."
-        ]
+        return [TASK_PROMPTS["arrange_tableware_relations"][0]]
 
     def gen_detailed_instruction(self, env_idx):
-        return (
-            "## Description\n\n" + self.gen_instruction(env_idx)[0] + "\n\n"
-            "Left, right and behind are defined in the fixed table frame from the robot's side, "
-            "not from a wrist camera. The plate may be repositioned on the table. Match the front-back "
-            "centers of the cutlery to the plate within 3.5 cm and the cup's left-right center to the "
-            "plate within 3.5 cm. Do not place any item on another item or against an edge. "
-            "Leave at least 5 mm clearance between objects and from table edges. The plate and cup "
-            "must be upright; the cutlery must lie flat (within 10 degrees), point away from the "
-            "robot within 15 degrees, and be parallel within 10 degrees. Verification requires "
-            "released tabletop contacts and three quiet physical observations spanning at least "
-            "0.3 seconds; open-gripper wait actions can provide these observations.\n\n"
-            "## Scoring\n\n"
-            "- 25 points each for correctly placing and releasing the fork, spoon and cup relative "
-            "to an upright, released plate.\n"
-            "- The final 25 points require all four items to satisfy the complete arrangement "
-            "simultaneously, without overlap, with both grippers open and the arrangement stable.\n"
-            "- Task success requires that final complete arrangement; historical partial credits "
-            "alone do not constitute success."
-        )
+        return public_prompt("arrange_tableware_relations")
 
 
 class arrange_tableware_relations(ArrangeTablewareRelationsCommon, TaskEnv):

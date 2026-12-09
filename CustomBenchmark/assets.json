@@ -1,13 +1,13 @@
 {
   "benchmark_id": "custom10",
   "benchmark_version": "0.1.0",
-  "release_id": "custom10-alltasks-20261208T081340Z",
+  "release_id": "custom10-task-revision-20261209",
   "authoritative_host": "192.168.100.63",
   "data_root": "/data2/skylar/custom-benchmark",
-  "assets_root": "/data2/skylar/custom-benchmark/assets/releases/custom10-alltasks-20261208T081340Z/Assets",
-  "manifest": "/data2/skylar/custom-benchmark/assets/releases/custom10-alltasks-20261208T081340Z/asset_manifest.json",
+  "assets_root": "/data2/skylar/custom-benchmark/assets/releases/custom10-task-revision-20261209/Assets",
+  "manifest": "/data2/skylar/custom-benchmark/assets/releases/custom10-task-revision-20261209/asset_manifest.json",
   "sources_root": "/data2/skylar/custom-benchmark/sources/initial-assets-20261207",
-  "layouts_index": "/data2/skylar/custom-benchmark/layouts/custom10-alltasks-20261208T081340Z.json",
+  "layouts_index": "/data2/skylar/custom-benchmark/layouts/custom10-task-revision-20261209.json",
   "results_root": "/data2/skylar/custom-benchmark/results",
   "validation_root": "/data2/skylar/custom-benchmark/validation",
   "runtime_dependencies_root": "/data2/skylar/custom-benchmark/runtime/dependencies/custom10-v0.1.0",
@@ -17,7 +17,7 @@
   "asset_namespace": "CustomBenchmark",
   "runtime_symlinks_allowed": false,
   "required_environment": {
-    "CUSTOM_BENCHMARK_ASSETS_ROOT": "/data2/skylar/custom-benchmark/assets/releases/custom10-alltasks-20261208T081340Z/Assets"
+    "CUSTOM_BENCHMARK_ASSETS_ROOT": "/data2/skylar/custom-benchmark/assets/releases/custom10-task-revision-20261209/Assets"
   },
-  "asset_manifest_sha256": "36687d2efe933df5f7fc6bba985a2b0f2ade62dbb9e1d8157926fa3f3309bb06"
+  "asset_manifest_sha256": "8ea28cb8318ac91e8dd959aca6a795700bc6dea2447a26c55ac0d7ca6591849c"
 }

@@ -1,8 +1,8 @@
-"""Memory and packing tasks with private goals and sampled sequence checks.
+"""Memory and packing tasks with private goals.
 
 Scene coordinates are metres relative to the tabletop. Preview goals/order are
 private evaluator metadata; only the preview scene/card may reveal them to a
-policy. The first attempted action acknowledges preview and is not executed.
+policy. The preview lasts three seconds before the execution scene is revealed.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import random
 
 import numpy as np
 
+from .prompts import TASK_PROMPTS, public_prompt
 from .common import SceneSpec
 from .tableware_relations import rotation_matrix
 
@@ -90,22 +91,15 @@ def _restore(seed, layout):
         goals[label] = list(cells[i])
         execution_poses[label] = {"position": [-.30 + .20 * shuffled[i], -.235 + rng.uniform(-.02, .02), .002],
                                   "quaternion": [1, 0, 0, 0]}
-    instruction = (
-        "Return the four colored objects to the same compartments of the gray 2 by 2 tray that you memorized. "
-        "The original arrangement is now hidden; no goal mapping is repeated. Each object must rest fully inside "
-        "its original compartment on the tray floor. Leave all four objects released and both grippers open; "
-        "allow at least 0.3 seconds of quiet physical observations. Left/right and front/back are from the robot's side."
-    )
-    preview = (
-        "PREVIEW ONLY: memorize which colored object occupies each of the four tray compartments. "
-        "Do not manipulate anything yet. Submit one harmless joint/hold action when ready; that first action is "
-        "an acknowledgement only and will not move the robot. The environment will then move and shuffle all "
-        "four objects onto the table. Restore the memorized arrangement from the new observation."
-    )
+    # This item is never in a tray compartment, either before or after the shuffle.
+    extra, _ = _token(4)
+    objects["unmatched"] = _object([.30, -.10, .002], extra)
+    preview = public_prompt(task)
+    instruction = "Restore the memorized tray arrangement. Leave unmatched objects on the table."
     metadata = dict(kind="restore", tray="memory_tray", labels=[f"item_{i}" for i in range(4)],
-                    goals=goals, cell_half=[.081, .061], floor=.008,
+                    goals=goals, distractors=["unmatched"], cell_half=[.081, .061], floor=.008,
                     scoring="20 points per correct released object, 20 for the complete stable arrangement")
-    return SceneSpec(task_id=task, objects=objects, instruction=instruction, metadata=metadata,
+    return SceneSpec(task_id=task, objects=objects, instruction=instruction+"\n\n## Scoring\n\n"+TASK_PROMPTS[task][1], metadata=metadata,
                      step_limit=1600, preview_instruction=preview, execution_poses=execution_poses)
 
 
@@ -143,27 +137,14 @@ def _order(seed, layout):
         arrow["quaternion"] = [math.cos(math.pi / 8), 0, 0, math.sin(math.pi / 8)]
         card.append(arrow)
         card.append(_box([.048, .025, .005], [.064, y, .007], destination.split("_")[1], False))
-        for dot in range(row + 1):
-            card.append(_cylinder(.0016, .003, [-.136 + dot * .006, y, .007], [.12, .12, .12], False))
     objects["order_card"] = _object([0, .325, .003], card, dynamic=False)
     metadata = dict(kind="order", order=targets, destinations=dict(zip(targets, destinations)),
                     distractors=labels[count:], labels=labels, descriptions=descriptions,
                     basket_half=[.090, .090], floor=.008,
-                    scoring="80 points proportional to correctly completed order entries, 20 for a violation-free final state")
-    preview = (
-        "PREVIEW ONLY: memorize the order on the white card. Read rows from the far edge of the table toward "
-        "the robot. Each row shows an object icon on the left and its destination basket color on the right; "
-        "black dots number the rows. No manipulation is allowed now. Submit one harmless joint/hold action "
-        "when ready; it is an acknowledgement only and will not be executed. The card then disappears."
-    )
-    instruction = (
-        "The order card is hidden. Pick and place the memorized objects in its exact order into the blue or "
-        "orange basket specified for each row. Do not pick the next object until the previous object has been "
-        "released inside its basket. Each order object is used exactly once. Leave non-order objects in their "
-        "original tabletop positions; do not move or re-pick completed entries. Finish with every ordered "
-        "object resting inside its basket, both grippers open, and at least 0.3 seconds of quiet observations."
-    )
-    return SceneSpec(task_id=task, objects=objects, instruction=instruction, metadata=metadata,
+                    scoring="100 for correct sorting, 0 otherwise")
+    preview = public_prompt(task)
+    instruction = "Sort the objects into the trays shown on the card. Leave unmatched objects on the table."
+    return SceneSpec(task_id=task, objects=objects, instruction=instruction+"\n\n## Scoring\n\n"+TASK_PROMPTS[task][1], metadata=metadata,
                      step_limit=1800, preview_instruction=preview,
                      execution_poses={"order_card": {"position": [0, 0, -2], "quaternion": [1, 0, 0, 0]}})
 
@@ -193,7 +174,6 @@ def _packing(seed, layout):
     objects = {
         "pack_box": _object(center, box, mass=.30),
         "pack_lid": _object([center[0], center[1], center[2] + height + .001], lid, mass=.12),
-        "shipping_zone": _object([.30, -.075, 0], [_box([.38, .275, .001], [0, 0, .0005], "green", False)], dynamic=False),
     }
     divider_goals = {}
     for i, x in enumerate((-.052, .052)):
@@ -211,19 +191,8 @@ def _packing(seed, layout):
         part_goals[label] = [x, 0, floor]
     metadata = dict(kind="packing", box="pack_box", lid="pack_lid", dividers=divider_goals,
                     parts=part_goals, floor=floor, box_height=height, cell_half=[.045, .085],
-                    shipping_half=[.185, .132],
-                    scoring="10 opening, 20 divider installation, 30 correct parts, 15 closed lid, 25 stable delivery")
-    instruction = (
-        "Prepare and ship the gray compartment box. First lift off its lid and set the lid aside. Insert both "
-        "gray divider panels vertically into the paired wall guides to form three compartments. Put the red "
-        "block into the left compartment, blue cylinder into the middle, and yellow block into the right, "
-        "matching the colored front-rim marks. Left/right refer to the box's marked front edge. Each part "
-        "must rest on the floor and fit below the rim. Seat the lid fully with its skirt around the box, then "
-        "carry the closed upright box into the green shipping rectangle. Keep both dividers and all three "
-        "parts inside their compartments throughout transport. Do not ship before closing, lose contents, "
-        "trap parts under the lid, or leave the box held. Release everything, fully open both grippers, and "
-        "provide at least 0.3 seconds of quiet observations."
-    )
+                    scoring="10 per divider and 10 per packed item; 100 for the complete released and stable box")
+    instruction = public_prompt(task)
     return SceneSpec(task_id=task, objects=objects, instruction=instruction, metadata=metadata, step_limit=2400)
 
 
@@ -266,21 +235,18 @@ def _relative_bounds(item, support):
     return points.min(axis=0), points.max(axis=0)
 
 
-def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceiling=None):
+def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceiling=None, *, require_upright=True):
     low, high = _relative_bounds(item, support)
     center, half = np.asarray(center_xy), np.asarray(half_xy)
     return bool(item.released and _quiet(item) and support_label in item.contacts
                 and np.all(low[:2] >= center - half) and np.all(high[:2] <= center + half)
                 and abs(low[2] - floor) <= .007
                 and (ceiling is None or high[2] <= ceiling)
-                and _rotation(item)[2, 2] >= math.cos(math.radians(12)))
+                and (not require_upright or _rotation(item)[2, 2] >= math.cos(math.radians(12))))
 
 
-def _unchanged(state, original, tolerance=.012):
-    r0 = rotation_matrix(original.get("quaternion", [1, 0, 0, 0]))
-    cosine = np.clip((np.trace(r0.T @ _rotation(state)) - 1) / 2, -1., 1.)
-    return bool(np.linalg.norm(_pos(state) - original["position"]) <= tolerance
-                and cosine >= math.cos(math.radians(8)) and state.released)
+def _on_table(item):
+    return bool(item.released and "table" in item.contacts and _quiet(item))
 
 
 def _near_relative(item, support, position, tolerance=.007, angle=8):
@@ -316,38 +282,24 @@ def _match_dividers(states, box, box_label, goals, *, tolerance=.007, angle=8, s
     return max(matchings, key=lambda matching: sum(matching.values()))
 
 
-def _result(checks, reasons, *, score=None, metrics=None):
+def _result(checks, reasons, *, partial=0, metrics=None):
     checks = {key: bool(value) for key, value in checks.items()}
     complete = bool(checks) and all(checks.values())
-    return dict(complete=complete, checks=checks, score=float(score if score is not None else 100 * complete),
+    return dict(complete=complete, checks=checks, score=float(100 if complete else partial), progress_score=float(partial),
+                completion_bonus=float(100-partial) if complete else 0.,
                 reasons=list(reasons), metrics=metrics or {})
 
 
 class MemoryPackingEvaluator:
     def __init__(self, spec):
         self.spec = spec
-        self.reset()
-
-    def reset(self):
-        self.last_time = None
-        self.violations = []
-        self.completed = []
-        self.opened = self.dividers_seen = self.packed_seen = self.sealed = self.transport_started = False
-
-    def _violation(self, message):
-        if message not in self.violations:
-            self.violations.append(message)
 
     def evaluate(self, states, ctx):
         if ctx.phase != "execution":
-            return _result({"execution_phase": False}, ["preview_only: manipulation and scoring are disabled"], score=0)
+            return _result({"execution_phase": False}, ["preview_only: manipulation and scoring are disabled"])
         try:
             if not np.isfinite(ctx.physics_time):
                 raise ValueError("Invalid physical time")
-            if self.last_time is not None and ctx.physics_time < self.last_time:
-                self.reset()
-            fresh = self.last_time != ctx.physics_time
-            self.last_time = ctx.physics_time
             for label, obj in self.spec.objects.items():
                 if obj.get("dynamic", True):
                     _pos(states[label]); _rotation(states[label]); _vertices(states[label])
@@ -355,10 +307,10 @@ class MemoryPackingEvaluator:
             if kind == "restore":
                 return self._restore(states, ctx)
             if kind == "order":
-                return self._order(states, ctx, fresh)
-            return self._packing(states, ctx, fresh)
+                return self._order(states, ctx)
+            return self._packing(states, ctx)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
-            return _result({"valid_scene_state": False}, [f"scene_state_unavailable: {exc}"], score=0)
+            return _result({"valid_scene_state": False}, [f"scene_state_unavailable: {exc}"])
 
     def _restore(self, states, ctx):
         m = self.spec.metadata
@@ -366,94 +318,32 @@ class MemoryPackingEvaluator:
         checks = {label: _inside(states[label], tray, m["tray"], goal, m["cell_half"], m["floor"])
                   for label, goal in m["goals"].items()}
         count = sum(checks.values())
-        checks["grippers_open"] = ctx.grippers_open
-        reasons = [f"{key}: must be released in its memorized compartment" for key, ok in checks.items() if not ok]
-        return _result(checks, reasons, score=20 * count + 20 * all(checks.values()))
+        checks["unmatched_on_table"] = all(_on_table(states[label]) for label in m["distractors"])
+        return _result(checks, [key for key, ok in checks.items() if not ok], partial=20*count)
 
-    def _order(self, states, ctx, fresh):
+    def _order(self, states, ctx):
         m = self.spec.metadata
-        locations = {}
-        for label in m["labels"]:
-            locations[label] = [basket for basket in ("basket_blue", "basket_orange")
-                                if _inside(states[label], states[basket], basket, [0, 0], m["basket_half"], m["floor"])]
-        if fresh:
-            expected = m["order"][len(self.completed)] if len(self.completed) < len(m["order"]) else None
-            for label in m["distractors"]:
-                if not _unchanged(states[label], self.spec.objects[label]):
-                    self._violation(label + ": non-order item moved")
-            for label in m["order"]:
-                destination = m["destinations"][label]
-                if locations[label] and locations[label] != [destination]:
-                    self._violation(label + ": wrong basket")
-                if label in self.completed:
-                    if locations[label] != [destination]:
-                        self._violation(label + ": completed entry removed or repeated")
-                elif label != expected and not _unchanged(states[label], self.spec.objects[label], .018):
-                    self._violation(label + ": taken out of order")
-            if expected is not None and locations[expected] == [m["destinations"][expected]]:
-                self.completed.append(expected)
-        checks = {label: label in self.completed and locations[label] == [m["destinations"][label]] for label in m["order"]}
-        checks.update(sequence_valid=not self.violations, grippers_open=ctx.grippers_open,
-                      distractors_unchanged=all(_unchanged(states[label], self.spec.objects[label]) for label in m["distractors"]))
-        score = 80 * len(self.completed) / len(m["order"]) + 20 * all(checks.values())
-        reasons = list(self.violations)
-        if len(self.completed) < len(m["order"]):
-            reasons.append("order incomplete")
-        return _result(checks, reasons, score=score, metrics={"completed_entries":len(self.completed), "total_entries":len(m["order"])})
+        checks = {label: _inside(states[label], states[basket], basket, [0, 0], m["basket_half"],
+                                 m["floor"], require_upright=False)
+                  for label, basket in m["destinations"].items()}
+        count = sum(checks.values())
+        checks["unmatched_on_table"] = all(_on_table(states[label]) for label in m["distractors"])
+        return _result(checks, [key for key, ok in checks.items() if not ok],
+                       metrics={"correct_items": count, "total_items": len(m["order"])})
 
-    def _packing(self, states, ctx, fresh):
+    def _packing(self, states, ctx):
         m = self.spec.metadata
         box, lid = states[m["box"]], states[m["lid"]]
-        local_lid = (_pos(lid) - _pos(box)) @ _rotation(box)
-        lid_clear = np.linalg.norm(local_lid[:2]) > .24 or local_lid[2] > m["box_height"] + .09
         dividers = _match_dividers(states, box, m["box"], m["dividers"])
         parts = {label: _inside(states[label], box, m["box"], goal[:2], m["cell_half"],
                                m["floor"], m["box_height"] - .006) for label, goal in m["parts"].items()}
         closed = (_near_relative(lid, box, [0,0,m["box_height"]], tolerance=.008)
                   and lid.released and _quiet(lid) and m["box"] in lid.contacts)
-        # Transport is allowed to have velocity and changing support impulses.
-        # Monitor containment and relative assembly geometry during motion;
-        # require quiet/released/contact evidence only for final scoring.
-        contained = {}
-        for label, goal in m["parts"].items():
-            low, high = _relative_bounds(states[label], box)
-            contained[label] = bool(np.all(low[:2] >= np.asarray(goal[:2]) - m["cell_half"])
-                                    and np.all(high[:2] <= np.asarray(goal[:2]) + m["cell_half"])
-                                    and low[2] >= m["floor"] - .012 and high[2] <= m["box_height"] + .006)
-        retained_dividers = all(_match_dividers(states, box, m["box"], m["dividers"],
-                                               tolerance=.012, angle=12, settled=False).values())
-        retained_lid = _near_relative(lid, box, [0,0,m["box_height"]], tolerance=.015, angle=12)
-        moved = np.linalg.norm(_pos(box) - self.spec.objects[m["box"]]["position"]) > .045
-        if fresh:
-            if any(parts.values()) and not self.dividers_seen:
-                self._violation("parts packed before divider installation was observed")
-            if lid_clear:
-                self.opened = True
-            if self.opened and lid_clear and all(dividers.values()):
-                self.dividers_seen = True
-            if self.dividers_seen and lid_clear and all(dividers.values()) and all(parts.values()):
-                self.packed_seen = True
-            if self.packed_seen and all(dividers.values()) and all(parts.values()) and closed and not moved:
-                self.sealed = True
-            if moved:
-                self.transport_started = True
-                if not self.sealed:
-                    self._violation("box transported before the packing and closing sequence was completed")
-            if self.transport_started and (not all(contained.values()) or not retained_dividers or not retained_lid):
-                self._violation("contents, dividers, or lid lost during transport")
-        low, high = _relative_bounds(box, states["shipping_zone"])
-        shipping = bool(np.all(low[:2] >= -np.asarray(m["shipping_half"]))
-                        and np.all(high[:2] <= m["shipping_half"]) and "table" in box.contacts
-                        and box.released and _quiet(box) and _rotation(box)[2,2] >= math.cos(math.radians(8))
-                        and abs(low[2]) <= .009)
-        checks = dict(opened=self.opened, dividers=self.dividers_seen and all(dividers.values()),
-                      packed=self.packed_seen and all(parts.values()), closed=self.sealed and closed,
-                      shipping=shipping, transport_valid=not self.violations, grippers_open=ctx.grippers_open)
-        score = (10 * self.opened + 20 * checks["dividers"] + 10 * sum(parts.values()) * self.dividers_seen
-                 + 15 * checks["closed"] + 25 * all(checks.values()))
-        reasons = list(self.violations) + [key + ": incomplete" for key, ok in checks.items() if not ok]
-        return _result(checks, reasons, score=score,
-                       metrics={"dividers": dividers, "parts": parts, "lid_clear":bool(lid_clear)})
+        checks = dict(dividers=all(dividers.values()), packed=all(parts.values()), closed=closed,
+                      box_supported=_on_table(box), grippers_open=ctx.grippers_open)
+        return _result(checks, [key for key, ok in checks.items() if not ok],
+                       partial=10*(sum(dividers.values())+sum(parts.values())),
+                       metrics={"dividers": dividers, "parts": parts})
 
 
 def make_evaluator(spec):
@@ -501,7 +391,7 @@ def validation_cases(spec):
         center=spec.objects[wrong_basket]["position"]
         return [dict(name="initial_execution_unsolved",sequence=[dict(poses=spec.execution_poses,phase="execution",repeat=3)],expect_complete=False),
                 dict(name="correct_order_and_baskets",sequence=ordered,expect_complete=True),
-                dict(name="reverse_order_rejected",sequence=reversed_order,expect_complete=False),
+                dict(name="reverse_order_correct_final_sort",sequence=reversed_order,expect_complete=True),
                 dict(name="wrong_basket_rejected",sequence=[dict(poses={wrong_label:_pose([center[0],center[1],m["floor"]+.001])},phase="execution",repeat=3)],expect_complete=False)]
     goals=_goal_poses(spec)
     box=np.asarray(spec.objects[m["box"]]["position"])
@@ -509,21 +399,15 @@ def validation_cases(spec):
     lid_closed=_pose(box+[0,0,m["box_height"]+.001])
     dividers={label:goals[label] for label in m["dividers"]}
     parts={label:goals[label] for label in m["parts"]}
-    shipping=np.asarray(spec.objects['shipping_zone']['position'])+[0,0,.002]
-    delta=shipping-box
-    delivered={label:_pose(np.asarray(pose['position'])+delta) for label,pose in {**goals,m["lid"]:lid_closed}.items()}
-    delivered[m["box"]]=_pose(shipping)
     sequence=[dict(poses={m['lid']:lid_open},phase='execution',repeat=3),
               dict(poses=dividers,phase='execution',repeat=3),dict(poses=parts,phase='execution',repeat=3),
-              dict(poses={m['lid']:lid_closed},phase='execution',repeat=3),dict(poses=delivered,phase='execution',repeat=3)]
-    lost=deepcopy(delivered);lost['part_0']=_pose([-.4,-.3,.002])
+              dict(poses={m['lid']:lid_closed},phase='execution',repeat=3)]
     swapped=deepcopy(sequence)
     first,second=m['dividers']
     for stage in swapped:
         if first in stage['poses'] and second in stage['poses']:
             stage['poses'][first],stage['poses'][second]=stage['poses'][second],stage['poses'][first]
     return [dict(name='initial_closed_box_unsolved',sequence=[dict(poses={},phase='execution',repeat=3)],expect_complete=False),
-            dict(name='open_partition_pack_close_deliver',sequence=sequence,expect_complete=True),
-            dict(name='skip_assembly_sequence_rejected',sequence=[dict(poses=delivered,phase='execution',repeat=3)],expect_complete=False),
-            dict(name='lost_content_rejected',sequence=sequence[:-1]+[dict(poses=lost,phase='execution',repeat=3)],expect_complete=False),
-            dict(name='interchanged_dividers_deliver',sequence=swapped,expect_complete=True)]
+            dict(name='open_partition_pack_close',sequence=sequence,expect_complete=True),
+            dict(name='unsealed_packed_box',sequence=sequence[:-1],expect_complete=False),
+            dict(name='interchanged_dividers',sequence=swapped,expect_complete=True)]

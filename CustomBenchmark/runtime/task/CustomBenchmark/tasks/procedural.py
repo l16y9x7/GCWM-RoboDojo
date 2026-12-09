@@ -22,7 +22,8 @@ class ProceduralTask(TaskEnv):
         self.enable_placement_monitor({name:'table' for name in self.spec.objects})
         old=self.placement_monitor
         old.stop()
-        self.placement_monitor=TaskContactMonitor(self.num_envs,{name:'table' for name in self.spec.objects})
+        self.placement_monitor=TaskContactMonitor(self.num_envs,{name:'table' for name in self.spec.objects},
+                                                  after_substep=self._assess)
         self.reset_evaluator()
 
     def _post_setup_scene(self,sim):
@@ -39,6 +40,7 @@ class ProceduralTask(TaskEnv):
     def reset_evaluator(self):
         self.evaluators=[make_evaluator(self.spec) for _ in range(self.num_envs)]
         self._assessment_cache={};self._stable_since={};self._stable_samples={}
+        self._geometry_cache={}
 
     _physics_time=ArrangeTablewareRelationsCommon._physics_time
     _grippers_open=ArrangeTablewareRelationsCommon._grippers_open
@@ -53,9 +55,16 @@ class ProceduralTask(TaskEnv):
             name=layout.get_instance_name(idx,label)
             obj=layout.get_scene_object(idx,name)
             pos,quat=layout.get_instance_pose(env_idx=idx,inst_name=name)
-            vertices=np.asarray(obj.local_collision_vertices)
-            if not len(vertices) and not any(p.get('collision',True) for p in spec['parts']):
-                vertices=object_vertices(spec,collision_only=False)
+            # Geometry is static for an episode; avoid extracting collider meshes
+            # at physics frequency. A scene/body replacement gets a new key.
+            cache=self.__dict__.setdefault('_geometry_cache',{})
+            key=(idx,name,id(obj))
+            if key not in cache:
+                vertices=np.asarray(obj.local_collision_vertices)
+                if not len(vertices) and not any(p.get('collision',True) for p in spec['parts']):
+                    vertices=object_vertices(spec,collision_only=False)
+                cache[key]=vertices
+            vertices=cache[key]
             states[label]=BodyState(to_numpy(pos).reshape(-1)-origin,to_numpy(quat).reshape(-1),vertices,
                 to_numpy(obj.get_linear_velocity()).reshape(-1),to_numpy(obj.get_angular_velocity()).reshape(-1),
                 frozenset(self.placement_monitor.contacts[idx].get(label,())),not self.placement_monitor.is_held(idx,label))
@@ -103,18 +112,31 @@ class ProceduralTask(TaskEnv):
     def _assess(self,idx):
         stamp=self._physics_time();cached=self._assessment_cache.get(idx)
         if cached and cached[0]==stamp:return cached[1]
+        if stamp is None or not np.isfinite(stamp):
+            self._assessment_cache.pop(idx,None)
+            self._stable_since.pop(idx,None);self._stable_samples[idx]=0
+            return dict(complete=False,stable_complete=False,score=0.,progress_score=0.,completion_bonus=0.,
+                        reasons=['physics_clock_unavailable'],stable_samples=0,physics_time_seconds=None,phase=self.phase)
+        if cached and stamp<cached[0]:
+            self._stable_since.pop(idx,None);self._stable_samples[idx]=0
         states=self.read_states(idx)
         opened=self._grippers_open(idx)
         result=dict(self.evaluators[idx].evaluate(states,EvalContext(stamp,self.phase,opened)))
         dynamics=[state for name,state in states.items() if self.spec.objects[name].get('dynamic',True)]
         all_quiet=all(quiet(s) and s.released for s in dynamics)
-        complete=bool(result.get('complete') and all_quiet and opened and self.phase=='execution')
+        complete=bool(result.get('complete') and all_quiet and self.phase=='execution')
         if complete:
             self._stable_since.setdefault(idx,stamp)
             self._stable_samples[idx]=self._stable_samples.get(idx,0)+1
         else:
             self._stable_since.pop(idx,None);self._stable_samples[idx]=0
-        result.update(stable_complete=bool(complete and self._stable_samples[idx]>=3 and stamp-self._stable_since[idx]>=0.3-1e-8),
+        stable=bool(complete and self._stable_samples[idx]>=3 and stamp-self._stable_since[idx]>=0.3-1e-8)
+        raw_score=float(result.get('score',0.))
+        progress=float(result.get('progress_score',raw_score))
+        bonus=float(result.get('completion_bonus',0.))
+        result.update(score=progress+(bonus if stable else 0.),raw_score=raw_score,
+                      completion_bonus_awarded=bonus if stable else 0.,
+                      awaiting_stability=bool(complete and not stable),stable_complete=stable,
                       stable_samples=self._stable_samples[idx],physics_time_seconds=stamp,phase=self.phase)
         self._assessment_cache[idx]=(stamp,result)
         return result

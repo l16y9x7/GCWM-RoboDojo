@@ -115,17 +115,18 @@ class NativeEpisode:
         # Ground-truth object poses, contact verdicts and reward diagnostics stay server-side.
         return data
 
+    def finish_preview(self, seconds):
+        """Advance the stationary preview, then settle the newly revealed execution scene."""
+        if self.env.phase != 'preview':
+            raise RuntimeError('Memory preview has already ended')
+        with self.env.reward_action_context([0]):
+            for _ in range(math.ceil(seconds / self.env.dt)):
+                self.env.sim_step(render=False)
+            self.env.begin_execution()
+            for _ in range(math.ceil(0.5 / self.env.dt)):
+                self.env.sim_step(render=False)
+
     def apply_action(self, action):
-        if hasattr(self.env,'begin_execution') and self.env.begin_execution():
-            # The first action acknowledges the memory preview, without moving a
-            # robot. Settle the shuffled props, then return fresh execution RGB.
-            with self.env.reward_action_context([0]):
-                for _ in range(math.ceil(0.5/self.env.dt)):
-                    self.env.sim_step(render=False)
-                diagnostic=self.diagnostics()
-            self.actions_executed+=1
-            diagnostic['preview_acknowledged']=True
-            return diagnostic
         sequence = control_sequence(self.env.robot_manager, action, self.control_steps)
         manager = self.env.robot_manager.control_manager
         manager.push([0], [sequence])

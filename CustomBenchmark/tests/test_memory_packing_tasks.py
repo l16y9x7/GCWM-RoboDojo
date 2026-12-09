@@ -136,65 +136,27 @@ class ScoringTests(unittest.TestCase):
             with self.subTest(change=change):
                 changed=dict(states);changed['item_0']=replace(original,**change)
                 self.assertFalse(evaluator.evaluate(changed,EvalContext(stamp+.2))['complete'])
-        self.assertFalse(evaluator.evaluate(states,EvalContext(stamp+.4,grippers_open=False))['complete'])
+        self.assertTrue(evaluator.evaluate(states,EvalContext(stamp+.4,grippers_open=False))['complete'])
 
-    def test_order_distractor_moved_then_returned_stays_invalid(self):
+    def test_final_sort_is_binary_and_allows_correction(self):
         spec=build_task(TASK_IDS[1],0,0)
-        states=initial_states(spec);evaluator=make_evaluator(spec)
-        label=spec.metadata['distractors'][0];original=states[label]
-        states[label]=replace(original,position=original.position+[.06,0,0])
-        evaluator.evaluate(states,EvalContext(.2));states[label]=original
-        stamp=.2
-        for stage in validation_cases(spec)[1]['sequence']:
-            set_poses(spec,states,stage['poses']);stamp+=.2
-            result=evaluator.evaluate(states,EvalContext(stamp))
-        self.assertFalse(result['complete'])
-        self.assertTrue(any('non-order item moved' in reason for reason in result['reasons']))
+        states,evaluator,result,stamp=apply_case(spec,validation_cases(spec)[2])
+        self.assertEqual(result['score'],100)
+        extra=spec.metadata['distractors'][0]
+        old=states[extra]
+        states[extra]=replace(old,contacts=frozenset())
+        self.assertEqual(evaluator.evaluate(states,EvalContext(stamp+.2))['score'],0)
+        states[extra]=replace(old,position=old.position+[.02,0,0])
+        self.assertEqual(evaluator.evaluate(states,EvalContext(stamp+.4))['score'],100)
 
-    def test_completed_order_item_cannot_be_repeated_or_removed(self):
-        spec=build_task(TASK_IDS[1],1,1)
-        states,evaluator,result,stamp=apply_case(spec,validation_cases(spec)[1])
-        self.assertTrue(result['complete'])
-        label=spec.metadata['order'][0];original=states[label]
-        states[label]=replace(original,released=False)
-        evaluator.evaluate(states,EvalContext(stamp+.2));states[label]=original
-        result=evaluator.evaluate(states,EvalContext(stamp+.4))
-        self.assertFalse(result['complete'])
-        self.assertTrue(any('removed or repeated' in reason for reason in result['reasons']))
-
-    def test_same_physics_time_does_not_complete_two_order_entries(self):
-        spec=build_task(TASK_IDS[1],0,0)
-        states=initial_states(spec);evaluator=make_evaluator(spec)
-        stages=validation_cases(spec)[1]['sequence']
-        set_poses(spec,states,stages[0]['poses']);evaluator.evaluate(states,EvalContext(.2))
-        self.assertEqual(len(evaluator.completed),1)
-        set_poses(spec,states,stages[1]['poses']);evaluator.evaluate(states,EvalContext(.2))
-        self.assertEqual(len(evaluator.completed),1)
-
-    def test_packing_requires_open_install_fill_close_order(self):
+    def test_packing_partial_credit_per_installed_part(self):
         spec=build_task(TASK_IDS[2],0,0)
-        correct=validation_cases(spec)[1]
-        for skip in (0,1,2,3):
-            with self.subTest(skip=skip):
-                case=deepcopy(correct);case['sequence'].pop(skip)
-                _,_,result,_=apply_case(spec,case)
-                self.assertFalse(result['complete'],result)
-
-    def test_packing_allows_motion_but_not_lost_contents_during_transport(self):
-        spec=build_task(TASK_IDS[2],0,0)
-        correct=validation_cases(spec)[1]
-        partial=deepcopy(correct);partial['sequence']=partial['sequence'][:-1]
-        states,evaluator,_,stamp=apply_case(spec,partial)
-        carried={'pack_box','pack_lid',*spec.metadata['parts'],*spec.metadata['dividers']}
-        for label in carried:
-            states[label]=replace(states[label],position=states[label].position+[.08,0,.08],
-                                  linear_velocity=np.array([.1,0,0]),contacts=frozenset(),
-                                  released=label!='pack_box')
-        evaluator.evaluate(states,EvalContext(stamp+.2,grippers_open=False))
-        self.assertEqual(evaluator.violations,[])
-        set_poses(spec,states,correct['sequence'][-1]['poses'])
-        result=evaluator.evaluate(states,EvalContext(stamp+.4))
-        self.assertTrue(result['complete'],result)
+        self.assertNotIn('shipping_zone',spec.objects)
+        sequence=validation_cases(spec)[1]['sequence']
+        case={'sequence':[sequence[0]]}
+        for stage,label,score in [(1,'divider_1',10),(2,'part_0',20),(2,'part_1',30)]:
+            case['sequence'].append({'poses':{label:sequence[stage]['poses'][label]}})
+            self.assertEqual(apply_case(spec,case)[2]['score'],score)
 
     def test_packing_requires_real_support_and_fully_seated_lid(self):
         spec=build_task(TASK_IDS[2],0,0)
@@ -211,19 +173,11 @@ class ScoringTests(unittest.TestCase):
         states['pack_lid']=replace(states['pack_lid'],position=states['pack_lid'].position+[0,0,.025])
         self.assertFalse(evaluator.evaluate(states,EvalContext(stamp+.2))['complete'])
 
-    def test_packing_cannot_fill_before_partition_then_recover_sequence(self):
-        spec=build_task(TASK_IDS[2],0,0)
-        case=deepcopy(validation_cases(spec)[1])
-        case['sequence'][1],case['sequence'][2]=case['sequence'][2],case['sequence'][1]
-        _,_,result,_=apply_case(spec,case)
-        self.assertFalse(result['complete'])
-        self.assertTrue(any('before divider' in reason for reason in result['reasons']))
-
-    def test_identical_dividers_are_interchangeable_including_during_transport(self):
+    def test_identical_dividers_are_interchangeable(self):
         for seed in range(3):
             for layout in range(3):
                 spec=build_task(TASK_IDS[2],seed,layout)
-                swapped=next(case for case in validation_cases(spec) if case['name']=='interchanged_dividers_deliver')
+                swapped=next(case for case in validation_cases(spec) if case['name']=='interchanged_dividers')
                 with self.subTest(seed=seed,layout=layout):
                     states,evaluator,result,stamp=apply_case(spec,swapped)
                     self.assertTrue(result['complete'],result)
@@ -233,7 +187,6 @@ class ScoringTests(unittest.TestCase):
                                               quaternion=np.array([0.,1.,0.,0.]))
                     result=evaluator.evaluate(states,EvalContext(stamp+.2))
                     self.assertTrue(result['complete'],result)
-                    self.assertEqual(evaluator.violations,[])
 
     def test_two_dividers_in_one_slot_cannot_satisfy_two_slots(self):
         spec=build_task(TASK_IDS[2],0,0)
@@ -241,14 +194,13 @@ class ScoringTests(unittest.TestCase):
         case['sequence']=case['sequence'][:2]
         case['sequence'][1]['poses']['divider_1']=deepcopy(case['sequence'][1]['poses']['divider_0'])
         _,evaluator,result,_=apply_case(spec,case)
-        self.assertFalse(evaluator.dividers_seen)
         self.assertEqual(sum(result['metrics']['dividers'].values()),1)
         self.assertFalse(result['complete'])
         states,evaluator,_,stamp=apply_case(spec,validation_cases(spec)[1])
         states['divider_1']=replace(states['divider_1'],position=states['divider_0'].position.copy())
         result=evaluator.evaluate(states,EvalContext(stamp+.2))
         self.assertFalse(result['complete'])
-        self.assertTrue(any('lost during transport' in reason for reason in result['reasons']))
+        self.assertIn('dividers',result['reasons'])
 
     def test_bad_scene_state_fails_closed(self):
         for task in TASK_IDS:
