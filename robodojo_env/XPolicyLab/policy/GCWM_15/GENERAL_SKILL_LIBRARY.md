@@ -59,7 +59,10 @@ Saved scripts may still use the old names `handoff` and `preview_home`.
 - Use `path="line"` for approaches, descents, and lifts near objects. A joint-space swing
   does not preserve a collision-free Cartesian path. Check `reached`, `blocked`, and
   `ik_error` after motion.
-- Check pad contact and whether the object moves with the gripper. After closing,
+- During Pick, withdraw with the jaws open and realign if entry moves the target.
+  After closing, test with a small lift or pull. Continue once the grasped feature
+  moves relative to its support and stays fixed between the pads.
+  For hand-to-hand transfer,
   `holding=True` suggests contact and `holding=None` means uncertain.
   In the latter case, inspect the receiver before calling
   `robo.transfer(giver, "release", evidence=..., confirmed=True)` in a later turn.

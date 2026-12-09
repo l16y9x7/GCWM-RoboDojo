@@ -727,7 +727,7 @@ from a skill name or pass the whole dictionary to the robot.
 
 Keep approach, lift, transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
-- Grasp secures contact. Pick adds lift and clearance. Place specifies destination,
+- Grasp secures contact. Pick confirms the load follows before carrying. Place specifies destination,
   relation, orientation, carry_z and release condition.
 - Hold is a support role for the same milestone. Name the supporting hand,
   load-bearing contact, the access or relative motion the working hand needs,
@@ -802,17 +802,19 @@ At the release cue, once the load is supported and the other arm is clear, use
   and palm clear of surrounding surfaces. If clearance is tight, change the entry or grasp site.
 - Before entry, open slightly wider than the target at the grasp site along
   the closing axis. Leave clearance on both sides, enough for alignment
-  uncertainty. Keep that gap through the approach. If the part shifts or tips
-  before closing, withdraw and re-center. Close in a separate command once
+  uncertainty. Keep that gap through the approach. If clearance is tight, make
+  the final entry in short segments. End the entry call and compare the target
+  with a fixed scene feature. If the open fingers shifted or turned it, stop,
+  back out with the jaws open and realign to its new pose. Close in a separate command once
   both pads straddle the target at grasp depth. If only the tips reach or
   squeezing could eject the part, reposition. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
-- On each new pickup, test just clear of support at fixed wrist orientation.
-  End the call on that first short lift. Before turning or carrying sideways,
-  confirm in its returned views that the intended feature lifted with the
-  fingers and stayed fixed relative to both pads. For a flexible object,
-  track the gripped feature. One clear observation suffices. Opening alone is inconclusive.
+- After closing, make a small test lift or a short pull along a clear path at
+  fixed wrist orientation. End the call there. Continue only if the returned
+  views show the grasped feature moved relative to its support and stayed
+  fixed relative to both pads. If it stayed behind or slipped, support it and
+  realign before retrying. If the view is unclear, inspect another angle.
 
 ### Lift and transport
 

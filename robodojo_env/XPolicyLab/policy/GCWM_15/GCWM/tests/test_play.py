@@ -162,7 +162,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "support the far end with the free hand" in flat
     assert "Hold is a support role" in flat and "robo.hold(arm, active=False)" in flat
     assert "give both arms targets in the same `robo.move_both` call" in flat
-    assert "test just clear of support" in flat and "fixed relative to both pads" in flat
+    assert "back out with the jaws open and realign to its new pose" in flat
+    assert "small test lift or a short pull" in flat and "fixed relative to both pads" in flat
     assert "keep the grip and check from another angle" in flat
     assert "Separate release from the next approach" in flat
     assert "End the call to inspect the review" in flat
