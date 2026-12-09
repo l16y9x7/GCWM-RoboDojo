@@ -473,6 +473,16 @@ function previewRecordedFirstFrame(video) {
   else video.addEventListener('loadeddata', ready, {once: true});
 }
 
+function renderOpeningPreview(replay) {
+  const first = replay?.events?.[0];
+  if (first?.type !== 'user' || first.source === 'prompt.txt') return '';
+  const task = String(first.text || '').split(/^## Task[ \t]*\r?$/m).pop().trim();
+  if (!/^PREVIEW ONLY:/i.test(task)) return '';
+  const images = renderReplayImages(first.images);
+  if (!images) return '';
+  return `<details class="episode-prompt-fold" open><summary>开场预览 · 模型首轮输入</summary><div class="episode-tui-entry"><p>${escapeHtml(task)}</p>${images}</div></details>`;
+}
+
 function updateEpisodeReplay() {
   const panel = document.querySelector('[data-slot="episode-replay"]');
   if (!panel || !state.selectedEpisodeData) return;
@@ -482,6 +492,8 @@ function updateEpisodeReplay() {
   }
   const replay = state.selectedEpisodeReplay;
   try {
+    const preview = document.querySelector('[data-slot="episode-opening-preview"]');
+    if (preview) preview.innerHTML = renderOpeningPreview(replay);
     panel.innerHTML = renderReplay(replay) + (replay?.load_error ? `<button class="button secondary" data-episode-retry="${escapeHtml(state.selectedEpisodeKey)}">重试加载回放</button>` : '');
   } catch (error) {
     const message = `策略交互记录无法显示：${error.message || '数据格式异常'}`;
@@ -496,7 +508,7 @@ function renderEpisodeDetail(result, replay, main, info) {
   const verdict = resultVerdict(result.result);
   const scoreLog = (result.artifacts || []).find(file => file.filename === 'score_diagnostics.jsonl');
   const runId = result.result_id || identity.simulation_run_id || '—';
-  main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真视频</h2><span>三个视角 · 独立播放</span></div><div class="episode-video-grid">${renderEpisodeVideos(result)}</div></section>
+  main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真视频</h2><span>三个视角 · 独立播放</span></div><div data-slot="episode-opening-preview"></div><div class="episode-video-grid">${renderEpisodeVideos(result)}</div></section>
     <section class="episode-panel episode-tui-panel"><div class="episode-panel-head episode-tui-head"><div class="episode-tui-heading"><h2><span class="episode-task-name">${escapeHtml(result.task_name || '未记录任务名')}</span><span class="episode-seed">Seed ${escapeHtml(result.seed ?? '—')}</span></h2><p title="${escapeHtml(runId)}">${escapeHtml(runId)}</p></div>${tag(verdict)}</div><div class="episode-tui-content" data-slot="episode-replay" tabindex="0" aria-label="策略执行内容"></div></section>`;
   const kv = [
     ['任务', result.task_name || '未记录'], ['Seed', result.seed ?? '—'], ['布局', result.layout_id ?? '未记录'],
