@@ -156,6 +156,99 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     )
     SUMMARY_KEYS: ClassVar[tuple[str, ...]] = (*RobodojoRobot.SUMMARY_KEYS, "views", "surface")
 
+    def __init__(self, backend, *, ledger=None):
+        super().__init__(backend, ledger=ledger)
+        self._held_points = {}
+        self._alignment = {}
+        self._supporting = set()
+
+    def _readonly(self, tool, kwargs, **options):
+        result = super()._readonly(tool, kwargs, **options)
+        if tool == "hold":
+            if kwargs["active"]:
+                self._supporting.add(kwargs["arm"])
+            else:
+                self._supporting.discard(kwargs["arm"])
+        return result
+
+    def _stateful(self, tool, kwargs, build):
+        def update(payload):
+            for arm in self.ARMS:
+                spec = kwargs.get(arm, {}) if tool == "move_both" else (
+                    kwargs if kwargs.get("arm") == arm else {})
+                opening = spec.get("gripper") == self.OPEN
+                if opening and payload.get("steps_used", 0):
+                    self._supporting.discard(arm)
+                if (spec.get("gripper") in (self.OPEN, self.CLOSE)
+                        or payload.get("blocked") or payload.get("truncated")
+                        or payload.get("ik_error") or (kwargs.get("handoff") or {}).get("stage") == "release"):
+                    self._held_points.pop(arm, None)
+                    self._alignment.pop(arm, None)
+            return build(payload)
+
+        try:
+            return super()._stateful(tool, kwargs, update)
+        except BaseException:
+            self._held_points.clear()
+            self._alignment.clear()
+            raise
+
+    def held_tip(self, arm, views=None, *, step=None, clear=False):
+        """After a confirmed rigid grasp, register one visible leading point using
+        {camera: original (row,col)} from two or more views at this numbered step.
+        Without views, predict its xyz after moving/turning. On slip use clear=True.
+        """
+        import numpy as np
+        from .hosts import robodojo_kinematics as kin
+
+        arm = _arm(arm)
+        state = self.state()
+        wrist = state.arm(arm)
+        rotation = kin.rot_from_quat(wrist.eef_quat)
+        if clear or views is not None:
+            self._held_points.pop(arm, None)
+            self._alignment.pop(arm, None)
+        if clear:
+            return dict(status="cleared")
+        if views is not None:
+            if not isinstance(views, dict) or step != state.step or len(views) < 2:
+                return dict(status="unknown", reason="Mark the same point in two current views")
+            try:
+                fit = self.triangulate([(cam, _floats(rc, 2, "pixel"), step) for cam, rc in views.items()])
+            except ValueError as exc:
+                return dict(status="unknown", reason=str(exc))
+            if not fit["consistent"]:
+                return dict(status="unknown", reason="Weak or inconsistent tip observations")
+            local = rotation.T @ (fit["xyz"] - wrist.tcp_pos)
+            self._held_points[arm] = (local, wrist.gripper)
+        record = self._held_points.get(arm)
+        if record is None:
+            return dict(status="unknown", reason="Register the visible tip after confirming the grasp")
+        local, opening = record
+        if abs(wrist.gripper - opening) > .05:
+            self._held_points.pop(arm)
+            self._alignment.pop(arm, None)
+            return dict(status="unknown", reason="Jaw opening changed; confirm and remeasure the tip")
+        offset = rotation @ local
+        return dict(status="measured" if views is not None else "predicted", step=state.step,
+                    xyz=(np.asarray(wrist.tcp_pos) + offset).tolist(), tip_offset=offset.tolist())
+
+    def contact_view(self, arm, tip_xyz, surface_xyz, *, reference="cam_head"):
+        """Plan a view of two approximate world points with a free wrist. Inspect the
+        scene for obstacles, run move_both(**result["move_both"]), then mark fresh pixels.
+        Planning uses camera geometry, path reach and arm clearance; it cannot see occlusion.
+        """
+        import numpy as np
+        from .contact import observer_pose
+
+        arm = _arm(arm)
+        if arm in self._supporting or arm in self._held_points:
+            return dict(feasible=False, reason="Observer hand is supporting a load")
+        if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
+            raise ValueError("Use a distinct stationary reference camera")
+        points = np.array([_floats(v, 3, "world point") for v in (tip_xyz, surface_xyz)])
+        return observer_pose(self, arm, points, reference)
+
     def _reported_success(self) -> bool:
         # RoboDojo's client ends the episode itself the moment the task is solved, and reports
         # that verdict; by then no action is taken any more, so the hosts may stop there too
@@ -237,6 +330,23 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         return geometry.triangulate([observation(*item) for item in observations])
 
+    def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0):
+        """Measure fingertip-to-surface gap along a world direction at the current endpoint.
+
+        Pass {camera: [tip_rc, surface_rc]} in at least two distinct original RGB views.
+        Match the same visible fingertip and surface landmark in every view. Pass the
+        numbered endpoint of those images. Positive gap means the surface is ahead.
+        error_m estimates pixel uncertainty, lateral_offset_m measures sideways separation.
+        Unknown means re-observe before advancing. This measures two points, not a swept path.
+        """
+        from . import geometry
+
+        current = self.state().step
+        if step != current:
+            return {"status": "unknown", "step": current, "reason": "Use images from the current numbered endpoint"}
+        observations = [(self._view(camera, step), pixels) for camera, pixels in views.items()]
+        return {**geometry.approach_gap(observations, direction, pixel_error_px), "step": current}
+
     def check_projection(self, xyz, camera="cam_head", *, step=-1, observed=None, overlay=False):
         """Return rc and in_frame, plus error_px against optional observed pixel(s).
         With overlay=True, display(result["image"]) shows numbered cyan predictions
@@ -289,9 +399,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     @motion_command
     def insert(
         self, target, direction, depth: float, *, arm: str = "right",
-        tip_offset=(0., 0., 0.), plane_point=None, camera: str = "cam_head",
+        tip_offset=None, plane_point=None, camera: str = "cam_head",
         min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003,
-        preview: bool = False,
+        preview: bool = False, use_held_tip=False, views=None, step=None, pixel_error_px=2.,
     ) -> dict:
         """Advance an already oriented, aligned tip along an inward world vector.
 
@@ -304,7 +414,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         tip_offset is the current world vector from TCP to the leading tip.
         depth is measured inward from the entrance. Both grips and wrist attitude
         are held. preview=True checks geometry without motion. If misaligned,
-        first move to align_xyz on a clear path. Recompute offsets after turning.
+        first move to align_xyz on a clear path. use_held_tip=True uses a registered
+        rigid tip. For measured correction also supply views={camera: [tip_rc,
+        entrance_rc]} and their current step. One call may withdraw, centre, or
+        advance. Re-mark after each correction. Allow at most two correction motions.
         tolerance bounds lateral error and tracking error. speed is as in move_to.
         reached describes estimated tip travel assuming a rigid grasp. Inspect
         the object relative to the entrance before easing the grip. Verify that
@@ -316,7 +429,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if not 0 < length < math.inf:
             raise ValueError("direction must be a nonzero inward world vector")
         axis = [v / length for v in vector]
-        tip = _floats(tip_offset, 3, "tip_offset")
+        if (use_held_tip or views is not None) and tip_offset is not None:
+            raise ValueError("Use a registered tip or supply tip_offset, not both")
+        if views is not None or use_held_tip:
+            held = self.held_tip(arm)
+            if held["status"] != "predicted":
+                return self._insert_stop(held["reason"], preview)
+            tip = held["tip_offset"]
+        else:
+            tip = _floats((0., 0., 0.) if tip_offset is None else tip_offset, 3, "tip_offset")
         depth, tolerance, min_score = _floats((depth, tolerance, min_score), 3,
                                                "depth, tolerance and min_score")
         if depth <= 0 or tolerance <= 0 or not 0 <= min_score <= 1:
@@ -341,6 +462,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         args = dict(arm=arm, entry_xyz=list(_floats(entry, 3, "entry_xyz")),
                     direction=axis, depth=depth, tip_offset=list(tip),
                     speed=speed, tolerance=tolerance)
+        if views is not None:
+            return self._measured_insert(args, views, step, pixel_error_px, held, preview)
         if preview:
             result = self._readonly("preview_insert", args)
         else:
@@ -350,6 +473,52 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         status = "failed" if result.get("truncated") or result.get("blocked") else "needs_verification"
         return {**result, "primitive": "insert", "preview": preview,
                 "status": status, "detections": detections}
+
+    def _insert_stop(self, reason, preview):
+        if not preview:
+            self._ledger.pause_motion("insert", reason)
+        return dict(primitive="insert", preview=preview, status="needs_verification",
+                    feasible=False, reached=False, steps_used=0, reason=reason)
+
+    def _measured_insert(self, args, views, step, pixel_error_px, held, preview):
+        import numpy as np
+        from .contact import alignment_action
+
+        arm, axis = args["arm"], np.asarray(args["direction"])
+        m = self.approach_gap(views, axis, step=step, pixel_error_px=pixel_error_px)
+        if "position_error_m" not in m:
+            return self._insert_stop(m["reason"], preview)
+        old = self._alignment.get(arm)
+        entry = np.asarray(args["entry_xyz"] if old is None else old["entry"])
+        if old and (np.linalg.norm(entry - args["entry_xyz"]) > args["tolerance"]
+                    or not np.allclose(axis, old["axis"]) or old["depth"] != args["depth"]):
+            return self._insert_stop("Target changed. Recheck grasp and register the tip again", preview)
+        phase, action = alignment_action(m, held["xyz"], entry, axis, args["tolerance"], old)
+        if phase == "stop":
+            return {**self._insert_stop(action, preview), "measurement": m}
+        count = old["count"] if old else 0
+        tcp = np.asarray(self._latest_state().arm(arm).tcp_pos)
+        if phase == "advance":
+            args.update(entry_xyz=m["surface_xyz"], tip_offset=(m["tip_xyz"] - tcp).tolist())
+            result = (self._readonly("preview_insert", args) if preview
+                      else self._stateful("insert", args, dict))
+        else:
+            pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"])
+            pair = {a: pose if a == arm else {"hold": True} for a in self.ARMS}
+            result = self.preview_both(**pair)
+            if not preview and result["feasible"]:
+                move = self.move_both(**pair)
+                result.update(steps_used=move.steps_used, blocked=move.blocked, truncated=move.truncated,
+                              correction_reached=move.reached, reason=move.reason)
+            result.update(reached=False)
+        if not preview:
+            self._alignment[arm] = dict(entry=entry, axis=axis, depth=args["depth"], phase=phase,
+                                        count=count + int(phase != "advance"), gap=m["gap_m"],
+                                        drift=m["lateral_offset_m"])
+            self._ledger.pause_motion("insert", result.get("reason") or "Inspect contact in fresh views")
+        return {**result, "steps_used": result.get("steps_used", 0), "phase": phase,
+                "primitive": "insert", "preview": preview, "measurement": m,
+                "status": "failed" if result.get("blocked") or result.get("truncated") else "needs_verification"}
 
     def _entrance(self, target, camera, min_score, plane, axis, detections):
         cameras = [camera]

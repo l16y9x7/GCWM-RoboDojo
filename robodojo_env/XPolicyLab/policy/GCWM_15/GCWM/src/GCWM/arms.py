@@ -785,6 +785,8 @@ Choose `dict(hold=True)` for a segment that calls for a stationary brace.
 Watch the grasp relative to the load and the working hand relative to its
 contact. If either slips, stop. Log drift and a revised brace (hand, contact and opposing
 direction) or another support in verify.check. Verify stability before continuing.
+For a confirmed rigid load whose working tip matters, mark it with `robo.held_tip`
+once. Recheck after contact and clear the mark on visible slip or a changed grasp.
 At the release cue, once the load is supported and the other arm is clear, use
 `robo.hold(arm, active=False)`, then open or withdraw as needed.
 
@@ -799,7 +801,10 @@ At the release cue, once the load is supported and the other arm is clear, use
 - For Pick, measure `grasp_depth_m` along the entry direction from the near edge
   of the chosen feature to the intended pad midpoint. Use that midpoint as
   `grasp_xyz`. Choose enough overlap for both pads while keeping the fingertips
-  and palm clear of surrounding surfaces. If clearance is tight, change the entry or grasp site.
+  and palm clear of surrounding surfaces. If depth is uncertain, views disagree,
+  or the target shifted, use `robo.approach_gap` on fresh views before advancing.
+  If the sign is unresolved, use `robo.contact_view` with a free wrist. Check
+  the proposed path, then re-mark both features after moving the observer.
 - Before entry, open slightly wider than the target at the grasp site along
   the closing axis. Leave clearance on both sides, enough for alignment
   uncertainty. Keep that gap through the approach. If clearance is tight, make
