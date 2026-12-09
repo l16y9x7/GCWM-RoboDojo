@@ -490,6 +490,12 @@ def test_approach_gap_requires_current_matching_views_and_resolves_signed_distan
     assert result["status"] == "measured"
     assert result["gap_m"] == pytest.approx(.06)
     assert result["lateral_offset_m"] == pytest.approx(.01)
+    assert result["lateral_delta_xyz"] == pytest.approx([0., .01, 0.], abs=1e-8)
+    # Same two landmarks interpreted as a load edge and a slot reference:
+    # reversing the moving and fixed marks reverses the guidance.
+    swapped = robo.approach_gap({cam: rc[::-1] for cam, rc in views.items()}, axis, step=0)
+    assert swapped["lateral_delta_xyz"] == pytest.approx([0., -.01, 0.], abs=1e-8)
+    assert swapped["gap_m"] == pytest.approx(-.06)
     assert 0 < result["error_m"] < result["gap_m"]
     reverse = robo.approach_gap(views, [-2, 0, 0], step=0)
     assert reverse["gap_m"] == pytest.approx(-.06)
@@ -521,6 +527,29 @@ def test_held_tip_prediction_and_release(world, tmp_path):
     assert robo.held_tip("left")["status"] == "predicted"
     robo.set_gripper("left", robo.OPEN)
     assert robo.held_tip("left")["status"] == "unknown"
+
+
+def test_place_compares_both_visible_edges(world, tmp_path):
+    scene, sam, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    refs = np.array([[-.18, -.02, .8], [-.18, .02, .8]])
+    cameras = ("cam_head", "cam_left_wrist")
+
+    def measure(edge, ref):
+        marks = {cam: robo.project([edge, ref], cam) for cam in cameras}
+        return robo.approach_gap(marks, [0, 0, -1], step=0)
+
+    flat = [measure(ref + [.008, 0., .030], ref) for ref in refs]
+    for m in flat:
+        assert m["status"] == "measured" and m["gap_m"] == pytest.approx(.030)
+        assert m["lateral_delta_xyz"] == pytest.approx([-.008, 0., 0.], abs=1e-8)
+
+    # A rigid tilt around the first edge changes the second edge's support gap.
+    angle = np.deg2rad(20.)
+    far = refs[0] + [.008, .04 * np.cos(angle), .030 + .04 * np.sin(angle)]
+    tipped = measure(far, refs[1])
+    assert tipped["gap_m"] - flat[0]["gap_m"] == pytest.approx(.04 * np.sin(angle))
+    assert scene.step_count == 0
 
 
 def test_measured_insert_phases_and_stops():

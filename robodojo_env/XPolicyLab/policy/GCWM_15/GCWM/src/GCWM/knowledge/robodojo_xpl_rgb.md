@@ -120,10 +120,12 @@ approximate, especially near contact.
   and reprojection errors. A small error alone cannot establish identity.
 - For a fine approach, use `robo.approach_gap({"cam_head": [tip_h, face_h],
   "cam_left_wrist": [tip_w, face_w]}, entry_dir, step=frame_step)`. Pick the
-  same physical pad tip and visible surface feature in original pixels at the
+  same physical moving feature (pad tip or carried edge) and visible destination in original pixels at the
   same action endpoint. Set `pixel_error_px` to your picking uncertainty.
   A positive `gap_m` puts the surface ahead along the world entry direction.
-  Check `lateral_offset_m` as well. `error_m` estimates pixel error assuming
+  `lateral_delta_xyz` points from the moving feature toward its paired destination
+  across that axis. Compare it with available side clearance and `position_error_m`.
+  `error_m` estimates axial pixel error assuming
   correct matches and calibration. Occlusion or an unknown result calls for
   another view. Remeasure after motion.
 - Reuse reliable geometry while the scene is unchanged. After contact,

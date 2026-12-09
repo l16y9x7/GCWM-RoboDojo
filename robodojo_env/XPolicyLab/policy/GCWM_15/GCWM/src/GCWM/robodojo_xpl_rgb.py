@@ -331,12 +331,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return geometry.triangulate([observation(*item) for item in observations])
 
     def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0):
-        """Measure fingertip-to-surface gap along a world direction at the current endpoint.
+        """Measure from a visible moving feature to its intended destination along a world direction.
 
         Pass {camera: [tip_rc, surface_rc]} in at least two distinct original RGB views.
-        Match the same visible fingertip and surface landmark in every view. Pass the
+        Match the same finger or load edge and destination landmark in every view. Pass the
         numbered endpoint of those images. Positive gap means the surface is ahead.
-        error_m estimates pixel uncertainty, lateral_offset_m measures sideways separation.
+        error_m estimates axial uncertainty; lateral_delta_xyz points sideways from feature to destination.
         Unknown means re-observe before advancing. This measures two points, not a swept path.
         """
         from . import geometry

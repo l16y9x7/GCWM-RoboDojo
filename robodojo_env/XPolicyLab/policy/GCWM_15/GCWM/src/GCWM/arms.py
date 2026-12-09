@@ -850,7 +850,11 @@ edge exposed. Separate release from the next approach; locate a lost object agai
 
 ### Placement
 
-Align while clear, then descend to support height plus the pad-to-bottom offset.
+Align while clear. For a tight fit use `robo.approach_gap` from a visible load edge
+to its intended seating point along the placement direction. Compare a second, spaced
+pair if the load can be skewed. Resolve lateral offset and angle outside the opening.
+The rim locates the entrance; confirm support separately before releasing.
+For an open placement, descend to support height plus the pad-to-bottom offset.
 Check finger, wrist and retreat clearance. Once supported, open fully where room
 allows; confirm disengagement before retreat after a partial release. Verify the
 requested relation and stability. Leave satisfactory work alone; inspect another
@@ -863,7 +867,9 @@ view before correcting an offset within measurement uncertainty.
   When releasing, ease the grip in place and check the object against the receiver.
   If it tips or slides, keep it supported and realign. Withdraw once it holds its pose.
 - Transfer in shared reach. Plan both contacts and space for pads, opening and
-  retreat, often from opposite sides. Change presentation if blocked; when staging,
+  retreat, often from opposite sides. In tight clearance, measure from the receiver's
+  pad to the exposed grasp site before closing. Confirm support before the giver opens.
+  Change presentation if blocked; when staging,
   leave the next contact exposed. Use `robo.transfer(giver, stage, ...)` one stage
   per observation: 'open' sets the receiver gap; 'approach' takes pose=dict(xyz=..., ...);
   'close' keeps the giver gripping. Inspect both wrists; keep the giver closed if

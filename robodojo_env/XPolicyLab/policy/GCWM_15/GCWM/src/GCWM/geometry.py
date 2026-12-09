@@ -69,7 +69,7 @@ def triangulate(observations):
 
 
 def approach_gap(observations, direction, pixel_error_px):
-    """Signed separation of a visible fingertip and surface along a world-space axis."""
+    """Signed separation from a visible moving feature to its destination along a world axis."""
     axis = _points(direction, 3)
     if axis.shape != (3,) or not np.isfinite(np.linalg.norm(axis)) or np.linalg.norm(axis) == 0:
         raise ValueError("Supply one nonzero world direction pointing into the approach")
@@ -77,7 +77,7 @@ def approach_gap(observations, direction, pixel_error_px):
     if not np.isfinite(pixel_error_px) or pixel_error_px <= 0:
         raise ValueError("pixel_error_px must be positive")
     if any(np.shape(rc) != (2, 2) for _, rc in observations):
-        raise ValueError("Each view needs two original (row, col) pixels: fingertip, then surface")
+        raise ValueError("Each view needs two original (row, col) pixels: moving feature, then destination")
     try:
         fit = triangulate(observations)
     except ValueError as exc:
@@ -104,9 +104,10 @@ def approach_gap(observations, direction, pixel_error_px):
         pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
         error += float(np.abs(axis @ inverse) @ pixel_bounds)
         position_error += float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
+    lateral = delta - gap * axis
     result.update(gap_m=gap, error_m=error, position_error_m=position_error,
                   tip_xyz=tip.tolist(), surface_xyz=surface.tolist(),
-                  lateral_offset_m=float(np.linalg.norm(delta - gap * axis)))
+                  lateral_offset_m=float(np.linalg.norm(lateral)), lateral_delta_xyz=lateral.tolist())
     if abs(gap) <= error:
         return {**result, "status": "unknown", "reason": "Gap is within the estimated pixel error"}
     return {**result, "status": "measured"}
