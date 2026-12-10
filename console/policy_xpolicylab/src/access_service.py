@@ -112,6 +112,7 @@ class PolicyAccessService:
         self._launch_locks: dict[str, RLock] = {}
         self._sessions: dict[str, _SessionHandle] = {}
         self._active_instances: set[str] = set()
+        self._connecting_sessions: set[str] = set()
         self._client_builder = client_builder
         self._lock = RLock()
 
@@ -343,27 +344,46 @@ class PolicyAccessService:
                 )
                 if client is not None and client_builder is not None:
                     raise PolicyAccessError("provide client or client_builder, not both")
-                if client is None:
-                    builder = client_builder or self._client_builder
-                    if builder is not None:
-                        client = builder(identity, instance)
-                    else:
-                        if not instance.host or instance.port is None:
-                            raise PolicyAccessError("policy instance has no websocket endpoint")
-                        client = XPolicyLabClient(
-                            identity,
-                            client_config or XPolicyLabClientConfig(
-                                url=f"ws://{instance.host}:{instance.port}"
-                            ),
-                        )
-                runtime = PolicySessionRuntime(
-                    session,
-                    client,
-                    self._control_protocols.get(policy_id),
-                )
+                previous = self._sessions.get(session_id)
+                if session_id in self._connecting_sessions or (previous and not previous.session.ended_at):
+                    raise PolicySessionConflict(f"policy session already exists: {session_id}")
+                protocol = self._control_protocols.get(policy_id)
+                self._connecting_sessions.add(session_id)
+                self._active_instances.add(instance.policy_instance_id)
+        # Opening the WebSocket can block. Reserve the instance first, then
+        # connect outside both locks so unrelated sessions can keep polling.
+        builder = client_builder or self._client_builder
+        managed_endpoint = client is None and builder is None and client_config is None
+        try:
+            if client is None:
+                if builder is not None:
+                    client = builder(identity, instance)
+                else:
+                    if not instance.host or instance.port is None:
+                        raise PolicyAccessError("policy instance has no websocket endpoint")
+                    client = XPolicyLabClient(
+                        identity,
+                        client_config or XPolicyLabClientConfig(url=f"ws://{instance.host}:{instance.port}"),
+                    )
+            runtime = PolicySessionRuntime(session, client, protocol)
+            with self._lock:
                 handle = _SessionHandle(session, runtime, client, instance.policy_instance_id)
                 self._sessions[session_id] = handle
-                self._active_instances.add(instance.policy_instance_id)
+        except Exception as exc:
+            try:
+                if managed_endpoint:
+                    self.instance_manager.stop(instance.policy_instance_id, timeout_s=1.0)
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                with self._lock:
+                    self._active_instances.discard(instance.policy_instance_id)
+            _log_event("policy_connect_failed", identity, port=instance.port, error_type=type(exc).__name__)
+            raise PolicyAccessError(f"policy connection failed on port {instance.port}: {exc}") from exc
+        finally:
+            with self._lock:
+                self._connecting_sessions.discard(session_id)
         try:
             runtime.reset()
         except Exception as exc:

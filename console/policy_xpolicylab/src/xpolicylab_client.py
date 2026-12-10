@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
 from typing import Any, Callable
 
@@ -134,11 +134,32 @@ class XPolicyLabClient:
     def _default_factory(**kwargs: Any) -> Any:
         try:
             from client_server.ws.model_client import WsModelClient
+            from client_server.ws.protocol.client import PolicyEvalClient, PolicyEvalClientConfig
         except ImportError as exc:
             raise RuntimeError(
                 "XPolicyLab is not importable; install/activate the policy environment"
             ) from exc
-        return WsModelClient(**kwargs)
+        # The instance manager has already waited for the listener. A refused
+        # socket here usually means the process died between readiness and HELLO.
+        # Limit this initial handshake without shortening slow inference calls
+        # or changing how the official client reconnects an established session.
+        trial_id = kwargs.pop("trial_id")
+        normal = PolicyEvalClientConfig(**kwargs)
+        startup = replace(
+            normal,
+            connect_timeout_s=min(normal.connect_timeout_s, 1.0),
+            handshake_timeout_s=min(normal.handshake_timeout_s, 1.0),
+            close_timeout_s=min(normal.close_timeout_s, 0.5),
+            max_connect_attempts=min(normal.max_connect_attempts, 3),
+            connect_retry_delay_s=min(normal.connect_retry_delay_s, 0.2),
+            max_connect_seconds=min(normal.max_connect_seconds or 3.0, 3.0),
+        )
+        protocol = PolicyEvalClient(startup)
+        client = WsModelClient(
+            url=normal.url, evaluation_id=normal.evaluation_id, trial_id=trial_id, client=protocol,
+        )
+        protocol.config = normal
+        return client
 
     def reset(self) -> Any:
         self._ensure_open()

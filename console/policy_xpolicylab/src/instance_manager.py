@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import os
+import re
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -14,6 +18,61 @@ from threading import RLock
 from typing import Callable, Mapping
 
 from core.models import PolicyInstance, PolicyInstanceState, utc_now
+
+_LOG = logging.getLogger(__name__)
+_MAX_PORT_ATTEMPTS = 3
+
+
+def _owns_listener(group: int, host: str, port: int) -> bool:
+    """A TCP connection alone can succeed against a competing server."""
+    address = socket.inet_aton(socket.gethostbyname(host))
+    local = int.from_bytes(address, sys.byteorder)
+    listeners = set()
+    with open("/proc/net/tcp", encoding="ascii") as sockets:
+        for line in sockets:
+            fields = line.split()
+            if fields[3] != "0A":  # TCP_LISTEN
+                continue
+            ip, number = fields[1].split(":")
+            if int(number, 16) == port and int(ip, 16) in (0, local):
+                listeners.add(f"socket:[{fields[9]}]")
+    if not listeners:
+        return False
+    # A wrapper can launch the actual listener as a child in the same group.
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if os.getpgid(int(entry.name)) != group:
+                continue
+            for fd in (entry / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in listeners:
+                        return True
+                except FileNotFoundError:
+                    continue
+        except (ProcessLookupError, FileNotFoundError, PermissionError):
+            continue
+    return False
+
+
+def _port_collision(spec: PolicyLaunchSpec, log_start: int) -> bool:
+    # The competing socket may already be gone when the failed child exits.
+    try:
+        with socket.socket() as probe:
+            probe.bind((spec.host, spec.port))
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            return True
+    if spec.log_path:
+        try:
+            with open(spec.log_path, "rb") as log:
+                log.seek(max(log_start, os.fstat(log.fileno()).st_size - 16384))
+                return any(b"address already in use" in line.lower()
+                           and re.search(rb"\b%d\b" % spec.port, line) for line in log)
+        except OSError:
+            pass
+    return False
 
 
 class PolicyLaunchError(RuntimeError):
@@ -89,10 +148,25 @@ class PolicyInstanceManager:
     def start(self, policy_id: str, spec: PolicyLaunchSpec) -> PolicyInstance:
         if not policy_id:
             raise ValueError("policy_id is required")
+        attempted: set[int] = set()
+        deadline = time.monotonic() + spec.ready_timeout_s
+        while True:
+            with self._lock:
+                port = self._select_port(spec, attempted)
+                self._reserved_ports.add(port)
+            attempted.add(port)
+            try:
+                return self._start_on_port(policy_id, spec, port, deadline)
+            except PolicyLaunchError as exc:
+                if (exc.instance.error["code"] != "port_collision"
+                        or len(attempted) >= min(spec.port_count, _MAX_PORT_ATTEMPTS)
+                        or time.monotonic() >= deadline):
+                    raise
+                _LOG.warning("Policy %s lost port %s during startup, trying another port", policy_id, port)
+
+    def _start_on_port(self, policy_id: str, spec: PolicyLaunchSpec, port: int,
+                       deadline: float) -> PolicyInstance:
         instance_id = f"policy_instance_{uuid.uuid4().hex}"
-        with self._lock:
-            port = self._select_port(spec)
-            self._reserved_ports.add(port)
         spec = replace(
             spec,
             command=tuple(part.replace("{policy_port}", str(port)) for part in spec.command),
@@ -109,6 +183,7 @@ class PolicyInstanceManager:
             environment_id=spec.environment_id,
         )
         log_handle = None
+        log_start = 0
         try:
             if spec.cwd is not None and not Path(spec.cwd).is_dir():
                 raise FileNotFoundError(f"policy cwd does not exist: {spec.cwd}")
@@ -119,6 +194,7 @@ class PolicyInstanceManager:
                 log_path = Path(spec.log_path)
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_handle = log_path.open("ab", buffering=0)
+                log_start = log_handle.tell()
             process = subprocess.Popen(
                 list(spec.command),
                 cwd=spec.cwd,
@@ -140,20 +216,30 @@ class PolicyInstanceManager:
         managed = _ManagedProcess(instance, process, log_handle)
         with self._lock:
             self._instances[instance_id] = managed
+        failure = None
         try:
-            ready = self._wait_ready(managed, spec)
+            ready = self._wait_ready(managed, spec, deadline)
+        except OSError as exc:
+            ready = False
+            code = "port_collision" if exc.errno == errno.EADDRINUSE else "readiness_error"
+            failure = self._failed(instance, code, str(exc))
         except Exception as exc:
             ready = False
             failure = self._failed(instance, "readiness_error", str(exc))
         if not ready:
-            failure = locals().get("failure") or self._failed(
-                instance,
-                "readiness_timeout",
-                f"policy did not become ready on {spec.host}:{spec.port}",
-            )
+            if failure is None:
+                status = managed.process.poll()
+                if status is not None and _port_collision(spec, log_start):
+                    failure = self._failed(instance, "port_collision", f"policy port {port} already in use")
+                elif status is not None:
+                    failure = self._failed(instance, "process_exit", f"policy exited with code {status} on port {port}")
+                else:
+                    failure = self._failed(instance, "readiness_timeout",
+                                           f"policy did not become ready on {spec.host}:{spec.port}")
             self._terminate(managed, timeout=2.0)
             with self._lock:
                 managed.instance = failure
+                self._close_log(managed)
                 self._reserved_ports.discard(spec.port)
             raise PolicyLaunchError(failure)
 
@@ -162,8 +248,7 @@ class PolicyInstanceManager:
             managed.instance = ready_instance
         return ready_instance
 
-    def _wait_ready(self, managed: _ManagedProcess, spec: PolicyLaunchSpec) -> bool:
-        deadline = time.monotonic() + spec.ready_timeout_s
+    def _wait_ready(self, managed: _ManagedProcess, spec: PolicyLaunchSpec, deadline: float) -> bool:
         while True:
             if managed.process.poll() is not None:
                 return False
@@ -171,8 +256,12 @@ class PolicyInstanceManager:
                 ready = self._ready_probe(managed.instance)
             else:
                 ready = self._tcp_ready(spec.host, spec.port)
+                if ready and sys.platform.startswith("linux") and not _owns_listener(
+                    managed.process.pid, spec.host, spec.port
+                ):
+                    raise OSError(errno.EADDRINUSE, f"port {spec.port} is not listening in the policy process group")
             if ready:
-                return True
+                return managed.process.poll() is None
             if time.monotonic() >= deadline:
                 return False
             time.sleep(spec.poll_interval_s)
@@ -185,10 +274,10 @@ class PolicyInstanceManager:
         except OSError:
             return False
 
-    def _select_port(self, spec: PolicyLaunchSpec) -> int:
+    def _select_port(self, spec: PolicyLaunchSpec, attempted: set[int]) -> int:
         """Choose the first unused port in the configured policy port pool."""
         for port in range(spec.port, spec.port + spec.port_count):
-            if port in self._reserved_ports:
+            if port in self._reserved_ports or port in attempted:
                 continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -305,6 +394,9 @@ class PolicyInstanceManager:
     def _refresh_locked(self, managed: _ManagedProcess) -> None:
         returncode = managed.process.poll()
         if returncode is None or managed.instance.state in {
+            # The launching thread owns the reservation until it classifies the
+            # failure. Releasing it here could free a later launch's reservation.
+            PolicyInstanceState.STARTING,
             PolicyInstanceState.STOPPING,
             PolicyInstanceState.STOPPED,
             PolicyInstanceState.ERROR,

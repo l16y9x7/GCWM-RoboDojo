@@ -12,7 +12,7 @@
     "GCWM_SAM3_API_TIMEOUT_S": "180"
   },
   "host": "127.0.0.1",
-  "port": 50800,
+  "port": 28800,
   "port_count": 30,
   "max_instances": 30,
   "ready_timeout_s": 1200,
