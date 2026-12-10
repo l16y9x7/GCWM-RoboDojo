@@ -38,7 +38,7 @@ IDENTITY_KEYS = {"execution_id", "simulation_run_id", "policy_session_id", "work
                  "evaluation_id", "trial_id", "action_case_id", "batch_id", "repeat_index"}
 
 
-def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
+def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, shared=None,
                 on_event: Callable[[str, dict], None] | None = None,
                 is_cancelled: Callable[[], bool] | None = None) -> dict:
     """Run one isolated Isaac episode on the calling thread.
@@ -66,7 +66,8 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
     if probe_kind is not None:
         result["llm_requests"] = 0
     native, recorder = None, None
-    owns_app = app is None
+    owns_app = app is None and shared is None
+    queue_seconds = 0.0
 
     def event(name, **fields):
         payload = {**identity, "benchmark_id": config.benchmark_id,
@@ -83,7 +84,7 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
         if ((config.cancel_path is not None and Path(config.cancel_path).exists())
                 or (is_cancelled is not None and is_cancelled())):
             return "cancelled"
-        if time.monotonic() - started >= config.wall_timeout_s:
+        if time.monotonic() - started - queue_seconds >= config.wall_timeout_s:
             return "wall_timeout"
         if native and native.actions_executed >= config.step_limit:
             return "step_limit"
@@ -120,7 +121,7 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
         if config.device != "cpu":
             raise ValueError("custom10 0.1.0 uses the validated CPU PhysX profile (GPU rendering)")
         layout = Path(config.layout_path).resolve(strict=True)
-        proof = asset_preflight(config.assets_root)
+        proof = asset_preflight(config.assets_root) if shared is None else shared.proof(config.assets_root)
         layout_root = Path(proof["assets_root"]) / "Eval_Layout/CustomBenchmark/arx_x5"
         if not layout.is_relative_to(layout_root):
             raise ValueError("Layout must belong to the independent asset release")
@@ -131,11 +132,18 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None,
         if reason:
             result.update(status=reason, reason=reason)
             return result
-        if app is None:
-            from .config import launch_app
-            app = launch_app(config.device)
-        from .native import NativeEpisode
-        native = NativeEpisode(config, app)
+        if shared is None:
+            if app is None:
+                from .config import launch_app
+                app = launch_app(config.device)
+            from .native import NativeEpisode
+            native = NativeEpisode(config, app)
+        else:
+            native, queue_seconds = shared.acquire(config, event)
+            result["scene_queue_seconds"] = queue_seconds
+            if native is None:
+                result.update(status="cancelled", reason="cancelled")
+                return result
         recorder = EpisodeRecorder(output, video=config.record_video)
         event("scene_ready", physics_time_seconds=native.physics_time())
         if native.diagnostics()["success"]:

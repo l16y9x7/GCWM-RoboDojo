@@ -294,12 +294,16 @@ class MixedRouterService(SharedRouterService):
             if not configured or configured.get('mode') != 'mixed':
                 return {'ready': False, 'router_enabled': True, 'routing_mode': 'mixed', 'mixed_benchmark_slots': True,
                         'pool_sizes': {}, 'workstations': [], 'processes': [], 'resource_pools': []}
+            shared = snapshots['custom'].get('resident_stations') is True
             result = {**deepcopy(snapshots['legacy']), 'routing_mode': 'mixed', 'mixed_benchmark_slots': True,
+                      'custom_memory': snapshots['custom'].get('custom_memory', {}),
+                      'custom_scene_routing': snapshots['custom'].get('custom_scene_routing', {}),
+                      'custom_solver_profiles': snapshots['custom'].get('custom_solver_profiles', {}),
                       'router_enabled': True, 'handoff_ready': True, 'ready': any(s.get('_reachable') for s in snapshots.values()),
                       'workstations_per_gpu': configured['workstations_per_gpu'], 'pool_sizes': configured['pool_sizes'],
                       'workstations': [], 'resource_pools': [], 'processes': [],
                       'benchmark_execution_profiles': [{'benchmark_id': CUSTOM[0], 'benchmark_version': CUSTOM[1],
-                                                        'resident_stations': False, 'worker_per_execution': True}]}
+                                                        'resident_stations': shared, 'worker_per_execution': not shared}]}
             observed = self._observed()
             leases = {row['station']: row for row in self._leases().values() if row['state'] not in TERMINAL}
             for gpu in self.config.shared_gpus:

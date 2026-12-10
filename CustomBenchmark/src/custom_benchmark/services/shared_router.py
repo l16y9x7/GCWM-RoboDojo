@@ -208,12 +208,16 @@ class SharedRouterService(RouterService):
                     pass  # Persisted transition remains closed until a later retry.
             snapshots = self._snapshots()
             legacy = snapshots["legacy"]
+            shared = snapshots["custom"].get("resident_stations") is True
             result = {**deepcopy(legacy), "workstations": [], "processes": [], "resource_pools": [],
+                      "custom_memory": snapshots["custom"].get("custom_memory", {}),
+                      "custom_scene_routing": snapshots["custom"].get("custom_scene_routing", {}),
+                      "custom_solver_profiles": snapshots["custom"].get("custom_solver_profiles", {}),
                       "pool_sizes": configured["pool_sizes"], "workstations_per_gpu": configured["workstations_per_gpu"],
                       "router_enabled": True, "routing_mode": "shared", "ready": any(s.get("_reachable") for s in snapshots.values()),
                       "handoff_ready": all(not r.get("target") for r in routes.values()), "gpu_routes": deepcopy(routes),
                       "benchmark_execution_profiles": [{"benchmark_id": CUSTOM[0], "benchmark_version": CUSTOM[1],
-                                                        "resident_stations": False, "worker_per_execution": True}]}
+                                                        "resident_stations": shared, "worker_per_execution": not shared}]}
             pending = [json.loads(row[0])["payload"] for row in self.db.execute("SELECT command FROM shared_starts WHERE state IN ('pending','forwarding')")]
             for gpu in self.config.shared_gpus:
                 route, pool = routes[gpu], self._pool(gpu)

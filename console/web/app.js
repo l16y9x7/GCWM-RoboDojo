@@ -139,6 +139,7 @@ function renderShell() {
             <div class="meta"><label>211 策略服务显存</label><strong data-slot="policy-memory">—</strong><div class="memory"><i data-slot="policy-memory-bar"></i></div></div>
             <div class="meta"><label>工位状态</label><strong class="station-counts" data-slot="station-counts">—</strong></div>
           </div>
+          <div data-slot="custom-memory"></div>
           <details class="station-details"><summary>工位明细</summary><div class="stations" data-slot="station-details" tabindex="0" aria-label="各 GPU 的工位明细"></div></details>
           <div class="gpu-config-heading"><div><h3>63 GPU 配置</h3><small data-slot="active-workstation-profile"></small></div>
             <div class="gpu-config-tools"><div class="form-actions"><span>每卡默认工位</span><div data-slot="default-pool-size"></div></div>
@@ -614,7 +615,28 @@ function enableStationDragging(container) {
   });
 }
 
+function customMemorySummary(node) {
+  const ram = node.metadata?.runtime?.custom_memory;
+  if (!ram?.max_active) return '';
+  const low = ram.available_mib == null || ram.available_mib < ram.reserve_mib + ram.pending_mib + ram.per_worker_mib;
+  const stale = node.state !== 'online';
+  return `<div class="meta" style="margin-top:12px">
+    <label>${escapeHtml(node.node_id)} · 主机内存${stale ? '（最近上报）' : ''}</label>
+    <strong>可用 ${fmtMib(ram.available_mib)} / ${fmtMib(node.metadata.host?.memory_total_mib)}
+    · 安全余量 ${fmtMib(ram.reserve_mib)} · 启动预留 ${fmtMib(ram.pending_mib)}
+    ${low ? '<span class="status-text failed"> · 暂停新增工位</span>' : ''}</strong>
+    <div>自建仿真 · ${ram.shared ? '每卡共享' : '每局独立'} · 已准入 ${Object.keys(ram.active || {}).length} / ${Number(ram.max_active)}
+    · 每卡最多 ${Number(ram.max_per_gpu)} 个 · 单工位预算 ${fmtMib(ram.per_worker_mib)}
+    · 节点等待准入 ${Number(ram.waiting)}</div></div>`;
+}
+
+function containerMemory(sample, label) {
+  return sample ? `<div class="meta" title="容器内存含文件缓存，峰值按容器统计"><label>${label} · 当前 / 峰值</label><strong>${fmtMib(sample.current_mib)} / ${fmtMib(sample.peak_mib)}</strong></div>` : '';
+}
+
 function renderProcesses() {
+  const hostMemory = document.querySelector('[data-slot="custom-memory"]');
+  if (hostMemory) hostMemory.innerHTML = state.nodes.map(customMemorySummary).join('');
   const cards = [];
   const stationCards = [];
   const counts = {idle: 0, occupied: 0, error: 0, unregistered: 0};
@@ -639,7 +661,10 @@ function renderProcesses() {
       let occupied = 0;
       let hasError = false;
       for (const station of stations) {
-        const executionId = station.current_execution_id || station.execution_id;
+        const executionId = station.current_execution_id || station.execution_id || station.assignment?.execution_id;
+        const ram = runtime.custom_memory;
+        const worker = ram?.active?.[executionId];
+        const memoryHtml = worker && !ram.shared ? containerMemory(ram.containers?.[worker.container], '工位内存') : '';
         const busy = Boolean(executionId || ACTIVE_WORKSTATION_STATES.has(station.state) || station.status === 'busy');
         const error = station.status === 'error' || ['error', 'unhealthy'].includes(station.state);
         const status = station.registered === false ? 'unregistered' : error ? 'error' : busy ? 'occupied' : 'idle';
@@ -654,7 +679,7 @@ function renderProcesses() {
         const batch = item?.batch_name || batchNames.get(station.assignment?.batch_id) || station.assignment?.batch_id;
         stationCards.push(`<article class="station" title="${escapeHtml(station.availability_reason || node.node_id)}"><div class="station-top"><strong>${escapeHtml(label)} · 工位 ${escapeHtml(number)}</strong>${tag(status)}</div>
           <div class="station-info"><div>任务<b>${escapeHtml(item?.task_name || '—')}</b></div><div>策略服务<b>${escapeHtml(policy || '—')}</b></div>
-          <div>批次<b>${escapeHtml(batch || '—')}</b></div><div>运行时长<b>${elapsedText}</b></div></div></article>`);
+          <div>批次<b>${escapeHtml(batch || '—')}</b></div><div>运行时长<b>${elapsedText}</b></div></div>${memoryHtml}</article>`);
       }
       const processes = (runtime.processes || []).filter(process => String(process.gpu_index) === String(gpuIndex)
         || poolStations.some(station => station.process_id && station.process_id === process.process_id));
@@ -674,6 +699,7 @@ function renderProcesses() {
       const capacityControl = capacity == null ? '等待工位配置' : poolStepper(capacity, poolId, `${label} 的并发工位`);
       cards.push(`<article class="gpu-config-card" data-gpu-pool="${escapeHtml(poolId)}"><div class="gpu-card-head"><strong title="${escapeHtml(node.node_id)}">${escapeHtml(label)}</strong><span class="state ${status}">${statusText}</span></div>
         <div class="meta"><label>仿真显存</label><strong>${escapeHtml(memory)}</strong><div class="memory"><i style="width:${percent.toFixed(1)}%"></i></div></div>
+        ${runtime.custom_memory?.shared ? containerMemory(Object.values(runtime.custom_memory.containers || {}).find(row => String(row.gpu_index) === String(gpuIndex)), '共享容器内存') : ''}
         <div class="meta"><label>并发工位上限</label>${capacityControl}</div></article>`);
     }
   }

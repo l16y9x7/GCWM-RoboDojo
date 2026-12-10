@@ -36,8 +36,7 @@ class HoldThenDoneProbe(NoActionPolicy):
         return PolicyResponse("actions", [action])
 
 
-def main():
-    job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+def make_case(job):
     if job.get("probe_hold") and job.get("probe") is not True:
         raise ValueError("probe_hold is only available in explicit no-policy probe mode")
     identity = job.get("identity", {})
@@ -47,6 +46,9 @@ def main():
         raise ValueError("Unsupported benchmark version")
     task = get_task(job["task_id"])
     seed, layout = job.get("seed", 0), job.get("layout_id", 0)
+    if identity.get("layout_id", layout) != layout:
+        raise ValueError("Conflicting job and identity layout")
+    identity = {**identity, "layout_id": layout}
     if type(seed) is not int or type(layout) is not int or layout not in task["layouts"].get(str(seed), []):
         raise ValueError("Unknown seed/layout")
     assets = Path(job["assets_root"]).resolve()
@@ -63,6 +65,13 @@ def main():
     else:
         policy = XPolicyLabAdapter.websocket(job["policy_url"], run_id=job["run_id"], task_id=job["task_id"],
                                             wait_marker=job.get("wait_marker"))
+    return config, policy
+
+
+def main():
+    job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    config, policy = make_case(job)
+    output = Path(config.output_dir)
     result = run_episode(config, policy)
     print(json.dumps({"success": result.get("success"), "status": result.get("status"), "result": str(output / "result.json")}))
 

@@ -2,6 +2,10 @@
 from .bootstrap import RUNTIME_ROOT
 
 
+def solver_profile(task_id):
+    return "pgs" if task_id == "assemble_two_level_shelf" else "tgs"
+
+
 def configure_extensions(args):
     import os
     from pathlib import Path
@@ -42,7 +46,7 @@ def build_config(task_id="arrange_tableware_relations", seed=0, device="cpu", la
     config.sim.seed = [seed]
     config.sim.device = device
     config.sim.use_fabric = False
-    if task_id == "assemble_two_level_shelf":
+    if solver_profile(task_id) == "pgs":
         # This task's multi-layer support chain and small cap contacts showed
         # periodic angular-velocity noise under TGS, despite stable poses.
         # PGS with these iterations eliminated it in the real-physics probe;

@@ -16,6 +16,8 @@ import uuid
 from .result_publisher import ResultPublisher, result_files
 from .runtime import safe_id
 from .startup_gate import StartupGate
+from .memory_guard import MemoryGuard
+from .shared_docker import SharedDocker
 from custom_benchmark.simulation.recording import save_json
 
 
@@ -35,6 +37,13 @@ class DockerBackend:
         self.result_url = os.environ.get("CUSTOM_BENCHMARK_RESULT_URL", "")
         self.result_token = os.environ.get("CUSTOM_BENCHMARK_RESULT_TOKEN", "")
         self.dependencies = dependencies
+        mode = os.environ.get("CUSTOM_BENCHMARK_WORKER_MODE", "independent")
+        if mode not in {"independent", "shared"}:
+            raise ValueError("CUSTOM_BENCHMARK_WORKER_MODE must be independent or shared")
+        self.shared = mode == "shared"
+        self.memory_guard = MemoryGuard(self.docker, shared=self.shared)
+        self.quarantined = {}
+        self.residents = SharedDocker(self)
         self._readiness_cache = None
         self.startup_gate = StartupGate(
             int(os.environ.get("CUSTOM_BENCHMARK_STARTUP_CONCURRENCY", "2")),
@@ -58,9 +67,12 @@ class DockerBackend:
             inspected = json.loads(result.stdout)[0]
             labels = inspected.get("Config", {}).get("Labels") or {}
             expected_id = os.environ.get("CUSTOM_BENCHMARK_IMAGE_ID")
-            return (labels.get("org.custombenchmark.id") == "custom10"
+            valid = (labels.get("org.custombenchmark.id") == "custom10"
                     and labels.get("org.custombenchmark.version") == "0.1.0"
                     and (not expected_id or inspected.get("Id") == expected_id))
+            if valid:
+                self.residents.watch_existing()
+            return valid
         except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
             return False
 
@@ -71,12 +83,30 @@ class DockerBackend:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             return json.load(response)
 
-    @staticmethod
-    def container_name(payload):
+    def container_name(self, payload):
+        if self.shared:
+            return self.residents.name(self.config.station_identity(payload)[0])
         return "custom10-" + payload["execution_id"]
 
+    def retire_idle(self, gpu):
+        return self.residents.retire_idle(str(gpu))
+
+    def scene_layouts(self, gpu):
+        return self.residents.layouts(str(gpu)) if self.shared else []
+
     def stop(self, payload):
-        name = self.container_name(payload)
+        stopped = self._stop(payload)
+        if stopped:
+            permit = self.quarantined.pop(payload["execution_id"], None)
+            if permit is not None:
+                permit.release()
+        return stopped
+
+    def _stop(self, payload):
+        if self.residents.owns(payload):
+            return self.residents.stop(payload)
+        # Recovery must also work after changing modes.
+        name = "custom10-" + payload["execution_id"]
         inspected = subprocess.run(self.docker + ["inspect", name], capture_output=True, text=True, timeout=15)
         if inspected.returncode:
             # A daemon failure must not masquerade as a confirmed release.
@@ -94,7 +124,9 @@ class DockerBackend:
 
     def worker_stopped(self, payload):
         """Read-only confirmation used by recovery; it must never stop a live trial."""
-        inspected = subprocess.run(self.docker + ["inspect", self.container_name(payload)], capture_output=True, text=True, timeout=15)
+        if self.residents.owns(payload):
+            return self.residents.stopped(payload)
+        inspected = subprocess.run(self.docker + ["inspect", "custom10-" + payload["execution_id"]], capture_output=True, text=True, timeout=15)
         if inspected.returncode:
             return "No such object" in inspected.stderr or "No such container" in inspected.stderr
         container = json.loads(inspected.stdout)[0]
@@ -232,6 +264,30 @@ class DockerBackend:
         queued = time.monotonic()
         def record(state, **fields):
             save_json(run_dir / "startup.json", {"state": state, "gpu_index": gpu_index, **fields})
+        record("waiting_for_memory")
+        token = self.memory_guard.acquire(gpu_index, payload["execution_id"], self.container_name(payload), cancel)
+        if token is None:
+            record("cancelled_before_launch")
+            return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
+        token.quarantined = False
+        try:
+            if self.shared:
+                result = self.residents.run(run_dir, self._job(payload), cancel, token, record, on_event)
+                if result is not None:
+                    return result
+                return self._finish(run_dir, payload, on_event, cancel)
+            return self._cold_session(run_dir, payload, on_event, cancel, token, record, queued)
+        finally:
+            if token.quarantined:
+                self.quarantined[payload["execution_id"]] = token
+            else:
+                token.release()
+            token.record(run_dir)
+
+    def _cold_session(self, run_dir, payload, on_event, cancel, token, record, queued):
+        gpu_index, _ = self.config.station_identity(payload)
+        if not self.retire_idle(gpu_index):
+            raise RuntimeError("Drain the shared GPU worker before switching to independent mode")
         record("queued")
         lease = self.startup_gate.acquire(gpu_index, cancel)
         if lease is None:
@@ -241,8 +297,11 @@ class DockerBackend:
         admitted = time.monotonic()
         def ready():
             record("ready", queue_seconds=queue_seconds, startup_seconds=time.monotonic() - admitted)
+            token.ready()
             lease.release()
         try:
+            if not token.recheck(cancel):
+                return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
             record("admitted", queue_seconds=queue_seconds)
             return self._run_admitted_session(run_dir, payload, on_event, cancel, lease, ready)
         finally:
@@ -251,7 +310,16 @@ class DockerBackend:
                     record("cleanup_unconfirmed" if lease.quarantined else "ended_before_ready",
                            queue_seconds=queue_seconds, startup_seconds=time.monotonic() - admitted)
             finally:
+                if lease.quarantined:
+                    token.quarantined = True
                 lease.release()
+
+    def _job(self, payload):
+        return {"identity": payload, "task_id": payload["task_name"], "seed": payload.get("seed", 0),
+                "layout_id": payload.get("layout_id", 0), "assets_root": "/assets", "output_dir": "/output",
+                "benchmark_id": payload["benchmark_id"], "benchmark_version": payload["benchmark_version"],
+                "policy_access_url": self.policy_url, "policy_session_id": payload["policy_session_id"],
+                "wall_timeout_s": 3600.0}
 
     def _run_admitted_session(self, run_dir, payload, on_event, cancel, lease, ready):
         gpu_index, _ = self.config.station_identity(payload)
@@ -260,11 +328,7 @@ class DockerBackend:
         # Cache copying is also admitted: ten cold workers must not saturate storage.
         client_cache = run_dir / "cache/ov/client"
         shutil.copytree(self.material_cache, client_cache, symlinks=False)
-        job = {"identity": payload, "task_id": payload["task_name"], "seed": payload.get("seed", 0),
-               "layout_id": payload.get("layout_id", 0), "assets_root": "/assets", "output_dir": "/output",
-               "benchmark_id": payload["benchmark_id"], "benchmark_version": payload["benchmark_version"],
-               "policy_access_url": self.policy_url, "policy_session_id": payload["policy_session_id"],
-               "wall_timeout_s": 3600.0}
+        job = self._job(payload)
         (run_dir / "request.json").write_text(json.dumps(job), encoding="utf-8")
         gpu_options = (["--device", "nvidia.com/gpu=" + gpu_index] if self.gpu_mode == "cdi"
                        else ["--gpus", "device=" + gpu_index])
@@ -334,6 +398,9 @@ class DockerBackend:
                     except Exception:
                         lease.quarantined = True
                         raise
+        return self._finish(run_dir, payload, on_event, cancel)
+
+    def _finish(self, run_dir, payload, on_event, cancel):
         if cancel.is_set() and not (run_dir / "result.json").is_file():
             return {"status": "cancelled", "success": False, "reason": "worker_stopped"}
         result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))

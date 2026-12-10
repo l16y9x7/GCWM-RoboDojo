@@ -20,6 +20,7 @@ import uuid
 
 from custom_benchmark import BENCHMARK_ID, BENCHMARK_VERSION
 from custom_benchmark.registry import capabilities, get_task
+from custom_benchmark.simulation.config import solver_profile
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,160}\Z")
 
@@ -137,6 +138,20 @@ class RuntimeService:
         self.db.execute("UPDATE executions SET state='unresolved' WHERE state IN ('preparing','running','stopping')")
         self.db.commit()
         self.active = {}
+        self.retiring = set()
+        self.retired = set()
+
+    def _retire(self, gpu):
+        # Docker can take seconds. Never block the heartbeat or claim a GPU
+        # has been released until the previous container is gone.
+        try:
+            released = self.backend.retire_idle(gpu)
+        except Exception:
+            released = False
+        with self.lock:
+            self.retiring.discard(gpu)
+            if released:
+                self.retired.add(gpu)
 
     def _capacity(self):
         row = self.db.execute("SELECT value FROM configuration WHERE key='capacity'").fetchone()
@@ -161,6 +176,9 @@ class RuntimeService:
             stations, pools, processes, draining = [], [], [], []
             by_station = {}
             blocked_gpus = set()
+            shared = bool(getattr(self.backend, "shared", False))
+            guard = getattr(self.backend, "memory_guard", None)
+            routing = {}
             for row in occupied:
                 payload = json.loads(row["payload"])
                 gpu, slot = self.config.station_identity(payload)
@@ -176,11 +194,20 @@ class RuntimeService:
                 selected = {station: value for station, value in by_station.items()
                             if self.config.station_identity(value[1])[0] == gpu}
                 active_ids = [value[1]["execution_id"] for value in selected.values()]
-                enabled = available and gpu not in blocked_gpus
+                if size or active_ids:
+                    self.retired.discard(gpu)
+                elif shared and gpu not in self.retiring and gpu not in self.retired:
+                    self.retiring.add(gpu)
+                    threading.Thread(target=self._retire, args=(gpu,), daemon=True).start()
+                enabled = available and gpu not in blocked_gpus and gpu not in self.retiring
+                if shared and enabled and size:
+                    layouts = self.backend.scene_layouts(gpu)
+                    if layouts:
+                        routing[pool_id] = {"phase": "ready", "layouts": layouts}
                 pools.append({"resource_pool_id": pool_id, "gpu_index": gpu,
                               "gpu_available": enabled and size > 0, "active_execution_ids": active_ids})
                 processes.append({"process_id": f"custom10-{gpu}", "gpu_index": gpu,
-                                  "state": "unhealthy" if gpu in blocked_gpus else
+                                  "state": "cleaning" if gpu in self.retiring else "unhealthy" if gpu in blocked_gpus else
                                   "running" if active_ids or size and available else "stopped" if size == 0 else "error"})
                 ids = {self.config.station_for(gpu, slot) for slot in range(1, size + 1)} | set(selected)
                 for station_id in sorted(ids):
@@ -197,7 +224,10 @@ class RuntimeService:
                         draining.append(station_id)
                     stations.append(station)
             return {"ready": available and len(blocked_gpus) < len(self.config.gpus), "runtime_version": BENCHMARK_VERSION,
-                    "benchmark_capabilities": capabilities(), "resident_stations": False,
+                    "benchmark_capabilities": capabilities(), "resident_stations": shared,
+                    "custom_memory": guard.snapshot() if guard is not None else {},
+                    "custom_scene_routing": routing,
+                    "custom_solver_profiles": {name: solver_profile(name) for name in capabilities()[0]["task_ids"]},
                     "workstations_per_gpu": capacity["workstations_per_gpu"], "pool_sizes": capacity["pool_sizes"],
                     "capacity_revision": capacity["revision"], "draining_workstations": draining,
                     "processes": processes, "resource_pools": pools, "workstations": stations}

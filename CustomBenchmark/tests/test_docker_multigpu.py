@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from custom_benchmark.services.docker_backend import DockerBackend
 from custom_benchmark.services.runtime import RuntimeConfig
@@ -26,6 +26,7 @@ class DockerMultiGpuTests(unittest.TestCase):
                                gpu_indices=("0", "1", "3"))
         with patch.dict(os.environ, {"CUSTOM_BENCHMARK_GPU_MODE": "cdi"}):
             self.backend = DockerBackend(config)
+        self.backend.memory_guard = Mock()
         self.payload = {"execution_id": "exec-one", "simulation_run_id": "sim-one", "node_id": "node",
                         "resource_pool_id": "node-gpu-1", "workstation_id": "node-gpu-1-ws-02",
                         "benchmark_id": "custom10", "benchmark_version": "0.1.0",

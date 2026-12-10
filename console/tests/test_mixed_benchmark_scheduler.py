@@ -25,6 +25,63 @@ class MixedBenchmarkSchedulerTests(unittest.TestCase):
     def commands(self):
         return self.service.poll_commands("node", 0)
 
+    def guarded_node(self, *, gpus=1, shared=False, **limits):
+        snapshot = shared_fixture.SharedBenchmarkSchedulerTests.node(self, gpus=gpus, slots=4, free=32000)
+        runtime = snapshot["metadata"]["runtime"]
+        runtime["mixed_benchmark_slots"] = True
+        runtime["benchmark_execution_profiles"][0].update(resident_stations=shared, worker_per_execution=not shared)
+        runtime["custom_memory"] = dict(dict(available_mib=256, reserve_mib=32, per_worker_mib=16,
+                                             pending_mib=0, max_active=8, max_per_gpu=2, active={}, shared=shared), **limits)
+        self.service.register_node(snapshot)
+        return snapshot
+
+    def test_unobserved_custom_jobs_reserve_host_ram_across_cards_only_once(self):
+        snapshot = self.guarded_node(gpus=2, available_mib=48)
+        items = self.start(count=2)["items"]
+        self.assertEqual([i["state"] for i in items], ["assigned", "queued"])
+        self.assertEqual(items[1]["blocked_reason"], "host_memory_reserve")
+        ram = snapshot["metadata"]["runtime"]["custom_memory"]
+        ram["active"] = {items[0]["execution_id"]: {"gpu_index": "0"}}
+        ram.update(pending_mib=16, available_mib=64)
+        self.service.heartbeat("node", snapshot)
+        self.assertEqual(len(self.commands()), 2)
+
+    def test_shared_group_obeys_per_gpu_limit_even_with_legacy_scenes(self):
+        self.guarded_node(gpus=2, shared=True)
+        items = self.start(count=5)["items"]
+        self.assertEqual([i["state"] for i in items], ["assigned"] * 4 + ["queued"])
+        self.assertEqual(items[-1]["blocked_reason"], "custom_gpu_concurrency_limit")
+        self.assertEqual([i["resource_pool_id"] for i in items[:4]], ["node-gpu-0"] * 2 + ["node-gpu-1"] * 2)
+
+    def test_unknown_host_memory_blocks_custom_only(self):
+        self.guarded_node(available_mib=None)
+        self.assertEqual(self.start()["items"][0]["blocked_reason"], "host_memory_unavailable")
+        self.assertEqual(self.start(custom=False)["items"][0]["state"], "assigned")
+
+    def test_shared_reuses_only_available_matching_layout_copies(self):
+        snapshot = self.guarded_node(gpus=2, shared=True, max_per_gpu=4)
+        layout = shared_fixture.TASK + ":0:0"
+        snapshot["metadata"]["runtime"]["custom_scene_routing"] = {
+            "node-gpu-1": {"phase": "ready", "layouts": [layout, layout]}}
+        self.service.register_node(snapshot)
+        items = self.start(count=3)["items"]
+        self.assertEqual([i["resource_pool_id"] for i in items], ["node-gpu-1", "node-gpu-1", "node-gpu-0"])
+
+    def test_shared_different_solvers_cannot_open_same_gpu_group(self):
+        snapshot = self.guarded_node(shared=True)
+        runtime = snapshot["metadata"]["runtime"]
+        other = "assemble_two_level_shelf"
+        runtime["benchmark_capabilities"][0]["task_ids"].append(other)
+        runtime["custom_solver_profiles"] = {shared_fixture.TASK: "tgs", other: "pgs"}
+        self.service.register_node(snapshot)
+        batch = self.service.create_batch({
+            **shared_fixture.CUSTOM, "policy_id": "policy",
+            "task_plan": [dict(task_name=name, seed=0, layout_id=0, repeat_count=1)
+                          for name in (shared_fixture.TASK, other)]})
+        items = self.service.start_batch(batch["batch_id"])["items"]
+        self.assertEqual([item["state"] for item in items], ["assigned", "queued"])
+        self.assertEqual(items[1]["blocked_reason"], "waiting_for_scene_drain")
+
     def mark_running(self, snapshot, command, *, free=24000):
         identity = command["payload"]
         for name in ("command_accepted", "execution_started"):

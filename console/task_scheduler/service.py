@@ -51,6 +51,22 @@ def _task_profile(item):
     return resident_profile(item["task_name"]) if benchmark.legacy else benchmark.profile(item["task_name"])
 
 
+def _custom_ram_blocker(memory, assignments, pool_id):
+    """Count host reservations and not-yet-observed console starts exactly once."""
+    active = memory.get("active", {})
+    if memory.get("available_mib") is None:
+        return "host_memory_unavailable"
+    pending = [(execution, pool) for execution, pool in assignments if execution not in active]
+    if len(active) + len(pending) >= memory["max_active"]:
+        return "custom_node_concurrency_limit"
+    gpu = pool_id.rsplit("-gpu-", 1)[-1]
+    on_gpu = sum(str(row["gpu_index"]) == gpu for row in active.values())
+    if on_gpu + sum(pool == pool_id for _, pool in pending) >= memory["max_per_gpu"]:
+        return "custom_gpu_concurrency_limit"
+    needed = memory["reserve_mib"] + memory["pending_mib"] + (1 + len(pending)) * memory["per_worker_mib"]
+    return "host_memory_reserve" if memory["available_mib"] < needed else None
+
+
 def _task_limit(item):
     benchmark = get_benchmark(*benchmark_key(item))
     return configured_step_limit(item["task_name"]) if benchmark.legacy else benchmark.step_limit(item["task_name"])
@@ -2153,7 +2169,8 @@ class SchedulerService:
         # A wait owns no workstation or policy session. Drop the intent when a
         # batch is stopped/paused or its item has already found another GPU.
         default_limit, pool_limits = self._workstation_limits()
-        for pool_id, item_id in list(self._scene_drains.items()):
+        for scene_key, item_id in list(self._scene_drains.items()):
+            pool_id = scene_key.removeprefix("custom10:")
             pool = self._db.execute("SELECT p.gpu_available,n.state,n.observed_at FROM pools p "
                                     "JOIN nodes n ON n.node_id=p.node_id WHERE resource_pool_id=?", (pool_id,)).fetchone()
             if (not pool or not pool["gpu_available"] or pool["state"] != "online" or not self._fresh(pool["observed_at"])
@@ -2161,7 +2178,7 @@ class SchedulerService:
                     or not self._db.execute("SELECT 1 FROM items i JOIN batches b USING(batch_id) "
                                     "WHERE i.item_id=? AND i.state='queued' AND b.state IN ('queued','running')",
                                     (item_id,)).fetchone()):
-                del self._scene_drains[pool_id]
+                del self._scene_drains[scene_key]
         opening_pools = set()
         drain_requests = {}
         reclaimable = {}
@@ -2268,7 +2285,7 @@ class SchedulerService:
         # Let already queued, compatible work fill free slots across all batches
         # in this pass. Then protect one GPU from new arrivals so a swap can finish.
         for item_id, (pool_id, pinned) in drain_requests.items():
-            if not self._scene_drains or pinned:
+            if not any(k.startswith("custom10:") == pool_id.startswith("custom10:") for k in self._scene_drains) or pinned:
                 self._scene_drains.setdefault(pool_id, item_id)
         for command_ids in wave_commands.values():
             target_size = len(command_ids)
@@ -2401,6 +2418,7 @@ class SchedulerService:
         pool_assignments = {}
         pool_profiles = {}
         node_runtimes = {}
+        custom_assignments = {}
         for station in rows:
             if requested_station and station["workstation_id"] != requested_station:
                 continue
@@ -2411,6 +2429,19 @@ class SchedulerService:
                 node_runtimes[station["node_id"]] = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
             runtime = execution_runtime(node_runtimes[station["node_id"]], config)
             mixed = runtime.get("mixed_benchmark_slots") is True
+            if benchmark_key(config)[0] == "custom10" and runtime.get("custom_memory"):
+                node_id = station["node_id"]
+                if node_id not in custom_assignments:
+                    custom_assignments[node_id] = self._db.execute(
+                        "SELECT a.execution_id,a.resource_pool_id FROM assignments a "
+                        "JOIN executions e ON e.execution_id=a.execution_id "
+                        "WHERE a.node_id=? AND a.state!='released' AND e.benchmark_id='custom10'",
+                        (node_id,),
+                    ).fetchall()
+                reason = _custom_ram_blocker(runtime["custom_memory"], custom_assignments[node_id], pool_id)
+                if reason:
+                    blocker = reason
+                    continue
             if pool_id not in pool_assignments:
                 pool_assignments[pool_id] = self._db.execute(
                     "SELECT a.state,a.batch_id,a.data_json,i.item_json FROM assignments a "
@@ -2555,15 +2586,42 @@ class SchedulerService:
                                 "reserve_mib": config["gpu_safety_reserve_mib"],
                             }
                     continue
+                custom_shared = (benchmark_key(config)[0] == "custom10"
+                                 and (runtime.get("custom_memory") or {}).get("shared"))
+                # Legacy and custom scenes on the same physical GPU drain independently.
+                scene_key = "custom10:" + pool_id if custom_shared else pool_id
                 if resident and pool_profiles[pool_id] - {profile}:
-                    wait.append((busy, pool_id))
+                    wait.append((busy, scene_key))
                     reason = "waiting_for_scene_drain"
                     continue
                 # Prefer a GPU that fits the group. A single compatible live
                 # slot cannot take its neighbours unless they also match.
                 fit = min(len(layouts), len(free_slots[pool_id]))
-                rank = 1 if pool_id in opening_pools else 2
-                if resident and "scene_routing" in runtime:
+                rank = 1 if scene_key in opening_pools else 2
+                if custom_shared:
+                    # A custom scene has interchangeable slots. Group compatible
+                    # jobs during dispatch. Later only refill a matching layout.
+                    solvers = runtime.get("custom_solver_profiles", {})
+                    incompatible = any(solvers.get(active["task_name"], active["task_name"]) != solvers.get(task, task)
+                                       for active in pool_items[pool_id])
+                    owner = self._scene_drains.get(scene_key)
+                    if incompatible or (owner and owner != item["item_id"]):
+                        if incompatible and not owner:
+                            wait.append((busy, scene_key))
+                        reason = "waiting_for_scene_drain"
+                        continue
+                    world = runtime.get("custom_scene_routing", {}).get(pool_id, {})
+                    matching = list(world.get("layouts", [])).count(layout)
+                    matching -= sum(_layout_name(active) == layout for active in pool_items[pool_id])
+                    if scene_key not in opening_pools:
+                        if world.get("phase") == "ready" and matching > 0:
+                            rank = 0
+                            fit = min(fit, matching)
+                        elif busy or world.get("phase") == "draining":
+                            wait.append((busy, scene_key))
+                            reason = "waiting_for_scene_drain"
+                            continue
+                elif resident and "scene_routing" in runtime:
                     owner = self._scene_drains.get(pool_id)
                     if owner and owner != item["item_id"]:
                         reason = "waiting_for_scene_drain"
@@ -2587,8 +2645,13 @@ class SchedulerService:
                 # empty card when a smaller one can run its entire queue.
                 unused = max(0, len(free_slots[pool_id]) - profile_demand[profile]) if resident else 0
                 priority = (task not in pool_tasks[pool_id], -fit, gap, rank, unused)
+                if custom_shared:
+                    # Reuse matching scenes first, then group the same task.
+                    # Spread distinct tasks to idle cards before mixing jobs.
+                    priority = (rank != 0, task not in pool_tasks[pool_id], bool(busy), -fit, gap)
                 if best is None or priority < best[0]:
-                    best = priority, station, busy, resident and "scene_routing" in runtime
+                    best = (priority, station, busy, scene_key if resident and "scene_routing" in runtime else None,
+                            rank, gap, task not in pool_tasks[pool_id] and not (custom_shared and rank == 0))
             if best is None:
                 # Reserve one draining GPU, leaving other cards open for compatible work.
                 if wait:
@@ -2600,7 +2663,7 @@ class SchedulerService:
                     self._db.execute("UPDATE manual_requests SET message=? WHERE request_id=? AND state='pending'",
                                      (reason, request["request_id"]))
                 continue
-            (different, _, gap, rank, _), station, busy, routing = best
+            _, station, busy, routing, rank, gap, different = best
             considered.add(task)
             order = (different, gap)
             if selected is None or order < selected[0]:
@@ -2614,7 +2677,7 @@ class SchedulerService:
         drain_requests.pop(item["item_id"], None)
         self._scene_drains = {pool: owner for pool, owner in self._scene_drains.items() if owner != item["item_id"]}
         if routing and rank != 0 and not busy:
-            opening_pools.add(station["resource_pool_id"])
+            opening_pools.add(routing)
         if request:
             self._db.execute("UPDATE manual_requests SET state='reserved',message=NULL WHERE request_id=?", (request["request_id"],))
         if item_value.get("blocked_reason") is not None:

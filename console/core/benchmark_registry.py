@@ -223,6 +223,11 @@ def execution_runtime(runtime, identity):
     runtime = runtime if isinstance(runtime, dict) else {}
     expected = benchmark_key(identity)
     profiles = runtime.get("benchmark_execution_profiles", [])
+    if expected[0] == "custom10" and (runtime.get("custom_memory") or {}).get("shared"):
+        # A mixed node's top-level scene map describes the legacy backend.
+        # Never refill a custom slot based on another simulator's layout.
+        scenes = runtime.get("custom_scene_routing", {})
+        runtime = {**runtime, "scene_routing": scenes, "warm_worker_pools": list(scenes)}
     if not isinstance(profiles, list):
         return runtime
     for profile in profiles:

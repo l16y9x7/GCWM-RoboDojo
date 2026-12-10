@@ -71,6 +71,7 @@ class StartupWatchdogTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         self.backend = DockerBackend(RuntimeConfig('node', '0', root / 'state', root / 'results'))
+        self.backend.memory_guard = Mock()
         self.backend.material_cache = root / 'materials'
         self.backend.material_cache.mkdir()
         self.run_dir = root / 'run'
