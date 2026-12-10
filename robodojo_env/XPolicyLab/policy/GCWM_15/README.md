@@ -55,8 +55,10 @@ Frame numbers can have gaps.
 The RGB adapter exposes `project`, `intersect_plane`, `triangulate` and
 `check_projection` on original camera coordinates. Match wrist measurements
 to their action endpoint. `preview_both` runs the same kinematic checks as
-`move_both` without advancing the simulator. Scene and load clearance still
-require visual assessment.
+`move_both` without advancing the simulator. Register measured world boxes
+with `protect` and carried boxes in the TCP frame with `payload`. Both persist
+within the episode. Inspect `scene()`, update shifted objects and clear the
+load after release. The checks approximate geometry and assume a rigid grasp.
 
 ```python
 robo.show("cam_left_wrist")                      # Latest original

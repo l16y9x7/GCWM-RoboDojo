@@ -430,7 +430,32 @@ def _hold_targets(primitives, state, acting=()):
     return joints, grips
 
 
-def wait(primitives, steps=1):
+def _has_scene(scene):
+    return bool(scene and (scene.get("obstacles") or scene.get("payloads")))
+
+
+def _collision(issue):
+    details = getattr(issue, "details", None)
+    return {"collision": details} if details else {}
+
+
+def _segment(index, count):
+    """Fraction of the whole commanded path, including unequal dual-arm durations."""
+    return index / count, (index + 1) / count
+
+
+def _observed_issue(state, target, grips, scene, contact=None, progress=(0., 1.),
+                    previous=None):
+    """Check the commanded segment, including retained support and jaw targets."""
+    if not _has_scene(scene) and contact is None:
+        return None
+    actual = previous or {a: _joints(state, a) for a in ARMS}
+    spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
+    return kin.pair_path_issue(actual, target, spans, scene=scene, contact=contact,
+                               progress=progress)
+
+
+def wait(primitives, steps=1, *, scene=None):
     steps = _wait_steps(steps)
     state = _obs(primitives)["state"]
     joints, grips = _hold_targets(primitives, state)
@@ -438,13 +463,17 @@ def wait(primitives, steps=1):
     used = 0
     while used < steps and not _spent(status):
         primitives._check_cancelled()
+        issue = _observed_issue(state, joints, grips, scene)
+        if issue:
+            return dict(error=str(issue), reason=str(issue), blocked=True, steps_used=used,
+                        **_collision(issue))
         state, status = _act(primitives, state, joints, grips, acting=())
         used += 1
     return dict(steps_used=used, truncated=_spent(status))
 
 
 def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, tolerance,
-           preview=False):
+           preview=False, scene=None, contact=None):
     """Track a rigid tip along the supplied unit axis, with no joint swing or jaw release."""
     state = _obs(primitives)["state"]
     start, grips = _hold_targets(primitives, state, acting=(arm,))
@@ -470,7 +499,9 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                feasible=False, reached=False, blocked=False, steps_used=0, truncated=False)
 
     def stop(reason):
-        return {**out, "blocked": out["steps_used"] > 0 and not out["truncated"], "reason": reason}
+        collision = _collision(reason)
+        blocked = (out["steps_used"] > 0 or bool(collision)) and not out["truncated"]
+        return {**out, "blocked": blocked, "reason": str(reason), **collision}
 
     if lateral > tolerance:
         return stop("Align the tip and verify orientation outside the entrance first")
@@ -487,10 +518,11 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     previous = {a: _joints(state, a) for a in ARMS}
     plan = []
     last_depth = initial_depth
-    for q in path:
+    for i, q in enumerate(path):
         primitives._check_cancelled()
         target = {**start, arm: q}
-        issue = kin.pair_path_issue(previous, target, spans)
+        issue = kin.pair_path_issue(previous, target, spans, scene=scene, contact=contact,
+                                    progress=_segment(i, len(path)))
         if issue:
             return stop(issue)
         tip, progress, lateral = measure(q)
@@ -514,7 +546,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                 return stop("episode ended")
             actual = {a: _joints(state, a) for a in ARMS}
             spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-            issue = kin.pair_path_issue(actual, target, spans)
+            issue = kin.pair_path_issue(actual, target, spans, scene=scene, contact=contact,
+                                        progress=_segment(index - 1, len(plan)))
             if issue:
                 return stop(issue)
             state, status = _act(primitives, state, target, grips, acting=(arm,))
@@ -548,6 +581,8 @@ def move_pose(
     *,
     speed: float = 1.0,
     opening: float | None = None,
+    scene=None,
+    contact=None,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
 
@@ -574,19 +609,48 @@ def move_pose(
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
-        opening=opening, supporting=arm in getattr(primitives, "_holds", {}),
+        opening=opening, supporting=(arm in getattr(primitives, "_holds", {})
+                                     or arm in (scene or {}).get("payloads", {})),
     )
     if not ways:
         return result
     steps = 0
     status: dict[str, Any] = {}
-    for way in ways:
+    final_q = ways[-1]
+
+    def refused(issue, prefix=""):
+        reason = prefix + str(issue)
+        out = _finish_move(state, result, xyz, goal, final_q, steps, check_lag=False)
+        return {**out, "reached": False, "blocked": True, "reason": reason,
+                **_collision(issue)}
+
+    def check(way, i, previous=None):
+        joints, _ = _hold_targets(primitives, state, acting=(arm,))
+        joints[arm] = way
+        grips = {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
+                 for a in ARMS}
+        issue = _observed_issue(state, joints, grips, scene, contact,
+                                _segment(i, len(ways)), previous)
+        return joints, issue
+
+    guarded = _has_scene(scene) or contact is not None
+    if guarded:
+        previous = None
+        for i, way in enumerate(ways):
+            primitives._check_cancelled()
+            previous, issue = check(way, i, previous)
+            if issue:
+                return refused(issue, f"planned step {i + 1}: ")
+    for i, way in enumerate(ways):
         primitives._check_cancelled()
+        if guarded:
+            _, issue = check(way, i)
+            if issue:
+                return refused(issue)
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
         steps += 1
         if _spent(status):
             break
-    final_q = ways[-1]
     for _ in range(SETTLE_ACTIONS):
         if _spent(status):
             break
@@ -594,6 +658,10 @@ def move_pose(
         if err < 0.01:
             break
         primitives._check_cancelled()
+        if guarded:
+            _, issue = check(final_q, len(ways) - 1)
+            if issue:
+                return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
         steps += 1
     return _finish_move(state, result, xyz, goal, final_q, steps, check_lag=not _spent(status))
@@ -695,7 +763,8 @@ def _finish_move(state, result, xyz, goal, final_q, steps, *, check_lag):
 
 
 def grip(
-    primitives: Any, arm: str = "right", gripper: float = 1, opening: float | None = None
+    primitives: Any, arm: str = "right", gripper: float = 1, opening: float | None = None,
+    *, scene=None, contact=None,
 ) -> dict[str, Any]:
     """Close (1) or open (-1) one gripper: repeat the command until the fingers stop.
 
@@ -724,6 +793,12 @@ def grip(
     last = before
     for _ in range(GRIP_MAX_ACTIONS):
         primitives._check_cancelled()
+        if _has_scene(scene) or contact is not None:
+            targets = {a: command if a == arm else _keep(primitives, state, a) for a in ARMS}
+            issue = _observed_issue(state, joints, targets, scene, contact)
+            if issue:
+                return dict(arm=arm, opening=last, blocked=True, reason=str(issue),
+                            error=str(issue), steps_used=steps, **_collision(issue))
         state, status = _act(primitives, state, joints, {arm: command}, acting=(arm,))
         steps += 1
         now = _opening(state, arm)
@@ -758,22 +833,24 @@ def _grip_result(state, arm, command, before, steps, status, joint_feedback):
 
 
 def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
-                 *, handoff: dict | None = None) -> dict[str, Any]:
+                 *, handoff: dict | None = None, scene=None, contact=None) -> dict[str, Any]:
     """Run the same path checks as move_both without sending any actions."""
-    return _pair(primitives, start_joints, left, right, preview=True, handoff=handoff)
+    return _pair(primitives, start_joints, left, right, preview=True, handoff=handoff,
+                 scene=scene, contact=contact)
 
 
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
-              *, handoff: dict | None = None) -> dict[str, Any]:
+              *, handoff: dict | None = None, scene=None, contact=None) -> dict[str, Any]:
     """Execute two commands in one stream of joint actions.
 
     Both paths must pass preflight before the first action, including any grip
     command. The shorter path holds its last target while the other finishes.
     """
-    return _pair(primitives, start_joints, left, right, preview=False, handoff=handoff)
+    return _pair(primitives, start_joints, left, right, preview=False, handoff=handoff,
+                 scene=scene, contact=contact)
 
 
-def _pair(primitives, start_joints, left, right, *, preview, handoff):
+def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
     close_at_target = receiver if stage == "approach" else None
@@ -785,16 +862,18 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
     acting = tuple(a for a in ARMS if not specs[a].get("hold"))
     held = getattr(primitives, "_holds", {})
 
-    def refused(reason):
+    def refused(issue, prefix=""):
+        reason = prefix + str(issue)
         if preview:
-            return dict(feasible=False, reason=reason)
-        return dict(reached=False, blocked=True, reason=reason, steps_used=0)
+            return dict(feasible=False, reason=reason, **_collision(issue))
+        return dict(reached=False, blocked=True, reason=reason, steps_used=0, **_collision(issue))
 
     for a, spec in specs.items():
         primitives._check_cancelled()
         if "xyz" in spec:
             paths[a], goals[a], grips[a], details[a] = _prepare_move(
-                state, start_joints, a, **spec, supporting=a in held
+                state, start_joints, a, **spec,
+                supporting=a in held or a in (scene or {}).get("payloads", {})
             )
             if not paths[a]:
                 return refused(f"{a}: {details[a]['ik_error']}")
@@ -816,9 +895,10 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
     planned_spans = spans(state)
     for i, target in enumerate(targets, 1):
         primitives._check_cancelled()
-        issue = kin.pair_path_issue(previous, target, planned_spans)
+        issue = kin.pair_path_issue(previous, target, planned_spans, scene=scene, contact=contact,
+                                    progress=_segment(i - 1, len(targets)))
         if issue:
-            return refused(f"planned step {i}: {issue}")
+            return refused(issue, f"planned step {i}: ")
         previous = target
 
     if close_at_target is not None:
@@ -829,9 +909,10 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
         if np.linalg.norm(planned_tcp - specs[arm]["xyz"]) > .002:
             return refused("receiver IK misses the requested handoff position by more than 2 mm")
         stroke = {**planned_spans, arm: (0., max(planned_spans[arm]))}
-        issue = kin.pair_path_issue(targets[-1], targets[-1], stroke)
+        issue = kin.pair_path_issue(targets[-1], targets[-1], stroke, scene=scene,
+                                    contact=contact, progress=(1., 1.))
         if issue:
-            return refused(f"receiver closure at target: {issue}")
+            return refused(issue, "receiver closure at target: ")
 
     if preview:
         return dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
@@ -849,7 +930,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
         target = targets[index]
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
-        issue = kin.pair_path_issue(actual, target, spans(state))
+        issue = kin.pair_path_issue(actual, target, spans(state), scene=scene, contact=contact,
+                                    progress=_segment(index, len(targets)))
         if issue:
             reason = issue
             break
@@ -918,7 +1000,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
         "steps_used": steps,
         "blocked": blocked,
         "reached": reached,
-        "reason": reason,
+        "reason": str(reason) if reason else None,
+        **_collision(reason),
     }
 
 
@@ -968,6 +1051,7 @@ def home(
     *,
     avoid=(),
     preview: bool = False,
+    scene=None,
 ) -> dict[str, Any]:
     """Check the complete return before moving, then check tracking on each action."""
     if arm not in (*ARMS, "both"):
@@ -986,15 +1070,18 @@ def home(
                     blocked=bool(reason and not ended), reason=reason,
                     lifted_m=lifted if reason is None else {})
 
-    def check(previous, target):
+    def check(previous, target, i):
         spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-        return kin.pair_path_issue(previous, target, spans, avoid=avoid)
+        return kin.pair_path_issue(previous, target, spans, avoid=avoid, scene=scene,
+                                    progress=_segment(i - 1, len(path)))
 
     previous = {a: _joints(state, a) for a in ARMS}
+    collision = {}
     for i, target in enumerate(path, 1):
         primitives._check_cancelled()
-        issue = check(previous, target)
+        issue = check(previous, target, i)
         if issue:
+            collision = _collision(issue)
             issue = f"return step {i}: {issue}"
             break
         previous = target
@@ -1002,9 +1089,10 @@ def home(
         poses = [start, *path]
         indices = np.linspace(0, len(path), min(7, len(poses)), dtype=int)
         return dict(feasible=issue is None, reason=issue, planned_steps=len(path),
-                    tcp_samples={a: [_tcp(a, poses[i][a]) for i in indices] for a in arms})
+                    tcp_samples={a: [_tcp(a, poses[i][a]) for i in indices] for a in arms},
+                    **collision)
     if issue:
-        return result(issue)
+        return {**result(issue), **collision}
 
     limit = max(HOME_MAX_ACTIONS, len(path) + SETTLE_ACTIONS) if max_steps is None else max_steps
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
@@ -1016,9 +1104,9 @@ def home(
             if steps >= limit:
                 return result("return did not settle in time")
             actual = {a: _joints(state, a) for a in ARMS}
-            issue = check(actual, target)
+            issue = check(actual, target, i)
             if issue:
-                return result(f"return step {i}: {issue}")
+                return {**result(f"return step {i}: {issue}"), **_collision(issue)}
             state, status = _act(primitives, state, target, grips, acting=arms)
             steps += 1
             lag = max(float(np.max(np.abs(np.subtract(_joints(state, a), target[a]))))

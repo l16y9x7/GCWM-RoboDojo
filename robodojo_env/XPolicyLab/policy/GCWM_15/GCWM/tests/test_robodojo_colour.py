@@ -594,7 +594,7 @@ def test_measured_insert_phases_and_stops():
     assert phase(clear, predicted=close)[0] == "stop"
 
 
-def test_contact_observer_and_measured_insert_preview(world, tmp_path):
+def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypatch):
     scene, sam, _ = world
     robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
     tip = np.array([-.18, 0., .85])
@@ -606,6 +606,23 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path):
     args = dict(arm="left", direction=[0, 0, -1], depth=.01, views=pair,
                 step=0, pixel_error_px=.1, preview=True)
     assert robo.insert(entry, **args)["phase"] == "advance"
+    # A measured advance must send the same narrow exception as a plain insert.
+    robo.payload("left", size=[.02, .02, .05], offset=[.01, 0, 0])
+    assert robo.scene()["payloads"]["left"]["offset"] == [.01, 0, 0]
+    sent = []
+    original = robo._readonly
+
+    def record(tool, kwargs, **options):
+        if tool == "preview_insert":
+            sent.append(kwargs.get("contact"))
+        return original(tool, kwargs, **options)
+
+    monkeypatch.setattr(robo, "_readonly", record)
+    permit = dict(arm="left", obstacle="table", body="payload", start=.9)
+    assert robo.insert(entry, contact=permit, **args)["phase"] == "advance"
+    assert sent == [permit]
+    robo.clear_payload("left")
+    assert not robo.scene()["payloads"]
     args["step"] = 1
     assert not robo.insert(entry, **args)["feasible"]
     assert scene.step_count == 0
@@ -614,7 +631,8 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path):
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
     reference = api_reference(adapter.robot_cls)
-    for method in ("project", "intersect_plane", "triangulate", "approach_gap", "check_projection", "preview_both"):
+    for method in ("project", "intersect_plane", "triangulate", "approach_gap", "check_projection", "preview_both",
+                   "protect", "unprotect", "payload", "clear_payload", "scene"):
         assert f"robo.{method}(" in reference
     assert "there is no depth image" in reference and "views" in reference
     assert "sim_frames(step: int = -1, *, sim_step: int | None = None)" in reference
@@ -1534,6 +1552,33 @@ def test_the_adapter_holds_still_in_xpolicylabs_debug_loop(monkeypatch):
 
 
 # -- RoboDojo Agent Track rule: no task identity or seed reaches the policy ------------------
+
+
+def test_protected_scene_is_local_and_blocks_preview_and_execution(world, tmp_path):
+    env, sam, _ = world
+    def station(folder):
+        host = native.NativeToolkit(env, sam, tmp_path / folder)
+        return RobodojoOfficialColourRobot(native.NativeBackend(host))
+
+    first, second = station("one"), station("two")
+    pair = dict(left=dict(xyz=[-.25, -.15, .90], pitch=90),
+                right=dict(xyz=[.25, 0, .95], pitch=45))
+    first.protect("fixture", center=pair["left"]["xyz"], size=[.12, .12, .12])
+    assert not second.scene()["obstacles"]
+    assert second.preview_both(**pair)["feasible"]
+    check = first.preview_both(**pair)
+    assert not check["feasible"] and "fixture" in check["reason"]
+    assert check["collision"]["obstacle"] == "fixture"
+    assert check["collision"]["clearance_mm"] <= 0
+    assert 0 <= check["collision"]["path_progress"] <= 1
+    refused = first.move_both(**pair)
+    assert refused.blocked and refused.steps_used == env.step_count == 0
+    assert refused.collision == check["collision"]
+    single = first.move_to(arm="left", **pair["left"])
+    assert single.blocked and single.collision["obstacle"] == "fixture"
+    assert single.ik_error is None and env.step_count == 0
+    first.unprotect("fixture")
+    assert first.preview_both(**pair)["feasible"]
 
 
 def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):

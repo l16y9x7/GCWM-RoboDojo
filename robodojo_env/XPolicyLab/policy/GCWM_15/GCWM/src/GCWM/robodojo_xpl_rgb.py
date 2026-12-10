@@ -402,6 +402,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         tip_offset=None, plane_point=None, camera: str = "cam_head",
         min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003,
         preview: bool = False, use_held_tip=False, views=None, step=None, pixel_error_px=2.,
+        contact: dict | None = None,
     ) -> dict:
         """Advance an already oriented, aligned tip along an inward world vector.
 
@@ -419,6 +420,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         entrance_rc]} and their current step. One call may withdraw, centre, or
         advance. Re-mark after each correction. Allow at most two correction motions.
         tolerance bounds lateral error and tracking error. speed is as in move_to.
+        contact (see scene()) applies only to the insertion stroke. Measured
+        withdrawal and centring corrections keep all registered boxes active.
         reached describes estimated tip travel assuming a rigid grasp. Inspect
         the object relative to the entrance before easing the grip. Verify that
         it stays seated under its own support before withdrawing.
@@ -462,6 +465,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         args = dict(arm=arm, entry_xyz=list(_floats(entry, 3, "entry_xyz")),
                     direction=axis, depth=depth, tip_offset=list(tip),
                     speed=speed, tolerance=tolerance)
+        if contact is not None:
+            args["contact"] = contact
         if views is not None:
             return self._measured_insert(args, views, step, pixel_error_px, held, preview)
         if preview:

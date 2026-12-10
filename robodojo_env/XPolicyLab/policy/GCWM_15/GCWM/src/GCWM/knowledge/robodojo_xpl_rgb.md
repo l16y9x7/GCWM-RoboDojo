@@ -50,10 +50,15 @@ approximate, especially near contact.
   error is comparable to the grasp clearance, compare `final_xyz` with the
   contact point before closing. A blocked push may still have worked. For `ik_error`
   with zero steps, use suggested alternatives or revise the path.
-- Home retains grip and checks both arms and the table. Protect objects with
-  padded world bounds `avoid=[(min_xyz, max_xyz), ...]`. Preview with
-  `robo.home(arm, avoid=boxes, preview=True)`. Execute with the same boxes.
-  Check other objects and loads visually.
+- Motion checks include registered boxes in `robo.scene()`. Use full lengths
+  in metres, padding for uncertainty and fresh views for slip. Replace a
+  lifted object's world box with a load box. After release use
+  `robo.clear_payload(arm)`. For intended contact pass the same top-level
+  `contact=dict(arm=arm, obstacle=name, body="payload", start=.9)` to preview
+  and execution. Only this pair may touch over the final tenth of the path.
+  Use `"gripper"` for fingers, `start=0` for a short move out of contact.
+  Table contact is load-only. Home keeps grip and checks all boxes, plus
+  optional one-call `avoid=[(min_xyz, max_xyz), ...]`.
 - For insertion, orient first. Preview `robo.insert(target, direction, depth,
   tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
   the opening for SAM (two views, or supply plane_point). In world metres,

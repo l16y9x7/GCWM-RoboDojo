@@ -39,6 +39,7 @@ from ..robodojo import STATEFUL_TOOLS as STATEFUL
 from ..grasp_review import openings
 from ..gripper import measured_joints
 from . import robodojo_tools as tools
+from .robodojo_scene import update_scene
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 
@@ -329,7 +330,10 @@ class NativeToolkit:
         self._capture_tool: str | None = None
         self._primitives._last_obs = obs
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
+        # One toolkit per episode. Never share visual estimates across stations.
+        self._scene = {"obstacles": {}, "payloads": {}}
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
+            "scene": partial(update_scene, self._scene),
             "move_pose": partial(tools.move_pose, self._primitives, start),
             "move_both": partial(tools.move_both, self._primitives, start),
             "preview_both": partial(tools.preview_both, self._primitives, start),
@@ -399,10 +403,14 @@ class NativeToolkit:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None
             try:
+                if name in {"move_pose", "move_both", "preview_both", "grip", "wait",
+                            "insert", "preview_insert", "home", "preview_home"}:
+                    # Preview and execution must use the same host-owned geometry.
+                    kwargs["scene"] = self._scene
                 payload = handler(**kwargs)
             except Cancelled:
                 payload = {"interrupted": True, "code": "tool_cancelled"}
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 with self._capture_lock:
                     self._capture_step = None
                     self._capture_tool = None

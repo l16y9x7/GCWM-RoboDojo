@@ -162,6 +162,8 @@ class Move:
     blocked: bool
     steps_used: int
     truncated: bool
+    reason: str | None = None
+    collision: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,7 @@ class Home:
     truncated: bool
     blocked: bool = False
     reason: str | None = None
+    collision: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +229,7 @@ class DualMove:
     steps_used: int
     truncated: bool
     reason: str | None
+    collision: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -643,6 +647,7 @@ class RobodojoRobot(RobotBase):
         "width_m",
         "ik_error",
         "reason",
+        "collision",
         "found",
         "score",
         "centroid_rc",
@@ -914,6 +919,50 @@ class RobodojoRobot(RobotBase):
 
     # -- motion -------------------------------------------------------------
 
+    def scene(self) -> dict:
+        """Return this episode's registered obstacle and load estimates in metres.
+
+        Update boxes from observed geometry. Checks sample the commanded path
+        and assume rigid loads. Verify clearance for unseen parts and slip.
+        For intentional contact, pass the same top-level contact dict to preview
+        and execution, e.g. dict(arm="left", obstacle="support", body="payload",
+        start=.9). Only that pair may touch from the given path fraction onward.
+        body="gripper" covers fingers only. obstacle="table" is for loads only.
+        For handover, the receiving fingers can touch "left_payload" or
+        "right_payload" on the opposite arm. Repeat the exception for each
+        stage that needs it, including opening the giver while contact persists.
+        Use start=0 only on a short segment already in contact, e.g. withdrawal.
+        Home has no contact exception.
+        On a scene conflict, collision gives the arm, body, obstacle, estimated
+        padded clearance_mm and path_progress at the flagged segment.
+        """
+        return self._readonly("scene", {"op": "scene"})
+
+    def protect(self, name: str, center, size, margin: float = .01) -> dict:
+        """Add or update a world-axis box by centre, full xyz lengths and padding (m)."""
+        return self._readonly("scene", dict(op="protect", name=name,
+                                            center=list(_floats(center, 3, "center")),
+                                            size=list(_floats(size, 3, "size")), margin=margin))
+
+    def unprotect(self, name: str) -> dict:
+        """Remove a stale world box, e.g. when switching to a carried box."""
+        return self._readonly("scene", dict(op="unprotect", name=name))
+
+    def payload(self, arm: str, size, offset=(0., 0., 0.), margin: float = 0.) -> dict:
+        """Track a rigid box with the hand. Full lengths and TCP-to-centre offset are TCP-local metres.
+
+        Local x points along the fingers, y across the gap. Transform a world
+        offset by the transpose of the current end-effector rotation. Update
+        after slip or handover. The estimate persists until explicitly cleared.
+        """
+        return self._readonly("scene", dict(op="payload", arm=_arm(arm),
+                                            size=list(_floats(size, 3, "size")),
+                                            offset=list(_floats(offset, 3, "offset")), margin=margin))
+
+    def clear_payload(self, arm: str) -> dict:
+        """Forget the load after release. Protect its observed position before withdrawing."""
+        return self._readonly("scene", dict(op="clear_payload", arm=_arm(arm)))
+
     @motion_command
     def move_to(
         self,
@@ -928,6 +977,7 @@ class RobodojoRobot(RobotBase):
         speed: float = 1.0,
         opening: float | None = None,
         gap_mm: float | None = None,
+        contact: dict | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -962,6 +1012,7 @@ class RobodojoRobot(RobotBase):
                 motion steps along the same path. Gripper timing is unchanged.
             gap_mm: desired total finger gap in (0, 88] mm with gripper=robo.OPEN.
             opening: alternative raw command fraction in (0, 1].
+            contact: one intentional contact pair for this path. See scene().
         Returns:
             Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
             means the arm was stopped by something on the way.
@@ -971,6 +1022,8 @@ class RobodojoRobot(RobotBase):
         arm = _arm(arm)
         kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path,
                                             speed=speed, opening=opening, gap_mm=gap_mm))
+        if contact is not None:
+            kwargs["contact"] = contact
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
@@ -987,16 +1040,18 @@ class RobodojoRobot(RobotBase):
             raise ValueError("active must be a bool")
         return self._readonly("hold", {"arm": _arm(arm), "active": active})
 
-    def preview_both(self, left: dict, right: dict) -> dict:
+    def preview_both(self, left: dict, right: dict, *, contact: dict | None = None) -> dict:
         """Optional read-only check with the same inputs as move_both. Returns feasible
         and either a refusal reason or joint_targets per arm and paired_targets.
-        Counts exclude settling and retries. Check objects, loads and views yourself.
+        Counts exclude settling and retries. See scene() for registered geometry.
         """
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        if contact is not None:
+            specs["contact"] = contact
         return self._readonly("preview_both", specs)
 
     @motion_command
-    def move_both(self, left: dict, right: dict) -> DualMove:
+    def move_both(self, left: dict, right: dict, *, contact: dict | None = None) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
         its own speed, omit arm), a gripper command with optional gap_mm,
         or dict(hold=True) to preserve joints and squeeze
@@ -1007,11 +1062,13 @@ class RobodojoRobot(RobotBase):
         Example for a clear withdrawal and an independent approach
         robo.move_both(left=dict(xyz=withdraw, path="line"),
                        right=dict(xyz=approach, path="line"))
-        Both paths are checked for reach, table and approximate arm separation.
-        Check scene obstacles and carried objects yourself. On refusal revise
+        Both paths check reach, table, arm separation and registered boxes.
+        Pass contact once for the pair, as described in scene(). On refusal revise
         the paths. After partial motion inspect both hands before continuing.
         """
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        if contact is not None:
+            specs["contact"] = contact
         return self._run_pair(specs)
 
     def _run_pair(self, specs: dict) -> DualMove:
@@ -1027,6 +1084,7 @@ class RobodojoRobot(RobotBase):
                 left=side("left"), right=side("right"), reached=bool(p["reached"]),
                 blocked=bool(p["blocked"]), steps_used=int(p["steps_used"]),
                 truncated=self._latest_state().truncated, reason=p.get("reason"),
+                collision=p.get("collision"),
             )
 
         return self._stateful("move_both", specs, build)
@@ -1036,7 +1094,7 @@ class RobodojoRobot(RobotBase):
         self, giver: str, stage: str, pose: dict | None = None, *,
         opening: float | None = None, gap_mm: float | None = None,
         evidence: str = "", confirmed: bool = False,
-        preview: bool = False,
+        preview: bool = False, contact: dict | None = None,
     ) -> DualMove | dict:
         """Transfer support one stage at a time. Inspect the views between stages.
 
@@ -1051,7 +1109,8 @@ class RobodojoRobot(RobotBase):
         or proof of contact. reached reports motion only. If holding is None,
         release requires confirmed=True after verifying contact in the images.
         After release verify retention before withdrawing or lifting.
-        Hand geometry is approximate. Check object and scene clearance yourself.
+        See scene() for intentional contact. Update the payload arm and offset
+        after handover. Check clearance visually too.
         """
         if giver not in self.ARMS:
             raise ValueError("giver must be left or right")
@@ -1077,10 +1136,10 @@ class RobodojoRobot(RobotBase):
             if not isinstance(evidence, str) or not evidence.strip():
                 raise ValueError("inspect the receiver and describe its secure contact in evidence")
             state = self.state()
-            contact = getattr(self, "_handoff_contact", None)
-            if contact is None or contact[:2] != (giver, state.step):
+            grasp = getattr(self, "_handoff_contact", None)
+            if grasp is None or grasp[:2] != (giver, state.step):
                 raise ValueError("release requires a fresh transfer close")
-            _, _, cell, uncertain = contact
+            _, _, cell, uncertain = grasp
             if cell is not None and cell == self._ledger.current_cell:
                 raise ValueError("end this call and inspect the receiver before release")
             if uncertain and confirmed is not True:
@@ -1096,6 +1155,8 @@ class RobodojoRobot(RobotBase):
         acting = giver if stage in ("release", "withdraw") else receiver
         specs = {a: _side_args(a, action) if a == acting else {"hold": True} for a in self.ARMS}
         specs["handoff"] = {"stage": stage, "receiver": receiver}
+        if contact is not None:
+            specs["contact"] = contact
         if stage == "release" and not preview:
             specs["handoff"]["evidence"] = evidence.strip()
             specs["handoff"]["confirmed"] = confirmed is True
@@ -1107,16 +1168,16 @@ class RobodojoRobot(RobotBase):
         if not result.reached and not result.steps_used and stage in ("release", "withdraw"):
             marker = (giver, self._latest_state().step)
             if stage == "release":
-                self._handoff_contact = (*marker, *contact[2:])
+                self._handoff_contact = (*marker, *grasp[2:])
             else:
                 self._handoff_release = marker
             return result
         self._handoff_contact = self._handoff_release = None
         if stage == "close" and result.reached:
-            contact = getattr(result, receiver)
-            if isinstance(contact, Gripper) and contact.commanded == "closed":
+            closed = getattr(result, receiver)
+            if isinstance(closed, Gripper) and closed.commanded == "closed":
                 self._handoff_contact = (
-                    giver, self._latest_state().step, self._ledger.current_cell, contact.holding is not True,
+                    giver, self._latest_state().step, self._ledger.current_cell, closed.holding is not True,
                 )
         elif stage == "release" and result.reached:
             self._handoff_release = (giver, self._latest_state().step)
@@ -1127,7 +1188,7 @@ class RobodojoRobot(RobotBase):
 
     @motion_command
     def set_gripper(self, arm: str, gripper: int, opening: float | None = None, *,
-                    gap_mm: float | None = None) -> Gripper:
+                    gap_mm: float | None = None, contact: dict | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
 
         The command is repeated until the fingers stop (2 to 10 native
@@ -1142,6 +1203,7 @@ class RobodojoRobot(RobotBase):
             gap_mm: total requested finger separation in (0, 88] mm with OPEN.
                 Include clearance on both sides. Check that the pads actually clear.
             opening: alternative raw OPEN command in (0, 1].
+            contact: one intentional contact pair for this stroke. See scene().
         Returns:
             Gripper.  ``holding`` is not proof that the INTENDED object is
             held: confirm it moves with the arm (wrist camera, or ``locate``
@@ -1149,6 +1211,8 @@ class RobodojoRobot(RobotBase):
         """
         arm = _arm(arm)
         kwargs = dict(arm=arm, **_grip_args(gripper, opening, gap_mm=gap_mm))
+        if contact is not None:
+            kwargs["contact"] = contact
         return self._stateful("grip", kwargs, lambda p: self._gripper(arm, p, kwargs["gripper"]))
 
     def _gripper(self, arm: str, p: dict[str, Any], command: int) -> Gripper:
@@ -1192,7 +1256,7 @@ class RobodojoRobot(RobotBase):
         With preview=True check the path without moving. The returned dict
         gives feasible, reason, planned_steps and sampled TCP positions.
         A low hand may lift up to 6 cm before the joint swing. The path is checked
-        against the table, both arms and optional avoid=[(min_xyz, max_xyz), ...]
+        against the table, both arms, registered boxes and optional avoid=[(min_xyz, max_xyz), ...]
         world boxes in metres. Include uncertainty in each box. Other objects and
         carried loads are unmodelled. On refusal, inspect reason and clear the path.
         """
@@ -1211,6 +1275,7 @@ class RobodojoRobot(RobotBase):
                 truncated=self._latest_state().truncated,
                 blocked=bool(p.get("blocked")),
                 reason=p.get("reason"),
+                collision=p.get("collision"),
             )
 
         return self._stateful("home", args, build)
@@ -1239,6 +1304,8 @@ class RobodojoRobot(RobotBase):
             path=str(p["path"]) if p.get("path") else None,
             ik_error=str(p["ik_error"]) if p.get("ik_error") else None,
             note=str(p["note"]) if p.get("note") else None,
+            reason=p.get("reason"),
+            collision=p.get("collision"),
             blocked=bool(p.get("blocked")),
             steps_used=int(p.get("steps_used", 0)),
             truncated=self._latest_state().truncated,

@@ -769,6 +769,12 @@ allow either arm to arrive first. On a clear route, carry a verified load direct
 above its destination. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
 
+Before working near clutter or completed milestones, protect nearby parts with
+`robo.protect(name, center, size, margin)` from measured world bounds. Leave
+openings clear by boxing solid parts separately. Track bulky loads with
+`robo.payload(arm, size, offset)` in the hand frame. Update boxes after shifts.
+On release clear the load, protect the placed object and check the retreat.
+
 For uncertain reach or separation, preview both intended targets together with
 `robo.preview_both`. Rank candidates by clearance and test at most four total
 before reassessing. Stop at the first suitable path. Avoid Cartesian grids.
