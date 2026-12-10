@@ -37,6 +37,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..gripper import MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM, OFFICIAL_CLOSED_SCALE_MM, joint_gap_mm
 from ..robodojo import TCP_OFFSET as _TCP_OFFSET
 
 ARMS = ("left", "right")
@@ -307,18 +308,17 @@ def _table_violations(fr, offset):
 
 # X5A dimensions in the link6 frame (metres). The rail, camera and the
 # tapered fingers move very differently. Enclose each section separately.
-# The fitted contact width is useful for grasp estimates, but differs from
-# the joint target (X5 limits 0..44 mm, command scale -10..44 mm).
-GRIP_ZERO_M = 0.0023
-GRIP_SPAN_M = 0.1091
+# Keep the conservative union for collision checks. A span can include both
+# raw observations and commands, and an official close can report less than
+# the actual joint separation. These outer bounds are not clearance estimates.
 _HAND_MARGIN = 0.0015
 
 
 def _hand_boxes(span):
     """Bound the jaw stroke using both the joint scale and fitted contact width."""
     low, high = sorted(np.clip(span, 0., 1.))
-    inside = max(0., .054 * low - .010)
-    outside = min(.044, (GRIP_ZERO_M + GRIP_SPAN_M * high) / 2)
+    inside = joint_gap_mm(low) / 2000
+    outside = min(MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM + OFFICIAL_CLOSED_SCALE_MM * high) / 2000
     boxes = [
         ((-.002, -.032, -.032), (.060, .032, .032)),  # wrist
         ((.058, -.088, -.032), (.085, .088, .032)),   # palm and rail

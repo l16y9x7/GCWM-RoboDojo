@@ -34,12 +34,10 @@ approximate, especially near contact.
   KEEP (0) repeats the previous command, including a partial opening. Maintain
   closure during transport. A grip command supplied with a move takes effect
   at the start. Use a separate command for a release that depends on arrival.
-- Measured `.gripper` and `Gripper.opening` range from 0 closed to 1 open.
-  The gap is roughly `0.002 + 0.109 * opening` metres. Set the approach gap
-  with `gripper=robo.OPEN, opening=f` (`0 < f <= 1`), keep it with `robo.KEEP`
-  during entry, then use `robo.set_gripper(arm, robo.CLOSE)` at grasp depth.
-  After closing, `holding=True` suggests contact and `holding=None` means
-  uncertain. Both `holding` and `width_m` come from the same jaw opening.
+- Request total separation with `gripper=robo.OPEN, gap_mm=span_mm` (up to 88).
+  Include clearance on both sides along the closing axis. Keep it through entry,
+  then CLOSE at grasp depth. Raw openings depend on the controller. After closure,
+  `width_m` estimates contact span and `holding=None` is uncertain. Verify visually.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   Omit `speed` for normal travel (default 1). A lower value on move_to or a
   moving side of move_both adds steps along the same path. `robo.wait(steps)`
@@ -67,7 +65,7 @@ approximate, especially near contact.
   each withdrawal or lateral correction. If evidence stays weak or progress
   stops, use the existing recovery review. Inspect seating before release. Depth and
   lateral error assume a rigid grasp and the supplied entrance. For a staged
-  release use OPEN with an opening slightly above the current reading.
+  release request a gap slightly wider than the held span.
 - `steps_used` counts native actions, shared for paired moves. A rejected
   pair can have a reason and no side results. If `truncated` is true, motion
   has ended. There is one episode, so recover in place while it is active.

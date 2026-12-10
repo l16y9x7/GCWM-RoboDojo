@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from ._robot import RobotBase, motion_command
+from .gripper import closure_width_m, joint_gap_mm, opening_for_gap
 
 #: ``move_to`` has arrived when the grasp point is this close (metres) ...
 MOVE_TOL_M = 0.01
@@ -76,8 +77,8 @@ class ArmState:
         down, ``yaw`` alone says how the fingers lie and ``roll`` reads 0.
     eef_pos: position of the end-effector link (the wrist flange), metres.
     eef_quat: end-effector orientation as a unit quaternion [w, x, y, z].
-    gripper: measured opening from 0 (minimum) to 1 (open). The approximate
-        gap in metres is 0.002 + 0.109 x this reading.
+    gripper: raw opening feedback (0..1). Its zero depends on the backend.
+        Use gap_mm to request clearance and Gripper.width_m after closure.
         (Gripper COMMANDS use the opposite sign convention: see ``set_gripper``.)
     joints: the six arm joint angles, radians (the last turns the fingers about
         the pointing direction).
@@ -190,7 +191,7 @@ class Gripper:
     """Outcome of ``set_gripper``.
 
     commanded: ``"closed"`` or ``"open"``.
-    opening: measured opening from 0 (minimum) to 1 (open).
+    opening: raw opening feedback (0..1).
     holding: True suggests contact after closing. None means uncertain.
         False denotes an opening command.
     width_m: estimated contact span when measurable, otherwise None.
@@ -383,7 +384,7 @@ def _wait_steps(value) -> int:
 
 
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
-               speed=1.0, opening=None) -> dict:
+               speed=1.0, opening=None, gap_mm=None) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
     spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
@@ -391,8 +392,8 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
     speed = _speed(speed)
     if speed != 1.0:
         spec["speed"] = speed
-    if opening is not None:
-        spec.update(_grip_args(gripper, opening))
+    if opening is not None or gap_mm is not None:
+        spec.update(_grip_args(gripper, opening, gap_mm=gap_mm))
     for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
         angle = _angle(value, name)
         if angle is not None:
@@ -400,9 +401,13 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
     return spec
 
 
-def _grip_args(gripper, opening=None) -> dict:
+def _grip_args(gripper, opening=None, *, gap_mm=None) -> dict:
     command = _command(gripper, allow_keep=False)
     spec = {"gripper": command}
+    if gap_mm is not None:
+        if opening is not None or command != -1:
+            raise ValueError("Use gap_mm with robo.OPEN and omit opening")
+        opening = opening_for_gap(gap_mm)
     if opening is not None:
         try:
             fraction = float(opening)
@@ -566,8 +571,8 @@ class RobodojoRobot(RobotBase):
 
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
     ``robo.CLOSE`` (1) closes, ``robo.OPEN`` (-1) opens, ``robo.KEEP`` (0)
-    leaves the gripper as it is.  MEASUREMENTS (``state().left.gripper``,
-    ``Gripper.opening``) are openings from 0 (minimum) to 1 (open).
+    leaves the gripper as it is. Request clearance with ``gap_mm``.
+    ``state().left.gripper`` and ``Gripper.opening`` are raw feedback.
 
     Motion calls block until the primitive finishes and return a typed result.
     Once the state reports ``truncated``, further motion raises ``EpisodeFinished``.
@@ -922,6 +927,7 @@ class RobodojoRobot(RobotBase):
         *,
         speed: float = 1.0,
         opening: float | None = None,
+        gap_mm: float | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -954,7 +960,8 @@ class RobodojoRobot(RobotBase):
                 point does not follow a line: not near objects).
             speed: 0.05 to 1 (normal). Half speed uses about twice as many
                 motion steps along the same path. Gripper timing is unchanged.
-            opening: optional fraction in (0, 1] with gripper=robo.OPEN.
+            gap_mm: desired total finger gap in (0, 88] mm with gripper=robo.OPEN.
+            opening: alternative raw command fraction in (0, 1].
         Returns:
             Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
             means the arm was stopped by something on the way.
@@ -963,7 +970,7 @@ class RobodojoRobot(RobotBase):
         """
         arm = _arm(arm)
         kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path,
-                                            speed=speed, opening=opening))
+                                            speed=speed, opening=opening, gap_mm=gap_mm))
         target = tuple(kwargs["xyz"])
         return self._stateful("move_pose", kwargs, lambda p: self._move(arm, target, p))
 
@@ -991,7 +998,7 @@ class RobodojoRobot(RobotBase):
     @motion_command
     def move_both(self, left: dict, right: dict) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
-        its own speed, omit arm), a gripper command with optional opening,
+        its own speed, omit arm), a gripper command with optional gap_mm,
         or dict(hold=True) to preserve joints and squeeze
         (that side returns None).
         Both start together. A gripper command on a move applies from the
@@ -1027,7 +1034,8 @@ class RobodojoRobot(RobotBase):
     @motion_command
     def transfer(
         self, giver: str, stage: str, pose: dict | None = None, *,
-        opening: float | None = None, evidence: str = "", confirmed: bool = False,
+        opening: float | None = None, gap_mm: float | None = None,
+        evidence: str = "", confirmed: bool = False,
         preview: bool = False,
     ) -> DualMove | dict:
         """Transfer support one stage at a time. Inspect the views between stages.
@@ -1037,7 +1045,7 @@ class RobodojoRobot(RobotBase):
         'close' squeezes and pauses. 'release'
         opens the giver only after a successful close and your explicit visual
         evidence of receiver contact. 'withdraw' moves the giver clear. Leave
-        opening unset for full release when clear. With a partial release,
+        gap_mm and opening unset for full release when clear. With a partial release,
         confirm the giver's pads have disengaged before withdrawal.
         Poses preserve grip. preview=True checks geometry only, without motion
         or proof of contact. reached reports motion only. If holding is None,
@@ -1051,14 +1059,16 @@ class RobodojoRobot(RobotBase):
         if type(preview) is not bool:
             raise ValueError("preview must be a bool")
         moving = stage in ("approach", "withdraw")
-        if moving != (pose is not None) or (opening is not None and stage not in ("open", "release")):
-            raise ValueError("pose is required only for approach/withdraw, opening only for open/release")
+        if moving != (pose is not None) or (
+            (opening is not None or gap_mm is not None) and stage not in ("open", "release")
+        ):
+            raise ValueError("pose is required only for approach/withdraw, gap_mm or opening only for open/release")
         if moving:
             if not isinstance(pose, dict) or "xyz" not in pose or pose.get("gripper", 0) != 0:
                 raise ValueError("supply a pose with xyz and leave the grip unchanged")
             action = {"path": "line", **pose}
         elif stage in ("open", "release"):
-            action = _grip_args(self.OPEN, opening)
+            action = _grip_args(self.OPEN, opening, gap_mm=gap_mm)
         elif stage == "close":
             action = {"gripper": self.CLOSE}
         else:
@@ -1075,7 +1085,10 @@ class RobodojoRobot(RobotBase):
                 raise ValueError("end this call and inspect the receiver before release")
             if uncertain and confirmed is not True:
                 raise ValueError("opening is inconclusive. Verify contact visually before using confirmed=True")
-            if action.get("opening", 1.) <= state.arm(giver).gripper:
+            raw = state.arm(giver).gripper
+            width = closure_width_m(raw, measured=getattr(self, "_joint_feedback", False))
+            target = action.get("opening", 1.)
+            if target <= raw or joint_gap_mm(target) <= 1000 * (width or 0):
                 raise ValueError("release must widen the giver's grip")
         if stage == "withdraw" and not preview:
             if getattr(self, "_handoff_release", None) != (giver, self.state().step):
@@ -1113,7 +1126,8 @@ class RobodojoRobot(RobotBase):
     handoff = transfer
 
     @motion_command
-    def set_gripper(self, arm: str, gripper: int, opening: float | None = None) -> Gripper:
+    def set_gripper(self, arm: str, gripper: int, opening: float | None = None, *,
+                    gap_mm: float | None = None) -> Gripper:
         """Close or open one gripper, without moving the arms.
 
         The command is repeated until the fingers stop (2 to 10 native
@@ -1125,17 +1139,16 @@ class RobodojoRobot(RobotBase):
         Args:
             arm: ``"left"`` or ``"right"``.
             gripper: ``robo.CLOSE`` (1) or ``robo.OPEN`` (-1).
-            opening: with ``robo.OPEN`` only: open to this reading
-                (0 < opening <= 1) instead of all the way, e.g. to reach
-                between close neighbours.  Something 0.002 + 0.109 x opening
-                metres wide then just fits between the fingers.
+            gap_mm: total requested finger separation in (0, 88] mm with OPEN.
+                Include clearance on both sides. Check that the pads actually clear.
+            opening: alternative raw OPEN command in (0, 1].
         Returns:
             Gripper.  ``holding`` is not proof that the INTENDED object is
             held: confirm it moves with the arm (wrist camera, or ``locate``
             it again after a lift).
         """
         arm = _arm(arm)
-        kwargs = dict(arm=arm, **_grip_args(gripper, opening))
+        kwargs = dict(arm=arm, **_grip_args(gripper, opening, gap_mm=gap_mm))
         return self._stateful("grip", kwargs, lambda p: self._gripper(arm, p, kwargs["gripper"]))
 
     def _gripper(self, arm: str, p: dict[str, Any], command: int) -> Gripper:
@@ -1251,13 +1264,15 @@ class RobodojoRobot(RobotBase):
         if envelope is None:
             return
         state = self._state_from_envelope(envelope)
+        self._joint_feedback = bool((envelope.get("state") or {}).get("joint_feedback"))
         self._last_state = state
         if state.truncated:
             self._truncated = True
 
     def _motion_summary(self, tool, payload, envelope) -> dict[str, Any]:
         summary = super()._motion_summary(tool, payload, envelope)
-        raw = ((envelope or {}).get("state") or {}).get("state") or {}
+        record = (envelope or {}).get("state") or {}
+        raw = record.get("state") or {}
         arms = {}
         for side in self.ARMS:
             measured = {}
@@ -1267,9 +1282,11 @@ class RobodojoRobot(RobotBase):
             opening = _scalar(raw.get(f"{side}_ee_joint_state"), math.nan)
             if math.isfinite(opening):
                 measured["opening"] = round(opening, 3)
+                if record.get("joint_feedback"):
+                    measured["gap_mm"] = round(joint_gap_mm(opening), 1)
             if tool == "move_both" and isinstance(payload.get(side), dict):
                 measured.update({k: payload[side][k] for k in (
-                    "reached", "blocked", "dist_to_target_m", "ik_error", "holding", "opening_before"
+                    "reached", "blocked", "dist_to_target_m", "ik_error", "holding", "opening_before", "width_m"
                 ) if payload[side].get(k) is not None})
             if measured:
                 arms[side] = measured

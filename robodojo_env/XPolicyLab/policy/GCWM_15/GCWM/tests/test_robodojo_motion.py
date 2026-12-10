@@ -498,6 +498,25 @@ def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     assert "error" in tools.grip(prims, "right", 0)
 
 
+def test_custom_joint_feedback_is_distinct_from_official_close(sim, monkeypatch):
+    from GCWM.grasp_review import _warning
+
+    env, prims, start = sim
+    raw_obs = env.get_obs
+    info = {"robodojo": {}, "custom_benchmark": {"benchmark_id": "custom10"}}
+    monkeypatch.setattr(env, "get_obs", lambda: {**raw_obs(), "additional_info": info})
+    env.block.update(left=10 / 54, right=.595)
+    pair = tools.move_both(prims, start, {"gripper": 1}, {"gripper": 1})
+    assert pair["left"]["holding"] is None and pair["left"]["width_m"] is None
+    assert pair["right"]["holding"] and pair["right"]["width_m"] == pytest.approx(.0443)
+    assert _warning(.595, .185, True) == "nearly closed"
+    assert _warning(.185, .185, False) is None
+    assert tools.grip(prims, "right", 1)["width_m"] == pytest.approx(.0443)
+    # The same raw number has a different meaning on the official wire.
+    info.pop("custom_benchmark")
+    assert tools.grip(prims, "right", 1)["width_m"] == pytest.approx(.0672)
+
+
 def test_home_stops_at_episode_limit_and_reports_interruption(sim):
     env, prims, start = sim
     assert tools.move_pose(prims, start, [.25, -.15, .90], pitch=90)["reached"]

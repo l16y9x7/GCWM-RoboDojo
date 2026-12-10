@@ -1,6 +1,7 @@
 """Inside the custom image, verify concurrent slots, reuse and a solver switch without a policy."""
 from contextlib import ExitStack, closing
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -60,6 +61,76 @@ def move(handle):
         raise RuntimeError("Test motion did not move the gripper")
 
 
+def check_support(handle, delivered, phase):
+    env = handle.env
+    meta = env.spec.metadata
+    states = env.read_states()
+    expected = {name: "rack" for name in meta["protected"]}
+    expected[meta["target"]] = meta["tray"] if delivered else "rack"
+    actual = {name: sorted(states[name].contacts) for name in expected}
+    diag = handle.diagnostics()
+    report = dict(probe="rack_contacts", phase=phase, slot=handle.slot,
+                  layout=handle.layout_id, contacts=actual, score=diag["score"])
+    print(json.dumps(report), flush=True)
+    if any(actual[name] != [support] for name, support in expected.items()):
+        raise RuntimeError(f"Missing or stale support in {report}, expected {expected}")
+    if bool(diag["success"]) != delivered or diag["score"] != (100 if delivered else 25):
+        raise RuntimeError(f"Unexpected rack fixture verdict in {report}: {diag}")
+
+
+def deliver_fixture(handle):
+    # Isolated test only. Start the target slightly above the tray and let
+    # physics supply all contact evidence to the ordinary task evaluator.
+    env = handle.env
+    meta = env.spec.metadata
+    position = np.asarray(env.read_states()[meta["tray"]].position) + [0, 0, meta["tray_floor"] + .003]
+    env.set_object_poses({meta["target"]: {"position": position}})
+    with env.reward_action_context([0]):
+        for _ in range(math.ceil(1.5 / env.dt)):
+            env.sim_step(render=False)
+        env.reward_manager.step(env_idx_list=[0])
+
+
+def check_empty_grippers(handle):
+    # Use the same measured joint state returned to a custom policy.
+    state = handle.observation()["state"]
+    action = validate_action({key: state[key] for key in ACTION_DIMENSIONS})
+    keys = ("left_ee_joint_state", "right_ee_joint_state")
+    for command, expected in ((0., 10 / 54), (1., 1.)):
+        for key in keys:
+            action[key] = [command]
+        previous = None
+        for _ in range(10):
+            handle.apply_action(action)
+            state = handle.observation()["state"]
+            measured = [float(state[key][0]) for key in keys]
+            if previous is not None and np.allclose(measured, previous, atol=.002, rtol=0):
+                break
+            previous = measured
+        else:
+            raise RuntimeError(f"Empty grippers did not settle: {measured}")
+        print(json.dumps(dict(probe="empty_grippers", command=command,
+                              measured_left_right=measured, expected=expected)), flush=True)
+        np.testing.assert_allclose(measured, expected, atol=.03, rtol=0)
+
+
+def check_shared_contacts(world, root):
+    layouts = [case(root, "retrieve_from_storage_rack", i) for i in (0, 1)]
+    world.prepare(layouts)
+    for phase in ("cold", "reuse"):
+        with closing(world.open(layouts[0])) as first, closing(world.open(layouts[1])) as second:
+            if phase == "cold":
+                check_empty_grippers(first)
+            check_support(first, False, phase)
+            check_support(second, False, phase)
+            deliver_fixture(second)
+            check_support(second, True, phase)
+            check_support(first, False, phase)
+            deliver_fixture(first)
+            check_support(first, True, phase)
+            check_support(second, True, phase)
+
+
 def main():
     root = Path(os.environ.get("CUSTOM_BENCHMARK_ASSETS_ROOT", "/assets")).resolve()
     asset_preflight(root)
@@ -71,6 +142,15 @@ def main():
     app = launch_app("cpu")
     with ExitStack() as stack:
         stack.callback(app.close)
+        # Production enables the console transport after starting Isaac.
+        from unittest.mock import patch
+        from custom_benchmark.adapters.xpolicylab import XPolicyLabAdapter
+        from custom_benchmark.adapters.policy_access_transport import PolicyAccessModelClient
+        with patch.object(PolicyAccessModelClient, "_request",
+                          return_value={"identity": {"policy_session_id": "probe"}}):
+            XPolicyLabAdapter.console("http://localhost", "probe")
+        from XPolicyLab.utils.process_data import encode_image_bit
+        from utils.rotations import euler_to_quat
         world = stack.enter_context(closing(SharedWorld(app)))
         world.prepare([a, b])
         with closing(world.open(a)) as first:
@@ -88,12 +168,13 @@ def main():
                 unchanged(frozen, snapshot(first))
                 move(first)
                 unchanged(restored, snapshot(second))
+        check_shared_contacts(world, root)
         world.prepare([shelf])
         with closing(world.open(shelf)) as third:
             move(third)
         world.close()
         print(json.dumps(dict(shared_gpu_probe="passed", cold_two_slots_s=cold,
-                              warm_reset_s=warm, solver_switch=True)), flush=True)
+                              warm_reset_s=warm, rack_contacts=True, solver_switch=True)), flush=True)
 
 
 if __name__ == "__main__":

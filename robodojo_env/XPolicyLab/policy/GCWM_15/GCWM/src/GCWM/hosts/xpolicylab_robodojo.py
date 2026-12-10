@@ -105,7 +105,9 @@ def dump_card(toolkit: NativeToolkit, cell: Cell, out_dir: Path) -> TaskCard:
             f"{round(start.pitch)} / {round(start.yaw)} / {round(start.roll)} deg"
         )
         opening = _opening(raw.get(f"{arm}_ee_joint_state"))
-        facts[f"{arm} gripper opening"] = f"{opening:.2f} (1 = open, 0 = closed)"
+        facts[f"{arm} gripper opening"] = f"{opening:.2f} (raw, 1 = open)"
+    facts["Jaw feedback"] = ("Measured joints, near 0.185 when closed."
+                             if record.get("joint_feedback") else "Rate-limited commands, near 0 when closed.")
     try:
         budget = int(toolkit._status().get("step_limit"))
     except (TypeError, ValueError):

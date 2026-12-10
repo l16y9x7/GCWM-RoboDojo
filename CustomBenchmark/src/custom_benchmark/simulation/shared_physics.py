@@ -53,7 +53,8 @@ class Physics:
             self.ticks[slot] += 1
             self.physics.update_transformations(True, True, False, False)
             ctx.scene.update(dt=dt)
-            # Contact reports belong to the most recently fetched scene.
+            # Consume this station's subscribed reports before its next step.
+            # Global get_contact_report() can still point at the default scene.
             if callback:
                 callback()
         if render:

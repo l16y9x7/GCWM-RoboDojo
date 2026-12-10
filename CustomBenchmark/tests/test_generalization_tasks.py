@@ -92,6 +92,23 @@ class GeneralizationTaskTests(unittest.TestCase):
             states[name]=replace(states[name],position=states[name].position+delta)
             self.assertFalse(assess(spec,states)['complete'])
 
+    def test_rack_reports_missing_support_separately_from_disturbance(self):
+        spec = build_task(TASK_IDS[1], 0, 1)
+        states = states_for(spec, True)
+        evaluator = make_evaluator(spec)
+        first, *_, last = spec.metadata['protected']
+        states[first].contacts = frozenset()
+        states[last].released = False
+        result = assess(spec, states, evaluator=evaluator)
+        self.assertEqual(result['score'], 50)
+        details = result['metrics']['neighbors']
+        self.assertEqual(details[first]['contacts'], [])
+        self.assertFalse(details[first]['ever_displaced_or_held'])
+        restored = assess(spec, states_for(spec, True), evaluator=evaluator)
+        self.assertTrue(restored['metrics']['neighbors'][first]['preserved'])
+        self.assertTrue(restored['metrics']['neighbors'][last]['ever_displaced_or_held'])
+        self.assertFalse(restored['checks']['neighbors_preserved'])
+
     def test_protected_objects_cannot_be_removed_then_restored(self):
         for task in TASK_IDS:
             spec=build_task(task,0,0);states=states_for(spec,True);evaluator=make_evaluator(spec)

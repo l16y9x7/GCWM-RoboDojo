@@ -268,12 +268,16 @@ def _delivered(state, tray, tray_name, inner, floor, metrics, *, upright):
     return bool(all(criteria.values()))
 
 
-def _unchanged(state, initial, support):
+def _unchanged(state, initial, support, detail=None):
     initial_pos = np.asarray(initial['position'])
     initial_rot = rotation_matrix(initial.get('quaternion', [1, 0, 0, 0]))
     angular = math.acos(float(np.clip((np.trace(initial_rot.T @ _rotation(state))-1)/2, -1, 1)))
-    return bool(np.linalg.norm(_position(state)-initial_pos) <= 0.020 and angular <= math.radians(15)
-                and _on(state, support))
+    displacement = float(np.linalg.norm(_position(state)-initial_pos))
+    if detail is not None:
+        detail.update(displacement_m=displacement, rotation_deg=math.degrees(angular),
+                      contacts=sorted(state.contacts), support_contact=support in state.contacts,
+                      released=bool(state.released), quiet=_quiet(state), upright=_upright(state))
+    return bool(displacement <= 0.020 and angular <= math.radians(15) and _on(state, support))
 
 
 def _separate(labels, states, margin=0.003):
@@ -295,14 +299,18 @@ class GeneralizationEvaluator:
     def reset(self):
         self.protected_violations = set()
 
-    def _protected(self, states, name, support):
+    def _protected(self, states, name, support, detail=None):
         state = states[name]
         initial = self.spec.objects[name]
         # Taking an unrelated item away and restoring it is still a violation.
         # Do not latch transient contact/velocity noise during initial settling.
         if np.linalg.norm(_position(state)-np.asarray(initial['position'])) > 0.020 or not state.released:
             self.protected_violations.add(name)
-        return name not in self.protected_violations and _unchanged(state, initial, support)
+        unchanged = _unchanged(state, initial, support, detail)
+        preserved = name not in self.protected_violations and unchanged
+        if detail is not None:
+            detail.update(ever_displaced_or_held=name in self.protected_violations, preserved=preserved)
+        return preserved
 
     def evaluate(self, states: Mapping, ctx):
         checks, metrics = {}, {}
@@ -358,7 +366,12 @@ class GeneralizationEvaluator:
         target = states[meta['target']]
         checks['target_delivered'] = _delivered(target, states[meta['tray']], meta['tray'], meta['tray_inner'],
                                                meta['tray_floor'], metrics['delivery'], upright=_upright(target))
-        checks['neighbors_preserved'] = all([self._protected(states,name,'rack') for name in meta['protected']])
+        # Visit every neighbor on every substep so a prior disturbance remains recorded.
+        neighbors = metrics['neighbors'] = {}
+        for name in meta['protected']:
+            neighbors[name] = {}
+            self._protected(states, name, 'rack', neighbors[name])
+        checks['neighbors_preserved'] = all(item['preserved'] for item in neighbors.values())
         metrics['target'] = meta['target']
         return 50.0*checks['target_delivered']+25.0*checks['neighbors_preserved']
 

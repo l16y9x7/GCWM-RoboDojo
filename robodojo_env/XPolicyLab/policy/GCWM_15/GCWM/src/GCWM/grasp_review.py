@@ -5,11 +5,11 @@ from __future__ import annotations
 import math
 
 from . import views
-from .hosts.robodojo_tools import HOLD_MIN_OPENING
+from .gripper import STROKE_MM, closure_width_m, joint_gap_mm
 
 
 def openings(state):
-    """Missing measurements must stay unknown. Zero means physically closed."""
+    """Raw feedback. Missing measurements must stay unknown."""
     result = {}
     for arm in ("left", "right"):
         value = state.get(f"{arm}_ee_joint_state")
@@ -55,12 +55,14 @@ def _active_grasps(actions):
     return starts
 
 
-def _warning(initial, current):
+def _warning(initial, current, joint_feedback=False):
     # These are reasons to inspect the images, never a physical failure verdict.
     if current is None:
         return None
-    if current <= HOLD_MIN_OPENING:
+    if closure_width_m(current, measured=joint_feedback) is None:
         return "nearly closed"
+    if joint_feedback and initial is not None:
+        initial, current = joint_gap_mm(initial) / STROKE_MM, joint_gap_mm(current) / STROKE_MM
     if initial is not None and initial - current >= max(0.005, initial * 0.25):
         return "opening narrowed"
     return None
@@ -131,9 +133,10 @@ def changed_grasp(capture, records, step, reviewed):
         initial = openings(capture.records[start].get("state") or {}).get(arm)
         if initial is None:
             continue
-        warning = _warning(initial, current.get(arm))
+        joint_feedback = capture.records[start].get("joint_feedback", False)
+        warning = _warning(initial, current.get(arm), joint_feedback)
         last_warning = reviewed.get((arm, start), (None, None))[1]
-        if warning and warning not in (_warning(initial, initial), last_warning):
+        if warning and warning not in (_warning(initial, initial, joint_feedback), last_warning):
             return f"{arm} gripper {warning} after closure; verify object retention"
     return None
 
@@ -149,7 +152,8 @@ def grasp_review(capture, records, step, failed, reviewed):
 
     end = max(i for i, r in actions.items() if _moved(r))
     current = measured(end)
-    warnings = {arm: _warning(measured(start).get(arm), current.get(arm))
+    joint_feedback = capture.records[end].get("joint_feedback", False)
+    warnings = {arm: _warning(measured(start).get(arm), current.get(arm), joint_feedback)
                 for arm, start in starts.items()}
     if not failed:
         starts = {arm: start for arm, start in starts.items() if warnings[arm]}
@@ -189,7 +193,9 @@ def grasp_review(capture, records, step, failed, reviewed):
         if not info:
             frames.append(dict(step=index, sim_step=None, openings=measured(index)))
 
-    lines = ["Grasp review. Measured opening ranges from 0 (closed) to 1 (open)."]
+    source = ("joint feedback, about 0.185 at closure" if joint_feedback
+              else "rate-limited command feedback, near zero at closure")
+    lines = [f"Grasp review. Measured opening is raw {source}. Verify retention visually."]
     for arm, start in starts.items():
         trail = []
         for index in [start - 1] + [i for i, r in actions.items() if i >= start and _moved(r)]:

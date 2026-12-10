@@ -318,6 +318,30 @@ def test_a_wide_support_keeps_the_requested_wrist_orientation(world, tmp_path):
         assert kin.rotation_error(before, after) > 170
 
 
+def test_gap_mm_uses_command_geometry_before_motion(world, tmp_path, monkeypatch):
+    scene, sam, _ = world
+    raw_obs = scene.get_obs
+    metadata = {"custom_benchmark": {"benchmark_id": "custom10"}}
+    monkeypatch.setattr(scene, "get_obs", lambda: {**raw_obs(), "additional_info": metadata})
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    for bad in (0, -1, 89, True, float("nan")):
+        with pytest.raises(ValueError, match="gap_mm"):
+            robot.set_gripper("left", robot.OPEN, gap_mm=bad)
+    with pytest.raises(ValueError, match="gap_mm"):
+        robot.move_to([.25, 0, .9], gripper=robot.OPEN, opening=.5, gap_mm=50)
+    with pytest.raises(ValueError, match="gap_mm"):
+        robot.preview_both(dict(gripper=robot.CLOSE, gap_mm=34), dict(hold=True))
+    assert scene.step_count == 0
+    assert robot.set_gripper("left", robot.OPEN, gap_mm=34).opening == pytest.approx(.5)
+    left = dict(gripper=robot.OPEN, gap_mm=88)
+    right = dict(xyz=[.25, -.15, .9], pitch=90, gripper=robot.OPEN, gap_mm=60)
+    assert robot.preview_both(left, right)["feasible"]
+    assert robot.move_both(left, right).reached
+    assert scene.grip["left"] == pytest.approx(1.)
+    assert scene.grip["right"] == pytest.approx(80 / 108)
+    assert robot._ledger.records[-1].summary["arms"]["right"]["gap_mm"] == pytest.approx(60.)
+
+
 def test_speed_opening_and_wait_via_policy(world, tmp_path):
     scene, sam, _ = world
     robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
@@ -1710,6 +1734,10 @@ def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiv
     assert robo.handoff(giver, "close").reached
     assert all(c[f"{giver}_ee_joint_state"] == [0.] for c in commands)
     commands.clear()
+    # A nominal 10 mm release exceeds the raw .12 command but would still
+    # squeeze the estimated 15 mm held span on the official interface.
+    with pytest.raises(ValueError, match="widen"):
+        robo.transfer(giver, "release", gap_mm=10, evidence="pads contact opposite faces")
     assert robo.transfer(giver, "release", opening=.5, evidence="pads contact opposite faces").reached
     x = -.25 if giver == "left" else .25
     assert robo.handoff(giver, "withdraw", dict(xyz=[x, -.15, .90], pitch=90, path="joint")).reached

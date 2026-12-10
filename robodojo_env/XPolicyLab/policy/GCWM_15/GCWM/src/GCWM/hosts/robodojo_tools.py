@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 
+from ..gripper import closure_width_m, measured_joints
 from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD, _grip_args, _speed, _wait_steps
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
@@ -116,15 +117,6 @@ PROBE_REACH_PX = 2.5
 PROBE_TABLE_SHARE = 0.25
 #: ``move_pose`` may take the half-turned pose (fingers swapped) only with a gripper this open.
 OPEN_FOR_HALF_TURN = 0.9
-#: Below this resolution the reading cannot distinguish a thin object from air.
-HOLD_MIN_OPENING = 0.01
-#: The width of what is held at a measured opening, metres: GRIP_ZERO_M + GRIP_SPAN_M x
-#: opening.  Fitted in a self-built simulation test scene to cubes of 3.0 and 3.5 cm held
-#: across two faces (openings 0.254 and 0.300) and across the diagonal (0.368 and 0.433) and
-#: to an 8 cm cylinder (0.711): all five within 0.5 mm.  The fingers' travel in the URDF, 0.088 m, is not the
-#: span: with it a 3.5 cm cube read 2.6 cm.
-GRIP_ZERO_M = kin.GRIP_ZERO_M
-GRIP_SPAN_M = kin.GRIP_SPAN_M
 
 
 # ---------------------------------------------------------------------------
@@ -740,23 +732,24 @@ def grip(
         last = now
         if _spent(status):
             break
-    return _grip_result(state, arm, command, before, steps, status)
+    return _grip_result(state, arm, command, before, steps, status,
+                        measured_joints(primitives._last_obs))
 
 
-def _grip_result(state, arm, command, before, steps, status):
+def _grip_result(state, arm, command, before, steps, status, joint_feedback):
     measured = _opening(state, arm)
     closing = command == 0.0
     holding = False
     width = None
     if closing:
-        holding = True if measured > HOLD_MIN_OPENING else None
-        if holding:
-            width = round(GRIP_ZERO_M + GRIP_SPAN_M * measured, 4)
+        width = closure_width_m(measured, measured=joint_feedback)
+        holding = True if width is not None else None
     return {
         "arm": arm,
         "gripper": "closed" if closing else "open",
         "opening": round(measured, 3),
         "opening_before": round(before, 3),
+        "opening_source": "joint" if joint_feedback else "limited_command",
         "holding": holding,
         "width_m": width,
         "steps_used": steps,
@@ -912,7 +905,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
             if a in stalled:
                 results[a]["blocked"] = True
         elif grips[a] is not None:
-            results[a] = _grip_result(state, a, grips[a], openings[a], steps, status)
+            results[a] = _grip_result(state, a, grips[a], openings[a], steps, status,
+                                      measured_joints(primitives._last_obs))
             # Stopped fingers can mean contact. Never report a requested opening
             # as complete solely because the fingers stopped moving.
             if not reason and grips[a] > 0 and abs(_opening(state, a) - grips[a]) > 0.03:
@@ -1566,9 +1560,6 @@ def locate(
 
 
 __all__ = [
-    "GRIP_SPAN_M",
-    "GRIP_ZERO_M",
-    "HOLD_MIN_OPENING",
     "HOME_MAX_ACTIONS",
     "HOME_TOL_RAD",
     "back_project",

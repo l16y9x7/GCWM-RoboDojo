@@ -428,13 +428,13 @@ class AuthoredColliderTests(unittest.TestCase):
 
 
 class TaskContactMonitorTests(unittest.TestCase):
-    def monitor(self):
+    def monitor(self, root='/World/env0'):
         monitor=_contacts_class()(1,{'item':'table','tray':'table'})
         layout=SimpleNamespace(get_instance_name=lambda env_idx,label:label,
-                              get_scene_object=lambda idx,name:SimpleNamespace(prim_path='/World/env0/'+name))
-        scene=SimpleNamespace(layout_manager=layout,env_roots=['/World/env0'],env_origins=[np.array([10,0,0])],
-                              _tables=[SimpleNamespace(prim_path='/World/env0/Table')])
-        robot=SimpleNamespace(type='target',SceneCfg=SimpleNamespace(prim_path='/World/env0/robot'),
+                              get_scene_object=lambda idx,name:SimpleNamespace(prim_path=root+'/'+name))
+        scene=SimpleNamespace(layout_manager=layout,env_roots=[root],env_origins=[np.array([10,0,0])],
+                              _tables=[SimpleNamespace(prim_path=root+'/Table')])
+        robot=SimpleNamespace(type='target',SceneCfg=SimpleNamespace(prim_path=root+'/robot'),
                               gripper_finger_links=('finger1','finger2'))
         sim=SimpleNamespace(post_physics_step_callback=Mock())
         old_callback=sim.post_physics_step_callback
@@ -470,6 +470,65 @@ class TaskContactMonitorTests(unittest.TestCase):
         monitor.end_action();monitor.begin_action([0],[False])
         self.assertFalse(monitor.is_held(0,'item'));self.assertFalse(monitor.contacts[0])
         monitor.stop()
+
+    def test_shared_reports_follow_physical_actor_paths_and_expire_each_substep(self):
+        monitors = [self.monitor('/World/envs/env_' + str(i)) for i in range(2)]
+        callbacks = []
+        def subscribe(callback):
+            callbacks.append(callback)
+            return object()
+        simulation = SimpleNamespace(subscribe_contact_report_events=subscribe)
+        for monitor, _, _ in monitors:
+            self.addCleanup(monitor.stop)
+            monitor.subscribe_scene_reports(simulation)
+            monitor.begin_action([0])
+        (first, clock0, _), (second, clock1, _) = monitors
+        pxr = _module('pxr', PhysicsSchemaTools=SimpleNamespace(intToSdfPath=str))
+        def report(slot, support, impulse=.1, other=None):
+            header = SimpleNamespace(actor0=f'/World/envs/env_{slot}/item/mesh',
+                                     actor1=f'/World/envs/env_{other if other is not None else slot}/{support}',
+                                     num_contact_data=1, contact_data_offset=0)
+            point = SimpleNamespace(impulse=[0,0,impulse], position=np.array([10.1,0,.8]))
+            for callback in callbacks:
+                callback([header],[point])
+            point.position[:] = 0  # simulate reuse of the native buffer
+        with patch.dict(sys.modules, {'pxr':pxr}):
+            report(0, 'tray')
+            clock0.post_physics_step_callback()
+            report(1, 'Table')
+            report(1, 'tray', other=0)
+            report(1, 'tray', impulse=0)
+            report(1, 'robot/finger1')
+            report(1, 'robot/finger2')
+            clock1.post_physics_step_callback()
+            self.assertEqual(second.contacts[0]['item'], {'table'})
+            self.assertTrue(second.is_held(0, 'item'))
+            np.testing.assert_allclose(second.get_support_points(0,'item','table')[0], [.1,0,.8])
+            clock1.post_physics_step_callback()
+            self.assertFalse(second.contacts[0])
+            self.assertFalse(second.is_held(0,'item'))
+            self.assertEqual(second.contact_substeps, 1)
+            self.assertEqual(first.contacts[0]['item'], {'tray'})
+            report(1, 'tray')
+            second.reset()
+            second.begin_action([0])
+            clock1.post_physics_step_callback()
+            self.assertFalse(second.contacts[0])
+            self.assertEqual(second.contact_substeps, 0)
+
+    def test_shared_report_errors_reach_simulation_instead_of_scoring_empty_contacts(self):
+        monitor, clock, _ = self.monitor()
+        self.addCleanup(monitor.stop)
+        with self.assertRaisesRegex(RuntimeError, 'subscribe'):
+            monitor.subscribe_scene_reports(SimpleNamespace(subscribe_contact_report_events=lambda cb: None))
+        monitor.subscribe_scene_reports(SimpleNamespace(subscribe_contact_report_events=lambda cb: cb))
+        monitor.begin_action([0])
+        with patch.dict(sys.modules, {'pxr':_module('pxr', PhysicsSchemaTools=object())}):
+            monitor._subscription([object()], [])
+        with self.assertRaisesRegex(RuntimeError, 'contact callback failed'):
+            clock.post_physics_step_callback()
+        monitor.stop()
+        self.assertIsNone(monitor._subscription)
 
 
 if __name__=='__main__':

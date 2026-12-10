@@ -175,7 +175,8 @@ def _motion_outcome(record, *, measurements: bool) -> dict:
     if measurements and summary.get("arms"):
         outcome["arms"] = summary["arms"]
     if measurements:
-        for key in ("dist_to_target_m", "opening_before", "opening", "estimated_depth", "lateral_error"):
+        for key in ("dist_to_target_m", "opening_before", "opening", "width_m", "holding",
+                    "estimated_depth", "lateral_error"):
             if summary.get(key) is not None:
                 outcome[key] = summary[key]
     if reason := (record.error or summary.get("reason") or summary.get("ik_error")):

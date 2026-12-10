@@ -37,6 +37,7 @@ import numpy as np
 
 from ..robodojo import STATEFUL_TOOLS as STATEFUL
 from ..grasp_review import openings
+from ..gripper import measured_joints
 from . import robodojo_tools as tools
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
@@ -141,6 +142,7 @@ class Steps:
         self.records.append(
             {
                 "state": _plain(obs.get("state") or {}),
+                "joint_feedback": measured_joints(obs),
                 "instruction": instruction_of(obs),
                 "truncated": bool(spent or status.get("over")),
                 "cameras": cameras,
@@ -372,6 +374,7 @@ class NativeToolkit:
             "truncated": record["truncated"],
             "state": {
                 "state": record["state"],
+                "joint_feedback": record["joint_feedback"],
                 "instruction": record["instruction"],
                 "cameras": record["cameras"],
             },

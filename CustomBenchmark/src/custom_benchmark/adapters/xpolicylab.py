@@ -32,7 +32,7 @@ def slimagent_wire_observation(observation: dict) -> dict:
     return {**observation, "additional_info": {**additional, "robodojo": status}}
 
 
-def enable_xpolicylab() -> None:
+def enable_xpolicylab(*, websocket: bool = True) -> None:
     root = project_root()
     checkout = root / "XPolicyLab"
     if not (checkout / "client_server/ws/model_client.py").is_file():
@@ -45,10 +45,14 @@ def enable_xpolicylab() -> None:
             locations.append(file)
         if any(not Path(p).resolve().is_relative_to(checkout.resolve()) for p in locations):
             raise RuntimeError(f"An external {name} is already imported; start a clean benchmark process")
-    for path in (root, checkout):
+    # Only the websocket client imports top-level client_server. Exposing
+    # checkout first would shadow the active engine's utils with XPolicyLab/utils.
+    runtime = str(root / "runtime")
+    for path in ((root, checkout) if websocket else (root,)):
         value = str(path)
         if value not in sys.path:
-            sys.path.insert(0, value)
+            index = sys.path.index(runtime) + 1 if runtime in sys.path else 0
+            sys.path.insert(index, value)
 
 
 class XPolicyLabAdapter:
@@ -74,7 +78,7 @@ class XPolicyLabAdapter:
     @classmethod
     def console(cls, base_url: str, session_id: str, *, token: str = "", timeout_s: float = 30,
                 observation_profile: str | None = None):
-        enable_xpolicylab()
+        enable_xpolicylab(websocket=False)
         from .policy_access_transport import CONTROL_KEY, PolicyAccessModelClient
         client = PolicyAccessModelClient(base_url, session_id, token=token, timeout_s=timeout_s)
         return cls(client, wait_marker=client.wait_marker or {CONTROL_KEY: "wait"}, prepare_supported=False,

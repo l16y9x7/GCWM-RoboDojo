@@ -233,7 +233,14 @@ class _Handle(NativeEpisode):
 
     def diagnostics(self):
         self.physics_time()
-        return deepcopy(super().diagnostics())
+        result = deepcopy(super().diagnostics())
+        monitor = self.env.placement_monitor
+        result["station_contacts"] = {
+            "physics_slot": self.slot,
+            "contact_substeps": monitor.contact_substeps,
+            "supports": {name: sorted(values) for name, values in monitor.contacts[0].items()},
+        }
+        return result
 
     def apply_action(self, action):
         self.physics_time()
@@ -397,6 +404,7 @@ class SharedWorld:
         robot.set_origin_endpose([slot])
         robot.set_robot_init_state([slot])
         task.placement_monitor.start(task.clock, task.scene_manager, task.robot_manager)
+        task.placement_monitor.subscribe_scene_reports(self.physics.simulation)
         task.reward_manager.initialize(task)
         task.reset(seed=[config.seed])
         task.reward_manager.init_state()
@@ -409,6 +417,10 @@ class SharedWorld:
             for _ in range(math.ceil(config.settle_seconds / env.dt)):
                 task.sim_step(render=False)
             task.reward_manager.step(env_idx_list=[0])
+        # All custom layouts start with supported items. Catch a broken contact
+        # stream before policy inference instead of scoring a blind station.
+        if config.settle_seconds > 0 and not task.placement_monitor.contact_substeps:
+            raise RuntimeError(f"No station contacts during initial settling (physics slot {slot})")
         self.obs.reset_station(slot)
         self.obs.warmup_cameras([slot])
 

@@ -1,5 +1,8 @@
 import unittest
 import copy
+import subprocess
+import sys
+from pathlib import Path
 from custom_benchmark.adapters.xpolicylab import XPolicyLabAdapter
 
 
@@ -17,6 +20,23 @@ class FakeClient:
 
 
 class PolicyAdapterTests(unittest.TestCase):
+    def test_shared_worker_keeps_private_utils_after_transport_setup(self):
+        root = Path(__file__).resolve().parents[1]
+        for websocket in (False, True):
+            with self.subTest(websocket=websocket):
+                subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+from importlib.util import find_spec
+sys.path.insert(0, str(Path('src').resolve()))
+from custom_benchmark.simulation.bootstrap import activate
+from custom_benchmark.adapters.xpolicylab import enable_xpolicylab
+activate('.')
+enable_xpolicylab(websocket=sys.argv[1] == 'True')
+assert Path(find_spec('utils.rotations').origin).resolve() == Path('runtime/utils/rotations.py').resolve()
+assert Path(find_spec('XPolicyLab.utils.process_data').origin).resolve() == Path('XPolicyLab/utils/process_data.py').resolve()
+""", str(websocket)], cwd=root, check=True)
+
     def custom_observation(self):
         return {"vision": {"cam_head": {"color": [1, 2, 3]}}, "state": {"left_ee_joint_state": [.2]},
                 "additional_info": {"frequency": 25, "custom_benchmark": {
