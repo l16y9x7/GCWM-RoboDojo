@@ -396,8 +396,9 @@ placed = plan.add_milestone("A placed", target="A on its support",
 plan.set_next(placed)
 ```
 
-Keep milestone IDs when revising the plan. Here both placements are active in the
-same stage. The left hand approaches A while the right approaches B. The final pose follows both.
+Keep IDs when revising. Here placements need separate evidence and can advance
+in parallel. If one set of evidence proves both, use one joint outcome instead.
+The final pose follows both; combine the two arms' required final state in one ID.
 
 ```json
 [
@@ -423,8 +424,10 @@ def build_harness_prompt(base_prompt: str) -> str:
         "# Structured milestone harness\n\n"
         "After inspecting the scene and any demo, register the requested outcomes in dependency order before motion. "
         "When planning or revising, group goals whose prerequisites are met into one stage if the two hands "
-        "can advance them together. Give each independently verifiable outcome its own ID and success condition. "
-        "Use one ID for a joint outcome, such as a required relation between two objects. "
+        "can advance them together. Merge goals with shared prerequisites and acceptance evidence into one outcome; "
+        "keep separate IDs for different evidence or required ordering. "
+        "Keep supporting observations, mappings and calculations in Python variables. "
+        "Do not create milestones for individual motions or memorizing facts. "
         "Other ready IDs can advance alongside the focus set by `plan.set_next`.\n\n"
         "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
         "```text\n"
@@ -444,12 +447,14 @@ def build_harness_prompt(base_prompt: str) -> str:
         "Use critical milestones for requested outcomes; critical=False is for supporting steps. "
         "For independent goals on one move_both result r, call verify.check_result(left_id, r, arm='left') "
         "and verify.check_result(right_id, r, arm='right'). Use arm='both' once for a shared outcome. "
-        "To complete a critical outcome, call "
-        "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
-        "The review uses the current views. For a required crossing or change of support, "
-        "pass panels from before and after the transition. For other close-ups pass panels "
-        "as in robo.inspect_views. Only approval completes it. When asked for more evidence, "
-        "resubmit after a new view or a measurement of the claimed quantity answers the requested next_check. "
-        "If the outcome slips, record ok=False to reopen it.\n\n"
+        "Only approval completes a critical outcome. Submit sufficient evidence on the first check: "
+        "current views for a static result, before/after for a state or support change, and ordered process "
+        "frames for sequence, count or crossing claims. Reuse available frames and measurements. "
+        "For example, `panels=[dict(camera='cam_head', step=before), dict(camera='cam_head', step=after)]`, "
+        "using recorded step IDs; add needed wrist views or sim_step frames as in robo.inspect_views (up to 6 panels). "
+        "Assign `review = verify.check(id, ok=True, evidence=claim, panels=panels)`; "
+        "state the observed result and measurement method in claim. Reviews are returned automatically; do not print them. "
+        "After a rejection, answer next_check with new views or measurements before resubmitting. "
+        "Rephrasing the same claim is not new evidence. If the outcome slips, record ok=False to reopen it.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

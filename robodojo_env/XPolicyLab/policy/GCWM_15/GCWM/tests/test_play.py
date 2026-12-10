@@ -128,7 +128,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "## Plan and act" in contract
     assert "partial credit" in flat and "highest attainable tier" in flat
     assert "all-or-nothing" in flat and "full goal" in flat
-    assert "combine geometry, path checks and safe motion in one call" in flat and "Reuse stable measurements" in flat
+    assert "independent observations for the same decision in one Python call" in flat
+    assert "robo.inspect_views(panels)" in flat and "stable measurements" in flat
     assert "Recheck disturbed milestones" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
@@ -136,7 +137,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Stop at the first suitable path" in flat and "Avoid Cartesian grids" in flat
     assert "gripper-only side takes dict(gripper=robo.OPEN) or CLOSE" in flat
     assert "before the first tool call" not in contract
-    assert "inspect it first and wait for the result" in flat
+    assert "interpret an image or review before proceeding" in flat
     assert '"skill":"Pick","phase":"approach"' in flat and '"check":' in flat
     assert '"grasp_xyz":"p"' in flat and "point_2d" not in flat
     assert '"grasp_depth_m":"d"' in flat and "along the entry direction" in flat
@@ -145,10 +146,10 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "skill dictionary as your own execution guide" in flat
     assert "using only the listed APIs" in flat
     assert "implement Pick with arm motions and gripper commands" in flat
-    assert "For any skill" in flat and "pause even when reached=True" in flat
-    assert "Use an automatic review immediately" in flat and "without a review" in flat
+    assert "even with reached=True" in flat and "reopens a regressed milestone" in flat
+    assert "Read the diagnosis before choosing the next action" in flat
     assert "verify.check(milestone_id, ok=False, evidence=...)" in flat
-    assert "Omit image_return" in flat
+    assert "Normally omit image_return" in arm_contract(budget_s=60, max_env_steps=100, images="on-sim-step")
     assert "MoveTo" not in flat and "fixed base" in flat
     assert "Transfer, Insert and Home" in flat and "robo.transfer(giver, stage" in flat
     assert "robo.handoff" not in flat and "robo.preview_home" not in flat
@@ -164,18 +165,18 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "give both arms targets in the same `robo.move_both` call" in flat
     assert "back out with the jaws open and realign to its new pose" in flat
     assert "small test lift or a short pull" in flat and "fixed relative to both pads" in flat
-    assert "keep the grip and check from another angle" in flat
+    assert "keep the grip and check another angle" in flat
     assert "Separate release from the next approach" in flat
-    assert "End the call to inspect the review" in flat
+    assert "end the call" in flat and "Retry a failed approach only after a material change" in flat
     assert "first sign of trouble by step and frame" in flat
-    assert "another wrist view only when needed" in flat
+    assert "If the view is unclear, inspect another angle" in flat
     assert "'close' keeps the giver gripping" in flat
     assert "robo.demo()" in flat and "reference scenes" in flat
-    assert "robo.demo(start=30, end=60, count=6)" in flat and "gripper events" in flat
-    assert "Opening alone is inconclusive" in flat and "confirmed=True" in flat
+    assert "robo.demo(frames=" in flat and "start/end/count" in flat and "gripper events" in flat
+    assert "confirmed=True only after visual confirmation" in flat
     assert "Zero opening can still hold" not in flat
-    assert "'release' with evidence describing the secure grasp" in flat
-    assert "Verify the object follows the receiver" in flat
+    assert "'release' with evidence of secure contact" in flat
+    assert "Test that the object follows the receiver" in flat
     assert "## Additional Robot-specific Guidance" not in contract
     assert "Keep actions that require inspecting a result" not in contract
     # the final state comes from the task description, not from a fixed rule
@@ -183,7 +184,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "do not open, withdraw or home" in flat
     assert "both arms are home" not in flat and "fully open" not in flat
     assert "### Insert, Transfer and Home" in contract
-    assert "Insert only after alignment is confirmed" in contract
+    assert "See the tip relative to the entrance before insertion" in contract
     assert "max_context_images" not in contract
     assert "head view and both wrist views" not in contract
     assert "vertically downward orientation" not in contract

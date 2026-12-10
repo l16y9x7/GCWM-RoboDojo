@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
+from .feedback import compact_feedback_output
 from .execution_review import (
     GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
@@ -818,7 +819,7 @@ def run_openai_agent(
     give_up_requests = 0
     milestone_requests = 0
     recorder = getattr(arm_toolkit, "milestone_recorder", None)
-    last_declines: dict[int, tuple[bytes, dict]] = {}
+    declined_evidence: dict[int, dict[bytes, dict]] = {}
     used_models = [model]
     require_action = False
     reviewed_steps: set[int] = set()
@@ -954,15 +955,19 @@ def run_openai_agent(
             messages = visual_request(MILESTONE_PROMPT, context, image_part(live))
             if extra is not None:
                 messages[-1]["content"].append(image_part(extra))
-            # Only reuse an actual decline for identical evidence. Service failures can be retried.
-            digest = hashlib.sha256(messages[-1]["content"][0]["text"].encode())
+            # Remember declined evidence for this episode, including earlier submissions.
+            # A reordered dictionary is not new evidence. The key still includes the
+            # target, claim, physical state, measurements and actual image bytes.
+            digest = hashlib.sha256(json.dumps(context, ensure_ascii=False, sort_keys=True,
+                                               default=str).encode())
             digest.update(live)
             if extra is not None:
                 digest.update(extra)
             signature = digest.digest()
-            previous = last_declines.get(item["id"])
-            if previous and previous[0] == signature:
-                decision = previous[1]
+            previous = declined_evidence.get(item["id"], {}).get(signature)
+            if previous is not None:
+                decision = {**previous, "reused": True}
+                event("milestone_review_reused", call_id=call_id, milestone_id=item["id"], step=step)
             else:
                 reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
                                             milestone_id=item["id"])
@@ -970,9 +975,12 @@ def run_openai_agent(
                     decision = {"milestone_id": item["id"], "step": step,
                                 "reason": reason, **detail}
                     if detail["verdict"] == "approved":
-                        last_declines.pop(item["id"], None)
+                        declined_evidence.pop(item["id"], None)
                     else:
-                        last_declines[item["id"]] = signature, decision
+                        history = declined_evidence.setdefault(item["id"], {})
+                        history[signature] = decision
+                        if len(history) > 16:
+                            history.pop(next(iter(history)))
         except (TypeError, ValueError, IndexError) as exc:
             decision["reason"] = str(exc)[:400]
         except Exception as exc:
@@ -1278,6 +1286,8 @@ def run_openai_agent(
                     )
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
+                    if name == "python":
+                        result.result = compact_feedback_output(result.result)
                 if pause := result.result.get("motion_pause"):
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
                 if stopped_call is None and (result.images or not result.ok or pause or result.review_images):

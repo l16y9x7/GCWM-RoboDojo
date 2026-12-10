@@ -35,7 +35,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
     actions = iter([
         ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
-        ("python", {"code": "for _ in range(2):\n    v.check(1, ok=True, evidence='appears stable')"}),
+        ("python", {"code": "for _ in range(2):\n    print(v.check(1, ok=True, evidence='appears stable'))"}),
         ("finish", {"status": "success", "summary": "looks done"}),
         ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
         ("finish", {"status": "success", "summary": "edge checked"}),
@@ -72,6 +72,10 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert "gpt-6.2-" not in json.dumps(feedback).lower()
     assert "gpt-6.2-" not in (work / "harness/plan.json").read_text().lower()
     assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
+    assert feedback[1]["milestone_reviews"][1]["reused"] is True
+    assert "appears stable" in feedback[1]["stdout"]
+    assert "Edge occluded." not in feedback[1]["stdout"]
+    assert "see milestone_reviews[" in feedback[1]["stdout"]
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
     assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
@@ -79,6 +83,81 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     metered = [e for e in events if e.get("role") == "milestone_verifier"]
     assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
     assert all(e["model"] == "gpt-6.2-sol" and e["usage"]["prompt"] == 12 for e in metered)
+
+
+def test_declined_milestone_reuses_old_evidence_but_accepts_new_evidence(robot, tmp_path, monkeypatch):
+    from GCWM.play import _use_workspace
+    from GCWM import views
+
+    work, run = tmp_path / "workspace", tmp_path / "run"
+    seed_workspace(work)
+    tools = ArmToolkit(robot, workspace=work, images="on-sim-step", feedback="pure")
+    recorder = MilestoneRecorder(robot, work, run)
+    tools.milestone_recorder, tools.image_context_provider = recorder, recorder.drain
+    state = {"step": 1, "truncated": False, "left_tcp": [0, 0, 0]}
+    cameras = views.snapshot(robot, 1)
+    monkeypatch.setattr(robot, "_summary_dict", lambda: dict(state))
+    monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
+    monkeypatch.setattr(views, "snapshot", lambda *_: dict(cameras))
+    check = "v.check(1, ok=True, evidence='appears stable')"
+    actions = [
+        "import harness\np=harness.Plan(); v=harness.Verify()\np.add_milestone('secured', target='load stable')\n" + check,
+        check,  # Invalid reviewer output is retriable.
+        check,
+        "v.check(1, ok=True, evidence='contact edge observed')",
+        check,  # Switching back to already rejected evidence is not a new review.
+        "p.revise(1, target='load stable and released', reason='release also needs evidence')\n" + check,
+        check,  # Physical state changes in post().
+        check,  # Live image changes in post().
+        check,  # New measured evidence changes in post().
+        check,
+    ]
+    calls, reviews = [], []
+    stopped = False
+
+    def post(url, body, timeout):
+        nonlocal stopped
+        if "tools" not in body:
+            reviews.append(body["messages"][-1]["content"])
+            decision = {"verdict": "insufficient_evidence", "reason": "Contact edge occluded.",
+                        "next_check": "Show the contact edge."}
+            message = {"content": "unavailable" if len(reviews) == 1 else json.dumps(decision)}
+        else:
+            index = len(calls)
+            if index == len(actions):
+                stopped = True
+                return 200, {"choices": [{"message": {"content": ""}}]}
+            calls.append(body)
+            if index == 6:
+                state["left_tcp"] = [0, 0, 0.01]
+            elif index == 7:
+                image = io.BytesIO()
+                Image.new("RGB", (640, 480), (11, 22, 33)).save(image, "PNG")
+                cameras["cam_head"] = image.getvalue()
+            elif index == 8:
+                robot._ledger._records.append(CallRecord(
+                    0, "locate", {"text_prompt": "load", "camera": "cam_head"}, 0, 0, True, False,
+                    summary={"found": True, "center_xyz": [0, 0, 0.03]},
+                ))
+            message = {"content": "", "tool_calls": [{"id": str(index), "type": "function",
+                       "function": {"name": "python", "arguments": json.dumps({"code": actions[index]})}}]}
+        return 200, {"choices": [{"message": message}], "usage": {"prompt_tokens": 10, "completion_tokens": 1}}
+
+    with _use_workspace(work):
+        import harness.events
+        harness.events.bind(recorder)
+        stats = run_openai_agent("task", [], tools, model="offline", base_url="offline", api_key=None,
+                                 max_turns=len(actions), budget_s=120, out_dir=run, transport=post,
+                                 should_stop=lambda: stopped,
+                                 review_plan=lambda: {"task_instruction": "Secure the load."})
+    assert stats["milestone_review_requests"] == len(reviews) == 7
+    assert stats["input_tokens"] == 170
+    plan = json.loads((work / "harness/plan.json").read_text())
+    assert plan["milestones"][0]["status"] == "active"
+    assert plan["milestones"][0]["acceptance"]["reused"] is True
+    events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+    reused = [e for e in events if e["type"] == "milestone_review_reused"]
+    assert [e["call_id"] for e in reused] == ["2", "4", "9"]
 
 
 def test_review_compares_to_last_kept_frame_and_preserves_endpoints():

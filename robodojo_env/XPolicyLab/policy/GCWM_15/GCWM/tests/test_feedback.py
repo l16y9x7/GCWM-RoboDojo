@@ -1,0 +1,71 @@
+"""Only exact structured echoes may be compacted; diagnostics remain intact."""
+
+import ast
+import json
+
+from GCWM.feedback import compact_feedback_output
+
+
+def test_printed_verification_keeps_claim_and_checkpoint_but_references_same_acceptance():
+    review = {"milestone_id": 3, "step": 87, "verdict": "insufficient_evidence",
+              "reason": "Need the earlier view.", "next_check": "Show the before panel."}
+    record = {"milestone": "Both objects placed", "milestone_id": 3, "ok": None,
+              "plan_status": "active", "evidence": "The actor's placement claim.",
+              "acceptance": review, "checkpoint": {"id": "checkpoint_0003"}}
+    printed = repr(record) + "\n"
+    reply = {"milestone_reviews": [review], "stdout": printed, "value": repr(record)}
+    actual = compact_feedback_output(reply)
+    expected = {**record, "acceptance": "see milestone_reviews[0]"}
+    assert ast.literal_eval(actual["stdout"]) == expected
+    assert ast.literal_eval(actual["value"]) == expected
+    assert actual["stdout"].endswith("\n")
+    assert reply["stdout"] == printed and record["acceptance"] == review
+
+
+def test_standalone_python_json_and_pretty_printed_duplicates_are_removed():
+    review = {"milestone_id": 2, "verdict": "approved", "reason": "Both are clear."}
+    motion = {"action": "move_both", "reached": True, "arms": {"left": {"opening": 0.04}}}
+    for printed in (repr(review), json.dumps(review), json.dumps([review], indent=2),
+                    repr(motion), json.dumps(motion, indent=2)):
+        actual = compact_feedback_output({"milestone_reviews": [review], "motion": motion,
+                                          "stdout": printed + "\n", "value": printed})
+        assert actual["stdout"] == ""
+        assert "value" not in actual
+        assert actual["milestone_reviews"] == [review] and actual["motion"] == motion
+
+
+def test_mixed_output_keeps_custom_diagnostics_errors_and_extra_fields():
+    motion = {"action": "move_to", "reached": False, "reason": "blocked"}
+    richer = {**motion, "my_measurement": 0.008}
+    stdout = ("chosen left arm\n" + repr(motion) + "\n" + repr(richer) + "\n"
+              "motion: " + repr(motion) + "\nMoveResult(reached=False, reason='blocked')\n")
+    actual = compact_feedback_output({"motion": motion, "stdout": stdout,
+                                      "stderr": "warning\n", "error": "a later exception"})
+    assert actual["stdout"] == stdout.replace(repr(motion) + "\n", "", 1)
+    assert actual["stderr"] == "warning\n" and actual["error"] == "a later exception"
+
+
+def test_no_rewrite_when_review_changed_or_type_differs_or_literal_is_incomplete():
+    review = {"milestone_id": 2, "verdict": "approved", "step": 10}
+    motion = {"action": "move_to", "reached": True}
+    examples = [repr({"acceptance": {**review, "step": 9}}),
+                repr({**motion, "reached": 1}), repr(review)[:-3] + "...",
+                repr(motion) + " # compare against next action",
+                repr(motion) + "\n# compare against next action",
+                "{\"acceptance\": " + json.dumps(review) + ",\nextra diagnostics\n}"]
+    for printed in examples:
+        reply = {"milestone_reviews": [review], "motion": motion, "stdout": printed, "value": printed}
+        assert compact_feedback_output(reply) == reply
+
+
+def test_no_automatic_feedback_means_output_stays_untouched():
+    reply = {"stdout": "{'verdict': 'approved'}\n", "value": "{'reached': True}"}
+    assert compact_feedback_output(reply) is reply
+
+
+def test_nested_custom_and_mixed_multiline_output_is_not_partially_removed():
+    motion = {"action": "move_to", "reached": True}
+    printed = json.dumps({"my_history": [motion]}, indent=2) + "\n"
+    for stdout in (printed, "debug history\n" + printed):
+        reply = {"motion": motion, "stdout": stdout}
+        assert compact_feedback_output(reply) == reply

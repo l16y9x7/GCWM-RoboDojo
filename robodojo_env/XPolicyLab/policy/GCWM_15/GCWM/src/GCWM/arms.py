@@ -709,14 +709,27 @@ inclusive, up to 8 frames). Set example=2 to inspect another example.
 
 Each reply pairs a decision with its Python call.
 1. Report only new evidence or changed milestone status. Omit an empty update.
-2. For motion, give the skill and args for each independent role, e.g.
+2. Describe each skill's roles and intent once, e.g.
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","entry":"down","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"across rim"},"check":"pads straddle rim"}`
-   On continuation give ID, skill, phase, changed args and next check. For
-   queries, state the purpose. Use world metres or Python variables.
-3. Reuse measured geometry. In one Python call, chain reads, path checks and
-   motions while their return values determine the next action. Branch on the
-   measured result. End the call when the next decision needs a new image,
+   On continuation use one line with ID, skill, phase, changed args and next
+   check: `M2 · Pick · approach: correct y by +4 mm; inspect pad alignment.`
+   Keep exact numeric parameters in Python; do not repeat them in prose or
+   reprint the full dictionary. For queries, state only the purpose.
+3. Gather independent observations for the same decision in one Python call.
+   Reuse the latest overview and stable measurements. If you need close-ups,
+   group the relevant cameras or frames in one `robo.inspect_views(panels)`
+   sheet (up to 6 panels). Include any state reads, projections and path checks
+   you can already specify. For example, request both views needed to mark a
+   point together, then triangulate all marked points in the next call.
+4. Chain checks and motions when Python can branch on measured results. End
+   the call when you need to interpret an image or review before proceeding,
    e.g. after a test lift or before releasing a precisely placed object.
+   A successful preview of unchanged targets and starts can lead directly to
+   execution in the same call. Do not return just to ask whether to execute.
+   Stop the chain on refusal, partial motion, unexpected contact or review.
+5. Assign returned motion and verification results to variables. They are
+   included in tool feedback; do not print them or leave them as the final
+   expression. Print only new calculations or decision-relevant differences.
 
 ## Skills
 
@@ -754,7 +767,6 @@ paths conflict. For coupled motion, choose waypoints relative to the object and
 allow either arm to arrive first. On a clear route, carry a verified load directly
 above its destination. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
-Reassess after contact, lift, release or transfer.
 
 For uncertain reach or separation, preview both intended targets together with
 `robo.preview_both`. Rank candidates by clearance and test at most four total
@@ -763,6 +775,15 @@ Reuse checks only from unchanged starts.
 Inspect both outcomes. Grip commands act at motion start. Use dict(hold=True)
 to hold still. A moving side takes move_to args without arm. A gripper-only side
 takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz.
+
+With already chosen clear-route targets `left` and `right`:
+```python
+p = robo.preview_both(left, right)
+if p["feasible"]:
+    r = robo.move_both(left, right)
+else:
+    print("Revise path:", p.get("reason", "preview refused"))
+```
 
 ## Motion rules
 
@@ -947,12 +968,14 @@ FEEDBACK_NOTES = {
         "Python returns stdout, errors and the final expression. Motion feedback includes "
         "the last action's outcome, measured TCP xyz (metres) and "
         "gripper openings (0–1) where available. Use these with the overview. Read robo.state() "
-        "for additional fields. Print only new decision-relevant values."
+        "for additional fields. Milestone reviews are returned automatically. "
+        "Assign motion and verify results to variables; print only new decision-relevant values."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "
         "a trailing expression, the ledger of primitive calls made during "
-        "the call and the robot state."
+        "the call and the robot state. Milestone reviews are returned automatically. "
+        "Assign motion and verify results to variables; print only new decision-relevant values."
     ),
 }
 
