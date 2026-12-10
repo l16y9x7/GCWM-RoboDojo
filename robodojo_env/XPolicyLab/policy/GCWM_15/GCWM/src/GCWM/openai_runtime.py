@@ -185,12 +185,12 @@ def _milestone_caption(context: dict[str, Any]) -> str:
         lines.append(f"Check — {issue}")
     verification = milestone.get("verification") or {}
     decision = verification.get("acceptance") or {}
-    evidence_label = "Sol claim" if decision else ("Evidence" if verification else "Criterion")
+    evidence_label = "Claim" if decision else ("Evidence" if verification else "Criterion")
     seen = set()
     for label, value in (
         ("Target", milestone.get("target")),
         (evidence_label, verification.get("evidence") or milestone.get("evidence")),
-        (f"Astra ({decision.get('verdict')})", decision.get("reason")),
+        (f"Review ({decision.get('verdict')})", decision.get("reason")),
         ("Next check", decision.get("next_check")),
         ("Note", milestone.get("note")),
     ):
@@ -927,8 +927,8 @@ def run_openai_agent(
         from .views import snapshot
 
         item = payload["milestone"]
-        decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "verdict": "insufficient_evidence",
-                    "reason": "No valid Astra decision.", "next_check": "Retry verification with a current view."}
+        decision = {"milestone_id": item["id"], "verdict": "insufficient_evidence",
+                    "reason": "No valid review decision.", "next_check": "Retry verification with a current view."}
         robo = arm_toolkit.robo
         try:
             state = robo._summary_dict()
@@ -967,7 +967,7 @@ def run_openai_agent(
                 reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
                                             milestone_id=item["id"])
                 if detail and not over() and remaining() > 0:
-                    decision = {"milestone_id": item["id"], "model": ASTRA_MODEL, "step": step,
+                    decision = {"milestone_id": item["id"], "step": step,
                                 "reason": reason, **detail}
                     if detail["verdict"] == "approved":
                         last_declines.pop(item["id"], None)
@@ -984,7 +984,7 @@ def run_openai_agent(
         from .views import snapshot
 
         robo = arm_toolkit.robo
-        decision = {"model": GIVE_UP_MODEL, "approved": False}
+        decision = {"approved": False}
         try:
             state = robo._summary_dict()
             step = state["step"]
@@ -1006,7 +1006,7 @@ def run_openai_agent(
             return {**decision, "reason": "Could not verify the current scene. Continue or inspect it again."}
         if over() or remaining() <= 0:
             return {**decision, "reason": "The episode ended during review."}
-        return {**decision, "approved": approved is True, "reason": advice or "No valid decision from Astra."}
+        return {**decision, "approved": approved is True, "reason": advice or "No valid review decision."}
 
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
                  call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
@@ -1261,7 +1261,7 @@ def run_openai_agent(
                 t0 = time.perf_counter()
                 if mixed_give_up:
                     malformed += 1
-                    result = ArmResult({"error": "Send the give_up request alone so Astra can review the current scene."})
+                    result = ArmResult({"error": "Send the give_up request alone for review of the current scene."})
                 elif stopped_call is not None:
                     result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
                 elif problem:

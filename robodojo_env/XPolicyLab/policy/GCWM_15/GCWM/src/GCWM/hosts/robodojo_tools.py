@@ -842,7 +842,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff):
 
     if preview:
         return dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
-                    paired_targets=len(targets))
+                    paired_targets=len(targets),
+                    final_joints={a: list(targets[-1][a]) for a in ARMS})
 
     status: dict[str, Any] = {}
     steps = index = retries = 0

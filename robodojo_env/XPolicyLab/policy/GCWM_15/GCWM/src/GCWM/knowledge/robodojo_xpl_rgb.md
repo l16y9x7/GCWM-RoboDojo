@@ -60,7 +60,12 @@ approximate, especially near contact.
   tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
   the opening for SAM (two views, or supply plane_point). In world metres,
   offset runs from TCP to the leading tip. Direction points inward. Check
-  the match, align outside at align_xyz if needed, then insert. Depth and
+  the match. For a rigid load, register its visible tip after a test lift with
+  `robo.held_tip(arm, {camera: rc, ...}, step=N)`; use `use_held_tip=True`
+  after turning. If off centre, call Insert with current `views={camera:
+  [tip_rc, entrance_rc], ...}, step=N` on a clear path. Reobserve after
+  each withdrawal or lateral correction. If evidence stays weak or progress
+  stops, use the existing recovery review. Inspect seating before release. Depth and
   lateral error assume a rigid grasp and the supplied entrance. For a staged
   release use OPEN with an opening slightly above the current reading.
 - `steps_used` counts native actions, shared for paired moves. A rejected
@@ -113,6 +118,16 @@ approximate, especially near contact.
   For example, `fit = robo.triangulate([("cam_head", head_rc),
   ("cam_left_wrist", wrist_rc, step)])`. Inspect `fit["xyz"]`, ray angles
   and reprojection errors. A small error alone cannot establish identity.
+- For a fine approach, use `robo.approach_gap({"cam_head": [tip_h, face_h],
+  "cam_left_wrist": [tip_w, face_w]}, entry_dir, step=frame_step)`. Pick the
+  same physical moving feature (pad tip or carried edge) and visible destination in original pixels at the
+  same action endpoint. Set `pixel_error_px` to your picking uncertainty.
+  A positive `gap_m` puts the surface ahead along the world entry direction.
+  `lateral_delta_xyz` points from the moving feature toward its paired destination
+  across that axis. Compare it with available side clearance and `position_error_m`.
+  `error_m` estimates axial pixel error assuming
+  correct matches and calibration. Occlusion or an unknown result calls for
+  another view. Remeasure after motion.
 - Reuse reliable geometry while the scene is unchanged. After contact,
   recheck affected poses and support heights. For an occluded load compare
   its motion relative to the pads across views. Measure requested object

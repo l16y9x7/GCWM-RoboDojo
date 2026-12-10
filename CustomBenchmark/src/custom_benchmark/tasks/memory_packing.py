@@ -95,7 +95,7 @@ def _restore(seed, layout):
     extra, _ = _token(4)
     objects["unmatched"] = _object([.30, -.10, .002], extra)
     preview = public_prompt(task)
-    instruction = "Restore the memorized tray arrangement. Leave unmatched objects on the table."
+    instruction = "Now restore the memorized tray arrangement. Leave unmatched objects on the table."
     metadata = dict(kind="restore", tray="memory_tray", labels=[f"item_{i}" for i in range(4)],
                     goals=goals, distractors=["unmatched"], cell_half=[.081, .061], floor=.008,
                     scoring="20 points per correct released object, 20 for the complete stable arrangement")
@@ -143,7 +143,7 @@ def _order(seed, layout):
                     basket_half=[.090, .090], floor=.008,
                     scoring="100 for correct sorting, 0 otherwise")
     preview = public_prompt(task)
-    instruction = "Sort the objects into the trays shown on the card. Leave unmatched objects on the table."
+    instruction = "Now place each matched object in the tray you memorized for it. Leave unmatched objects on the table."
     return SceneSpec(task_id=task, objects=objects, instruction=instruction+"\n\n## Scoring\n\n"+TASK_PROMPTS[task][1], metadata=metadata,
                      step_limit=1800, preview_instruction=preview,
                      execution_poses={"order_card": {"position": [0, 0, -2], "quaternion": [1, 0, 0, 0]}})

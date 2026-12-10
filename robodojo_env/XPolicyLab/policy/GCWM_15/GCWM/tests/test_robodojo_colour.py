@@ -480,10 +480,117 @@ def test_geometry_batches_historical_wrists_and_rejects_weak_rays(world, tmp_pat
         robo.check_projection(xyz, "cam_left_wrist", overlay=True)
 
 
+def test_approach_gap_requires_current_matching_views_and_resolves_signed_distance(world, tmp_path):
+    scene, sam3, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    marks = np.array([[-.18, 0, .80], [-.12, .01, .80]])
+    views = {camera: robo.project(marks, camera) for camera in ("cam_head", "cam_left_wrist")}
+    axis = [1, 0, 0]
+    result = robo.approach_gap(views, axis, step=0)
+    assert result["status"] == "measured"
+    assert result["gap_m"] == pytest.approx(.06)
+    assert result["lateral_offset_m"] == pytest.approx(.01)
+    assert result["lateral_delta_xyz"] == pytest.approx([0., .01, 0.], abs=1e-8)
+    # Same two landmarks interpreted as a load edge and a slot reference:
+    # reversing the moving and fixed marks reverses the guidance.
+    swapped = robo.approach_gap({cam: rc[::-1] for cam, rc in views.items()}, axis, step=0)
+    assert swapped["lateral_delta_xyz"] == pytest.approx([0., -.01, 0.], abs=1e-8)
+    assert swapped["gap_m"] == pytest.approx(-.06)
+    assert 0 < result["error_m"] < result["gap_m"]
+    reverse = robo.approach_gap(views, [-2, 0, 0], step=0)
+    assert reverse["gap_m"] == pytest.approx(-.06)
+    assert robo.approach_gap(views, [0, 0, 1], step=0)["status"] == "unknown"
+    assert robo.approach_gap({"cam_head": views["cam_head"]}, axis, step=0)["status"] == "unknown"
+    bad = dict(views)
+    bad["cam_left_wrist"] = views["cam_left_wrist"] + [30, 30]
+    assert robo.approach_gap(bad, axis, step=0)["status"] == "unknown"
+    bounded = robo.approach_gap(views, axis, step=0, pixel_error_px=4)
+    assert bounded["error_m"] == pytest.approx(2 * result["error_m"])
+    assert robo.move_to([-.25, -.15, .90], arm="left", pitch=90).reached
+    assert robo.approach_gap(views, axis, step=0)["status"] == "unknown"
+
+
+def test_held_tip_prediction_and_release(world, tmp_path):
+    scene, sam, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    point = np.array([-.18, 0, .80])
+    marks = {cam: robo.project(point, cam) for cam in ("cam_head", "cam_left_wrist")}
+    assert robo.held_tip("left", marks, step=0)["xyz"] == pytest.approx(point)
+    assert not robo.contact_view("left", point, point + .01)["feasible"]
+    before = robo.state().left
+    local = kin.rot_from_quat(before.eef_quat).T @ (point - before.tcp_pos)
+    assert robo.move_to([-.25, -.15, .90], arm="left", pitch=90).reached
+    after = robo.state().left
+    predicted = np.asarray(after.tcp_pos) + kin.rot_from_quat(after.eef_quat) @ local
+    assert robo.held_tip("left")["xyz"] == pytest.approx(predicted)
+    robo.set_gripper("right", robo.OPEN)
+    assert robo.held_tip("left")["status"] == "predicted"
+    robo.set_gripper("left", robo.OPEN)
+    assert robo.held_tip("left")["status"] == "unknown"
+
+
+def test_place_compares_both_visible_edges(world, tmp_path):
+    scene, sam, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    refs = np.array([[-.18, -.02, .8], [-.18, .02, .8]])
+    cameras = ("cam_head", "cam_left_wrist")
+
+    def measure(edge, ref):
+        marks = {cam: robo.project([edge, ref], cam) for cam in cameras}
+        return robo.approach_gap(marks, [0, 0, -1], step=0)
+
+    flat = [measure(ref + [.008, 0., .030], ref) for ref in refs]
+    for m in flat:
+        assert m["status"] == "measured" and m["gap_m"] == pytest.approx(.030)
+        assert m["lateral_delta_xyz"] == pytest.approx([-.008, 0., 0.], abs=1e-8)
+
+    # A rigid tilt around the first edge changes the second edge's support gap.
+    angle = np.deg2rad(20.)
+    far = refs[0] + [.008, .04 * np.cos(angle), .030 + .04 * np.sin(angle)]
+    tipped = measure(far, refs[1])
+    assert tipped["gap_m"] - flat[0]["gap_m"] == pytest.approx(.04 * np.sin(angle))
+    assert scene.step_count == 0
+
+
+def test_measured_insert_phases_and_stops():
+    from GCWM.contact import alignment_action
+    axis, entry = np.array([0., 0., -1.]), np.array([0., 0., .85])
+
+    def phase(tip, history=None, predicted=None):
+        m = dict(tip_xyz=tip, surface_xyz=entry, position_error_m=.0002)
+        return alignment_action(m, tip if predicted is None else predicted, entry, axis, .003, history)
+
+    close = entry + [.007, 0., .001]
+    assert phase(close)[0] == "retreat"
+    clear = entry + [.007, 0., .025]
+    step, delta = phase(clear, dict(phase="retreat", gap=.001, count=1))
+    assert step == "align" and delta == pytest.approx([-.007, 0., 0.])
+    assert phase(clear, dict(phase="align", drift=.007, count=2))[0] == "stop"
+    assert phase(clear + delta, dict(phase="align", drift=.007, count=2))[0] == "advance"
+    assert phase(clear, predicted=close)[0] == "stop"
+
+
+def test_contact_observer_and_measured_insert_preview(world, tmp_path):
+    scene, sam, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    tip = np.array([-.18, 0., .85])
+    entry = tip + [.001, 0., -.035]
+    pair = {cam: robo.project([tip, entry], cam) for cam in ("cam_head", "cam_left_wrist")}
+    pose = robo.contact_view("left", tip, entry)
+    assert pose["feasible"] and pose["move_both"]["right"] == {"hold": True}
+    assert robo.held_tip("left", {cam: rc[0] for cam, rc in pair.items()}, step=0)["status"] == "measured"
+    args = dict(arm="left", direction=[0, 0, -1], depth=.01, views=pair,
+                step=0, pixel_error_px=.1, preview=True)
+    assert robo.insert(entry, **args)["phase"] == "advance"
+    args["step"] = 1
+    assert not robo.insert(entry, **args)["feasible"]
+    assert scene.step_count == 0
+
+
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
     reference = api_reference(adapter.robot_cls)
-    for method in ("project", "intersect_plane", "triangulate", "check_projection", "preview_both"):
+    for method in ("project", "intersect_plane", "triangulate", "approach_gap", "check_projection", "preview_both"):
         assert f"robo.{method}(" in reference
     assert "there is no depth image" in reference and "views" in reference
     assert "sim_frames(step: int = -1, *, sim_step: int | None = None)" in reference

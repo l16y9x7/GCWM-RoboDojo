@@ -296,7 +296,7 @@ class ArmToolkit:
         }
         give_up = {
             "name": "give_up",
-            "description": "Ask Astra to review an early stop. Approval starts a checked return of both arms.",
+            "description": "Request approval to stop early. Approval starts a checked return of both arms.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -415,7 +415,7 @@ class ArmToolkit:
         if args.get("status") != "success":
             return ArmResult({"error": "Use finish for observed success or give_up for an early stop."})
         if self.milestone_recorder is not None and (pending := self.milestone_recorder.pending_acceptance()):
-            return ArmResult({"error": "Critical outcomes still need Astra approval before finish.",
+            return ArmResult({"error": "Critical outcomes still need approval before finish.",
                               "pending_milestones": pending})
         self.finish = {
             "status": str(args.get("status", "")),
@@ -785,6 +785,8 @@ Choose `dict(hold=True)` for a segment that calls for a stationary brace.
 Watch the grasp relative to the load and the working hand relative to its
 contact. If either slips, stop. Log drift and a revised brace (hand, contact and opposing
 direction) or another support in verify.check. Verify stability before continuing.
+For a confirmed rigid load whose working tip matters, mark it with `robo.held_tip`
+once. Recheck after contact and clear the mark on visible slip or a changed grasp.
 At the release cue, once the load is supported and the other arm is clear, use
 `robo.hold(arm, active=False)`, then open or withdraw as needed.
 
@@ -799,7 +801,10 @@ At the release cue, once the load is supported and the other arm is clear, use
 - For Pick, measure `grasp_depth_m` along the entry direction from the near edge
   of the chosen feature to the intended pad midpoint. Use that midpoint as
   `grasp_xyz`. Choose enough overlap for both pads while keeping the fingertips
-  and palm clear of surrounding surfaces. If clearance is tight, change the entry or grasp site.
+  and palm clear of surrounding surfaces. If depth is uncertain, views disagree,
+  or the target shifted, use `robo.approach_gap` on fresh views before advancing.
+  If the sign is unresolved, use `robo.contact_view` with a free wrist. Check
+  the proposed path, then re-mark both features after moving the observer.
 - Before entry, open slightly wider than the target at the grasp site along
   the closing axis. Leave clearance on both sides, enough for alignment
   uncertainty. Keep that gap through the approach. If clearance is tight, make
@@ -829,7 +834,7 @@ If it slipped, support the load and remeasure the grasp and tip offset.
 
 ### Unexpected outcomes
 
-Execution stops further motion on a failed return. Read Astra's diagnosis
+Execution stops further motion on a failed return. Read the diagnosis
 before choosing the next action. If a new image contradicts the expected
 change, even with reached=True, report `verify.check(milestone_id, ok=False,
 evidence=...)` and end the call. This also reopens a regressed milestone.
@@ -845,7 +850,11 @@ edge exposed. Separate release from the next approach; locate a lost object agai
 
 ### Placement
 
-Align while clear, then descend to support height plus the pad-to-bottom offset.
+Align while clear. For a tight fit use `robo.approach_gap` from a visible load edge
+to its intended seating point along the placement direction. Compare a second, spaced
+pair if the load can be skewed. Resolve lateral offset and angle outside the opening.
+The rim locates the entrance; confirm support separately before releasing.
+For an open placement, descend to support height plus the pad-to-bottom offset.
 Check finger, wrist and retreat clearance. Once supported, open fully where room
 allows; confirm disengagement before retreat after a partial release. Verify the
 requested relation and stability. Leave satisfactory work alone; inspect another
@@ -858,7 +867,9 @@ view before correcting an offset within measurement uncertainty.
   When releasing, ease the grip in place and check the object against the receiver.
   If it tips or slides, keep it supported and realign. Withdraw once it holds its pose.
 - Transfer in shared reach. Plan both contacts and space for pads, opening and
-  retreat, often from opposite sides. Change presentation if blocked; when staging,
+  retreat, often from opposite sides. In tight clearance, measure from the receiver's
+  pad to the exposed grasp site before closing. Confirm support before the giver opens.
+  Change presentation if blocked; when staging,
   leave the next contact exposed. Use `robo.transfer(giver, stage, ...)` one stage
   per observation: 'open' sets the receiver gap; 'approach' takes pose=dict(xyz=..., ...);
   'close' keeps the giver gripping. Inspect both wrists; keep the giver closed if
@@ -956,7 +967,7 @@ keep pursuing the full goal.""",
     """Call `finish` after all critical outcomes are approved and the required final state holds.
 If further progress appears impossible, call `give_up(reason, avoid=...)` with the
 observed blocker, attempts and remaining alternatives. Send this tool alone.
-Describe any held load and its clearance on the return path. On denial, use Astra's advice; on
+Describe any held load and its clearance on the return path. If denied, follow the review feedback. On
 approval both arms return home before termination. If homing stalls, inspect
 the scene and clear the path before requesting again.""",
 )

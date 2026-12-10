@@ -94,13 +94,13 @@ class MilestoneRecorder:
             "issue": issue,
             "note": str(payload.get("note") or item.get("last_note") or ""),
             "verification": verification,
-            "source": "astra_verification" if (verification or {}).get("acceptance") else "policy_self_check",
+            "source": "independent_verification" if (verification or {}).get("acceptance") else "policy_self_check",
         }
 
     def __call__(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         if kind == "milestone.accept":
             if self.review_completion is None:
-                return {"verdict": "insufficient_evidence", "reason": "Astra review unavailable; retry verification."}
+                return {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
             decision = self.review_completion(payload)
             item = payload["milestone"]
             if decision.get("verdict") == "approved":

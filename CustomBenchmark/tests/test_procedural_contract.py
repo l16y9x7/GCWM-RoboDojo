@@ -117,9 +117,11 @@ class NativeBoundaryTests(unittest.TestCase):
     def test_phase_instruction_replaces_cached_description_without_private_metadata(self):
         native=self.native('preview')
         first=native.observation()
-        self.assertIn('After 3 seconds',first['instruction'])
+        self.assertIn('For the first 3 seconds, observe',first['instruction'])
+        self.assertIn('0.04 seconds of simulation time',first['instruction'])
         native.env.phase='execution'
         second=native.observation()
+        self.assertTrue(second['instruction'].startswith('Now '))
         self.assertEqual(second['instruction'],native.env.spec.instruction)
         self.assertEqual(second['extra_info']['detailed_instruction'],native.env.spec.instruction)
         self.assertNotIn('PREVIEW ONLY',json.dumps(second))

@@ -18,10 +18,11 @@ TASK_PROMPTS = {
         "released and stable result.",
     ),
     "remembered_order_sorting": (
-        "First memorize the order on the white card at the far edge of the table. Each row shows "
+        "For the first 3 seconds, observe and memorize the order on the white card at the far "
+        "edge of the table. Each row shows "
         "an object icon with shape and color on the left, and its destination basket color on the "
-        "right.  After 3 seconds, place the corresponding items in front of you into the "
-        "corresponding trays. Leave any unmatched object on the table.",
+        "right. Then place the matching items into their trays. Leave any unmatched object on "
+        "the table. Each action step takes 0.04 seconds of simulation time.",
         "100 for correct sorting, 0 otherwise.",
     ),
     "insert_slider_into_rail": (
@@ -83,8 +84,8 @@ TASK_PROMPTS = {
         "conditions together.",
     ),
     "restore_compartment_positions": (
-        "First memorize the tray arrangement. After 3 seconds, restore the arrangement. Leave any "
-        "unmatched object on the table.",
+        "For the first 3 seconds, observe and memorize the tray arrangement. Then restore it. "
+        "Leave any unmatched object on the table. Each action step takes 0.04 seconds of simulation time.",
         "20 points for each correctly arranged item; 100 for completing all conditions together.",
     ),
 }

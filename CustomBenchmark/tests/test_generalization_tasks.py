@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from custom_benchmark.tasks.common import EvalContext, state_from_spec, validate_spec
+from custom_benchmark.tasks.common import EvalContext, rotation_matrix, state_from_spec, validate_spec
 from custom_benchmark.tasks.generalization import TASK_IDS, build_task, make_evaluator, solved_poses, validation_cases
 
 
@@ -144,6 +144,28 @@ class GeneralizationTaskTests(unittest.TestCase):
                         detail=result['metrics']['deliveries'][name]
                         self.assertGreater(detail['minimum_xy_clearance_m'],.01)
                         self.assertEqual(detail['failed_criteria'],[])
+
+    def test_sorted_block_can_rest_on_its_side_and_cylinder_needs_a_circular_end(self):
+        spec = build_task(TASK_IDS[2], 0, 0)
+        quarter_turn = [math.sqrt(.5), math.sqrt(.5), 0, 0]
+        for name, quaternion, passes in [('sort_item_2', quarter_turn, True),
+                                         ('sort_item_3', quarter_turn, False),
+                                         ('sort_item_3', [0, 1, 0, 0], True)]:
+            with self.subTest(name=name, quaternion=quaternion):
+                states = states_for(spec, True)
+                tray = spec.metadata['assignments'][name]
+                # Centre the rotated object on the tray floor so only orientation varies.
+                body = replace(states[name], quaternion=np.array(quaternion))
+                vertices = body.local_vertices @ rotation_matrix(quaternion).T
+                low, high = vertices.min(axis=0), vertices.max(axis=0)
+                position = body.position.copy()
+                position[1] = states[tray].position[1] - (low[1] + high[1])/2
+                position[2] = states[tray].position[2] + spec.metadata['tray_floor'] - low[2]
+                states[name] = replace(body, position=position)
+                result = assess(spec, states)
+                self.assertEqual(result['checks'][name+'_sorted'], passes)
+                self.assertEqual(result['metrics']['deliveries'][name]['failed_criteria'],
+                                 [] if passes else ['upright'])
 
     def test_actual_tilted_jittering_cargo_reports_motion_not_missing_contact(self):
         spec=build_task(TASK_IDS[2],0,0);states=states_for(spec,True)

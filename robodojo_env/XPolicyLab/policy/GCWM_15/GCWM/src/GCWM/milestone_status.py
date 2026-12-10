@@ -20,7 +20,7 @@ def milestone_status(value):
 def review_reason(milestone):
     """Keep unsuccessful checks visible independently of plan progress."""
     if (milestone.get("verification") or {}).get("acceptance"):
-        return None  # Astra already supplied a decision and next observation for this check.
+        return None  # The review already supplied a decision and next observation for this check.
     if (milestone.get("verification") or {}).get("ok") is False:
         return "failed"
     reason = milestone.get("issue") or milestone.get("status")

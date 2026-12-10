@@ -68,6 +68,8 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert stats["milestone_review_requests"] == 2 and stats["review_requests"] == 0
     assert stats["input_tokens"] == 5 * 20 + 2 * 12
     assert [len(parts) for parts in reviews] == [2, 3]  # text, overview, optional close-up
+    assert "astra" not in json.dumps(feedback).lower()
+    assert "astra" not in (work / "harness/plan.json").read_text().lower()
     assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
@@ -373,6 +375,7 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
     prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
+    assert "astra" not in prompt.lower()
     flat = " ".join(prompt.split())
     assert "shorter independent segment" in flat
     assert "Once its overview arrives, read the original in a later call" in flat
@@ -716,6 +719,7 @@ def test_give_up_requires_independent_astra_approval_and_measured_home(robot, tm
             assert len(actor_feedback) == 2 and all("alone" in f["error"] for f in actor_feedback)
         elif outcome != "episode_over":
             feedback = actor_feedback[0]
+            assert "model" not in feedback["give_up_review"]
             assert feedback["give_up_review"]["approved"] is expected_home
             if outcome == "denied":
                 assert feedback["give_up_review"]["reason"] == "Inspect the far edge."

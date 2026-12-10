@@ -237,16 +237,18 @@ def _relative_vertices(state, support):
     return (_world_vertices(state)-_position(support)) @ _rotation(support)
 
 
-def _delivered(state, tray, tray_name, inner, floor, metrics=None):
+def _delivered(state, tray, tray_name, inner, floor, metrics, *, upright):
     vertices = _relative_vertices(state, tray)
     lo, hi = vertices.min(axis=0), vertices.max(axis=0)
     lower, upper = -np.asarray(inner)/2+0.004, np.asarray(inner)/2-0.004
     criteria = {
         'released': bool(state.released), 'support_contact': tray_name in state.contacts,
-        'quiet': _quiet(state), 'upright': _upright(state), 'tray_upright': _upright(tray),
+        'quiet': _quiet(state), 'tray_upright': _upright(tray),
         'inside_xy': bool(np.all(lo[:2] >= lower) and np.all(hi[:2] <= upper)),
         'on_floor': abs(float(lo[2])-floor) <= 0.005,
     }
+    if upright is not None:
+        criteria['upright'] = upright
     if metrics is not None:
         def speed(value):
             value = np.asarray(value, dtype=float)
@@ -353,7 +355,9 @@ class GeneralizationEvaluator:
     def _rack(self, states, checks, metrics):
         meta = self.spec.metadata
         metrics['delivery'] = {}
-        checks['target_delivered'] = _delivered(states[meta['target']],states[meta['tray']],meta['tray'],meta['tray_inner'],meta['tray_floor'],metrics['delivery'])
+        target = states[meta['target']]
+        checks['target_delivered'] = _delivered(target, states[meta['tray']], meta['tray'], meta['tray_inner'],
+                                               meta['tray_floor'], metrics['delivery'], upright=_upright(target))
         checks['neighbors_preserved'] = all([self._protected(states,name,'rack') for name in meta['protected']])
         metrics['target'] = meta['target']
         return 50.0*checks['target_delivered']+25.0*checks['neighbors_preserved']
@@ -363,7 +367,13 @@ class GeneralizationEvaluator:
         metrics['deliveries'] = {}
         for name, zone in meta['assignments'].items():
             detail = metrics['deliveries'][name] = {}
-            checks[name+'_sorted'] = _delivered(states[name],states[zone],zone,meta['tray_inner'],meta['tray_floor'],detail)
+            state = states[name]
+            upright = None
+            if meta['initial'][name]['shape'] == 'cylinder':
+                # Both circular ends can support a standing cylinder.
+                upright = bool(abs(_rotation(state)[2, 2]) >= math.cos(math.radians(10)))
+            checks[name+'_sorted'] = _delivered(state, states[zone], zone, meta['tray_inner'],
+                                                meta['tray_floor'], detail, upright=upright)
         for zone in ('zone_a','zone_b'):
             names = [name for name,destination in meta['assignments'].items() if destination==zone]
             checks[zone+'_items_separate'] = _separate(names,states)

@@ -170,7 +170,7 @@ HARNESS_FILES = {
                         if not isinstance(decision, dict) or decision.get("verdict") not in (
                             "approved", "insufficient_evidence", "not_met"
                         ):
-                            decision = {"verdict": "insufficient_evidence", "reason": "Astra review unavailable; retry verification."}
+                            decision = {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
                         item["acceptance"] = decision
                         if decision["verdict"] != "approved":
                             status = "active"
@@ -407,7 +407,7 @@ same stage. The left hand approaches A while the right approaches B. The final p
 ]
 ```
 
-After Astra accepts A while B is still in progress, report only changed milestones.
+After A is approved while B is still in progress, report only changed milestones.
 
 ```json
 [
@@ -446,10 +446,10 @@ def build_harness_prompt(base_prompt: str) -> str:
         "and verify.check_result(right_id, r, arm='right'). Use arm='both' once for a shared outcome. "
         "To complete a critical outcome, call "
         "verify.check(id, ok=True, evidence=...) with the observed result and any measurement method. "
-        "Astra checks the current views independently. For a required crossing or change of support, "
+        "The review uses the current views. For a required crossing or change of support, "
         "pass panels from before and after the transition. For other close-ups pass panels "
-        "as in robo.inspect_views. Only approval completes it. When Astra requests evidence, "
-        "resubmit after a new view or a measurement of the claimed quantity answers its next_check. "
+        "as in robo.inspect_views. Only approval completes it. When asked for more evidence, "
+        "resubmit after a new view or a measurement of the claimed quantity answers the requested next_check. "
         "If the outcome slips, record ok=False to reopen it.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

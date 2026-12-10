@@ -68,6 +68,51 @@ def triangulate(observations):
                 consistent=(angle >= 5) & (errors.max(axis=-1) <= 5))
 
 
+def approach_gap(observations, direction, pixel_error_px):
+    """Signed separation from a visible moving feature to its destination along a world axis."""
+    axis = _points(direction, 3)
+    if axis.shape != (3,) or not np.isfinite(np.linalg.norm(axis)) or np.linalg.norm(axis) == 0:
+        raise ValueError("Supply one nonzero world direction pointing into the approach")
+    axis = axis / np.linalg.norm(axis)
+    if not np.isfinite(pixel_error_px) or pixel_error_px <= 0:
+        raise ValueError("pixel_error_px must be positive")
+    if any(np.shape(rc) != (2, 2) for _, rc in observations):
+        raise ValueError("Each view needs two original (row, col) pixels: moving feature, then destination")
+    try:
+        fit = triangulate(observations)
+    except ValueError as exc:
+        return {"status": "unknown", "reason": str(exc)}
+    result = {"min_ray_angle_deg": float(fit["angle_deg"].min()),
+              "max_reprojection_error_px": float(fit["error_px"].max())}
+    if not fit["consistent"].all():
+        return {**result, "status": "unknown", "reason": "Weak parallax or disagreeing pixel matches"}
+    tip, surface = fit["xyz"]
+    delta = surface - tip
+    gap = float(delta @ axis)
+    # Local sensitivity of the axial measurement to a pixel change in each view.
+    # Include both landmark-picking error and the observed reprojection residual.
+    increment = 1e-5
+    offsets = np.eye(3) * increment
+    error = 0.0
+    position_error = 0.0
+    for xyz, residuals in zip(fit["xyz"], fit["error_px"]):
+        jacobian = np.vstack([
+            ((project(view, xyz + offsets) - project(view, xyz - offsets)) / (2 * increment)).T
+            for view, _ in observations
+        ])
+        inverse = np.linalg.pinv(jacobian)
+        pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
+        error += float(np.abs(axis @ inverse) @ pixel_bounds)
+        position_error += float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
+    lateral = delta - gap * axis
+    result.update(gap_m=gap, error_m=error, position_error_m=position_error,
+                  tip_xyz=tip.tolist(), surface_xyz=surface.tolist(),
+                  lateral_offset_m=float(np.linalg.norm(lateral)), lateral_delta_xyz=lateral.tolist())
+    if abs(gap) <= error:
+        return {**result, "status": "unknown", "reason": "Gap is within the estimated pixel error"}
+    return {**result, "status": "measured"}
+
+
 def check_projection(view, xyz, observed, image):
     rc = project(view, xyz)
     result = dict(rc=rc, in_frame=np.all((rc >= 0) & (rc < view.shape), axis=-1))
