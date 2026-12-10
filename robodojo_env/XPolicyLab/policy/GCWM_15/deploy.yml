@@ -27,7 +27,9 @@ images: on-sim-step
 feedback: pure
 openai_options:
   execution_reviewer: true
-  execution_reviewer_model: gpt-6.2-astra
+  # Shared by execution review, milestone verification and early-stop approval.
+  # Set to null to follow the actor model.
+  execution_reviewer_model: gpt-6.2-sol
   execution_reviewer_reasoning_effort: high
   execution_reviewer_max_tokens: 4096
   execution_reviewer_timeout_s: 90

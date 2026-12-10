@@ -44,7 +44,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
 
     def post(url, body, timeout):
         if "tools" not in body:
-            assert body["model"] == "gpt-6.2-astra"
+            assert body["model"] == "gpt-6.2-sol"
             reviews.append(body["messages"][-1]["content"])
             decision = ({"verdict": "insufficient_evidence", "reason": "Edge occluded.",
                          "next_check": "Show the right wrist."} if len(reviews) == 1 else
@@ -62,14 +62,15 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     with _use_workspace(work):
         import harness.events
         harness.events.bind(recorder)
-        stats = run_openai_agent("task", [], tools, model="gpt-6.2-sol", base_url="offline", api_key=None,
+        stats = run_openai_agent("task", [], tools, model="offline-actor", base_url="offline", api_key=None,
+                                 execution_reviewer_model="gpt-6.2-sol",
                                  max_turns=7, budget_s=120, out_dir=run, transport=post,
                                  review_plan=lambda: {"task_instruction": "Secure the load."})
     assert stats["milestone_review_requests"] == 2 and stats["review_requests"] == 0
     assert stats["input_tokens"] == 5 * 20 + 2 * 12
     assert [len(parts) for parts in reviews] == [2, 3]  # text, overview, optional close-up
-    assert "astra" not in json.dumps(feedback).lower()
-    assert "astra" not in (work / "harness/plan.json").read_text().lower()
+    assert "gpt-6.2-" not in json.dumps(feedback).lower()
+    assert "gpt-6.2-" not in (work / "harness/plan.json").read_text().lower()
     assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
@@ -77,7 +78,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
     metered = [e for e in events if e.get("role") == "milestone_verifier"]
     assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
-    assert all(e["model"] == "gpt-6.2-astra" and e["usage"]["prompt"] == 12 for e in metered)
+    assert all(e["model"] == "gpt-6.2-sol" and e["usage"]["prompt"] == 12 for e in metered)
 
 
 def test_review_compares_to_last_kept_frame_and_preserves_endpoints():
@@ -148,7 +149,7 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
                      for key, name, args in next(turns)]
             message = {"tool_calls": calls}
         else:
-            assert body["model"] == "gpt-6.2-astra"
+            assert body["model"] == "gpt-6.2-sol"
             assert dispatched == ["wait", "move_pose"]
             reviews.append(body["messages"][-1]["content"])
             message = {"content": "Inspect the obstruction before continuing."}
@@ -156,7 +157,7 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
 
     stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
                              out_dir=tmp_path / "run", max_turns=4, budget_s=60, transport=post,
-                             execution_reviewer=True, execution_reviewer_model="gpt-6.2-astra")
+                             execution_reviewer=True, execution_reviewer_model="gpt-6.2-sol")
     assert stats["status"] == "completed" and stats["review_requests"] == len(reviews) == 1
     assert dispatched == ["wait", "move_pose", "wait", "wait"]
     feedback = {m["tool_call_id"]: json.loads(m["content"]) for m in replies[1] if m["role"] == "tool"}
@@ -638,7 +639,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
     ("give_up", "truncated_home"), ("give_up", "no_image"), ("give_up", "episode_over"),
     ("finish:stuck", "mixed"), ("give_up", "mixed"),
 ])
-def test_give_up_requires_independent_astra_approval_and_measured_home(robot, tmp_path, monkeypatch, entry, outcome):
+def test_give_up_requires_independent_approval_and_measured_home(robot, tmp_path, monkeypatch, entry, outcome):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
     reason = "The load is out of reach after the alternative approach."
     task = "Move the load to the support."
@@ -699,7 +700,7 @@ def test_give_up_requires_independent_astra_approval_and_measured_home(robot, tm
     assert stats["review_requests"] == 0 and not stats["errors"]
     if expected_review:
         body, timeout = reviews[0]
-        assert body["model"] == "gpt-6.2-astra" and body["reasoning_effort"] == "high"
+        assert body["model"] == "another-model" and body["reasoning_effort"] == "high"
         assert body["max_completion_tokens"] == 4096 and "max_tokens" not in body and timeout == 90
         context, image = body["messages"][1]["content"]
         evidence = json.loads(context["text"])

@@ -51,7 +51,7 @@ from typing import Any
 
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .execution_review import (
-    ASTRA_MODEL, GIVE_UP_MODEL, GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
+    GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
 )
 from .milestone_status import milestone_status, review_reason
@@ -863,25 +863,25 @@ def run_openai_agent(
         if timeout <= 0 or over():
             return "", None
         if milestone_id is not None:
-            expert_model, role, start_event = ASTRA_MODEL, "milestone_verifier", "milestone_review_start"
+            role, start_event = "milestone_verifier", "milestone_review_start"
             parse = parse_milestone
             milestone_requests += 1
         elif give_up:
-            expert_model, role, start_event = GIVE_UP_MODEL, "give_up_reviewer", "give_up_review_start"
+            role, start_event = "give_up_reviewer", "give_up_review_start"
             parse = parse_give_up
             give_up_requests += 1
         else:
-            expert_model, role, start_event = reviewer_model, "execution_reviewer", "execution_review_start"
+            role, start_event = "execution_reviewer", "execution_review_start"
             parse = parse_review
             review_requests += 1
-        if expert_model not in used_models:
-            used_models.append(expert_model)
-        body = {"model": expert_model, "messages": messages}
+        if reviewer_model not in used_models:
+            used_models.append(reviewer_model)
+        body = {"model": reviewer_model, "messages": messages}
         if reviewer_tokens:
             body[reviewer_token_field] = reviewer_tokens
         if reviewer_effort:
             body["reasoning_effort"] = reviewer_effort
-        metadata = dict(model=expert_model, reasoning_effort=reviewer_effort, request_round=request_rounds,
+        metadata = dict(model=reviewer_model, reasoning_effort=reviewer_effort, request_round=request_rounds,
                         step=step, call_id=call_id, image=label)
         if milestone_id is not None:
             metadata["milestone_id"] = milestone_id
@@ -1430,7 +1430,7 @@ def run_openai_agent(
             "extra_body": extra_body or {},
             "tool_choice": tool_choice,
             "execution_reviewer": execution_reviewer,
-            "execution_reviewer_model": reviewer_model if execution_reviewer else None,
+            "execution_reviewer_model": reviewer_model,
             "execution_reviewer_reasoning_effort": reviewer_effort,
             "execution_reviewer_max_tokens": reviewer_tokens,
             "execution_reviewer_timeout_s": execution_reviewer_timeout_s,
