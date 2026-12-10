@@ -1,0 +1,86 @@
+--- a/dmxapi-proxy.py
++++ b/dmxapi-proxy.py
+@@ -183,36 +183,43 @@
+         self.upstream = upstream.rstrip("/")
+         self.token = token
+ 
+-    def post_responses(self, body, auth, timeout_s=600):
++    def post_responses(self, body, auth, timeout_s=600, client_id=None):
+         data = json.dumps(body).encode()
+         headers = {"Content-Type": "application/json", "Authorization": auth or "Bearer " + (self.token or "")}
++        if client_id:
++            headers["X-Client-Request-Id"] = client_id
+         req = urllib.request.Request(self.upstream + "/responses", data=data, method="POST", headers=headers)
+         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+         try:
+-            with opener.open(req, timeout=timeout_s) as response:
+-                raw = response.read()
+-                try:
+-                    return response.status, json.loads(raw)
+-                except ValueError:
+-                    return response.status, raw.decode("utf-8", "replace")
++            response = opener.open(req, timeout=timeout_s)
+         except urllib.error.HTTPError as exc:
+-            raw = exc.read()
++            response = exc
++        with response:
++            raw = response.read()
+             try:
+-                return exc.code, json.loads(raw)
++                payload = json.loads(raw)
+             except ValueError:
+-                return exc.code, raw.decode("utf-8", "replace")
++                payload = raw.decode("utf-8", "replace")
++            # Forward only known trace headers. Never copy credentials or cookies.
++            ids = {key: response.headers[key] for key in (
++                "x-request-id", "request-id", "openai-request-id", "x-dmxapi-request-id",
++                "x-oneapi-request-id", "x-new-api-request-id",
++            ) if response.headers.get(key)}
++            return response.status, payload, ids
+ 
+ 
+ def make_handler(proxy):
+     class Handler(BaseHTTPRequestHandler):
+         protocol_version = "HTTP/1.1"
+ 
+-        def _reply(self, code, payload):
++        def _reply(self, code, payload, ids=None):
+             data = json.dumps(payload).encode() if not isinstance(payload, (str, bytes)) else (
+                 payload.encode() if isinstance(payload, str) else payload)
+             self.send_response(code)
+             self.send_header("Content-Type", "application/json")
+             self.send_header("Content-Length", str(len(data)))
++            for key, value in (ids or {}).items():
++                self.send_header(key, value)
+             self.end_headers()
+             self.wfile.write(data)
+ 
+@@ -230,15 +237,25 @@
+             chat_body = json.loads(self.rfile.read(length) or b"{}")
+             resp_body = convert_request(chat_body)
+             t0 = time.time()
+-            code, payload = proxy.post_responses(resp_body, self.headers.get("Authorization"))
++            client_id = self.headers.get("X-Client-Request-Id")
++            code, payload, ids = proxy.post_responses(
++                resp_body, self.headers.get("Authorization"), client_id=client_id)
++            body = payload if isinstance(payload, dict) else {}
++            body_id = body.get("request_id") or body.get("_request_id")
++            log(json.dumps(dict(event="model_request_ids", timestamp=time.time(), status=code,
++                                client_request_id=client_id, upstream_headers=ids,
++                                body_request_id=body_id, response_id=body.get("id"))))
+             log("model={} msgs={} tools={} effort={} -> upstream {} in {:.1f}s".format(
+                 chat_body.get("model"), len(chat_body.get("messages") or []),
+                 len(chat_body.get("tools") or []), chat_body.get("reasoning_effort"),
+                 code, time.time() - t0))
+             if code == 200 and isinstance(payload, dict):
+-                self._reply(200, convert_response(payload))
++                converted = convert_response(payload)
++                if isinstance(body_id, str):
++                    converted["request_id"] = body_id
++                self._reply(200, converted, ids)
+             else:
+-                self._reply(code if isinstance(code, int) else 502, payload)
++                self._reply(code if isinstance(code, int) else 502, payload, ids)
+ 
+         def log_message(self, fmt, *args):
+             pass

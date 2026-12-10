@@ -454,7 +454,8 @@ def build_harness_prompt(base_prompt: str) -> str:
         "using recorded step IDs; add needed wrist views or sim_step frames as in robo.inspect_views (up to 6 panels). "
         "Assign `review = verify.check(id, ok=True, evidence=claim, panels=panels)`; "
         "state the observed result and measurement method in claim. Reviews are returned automatically; do not print them. "
-        "After a rejection, answer next_check with new views or measurements before resubmitting. "
+        "The verifier can inspect images and geometry. For insufficient_evidence, keep the placement "
+        "and answer next_check with a new observation before resubmitting. "
         "Rephrasing the same claim is not new evidence. If the outcome slips, record ok=False to reopen it.\n\n"
     )
     return contract + MILESTONE_EXAMPLE + base_prompt

@@ -885,8 +885,9 @@ The rim locates the entrance; confirm support separately before releasing.
 For an open placement, descend to support height plus the pad-to-bottom offset.
 Check finger, wrist and retreat clearance. Once supported, open fully where room
 allows; confirm disengagement before retreat after a partial release. Verify the
-requested relation and stability. Leave satisfactory work alone; inspect another
-view before correcting an offset within measurement uncertainty.
+requested relation and stability. Aim inside the tolerance on first placement.
+Once placed, keep any valid result. Correct only a specific violation when
+the benefit justifies disturbing other progress. If uncertain, measure first.
 
 ### Insert, Transfer and Home
 

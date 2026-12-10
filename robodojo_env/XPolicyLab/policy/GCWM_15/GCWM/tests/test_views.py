@@ -3,6 +3,7 @@ import base64
 import inspect
 import io
 import json
+from copy import deepcopy
 from dataclasses import fields
 from types import SimpleNamespace
 
@@ -43,7 +44,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     reviews, feedback = [], []
 
     def post(url, body, timeout):
-        if "tools" not in body:
+        if body["model"] != "offline-actor":
             assert body["model"] == "gpt-6.2-sol"
             reviews.append(body["messages"][-1]["content"])
             decision = ({"verdict": "insufficient_evidence", "reason": "Edge occluded.",
@@ -85,6 +86,96 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert all(e["model"] == "gpt-6.2-sol" and e["usage"]["prompt"] == 12 for e in metered)
 
 
+@pytest.mark.parametrize(("mode", "rounds"), [
+    ("direct", 1), ("inspect", 3), ("over_limit", 3), ("forbidden", 1), ("write", 1),
+])
+def test_milestone_review_is_read_only_and_metered(robot, tmp_path, monkeypatch, mode, rounds):
+    from GCWM.play import _use_workspace
+
+    work, run = tmp_path / "workspace", tmp_path / "run"
+    seed_workspace(work)
+    toolkit = ArmToolkit(robot, workspace=work, images="on-sim-step", feedback="pure")
+    recorder = MilestoneRecorder(robot, work, run)
+    toolkit.milestone_recorder, toolkit.image_context_provider = recorder, recorder.drain
+    monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
+    monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
+    dispatched = []
+    monkeypatch.setattr(robot._backend, "execute_tool", lambda *args: dispatched.append(args))
+    actor, reviews = [], []
+
+    def call(key, name, **args):
+        return {"content": "", "tool_calls": [{"id": key, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    def post(url, body, timeout):
+        if body["model"] == "actor":
+            actor.append(deepcopy(body))
+            message = call("verify", "python", code=(
+                "import harness\np=harness.Plan(); v=harness.Verify()\n"
+                "p.add_milestone('secured', target='load stable')\n"
+                "v.check(1, ok=True, evidence='appears stable')"
+            )) if len(actor) == 1 else {"content": ""}
+        else:
+            reviews.append(deepcopy(body))
+            n = len(reviews)
+            if mode == "forbidden":
+                message = call("unsafe", "move_to", arm="left", xyz=[0, 0, 1])
+            elif mode == "write":
+                message = call("unsafe", "python", code="open('review-write', 'w').close()")
+            elif mode != "direct" and n == 1:
+                message = call("inspect", "show", camera="cam_head")
+            elif mode != "direct" and n == 2:
+                message = call("measure", "calculate", expression="40 - 17")
+            elif mode == "over_limit":
+                message = call("extra", "show", camera="cam_right_wrist")
+            else:
+                message = {"content": json.dumps({"verdict": "approved", "reason": "Stable support visible."})}
+        return 200, {"id": f"resp_{len(actor) + len(reviews)}", "choices": [{"message": message}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 2,
+                               "prompt_tokens_details": {"cached_tokens": 4}}}
+
+    with _use_workspace(work):
+        import harness.events
+        harness.events.bind(recorder)
+        stats = run_openai_agent("task", [], toolkit, model="actor", base_url="offline", api_key=None,
+                                 execution_reviewer_model="reviewer", out_dir=run, transport=post,
+                                 max_turns=3, budget_s=120, should_stop=lambda: len(actor) >= 2)
+
+    assert len(actor) == 2 and not dispatched and not robot._ledger.records
+    assert not (work / "review-write").exists()
+    assert len(reviews) == stats["milestone_review_requests"] == rounds
+    assert stats["requests"] == rounds + 2 and stats["review_requests"] == 0
+    assert stats["input_tokens"] == (rounds + 2) * 10
+    assert stats["cached_input_tokens"] == (rounds + 2) * 4
+    assert stats["output_tokens"] == (rounds + 2) * 2
+    names = {tool["function"]["name"] for tool in reviews[0]["tools"]}
+    assert {"show", "calculate", "locate", "triangulate", "approach_gap"} <= names
+    assert not names.intersection({"python", "move_to", "move_both", "set_gripper", "finish"})
+    events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
+    requests = [e for e in events if e["type"] == "request" and e.get("role") == "milestone_verifier"]
+    assert [e["review_round"] for e in requests] == list(range(1, rounds + 1))
+    assert all(e["usage"]["prompt"] == 10 for e in requests)
+    assert [e["response_id"] for e in requests] == [f"resp_{n+2}" for n in range(rounds)]
+    approved = mode in ("direct", "inspect")
+    assert bool(recorder.pending_acceptance()) is not approved
+    if rounds == 3:
+        assert not reviews[-1].get("tools")
+        history = reviews[-1]["messages"]
+        replies = [m for m in history if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in replies] == ["inspect", "measure"]
+        assert "error" not in replies[0]["content"], replies[0]["content"]
+        assert "23" in replies[-1]["content"]
+        images = [p for m in history if m["role"] == "user" and isinstance(m["content"], list) for p in m["content"]
+                  if p["type"] == "image_url"]
+        assert len(images) >= 2
+        original = base64.b64decode(images[-1]["image_url"]["url"].split(",", 1)[1])
+        assert original == robot._backend._capture.snapshot(1)["cam_head"]
+        assert [e["tool"] for e in events if e["type"] == "milestone_review_tool" and e["ok"]] == [
+            "show", "calculate",
+        ]
+        assert not any(m.get("tool_call_id") in ("inspect", "measure") for m in actor[-1]["messages"])
+
+
 def test_declined_milestone_reuses_old_evidence_but_accepts_new_evidence(robot, tmp_path, monkeypatch):
     from GCWM.play import _use_workspace
     from GCWM import views
@@ -117,7 +208,7 @@ def test_declined_milestone_reuses_old_evidence_but_accepts_new_evidence(robot, 
 
     def post(url, body, timeout):
         nonlocal stopped
-        if "tools" not in body:
+        if body["model"] == "offline-review":
             reviews.append(body["messages"][-1]["content"])
             decision = {"verdict": "insufficient_evidence", "reason": "Contact edge occluded.",
                         "next_check": "Show the contact edge."}
@@ -148,6 +239,7 @@ def test_declined_milestone_reuses_old_evidence_but_accepts_new_evidence(robot, 
         harness.events.bind(recorder)
         stats = run_openai_agent("task", [], tools, model="offline", base_url="offline", api_key=None,
                                  max_turns=len(actions), budget_s=120, out_dir=run, transport=post,
+                                 execution_reviewer_model="offline-review",
                                  should_stop=lambda: stopped,
                                  review_plan=lambda: {"task_instruction": "Secure the load."})
     assert stats["milestone_review_requests"] == len(reviews) == 7
@@ -417,7 +509,7 @@ def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp
         assert f"robo.{name}(" in skills and f"robo.{name}(" not in primitives
     assert "robo.handoff(" not in compact and "robo.preview_home(" not in compact
     assert "robo.move_to(" in primitives
-    assert "robo.move_both(left, right) -> DualMove" in compact
+    assert "robo.move_both(left, right, *, contact=None) -> DualMove" in compact
     assert "robo.wait(" in compact and "speed=" in compact
     assert "*, step=-1, sim_step=None" in compact
     assert "robo.intrinsics ->" in compact and "robo.KEEP = 0" in compact
@@ -780,7 +872,7 @@ def test_give_up_requires_independent_approval_and_measured_home(robot, tmp_path
     if expected_review:
         body, timeout = reviews[0]
         assert body["model"] == "another-model" and body["reasoning_effort"] == "high"
-        assert body["max_completion_tokens"] == 4096 and "max_tokens" not in body and timeout == 90
+        assert body["max_completion_tokens"] == 4096 and "max_tokens" not in body and 89 < timeout <= 90
         context, image = body["messages"][1]["content"]
         evidence = json.loads(context["text"])
         assert evidence["state"] == state and evidence["plan"] == plan and evidence["task"] == task

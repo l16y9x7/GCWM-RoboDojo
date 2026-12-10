@@ -110,13 +110,13 @@ def _is_model_request(method: str, path: str, headers) -> bool:
     )
 
 
-def _capture(raw) -> None:
+def _capture(raw) -> Path | None:
     if not isinstance(raw, (bytes, bytearray, str)) or _fallback is None:
         return
     try:
         body = json.loads(raw)
         if isinstance(body, dict) and ("messages" in body or "input" in body or "previous_response_id" in body):
-            save_request(_output_directory(), body)
+            return save_request(_output_directory(), body)
     except Exception as exc:
         # Recording must not cause a provider retry or stop an otherwise valid policy request.
         _LOG.warning("Could not archive model input (%s): %s", type(exc).__name__, exc)
@@ -129,7 +129,9 @@ def _install_httpx(httpx) -> None:
                 content = request.content
             except httpx.RequestNotRead:
                 return  # A streaming upload must remain available to the original transport.
-            _capture(content)
+            page = _capture(content)
+            if page is not None:
+                request.extensions["robodojo_prompt_page"] = page.name
 
     async def record_async(request):
         if _is_model_request(request.method, request.url.path, request.headers):

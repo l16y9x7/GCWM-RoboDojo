@@ -43,7 +43,9 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -77,6 +79,8 @@ NUDGE_TEXT = (
 
 #: ``post(url, json_body, timeout_s) -> (status_code, parsed_json_or_text)``.
 Transport = Callable[[str, dict[str, Any], float], tuple[int, Any]]
+# Keep the two-value transport contract and isolate concurrent episodes/retries.
+_trace: ContextVar[dict | None] = ContextVar("gcwm_request_trace", default=None)
 
 
 class OpenAIRuntimeError(RuntimeError):
@@ -146,7 +150,22 @@ def httpx_transport(api_key: str | None) -> Transport:
     client = httpx.Client(headers=headers, timeout=None, trust_env=True)
 
     def post(url: str, body: dict[str, Any], timeout_s: float) -> tuple[int, Any]:
-        response = client.post(url, json=body, timeout=timeout_s)
+        trace = _trace.get()
+        if trace is None:
+            response = client.post(url, json=body, timeout=timeout_s)
+        else:
+            trace["client_request_id"] = uuid.uuid4().hex
+            request = client.build_request("POST", url, json=body, timeout=timeout_s,
+                                           headers={"X-Client-Request-Id": trace["client_request_id"]})
+            try:
+                response = client.send(request)
+            finally:
+                trace["prompt_page"] = request.extensions.get("robodojo_prompt_page")
+            for header in ("x-request-id", "request-id", "openai-request-id", "x-dmxapi-request-id",
+                           "x-oneapi-request-id", "x-new-api-request-id"):
+                if response.headers.get(header):
+                    trace.update(request_id=response.headers[header], request_id_source=header)
+                    break
         try:
             payload: Any = response.json()
         except ValueError:
@@ -637,6 +656,60 @@ def _parse_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+_REVIEW_TOOL_ROUNDS = 2
+
+
+def _review_followup(robo, step, reply, tools, record, remaining):
+    """Keep tool results and original images in the verifier's private conversation."""
+    from . import review_math, review_vision
+
+    calls = reply["tool_calls"]
+    if not isinstance(calls, list) or not 1 <= len(calls) <= 4:
+        raise ValueError("Invalid review tool count")
+    allowed = {tool["function"]["name"] for tool in tools}
+    assistant = {"role": "assistant", "content": reply.get("content") or "", "tool_calls": []}
+    messages, pictures, seen = [assistant], [], set()
+    for call in calls:
+        if remaining() <= 0:
+            raise TimeoutError("review deadline exceeded")
+        key, fn = call.get("id"), call["function"]
+        name = fn["name"]
+        if (not isinstance(key, str) or not key or key in seen or name not in allowed
+                or call.get("type", "function") != "function"):
+            raise ValueError("Invalid review tool")
+        seen.add(key)
+        raw = fn.get("arguments", "{}")
+        if isinstance(raw, dict):
+            raw = json.dumps(raw)
+        if not isinstance(raw, str) or len(raw) > 8192:
+            raise ValueError("Invalid review arguments")
+        assistant["tool_calls"].append(dict(id=key, type="function",
+                                              function=dict(name=name, arguments=raw)))
+        args, problem = _parse_arguments(raw)
+        try:
+            if problem:
+                raise ValueError(problem)
+            if name == "calculate":
+                result, images = review_math.calculate(**args), []
+            else:
+                result, images = review_vision.execute(robo, name, args, step, remaining=remaining)
+            text = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            if len(text) > 6000:
+                raise ValueError("Select a smaller measurement")
+        except Exception as exc:
+            result, images = {"error": _FILE_PATH.sub("<path>", str(exc))[:300]}, []
+            text = json.dumps(result)
+        record(tool=name, review_tool_call_id=key, arguments=args, result=result,
+               ok="error" not in result, images=len(images))
+        messages.append(dict(role="tool", tool_call_id=key, content=text))
+        if images:
+            pictures.append(dict(type="text", text=f"Original images for {name} {key}: {text}"))
+            pictures.extend(image_part(data) for data in images)
+    if pictures:
+        messages.append(dict(role="user", content=pictures))
+    return messages
+
+
 def _requests_give_up(call: dict) -> bool:
     function = call.get("function") or {}
     if function.get("name") == "finish":
@@ -857,6 +930,38 @@ def run_openai_agent(
 
     active_plan = current_plan() if failures is not None else {}
 
+    def send(body, timeout, role, trace, attempt=1):
+        # Only copy identifiers and usage. Never archive credentials or all headers.
+        trace.update(request_id=None, response_id=None)
+        token = _trace.set(trace)
+        started_at = time.time()
+        code, usage = 0, None
+        try:
+            code, payload = post(url, body, timeout)
+            if isinstance(payload, dict):
+                error = payload.get("error")
+                for source, obj in (("body", payload), ("error", error)):
+                    if not isinstance(obj, dict):
+                        continue
+                    rid = obj.get("request_id") or obj.get("_request_id")
+                    if not trace["request_id"] and isinstance(rid, str) and rid:
+                        trace.update(request_id=rid, request_id_source=source)
+                if isinstance(payload.get("id"), str) and payload["id"] != "resp-proxied":
+                    trace["response_id"] = payload["id"]
+                usage = payload.get("usage")
+            return code, payload
+        finally:
+            _trace.reset(token)
+            try:
+                row = dict(started_at=started_at, request_round=request_rounds, attempt=attempt,
+                           role=role, model=body["model"], status_code=code, **trace)
+                if isinstance(usage, dict):
+                    row.update(_usage_fields(usage))
+                with (request_log_dir / "request_ids.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row) + "\n")
+            except (OSError, TypeError, ValueError, AttributeError) as exc:
+                warnings.append(f"Could not index request ID: {type(exc).__name__}")
+
     def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
                    milestone_id: int | None = None):
         nonlocal review_requests, give_up_requests, milestone_requests
@@ -888,41 +993,79 @@ def run_openai_agent(
             metadata["milestone_id"] = milestone_id
         event(start_event, **metadata, token_limit=reviewer_tokens, timeout_s=timeout)
         started_review = time.perf_counter()
-        code, advice, error, usage = 0, "", None, {}
-        detail = None
-        try:
-            code, payload = post(url, body, timeout)
-            if code == 200 and isinstance(payload, dict):
-                usage = account_usage(payload.get("usage"))
-                choices = payload.get("choices") or []
-                choice = choices[0] if choices else {}
-                reply = choice.get("message", {})
-                content = reply.get("content")
-                if (isinstance(content, str) and not reply.get("tool_calls") and not reply.get("refusal")
-                        and choice.get("finish_reason") not in ("length", "content_filter")):
-                    advice, detail = parse(content)
-                if not advice:
-                    error = "invalid review response"
-                    metadata.update(choice_count=len(choices), finish_reason=choice.get("finish_reason"),
-                                    content_chars=len(content) if isinstance(content, str) else None,
-                                    has_tool_calls=bool(reply.get("tool_calls")))
-            else:
-                error = f"HTTP {code}"
-        except Exception as exc:
-            error = type(exc).__name__
-        elapsed = time.perf_counter() - started_review
-        if (give_up or milestone_id is not None) and elapsed > timeout:
-            advice, detail, error = "", None, "review deadline exceeded"
-        elapsed = round(elapsed, 3)
-        if code == 200:
-            request_latency.append(elapsed)
-        if give_up:
-            metadata["approved"] = detail
-        if milestone_id is not None and detail:
-            metadata.update(detail)
-        event("request", role=role, **metadata, latency_s=elapsed, status_code=code,
-              ok=bool(advice), error=error, usage=usage, advice=advice)
-        return advice, detail
+        deadline = started_review + timeout
+        tools = []
+        if milestone_id is not None:
+            from . import review_math, review_vision
+
+            tools = [*review_vision.specs(), review_math.spec()]
+        rounds = _REVIEW_TOOL_ROUNDS if tools else 0
+        for index in range(rounds + 1):
+            left = min(deadline - time.perf_counter(), remaining())
+            if left <= 0 or over():
+                return "", None
+            if index:
+                milestone_requests += 1
+            # A fresh body per request also keeps previously archived prompts immutable.
+            request = dict(body)
+            if index < rounds:
+                request.update(tools=tools, tool_choice="auto")
+            elif index:
+                request["messages"] = [*body["messages"], {
+                    "role": "user", "content": [{"type": "text", "text":
+                        "Return the verdict now using available evidence."}]}]
+            trace = {"review_round": index + 1} if tools else {}
+            code, advice, error, usage, detail, calls = 0, "", None, {}, None, None
+            start = time.perf_counter()
+            try:
+                code, payload = send(request, left, role, trace)
+                if code == 200 and isinstance(payload, dict):
+                    usage = account_usage(payload.get("usage"))
+                    choices = payload.get("choices") or []
+                    choice = choices[0] if choices else {}
+                    reply = choice.get("message") or {}
+                    content = reply.get("content")
+                    valid = not reply.get("refusal") and choice.get("finish_reason") not in ("length", "content_filter")
+                    if valid and reply.get("tool_calls") and index < rounds:
+                        calls = reply["tool_calls"]
+                    elif valid and not reply.get("tool_calls") and isinstance(content, str):
+                        advice, detail = parse(content)
+                    if not advice and not calls:
+                        error = "invalid review response"
+                        metadata.update(choice_count=len(choices), finish_reason=choice.get("finish_reason"),
+                                        content_chars=len(content) if isinstance(content, str) else None,
+                                        has_tool_calls=bool(reply.get("tool_calls")))
+                else:
+                    error = f"HTTP {code}"
+            except Exception as exc:
+                error = type(exc).__name__
+            elapsed = round(time.perf_counter() - start, 3)
+            if (give_up or milestone_id is not None) and time.perf_counter() > deadline:
+                advice, detail, calls, error = "", None, None, "review deadline exceeded"
+            if code == 200:
+                request_latency.append(elapsed)
+            if give_up:
+                metadata["approved"] = detail
+            if milestone_id is not None and detail:
+                metadata.update(detail)
+            event("request", role=role, **metadata, **trace, latency_s=elapsed, status_code=code,
+                  ok=bool(advice or calls), error=error, usage=usage, advice=advice,
+                  review_tool_count=len(calls) if isinstance(calls, list) else 0)
+            if not calls:
+                return advice, detail
+            try:
+                followup = _review_followup(
+                    arm_toolkit.robo, step, reply, tools,
+                    partial(event, "milestone_review_tool", step=step, milestone_id=milestone_id,
+                            call_id=call_id, review_round=index + 1),
+                    lambda: 0. if over() else min(remaining(), deadline - time.perf_counter()),
+                )
+            except Exception as exc:
+                event("milestone_review_tool_error", milestone_id=milestone_id, step=step,
+                      call_id=call_id, review_round=index + 1, error=type(exc).__name__)
+                return "", None
+            body["messages"] = [*body["messages"], *followup]
+        return "", None
 
     def assess_milestone(payload: dict, *, call_id: str, reports: list) -> dict:
         from .views import snapshot
@@ -1119,8 +1262,9 @@ def run_openai_agent(
                 )
                 handle.flush()
             t0 = time.perf_counter()
+            trace = {}
             try:
-                code, payload = post(url, body, min(request_timeout_s, left))
+                code, payload = send(body, min(request_timeout_s, left), "main", trace, transport_attempt)
             except Exception as exc:  # noqa: BLE001 - transport errors are retried
                 code, payload = 0, f"{type(exc).__name__}: {exc}"
             latency = time.perf_counter() - t0
@@ -1131,6 +1275,7 @@ def run_openai_agent(
                 model=body["model"],
                 request_round=request_rounds,
                 transport_attempt=transport_attempt,
+                **trace,
                 attempt=attempt,
                 status_code=code,
                 latency_s=round(latency, 3),

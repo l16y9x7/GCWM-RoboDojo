@@ -455,6 +455,43 @@ def test_image_return_none_suppresses_automatic_frames_but_keeps_display():
     assert result.result["images"] == ["display_0"]
 
 
+def test_request_ids_follow_each_http_attempt_without_entering_prompt(tmp_path, monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    sent = []
+
+    def respond(request):
+        sent.append(request)
+        request.extensions["robodojo_prompt_page"] = f"call_{len(sent):06}.html"
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("timeout")
+        if len(sent) == 2:
+            return httpx.Response(503, headers={"X-Request-ID": "req_retry"}, text="busy")
+        return httpx.Response(200, headers={"X-Request-ID": "req_ok", "Set-Cookie": "private"},
+                              json={"id": "resp_123", "usage": {"prompt_tokens": 100,
+                                    "prompt_tokens_details": {"cached_tokens": 80}},
+                                    "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    toolkit = SimpleNamespace(get_tools_spec=lambda: [], turn_budget_exhausted=False, finish=None,
+                              turns=[], robo=SimpleNamespace(_reported_success=lambda: False))
+    run_openai_agent("scene", [], toolkit, model="test", base_url="https://example.invalid/v1",
+                     api_key="secret", max_turns=2, budget_s=30, out_dir=tmp_path, nudges=0,
+                     retries=2, sleep=lambda _: None)
+    raw = (tmp_path / "request_log" / "request_ids.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [r["request_id"] for r in rows] == [None, "req_retry", "req_ok"]
+    assert [r["status_code"] for r in rows] == [0, 503, 200]
+    assert [r["client_request_id"] for r in rows] == [r.headers["x-client-request-id"] for r in sent]
+    assert len({r["client_request_id"] for r in rows}) == 3
+    assert rows[-1]["response_id"] == "resp_123" and rows[-1]["cached"] == 80
+    assert rows[-1]["prompt_page"] == "call_000003.html"
+    assert "private" not in raw and "secret" not in raw
+    assert len({r.content for r in sent}) == 1
+    events = map(json.loads, (tmp_path / "openai_events.jsonl").read_text(encoding="utf-8").splitlines())
+    assert [e["request_id"] for e in events if e["type"] == "request"] == [None, "req_retry", "req_ok"]
+
+
 def test_python_exception_is_logged_and_next_call_can_recover(tmp_path):
     robot = SimpleNamespace(
         _backend=SimpleNamespace(env_steps=lambda: 0),

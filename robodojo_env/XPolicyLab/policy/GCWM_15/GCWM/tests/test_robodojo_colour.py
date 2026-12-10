@@ -1015,7 +1015,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
 
     def transport(api_key):
         def post(url, body, timeout_s):
-            if "tools" not in body:
+            if body["messages"][0]["role"] == "system":
                 assert body["model"] == "some-model"  # No review override: follow the actor.
                 context = json.loads(body["messages"][1]["content"][0]["text"])
                 verdict = json.dumps({"verdict": "approved", "reason": "Gripper is at the approach pose."}

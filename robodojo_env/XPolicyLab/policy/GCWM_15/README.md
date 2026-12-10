@@ -176,7 +176,9 @@ Extra `deploy.yml` keys beyond the shared set:
 
 Environment variables: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GCWM_MODEL` (above); `SAM3_CHECKPOINT_PATH` (default `./checkpoints/sam3.pt`); `GCWM_RESULT_DIR` overrides `result_dir`.
 
-The model uses `harness.Plan` and `harness.Verify` to record milestones. New milestones start `pending`. Selecting one makes it `active`. A successful explicit check marks it `completed`. An unsuccessful check keeps it `active` and records the reason separately. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(name, "completed")` captures a synchronized three-view overview. Captions identify the step and, when available, the sim frame. Repeated checks of the same frame and status share the image and retain verification evidence. RoboDojo judges episode success independently. The full records and images remain under `result_dir/<episode>/milestones/`.
+The model uses `harness.Plan` and `harness.Verify` to record milestones. New milestones start `pending`. Selecting one makes it `active`. A critical milestone requires independent approval to become `completed`. An unsuccessful check keeps it `active` and records the reason separately. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(name, "completed")` captures a synchronized three-view overview. Captions identify the step and, when available, the sim frame. Repeated checks of the same frame and status share the image and retain verification evidence. RoboDojo judges episode success independently. The full records and images remain under `result_dir/<episode>/milestones/`.
+
+The verifier can decide immediately or inspect evidence in up to two rounds of four read-only calls each. It can request original views, measure current geometry and evaluate bounded numeric expressions. Only previously delivered historical views are available. All rounds share the review deadline. Each model request counts toward usage. Inspect `milestone_review_tool` events in `openai_events.jsonl` for measurements and `request_log/request_ids.jsonl` for the corresponding requests.
 
 ### Observation
 
