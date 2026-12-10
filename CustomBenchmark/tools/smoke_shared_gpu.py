@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import time
+import traceback
 
 import numpy as np
 
@@ -100,15 +101,24 @@ def check_empty_grippers(handle):
         for key in keys:
             action[key] = [command]
         previous = None
-        for _ in range(10):
+        stable = 0
+        # Allow travel plus settling in both directions. A stalled mid-travel
+        # reading alone must never pass the calibration check.
+        for tick in range(1, 51):
             handle.apply_action(action)
             state = handle.observation()["state"]
             measured = [float(state[key][0]) for key in keys]
-            if previous is not None and np.allclose(measured, previous, atol=.002, rtol=0):
+            near = np.allclose(measured, expected, atol=.03, rtol=0)
+            steady = previous is not None and np.allclose(measured, previous, atol=.002, rtol=0)
+            stable = stable + 1 if near and steady else 0
+            print(json.dumps(dict(probe="gripper_travel", command=command, tick=tick,
+                                  measured=measured, expected=expected, stable=stable)), flush=True)
+            if stable >= 2:
                 break
             previous = measured
         else:
-            raise RuntimeError(f"Empty grippers did not settle: {measured}")
+            raise RuntimeError(f"Empty grippers did not settle after {tick} steps: "
+                               f"{command=}, {expected=}, {measured=}")
         print(json.dumps(dict(probe="empty_grippers", command=command,
                               measured_left_right=measured, expected=expected)), flush=True)
         np.testing.assert_allclose(measured, expected, atol=.03, rtol=0)
@@ -131,6 +141,13 @@ def check_shared_contacts(world, root):
             check_support(second, True, phase)
 
 
+def report_failure(exc_type, exc, tb):
+    # Isaac shutdown can exit before Python prints an uncaught exception.
+    if exc_type is not None:
+        traceback.print_exception(exc_type, exc, tb)
+    return False
+
+
 def main():
     root = Path(os.environ.get("CUSTOM_BENCHMARK_ASSETS_ROOT", "/assets")).resolve()
     asset_preflight(root)
@@ -142,6 +159,7 @@ def main():
     app = launch_app("cpu")
     with ExitStack() as stack:
         stack.callback(app.close)
+        stack.push(report_failure)
         # Production enables the console transport after starting Isaac.
         from unittest.mock import patch
         from custom_benchmark.adapters.xpolicylab import XPolicyLabAdapter

@@ -372,6 +372,37 @@ def test_speed_opening_and_wait_via_policy(world, tmp_path):
     assert robot.wait(5) == dict(steps_used=2, truncated=True)
 
 
+@pytest.mark.parametrize("remaining", [100, 3])
+def test_success_holds_once_without_changing_joints_or_grips(world, tmp_path, remaining):
+    scene, sam, _ = world
+    scene.step_limit = remaining
+    scene.joints["left"][0] = .12
+    scene.grip.update(left=.42, right=.91)
+    before = scene.state()
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="none")
+    args = {"status": "success", "summary": "placed"}
+    assert tools.execute_tool("finish", args).ok
+    assert tools.finish["final_hold"] == dict(steps_used=min(remaining, 10), truncated=remaining < 10)
+    assert not tools.execute_tool("finish", args).ok
+    assert scene.step_count == min(remaining, 10)
+    assert scene.state() == before
+
+
+def test_failed_finish_hold_reports_error_without_finishing(world, tmp_path, monkeypatch):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="none")
+
+    def fail(action):
+        raise RuntimeError("lost connection")
+
+    monkeypatch.setattr(scene, "step", fail)
+    result = tools.execute_tool("finish", {"status": "success", "summary": "placed"})
+    assert "lost connection" in result.result["error"]
+    assert tools.finish is None
+
+
 def test_insert_sam_plane_multiview_and_refusals(world, tmp_path):
     scene, sam, _ = world
     robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
@@ -778,6 +809,50 @@ def test_the_tools_step_roboDojos_client_through_the_bridge(tmp_path):
     assert late["truncated"] is True and late["log"]["result"]["steps_used"] <= 1
 
 
+def test_client_can_solve_during_finish_hold(tmp_path):
+    scene = Scene([CUBE])
+    task_env = TaskEnv(scene, step_lim=200, solved_at=3)
+    bridge, _, thread = _episode(task_env)
+    toolkit = native.NativeToolkit(xb.BridgeEnv(bridge), Segmenter(scene), tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="none")
+    assert tools.execute_tool("finish", {"status": "success", "summary": "placed"}).ok
+    thread.join(5)
+    assert not thread.is_alive() and bridge.over["success"]
+    assert tools.finish["summary"] == "placed"
+    assert tools.finish["final_hold"] == {"steps_used": 3, "truncated": True}
+    assert tools.turns[-1]["env_steps"] == task_env.take_action_cnt[0] == 3
+
+
+def test_final_observation_before_verdict_does_not_count_an_unconsumed_hold(tmp_path):
+    scene = Scene([CUBE])
+    bridge = xb.Bridge(poll_s=.05)
+
+    def observe():
+        obs = scene.get_obs()
+        obs["additional_info"] = {xb.STATUS_KEY: scene.get_status()}
+        bridge.update_obs(obs)
+
+    observe()
+    toolkit = native.NativeToolkit(xb.BridgeEnv(bridge), Segmenter(scene), tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="none")
+    thread = threading.Thread(target=tools.execute_tool,
+                              args=("finish", {"status": "success", "summary": "placed"}), daemon=True)
+    thread.start()
+    for _ in range(3):
+        with bridge._cv:
+            assert bridge._cv.wait_for(lambda: bridge._action is not None, 5)
+        scene.step(bridge.get_action()[0])
+        observe()
+    with bridge._cv:
+        assert bridge._cv.wait_for(lambda: bridge._action is not None, 5)
+    bridge.episode_end({"success": True, "executed_action_steps": 3})
+    thread.join(5)
+    assert not thread.is_alive() and bridge._action is None
+    assert tools.finish["final_hold"] == {"steps_used": 3, "truncated": True}
+
+
 def test_the_client_ends_the_episode_itself_when_the_task_is_solved(tmp_path):
     scene = Scene([CUBE])
     task_env = TaskEnv(scene, step_lim=200, solved_at=3)
@@ -1062,6 +1137,8 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     (out,) = (p.parent for p in (tmp_path / "results").glob("*/*/result.json"))
     result = json.loads((out / "result.json").read_text())
     assert result["robot"] == "robodojo_xpl_rgb" and result["finish"]["status"] == "success"
+    assert result["finish"]["final_hold"] == dict(steps_used=10, truncated=False)
+    assert len(sent) == 3
     assert len(lookups) == 1
     assert result["prompt"]["opening_demo"] == "official_demo_001_overview.jpg"
     prompt, live_label, live, demo_label, reference = openings[0]

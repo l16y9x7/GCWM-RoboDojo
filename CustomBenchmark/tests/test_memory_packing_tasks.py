@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from custom_benchmark.tasks.common import EvalContext, state_from_spec, validate_spec
+from custom_benchmark.tasks.common import EvalContext, rotation_matrix, state_from_spec, validate_spec
 from custom_benchmark.tasks.memory_packing import TASK_IDS, build_task, make_evaluator, validation_cases
 
 
@@ -130,13 +130,45 @@ class ScoringTests(unittest.TestCase):
         states,evaluator,result,stamp=apply_case(spec,validation_cases(spec)[1])
         self.assertTrue(result['complete'])
         original=states['item_0']
-        for change in [dict(contacts=frozenset()),dict(released=False),
-                       dict(position=original.position+[0,0,.04]),
-                       dict(position=original.position+[.07,0,0]),dict(linear_velocity=np.array([.1,0,0]))]:
+        for reason,change in [('support_contact',dict(contacts=frozenset())),('released',dict(released=False)),
+                              ('on_floor',dict(position=original.position+[0,0,.04])),
+                              ('inside_xy',dict(position=original.position+[.07,0,0])),
+                              ('quiet',dict(linear_velocity=np.array([.1,0,0])))]:
             with self.subTest(change=change):
                 changed=dict(states);changed['item_0']=replace(original,**change)
-                self.assertFalse(evaluator.evaluate(changed,EvalContext(stamp+.2))['complete'])
+                result=evaluator.evaluate(changed,EvalContext(stamp+.2))
+                self.assertFalse(result['complete'])
+                self.assertEqual(result['metrics']['items']['item_0']['failed_criteria'],[reason])
         self.assertTrue(evaluator.evaluate(states,EvalContext(stamp+.4,grippers_open=False))['complete'])
+
+    def test_restored_block_can_rest_on_any_face_but_cylinder_must_stand(self):
+        spec=build_task(TASK_IDS[0],0,0)
+        states,evaluator,_,stamp=apply_case(spec,validation_cases(spec)[1])
+        for label,angle,score in [('item_2',90,100),('item_2',180,100),('item_1',90,60)]:
+            with self.subTest(label=label,angle=angle):
+                half=np.deg2rad(angle)/2
+                q=np.array([np.cos(half),np.sin(half),0,0])
+                body=states[label]
+                vertices=body.local_vertices @ rotation_matrix(q).T
+                center=states['memory_tray'].position.copy()
+                center[:2]+=spec.metadata['goals'][label]-(vertices.min(0)+vertices.max(0))[:2]/2
+                center[2]+=spec.metadata['floor']-vertices[:,2].min()
+                changed=dict(states)
+                changed[label]=replace(body,position=center,quaternion=q)
+                result=evaluator.evaluate(changed,EvalContext(stamp+.2))
+                json.dumps(result,allow_nan=False)
+                self.assertEqual(result['score'],score)
+                detail=result['metrics']['items'][label]
+                self.assertAlmostEqual(detail['tilt_degrees'],angle)
+                self.assertAlmostEqual(detail['floor_height_error_m'],0)
+                self.assertGreater(detail['minimum_xy_clearance_m'],0)
+                self.assertEqual(detail['failed_criteria'],[] if score==100 else ['upright'])
+                self.assertEqual('upright' in detail['criteria'],label=='item_1')
+                if label=='item_2':
+                    self.assertEqual(detail['color'],'yellow')
+                    changed[label]=replace(changed[label],position=center+[.085,0,0])
+                    outside=evaluator.evaluate(changed,EvalContext(stamp+.3))
+                    self.assertEqual(outside['metrics']['items'][label]['failed_criteria'],['inside_xy'])
 
     def test_final_sort_is_binary_and_allows_correction(self):
         spec=build_task(TASK_IDS[1],0,0)
@@ -145,7 +177,10 @@ class ScoringTests(unittest.TestCase):
         extra=spec.metadata['distractors'][0]
         old=states[extra]
         states[extra]=replace(old,contacts=frozenset())
-        self.assertEqual(evaluator.evaluate(states,EvalContext(stamp+.2))['score'],0)
+        failed=evaluator.evaluate(states,EvalContext(stamp+.2))
+        self.assertEqual(failed['score'],0)
+        self.assertEqual(failed['metrics']['items'][extra]['failed_criteria'],['support_contact'])
+        self.assertEqual(set(failed['metrics']['items']),set(spec.metadata['labels']))
         states[extra]=replace(old,position=old.position+[.02,0,0])
         self.assertEqual(evaluator.evaluate(states,EvalContext(stamp+.4))['score'],100)
 

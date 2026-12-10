@@ -92,6 +92,27 @@ class GeneralizationTaskTests(unittest.TestCase):
             states[name]=replace(states[name],position=states[name].position+delta)
             self.assertFalse(assess(spec,states)['complete'])
 
+    def test_rack_accepts_sideways_block_but_not_sideways_cylinder(self):
+        q = np.array([math.sqrt(.5), math.sqrt(.5), 0, 0])
+        for layout, shape in [(0, 'block'), (1, 'cylinder')]:
+            with self.subTest(shape=shape):
+                spec = build_task(TASK_IDS[1], 0, layout)
+                name = spec.metadata['target']
+                self.assertEqual(spec.metadata['initial'][name]['shape'], shape)
+                states = states_for(spec, True)
+                tray = states[spec.metadata['tray']]
+                vertices = states[name].local_vertices @ rotation_matrix(q).T
+                position = tray.position.copy()
+                position[2] += spec.metadata['tray_floor'] - vertices[:, 2].min()
+                states[name] = replace(states[name], quaternion=q, position=position)
+                result = assess(spec, states)
+                detail = result['metrics']['delivery']
+                self.assertAlmostEqual(detail['tilt_degrees'], 90)
+                self.assertEqual(detail['failed_criteria'], [] if shape == 'block' else ['upright'])
+                self.assertEqual(result['score'], 100 if shape == 'block' else 25)
+                states[name] = replace(states[name], position=position + [.2, 0, 0])
+                self.assertFalse(assess(spec, states)['checks']['target_delivered'])
+
     def test_rack_reports_missing_support_separately_from_disturbance(self):
         spec = build_task(TASK_IDS[1], 0, 1)
         states = states_for(spec, True)

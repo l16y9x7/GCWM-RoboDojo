@@ -460,6 +460,7 @@ def wait(primitives, steps=1, *, scene=None):
     state = _obs(primitives)["state"]
     joints, grips = _hold_targets(primitives, state)
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    start = status.get("step")
     used = 0
     while used < steps and not _spent(status):
         primitives._check_cancelled()
@@ -469,6 +470,8 @@ def wait(primitives, steps=1, *, scene=None):
                         **_collision(issue))
         state, status = _act(primitives, state, joints, grips, acting=())
         used += 1
+    if status.get("over") and isinstance(start, int) and isinstance(status.get("step"), int):
+        used = min(used, max(0, status["step"] - start))
     return dict(steps_used=used, truncated=_spent(status))
 
 

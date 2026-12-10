@@ -29,10 +29,13 @@ _TOOLS = {
     "triangulate": ("World xyz (m) from the same point in two or more current originals. "
                     "views maps each camera to [row,col]. Check reprojection error.",
                     _object(dict(views=_object(dict.fromkeys(CAMERAS, _RC))), ["views"])),
-    "approach_gap": ("Signed separation and uncertainty along a world direction. In two or more "
-                     "current originals give views as camera to [[from_row,col],[to_row,col]].",
+    "approach_gap": ("Signed (to − from) along a world direction. Match the same two landmarks "
+                     "in at least two current originals as [[from_row,col],[to_row,col]]. "
+                     "For seating use support then edge, [0,0,1] for height. Optional expected_gap_m "
+                     "gives residual = gap − expected. Bounds reflect pixel error only. "
+                     "Status describes the raw gap relative to zero.",
                      _object(dict(views=_object(dict.fromkeys(CAMERAS, _vector(2, _RC))),
-                                  direction=_XYZ, pixel_error_px=_N), ["views", "direction"])),
+                                  direction=_XYZ, pixel_error_px=_N, expected_gap_m=_N), ["views", "direction"])),
     "project": ("World xyz (m) to current original [row,col]. Default head.",
                 _object(dict(xyz=_XYZ, camera=_CAM), ["xyz"])),
     "intersect_plane": ("Current original [row,col] to world xyz assuming a known horizontal "
@@ -173,4 +176,10 @@ def execute(robo, name, args, step, *, remaining=None):
             result = geometry.triangulate(observations)
         else:
             result = geometry.approach_gap(observations, args["direction"], args.get("pixel_error_px", 2.))
+            if "expected_gap_m" in args and "gap_m" in result:
+                # The raw gap's status describes separation from zero, not fit.
+                residual = result["gap_m"] - args["expected_gap_m"]
+                error = result["error_m"]
+                result.update(expected_gap_m=args["expected_gap_m"], residual_m=residual,
+                              residual_bounds_m=[residual - error, residual + error])
     return dict(step=step, **_plain(result)), []

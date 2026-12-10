@@ -67,6 +67,26 @@ def _procedural_class():
 
 
 class SceneContractTests(unittest.TestCase):
+    def test_stability_reports_remaining_simulation_time_without_early_credit(self):
+        cls = _procedural_class()
+        env = cls.__new__(cls)
+        env.phase = 'execution'
+        env.spec = SimpleNamespace(objects={})
+        env.read_states = lambda idx: {}
+        env._assessment_cache, env._stable_since, env._stable_samples = {}, {}, {}
+        env.evaluators = [SimpleNamespace(evaluate=lambda *_: dict(
+            complete=True, score=100., progress_score=0., completion_bonus=100., reasons=[]))]
+        env._physics_time = Mock(side_effect=[1., 1.15, 1.30])
+        env._assess(0)
+        pending = env._assess(0)
+        self.assertEqual(pending['reasons'], ['awaiting_stability'])
+        self.assertAlmostEqual(pending['stability']['remaining_s'], .15)
+        self.assertEqual(pending['score'], 0)
+        done = env._assess(0)
+        self.assertEqual(done['stability']['remaining_s'], 0)
+        self.assertEqual(done['reasons'], [])
+        self.assertEqual(done['score'], 100)
+
     def test_all_81_scenes_and_physics_sequences_are_json_safe(self):
         for task in TASK_IDS:
             for seed in range(3):

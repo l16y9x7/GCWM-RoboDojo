@@ -122,6 +122,22 @@ def test_import_audit_and_workspace_guard_remain_active(tmp_path):
         cell["__builtins__"]["open"](tmp_path.parent / "outside.txt")
 
 
+def test_carry_guides_shared_load_moves_and_seating_checks():
+    import json
+
+    contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
+    example = next(line.strip().strip("`") for line in contract.splitlines() if '"skill":"Carry"' in line)
+    assert set(json.loads(example)["args"]) == {
+        "object", "left_contact", "right_contact", "target_pose", "support",
+    }
+    carry = " ".join(contract.split("### Carry\n", 1)[1].split("###", 1)[0].split())
+    assert "robo.carry(" not in contract
+    assert all(name in carry for name in ("robo.preview_both", "robo.move_both", "robo.KEEP"))
+    assert "shorter path waits" in carry and "partial motion" in carry
+    assert "both ends are supported before a separate release" in carry
+    assert "measure the axial gap" in contract
+
+
 def test_the_contract_includes_planning_motion_and_image_context_rules():
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
     flat = " ".join(contract.split())

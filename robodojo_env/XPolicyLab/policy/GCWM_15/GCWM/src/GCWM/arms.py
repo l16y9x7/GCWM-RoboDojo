@@ -48,6 +48,7 @@ IMAGE_RETURN_MODES = ("all", "final", "none")
 #: state, the ledger of primitive calls and step counts.
 FEEDBACK_MODES = ("pure", "rich")
 MAX_TEXT_CHARS = 20_000
+FINISH_HOLD_STEPS = 10
 
 
 @dataclass
@@ -264,6 +265,7 @@ class ArmToolkit:
             "name": "finish",
             "description": (
                 "Report success when observations confirm the requested outcome and final state. "
+                f"Finish automatically holds both arms and grips for up to {FINISH_HOLD_STEPS} final simulation steps. "
                 "Use give_up to request an early stop for an unattainable task."
             ),
             "input_schema": {
@@ -418,9 +420,16 @@ class ArmToolkit:
         if self.milestone_recorder is not None and (pending := self.milestone_recorder.pending_acceptance()):
             return ArmResult({"error": "Critical outcomes still need approval before finish.",
                               "pending_milestones": pending})
+        # Advance physics while keeping the current pose and grip commands.
+        # Native wait stops early on a terminal observation or exhausted budget.
+        try:
+            hold = self.robo.wait(FINISH_HOLD_STEPS)
+        except EpisodeFinished as exc:
+            hold = {"truncated": True, "interrupted": exc.reason}
         self.finish = {
             "status": str(args.get("status", "")),
             "summary": str(args.get("summary", "")),
+            "final_hold": hold,
         }
         return ArmResult({"ok": True, **self.finish})
 
@@ -739,10 +748,13 @@ Translate its parameters into Python using only the listed APIs. For example,
 implement Pick with arm motions and gripper commands. Never infer a method
 from a skill name or pass the whole dictionary to the robot.
 
-Keep approach, lift, transport, turning and retreat within the parent skill.
+Keep approach, lift, routine transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
 - Grasp secures contact. Pick confirms the load follows before carrying. Place specifies destination,
   relation, orientation, carry_z and release condition.
+- Carry moves one load supported by both hands throughout. Use it when one
+  grip would let the load tip, twist or slip. For example,
+  `{"milestone":2,"skill":"Carry","phase":"test lift","args":{"object":"wide load","left_contact":"left edge","right_contact":"right edge","target_pose":"centered and level","support":"destination surface"},"check":"both ends rise together without tilt or slip"}`
 - Hold is a support role for the same milestone. Name the supporting hand,
   load-bearing contact, the access or relative motion the working hand needs,
   and the release cue. The supporting hand can carry or turn the object
@@ -763,9 +775,8 @@ If two segments stay clear in either finish order, send both targets in one
 retreat with the next approach. If paths converge, pair a shorter independent segment
 where possible. If one grasp fails, preserve the other hand's confirmed load;
 replan the affected side and pair again when their paths are independent.
-Take turns wherever one action depends on the other or their
-paths conflict. For coupled motion, choose waypoints relative to the object and
-allow either arm to arrive first. On a clear route, carry a verified load directly
+Take turns if paths conflict or one action needs the other's result.
+For a shared load, follow Carry below. On a clear route, move a verified load directly
 above its destination. Reassess after contact, lift, release or transfer.
 Keep an idle hand still unless it adds support, a needed view or useful work.
 
@@ -860,6 +871,20 @@ and lift higher or reroute if needed. After a loaded turn, contact or change of 
 compare the same feature against the pads before the next dependent motion.
 If it slipped, support the load and remeasure the grasp and tip offset.
 
+### Carry
+
+Use one shared outcome. Balance the load between two contacts with room to
+withdraw. Test lift together and inspect both ends before continuing.
+Derive both targets from each new object pose, keeping
+each grip fixed relative to a rigid load. Check the whole swept volume.
+Register a shared payload once. See `robo.scene()` for the other hand's
+finger contact. If one allowed contact pair is insufficient, replan.
+Use short paired line segments with `robo.KEEP`. Check `robo.preview_both`
+before `robo.move_both`. Compare `joint_targets` counts and slow the shorter
+side or subdivide. The shorter path waits. Stop on slip, twist or partial motion and restore
+support before adjusting either grip. Verify both ends are supported before
+a separate release, then check stability.
+
 ### Unexpected outcomes
 
 Execution stops further motion on a failed return. Read the diagnosis
@@ -886,6 +911,8 @@ For an open placement, descend to support height plus the pad-to-bottom offset.
 Check finger, wrist and retreat clearance. Once supported, open fully where room
 allows; confirm disengagement before retreat after a partial release. Verify the
 requested relation and stability. Aim inside the tolerance on first placement.
+For a fit or insertion, verify depth or shoulder height after release. If the
+top view hides a raised edge, inspect from the side or measure the axial gap.
 Once placed, keep any valid result. Correct only a specific violation when
 the benefit justifies disturbing other progress. If uncertain, measure first.
 

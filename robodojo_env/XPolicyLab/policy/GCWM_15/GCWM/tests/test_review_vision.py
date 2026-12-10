@@ -59,6 +59,29 @@ def test_geometry_uses_only_current_public_state(robot):
     assert set(vars(robot._backend.toolkit._primitives)) == {"sam3_client"}
 
 
+def test_seating_compares_observed_height_with_intended_offset(robot):
+    def run(name, **args):
+        return vision.execute(robot, name, args, 1)[0]
+
+    points = [[-.18, 0, .8], [-.16, 0, .83]]
+    views = {c: [run("project", camera=c, xyz=p)["rc"] for p in points]
+             for c in ("cam_head", "cam_left_wrist")}
+    args = dict(views=views, direction=[0, 0, 1])
+    raised = run("approach_gap", **args, expected_gap_m=.01)
+    assert raised["residual_m"] == pytest.approx(.02)
+    assert raised["residual_bounds_m"][0] > 0
+    aligned = run("approach_gap", **args, expected_gap_m=.03)
+    assert aligned["gap_m"] == pytest.approx(.03)
+    lo, hi = aligned["residual_bounds_m"]
+    assert lo < 0 < hi
+    wider = run("approach_gap", **args, expected_gap_m=.03, pixel_error_px=5)
+    assert wider["residual_bounds_m"][1] > hi
+    # A mismatched landmark cannot support a height estimate.
+    views["cam_left_wrist"][1][0] += 70
+    bad = run("approach_gap", **args, expected_gap_m=.03)
+    assert bad["status"] == "unknown" and "residual_bounds_m" not in bad
+
+
 def test_locate_uses_private_measurement_caches(robot):
     primitives = robot._backend.toolkit._primitives
     mask = np.zeros((480, 640), dtype=bool)

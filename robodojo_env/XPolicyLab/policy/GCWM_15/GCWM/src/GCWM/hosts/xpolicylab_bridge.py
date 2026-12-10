@@ -119,6 +119,12 @@ class Bridge:
     def episode_end(self, info: dict[str, Any] | None) -> None:
         with self._cv:
             self._over = dict(info or {})
+            # A client may send the final observation before the verdict. Drop
+            # any next hold queued in between, and count only executed actions.
+            self._action = None
+            final_step = self._over.get("executed_action_steps", self._over.get("step"))
+            if isinstance(final_step, int) and final_step >= 0:
+                self._status["step"] = final_step
             self._cv.notify_all()
 
     # -- the tools' side ------------------------------------------------------------------------

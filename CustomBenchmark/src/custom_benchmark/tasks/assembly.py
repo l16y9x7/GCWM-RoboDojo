@@ -257,7 +257,14 @@ class RailEvaluator:
 
 
 class PinEvaluator:
-    def __init__(self,spec):self.spec=spec
+    # Allow small solver penetration at contact. A positive air gap is optional.
+    wall_tolerance=.0005
+
+    def __init__(self,spec):
+        self.spec=spec
+        shaft,head=spec.objects['pin']['parts']
+        self.tip=part_vertices(shaft).reshape(4,2,3)[:,0]
+        self.head_base=part_vertices(head).reshape(4,2,3)[:,0]
 
     def evaluate(self,states,ctx):
         try:
@@ -267,38 +274,49 @@ class PinEvaluator:
             pp,rp=_relative(pin,a)
             alignment=bool(np.linalg.norm(pb[:2])<=.004 and abs(pb[2]-m['lower_panel_top'])<=.003
                            and _aligned(rb,8,2) and upright(a))
-            # Test every shaft corner at each plate face in each hole's frame.
-            clear=True
+            # Intersect all four longitudinal edges with both faces. For straight
+            # edges in a square bore these endpoints bound the full passage.
+            holes={}
             intervals=[]
-            for plate,lo,hi in ((a,m['lower_panel_bottom'],m['lower_panel_top']),
-                                (b,0,m['upper_thickness'])):
+            for name,plate,lo,hi in (('lower_plate',a,m['lower_panel_bottom'],m['lower_panel_top']),
+                                     ('upper_plate',b,0,m['upper_thickness'])):
                 center,rot=_relative(pin,plate)
                 direction=rot[:,2]
+                detail=holes[name]=dict(axis_cosine=float(direction[2]),passes=False)
                 if direction[2]<=math.cos(math.radians(7)):
-                    clear=False
                     continue
-                half=m['shaft_width']/2
-                for z in (lo,hi):
-                    along=(z-center[2])/direction[2]
-                    intervals.append(float(along))
-                    if not -m['shaft_length']+.002<=along<=.001:
-                        clear=False
-                    corners=np.asarray([center+direction*along+rot@np.array([sx*half,sy*half,0])
-                                        for sx in (-1,1) for sy in (-1,1)])
-                    if np.max(np.abs(corners[:,:2]))>m['hole_width']/2-.0005:
-                        clear=False
-            head_bottom=pp[2]-m['head_half_height']
-            target_top=pb[2]+m['upper_thickness']
-            depth=bool(clear and abs(head_bottom-target_top)<=.003 and pp[2]-m['shaft_length']>=.004)
+                faces=np.array([lo,hi])
+                intervals.extend(((faces-center[2])/direction[2]).tolist())
+                edges=center+self.tip[:,:2]@rot[:,:2].T
+                along=(faces[:,None]-edges[:,2])/direction[2]
+                xy=edges[:,:2]+along[:,:,None]*direction[:2]
+                gaps=m['hole_width']/2-np.max(np.abs(xy),axis=(1,2))
+                spans=bool(np.min(along)>=-m['shaft_length'] and np.max(along)<=0)
+                detail.update(face_clearance_m=gaps.tolist(),full_depth=spans,
+                              passes=bool(spans and np.min(gaps)>=-self.wall_tolerance-1e-12))
+            tip_below=float(m['lower_panel_bottom']-np.max(pp[2]+self.tip@rp[2]))
+            tip_height=float(np.min(pin.position[2]+self.tip@rotation_matrix(pin.quaternion)[2]))
+            pc,rc=_relative(pin,b)
+            head_gap=float(np.min(pc[2]+self.head_base@rc[2])-m['upper_thickness'])
+            head_contact='upper_plate' in pin.contacts
+            seated=head_contact and abs(head_gap)<=.003
+            clear=all(h['passes'] for h in holes.values())
             support=bool(_resting(a,'table') and _resting(b,'lower_plate') and _resting(pin,'upper_plate')
                          and ctx.grippers_open and ctx.phase=='execution')
-            return _result({'holes_aligned':alignment,'through_both_plates':clear,'head_seated':depth,'released_supported':support},
+            return _result({'holes_aligned':alignment,'through_both_plates':clear,'head_seated':seated,
+                            'tip_protrudes':tip_below>0,'tip_clear_of_table':tip_height>0 and 'table' not in pin.contacts,
+                            'released_supported':support},
                 0,
                 dict(holes_aligned='plate holes must be coaxial with the upper plate resting flat on the lower',
                      through_both_plates='the pin shaft must pass cleanly through both complete hole depths',
-                     head_seated='the pin head must seat on the upper plate with the tip clear of the table',
+                     head_seated='the pin head must rest on the upper plate',
+                     tip_protrudes='the whole pin tip must extend below the lower hole',
+                     tip_clear_of_table='the pin tip must clear the table',
                      released_supported='all parts must have physical support, be quiet and released'),
-                {'upper_in_lower_frame':pb.tolist(),'pin_in_lower_frame':pp.tolist(),'shaft_face_parameters':intervals})
+                {'upper_in_lower_frame':pb.tolist(),'pin_in_lower_frame':pp.tolist(),'shaft_face_parameters':intervals,
+                 'holes':holes,'wall_tolerance_m':self.wall_tolerance,'head_gap_m':head_gap,
+                 'upper_contact':head_contact,'tip_protrusion_m':tip_below,'tip_table_clearance_m':tip_height,
+                 'contacts':{name:sorted(states[name].contacts) for name in ('lower_plate','upper_plate','pin')}})
         except (KeyError,ValueError,TypeError,AttributeError) as exc:
             return dict(complete=False,checks={},score=0.,reasons=['invalid assembly state: '+str(exc)])
 

@@ -544,7 +544,7 @@
     },
     {
       "path": "task/CustomBenchmark/tasks/procedural.py",
-      "sha256": "6821a724632c2405703921aabb752c14f494fa77b11f4b8495008f51f1170fd0"
+      "sha256": "6afe2591fa33ac74e5b9a66aedea4463b4d8dba61a7370f65c0316e42dc27e61"
     },
     {
       "path": "task/__init__.py",

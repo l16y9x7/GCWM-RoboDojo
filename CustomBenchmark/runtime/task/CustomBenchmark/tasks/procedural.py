@@ -130,7 +130,17 @@ class ProceduralTask(TaskEnv):
             self._stable_samples[idx]=self._stable_samples.get(idx,0)+1
         else:
             self._stable_since.pop(idx,None);self._stable_samples[idx]=0
-        stable=bool(complete and self._stable_samples[idx]>=3 and stamp-self._stable_since[idx]>=0.3-1e-8)
+        required_s, required_samples = 0.3, 3
+        elapsed_s = float(stamp-self._stable_since[idx]) if complete else 0.0
+        stable=bool(complete and self._stable_samples[idx]>=required_samples and elapsed_s>=required_s-1e-8)
+        result['stability'] = dict(
+            eligible=complete, elapsed_s=elapsed_s, required_s=required_s,
+            remaining_s=0.0 if stable else max(0.0, required_s-elapsed_s),
+            required_samples=required_samples, all_quiet_and_released=bool(all_quiet))
+        if complete and not stable:
+            result['reasons'] = [*result.get('reasons', []), 'awaiting_stability']
+        elif result.get('complete') and not all_quiet:
+            result['reasons'] = [*result.get('reasons', []), 'objects_not_quiet_or_released']
         raw_score=float(result.get('score',0.))
         progress=float(result.get('progress_score',raw_score))
         bonus=float(result.get('completion_bonus',0.))

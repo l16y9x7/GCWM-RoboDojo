@@ -95,6 +95,40 @@ class AssemblyTaskTests(unittest.TestCase):
                 else:del states['upper_plate']
                 self.assertFalse(make_evaluator(spec).evaluate(states,EvalContext(0))['complete'])
 
+    def test_pin_wall_contact_and_bounded_penetration(self):
+        spec=build_task(TASKS[1],0,0)
+        evaluator=make_evaluator(spec)
+        margin=(spec.metadata['hole_width']-spec.metadata['shaft_width'])/2
+        for extra,ok in ((0,True),(.0005,True),(.00051,False)):
+            with self.subTest(extra=extra):
+                states=states_for(spec,solution_poses(spec))
+                axis=rotation_matrix(states['lower_plate'].quaternion)[:,0]
+                states['upper_plate'].position+=axis*.003
+                states['pin'].position+=axis*(margin+extra)
+                result=evaluator.evaluate(states,EvalContext(0))
+                self.assertEqual(result['complete'],ok,result)
+                self.assertTrue(result['checks']['head_seated'])
+                holes=result['metrics']['holes']
+                self.assertTrue(holes['upper_plate']['passes'])
+                self.assertEqual(holes['lower_plate']['passes'],ok)
+                self.assertAlmostEqual(min(holes['lower_plate']['face_clearance_m']),-extra)
+                json.dumps(result)
+
+    def test_pin_head_tip_and_passage_are_independent(self):
+        spec=build_task(TASKS[1],0,0)
+        evaluator=make_evaluator(spec)
+        for lift,through,seated,protrudes,above_table in (
+            (0,True,True,True,True),(.005,True,False,True,True),
+            (.015,False,False,False,True),(-.012,False,False,True,False)):
+            with self.subTest(lift=lift):
+                states=states_for(spec,solution_poses(spec))
+                states['pin'].position[2]+=lift
+                checks=evaluator.evaluate(states,EvalContext(0))['checks']
+                self.assertEqual(checks['through_both_plates'],through)
+                self.assertEqual(checks['head_seated'],seated)
+                self.assertEqual(checks['tip_protrudes'],protrudes)
+                self.assertEqual(checks['tip_clear_of_table'],above_table)
+
     def test_both_pin_plates_have_clear_through_holes(self):
         spec=build_task(TASKS[1],0,0)
         for name in ('lower_plate','upper_plate'):

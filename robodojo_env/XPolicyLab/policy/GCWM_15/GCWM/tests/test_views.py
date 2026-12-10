@@ -80,6 +80,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
     assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
+    assert [t["moved"] for t in tools.turns if t["tool"] == "finish"] == [False, True]
     events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
     metered = [e for e in events if e.get("role") == "milestone_verifier"]
     assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
@@ -277,7 +278,12 @@ def robot(tmp_path):
     for i in range(8):
         images["cam_head"][0, 0] = i
         steps.record_sim_frame(1, {"seq": i, "images": images}, tool="move_pose")
-    backend = NativeBackend(SimpleNamespace(state=steps, solved=lambda: False, _status=lambda: {}))
+    def simulate(name, args):
+        assert name == "wait" and args == {"steps": 10}
+        return {"step": 1, "state": {}, "log": {"result": {"steps_used": 10}}}
+
+    backend = NativeBackend(SimpleNamespace(state=steps, solved=lambda: False, _status=lambda: {},
+                                            execute_tool=simulate))
     return RobodojoOfficialColourRobot(backend)
 
 
@@ -330,7 +336,7 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
                              out_dir=tmp_path / "run", max_turns=4, budget_s=60, transport=post,
                              execution_reviewer=True, execution_reviewer_model="gpt-6.2-sol")
     assert stats["status"] == "completed" and stats["review_requests"] == len(reviews) == 1
-    assert dispatched == ["wait", "move_pose", "wait", "wait"]
+    assert dispatched == ["wait", "move_pose", "wait", "wait", "wait"]
     feedback = {m["tool_call_id"]: json.loads(m["content"]) for m in replies[1] if m["role"] == "tool"}
     pause = feedback["chain"]["motion_pause"]
     assert pause["action"] == "move_pose"

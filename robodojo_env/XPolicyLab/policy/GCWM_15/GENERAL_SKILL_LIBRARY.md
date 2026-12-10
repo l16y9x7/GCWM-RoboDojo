@@ -16,7 +16,7 @@ policy. SAM3 is used for text-conditioned image segmentation.
 ## Choosing a skill
 
 The prompt asks for a short dictionary before motion. One milestone may need
-several skills. Approach, transport and retreat are phases of the current skill.
+several skills. Approach, routine transport and retreat are phases of the current skill.
 For example, Pick names the contact and grip, Place names the destination and
 release condition, and Transfer changes which hand supports the object. Use
 live world coordinates or Python variables. The agent implements each intent
@@ -26,6 +26,36 @@ Transfer, Insert and Home each have one executable method with an optional
 `preview=True` path check. Other intents use arm primitives. This robot has
 a fixed base. `move_to` positions an arm and does not move the base.
 Saved scripts may still use the old names `handoff` and `preview_home`.
+
+### Carry with both hands
+
+Choose Carry when both hands must share one load through the move. Choose Hold
+when one hand supports an object while the other works. Choose Transfer when
+support passes from one hand to the other. Two independent Picks can also run
+in parallel and retain their own checks.
+
+```json
+{"milestone":2,"skill":"Carry","phase":"test lift","args":{"object":"wide load","left_contact":"left edge","right_contact":"right edge","target_pose":"centered and level","support":"destination surface"},"check":"both ends rise together without tilt or slip"}
+```
+
+Measure both contacts, balance the load and plan clearance for the whole object
+and the retreat. Test lift a short distance together. Inspect both ends before
+travelling. For translation, add the same world displacement to both TCPs.
+For a rigid turn, transform both positions and orientations about the same
+object pivot. Keep both grips throughout each short segment.
+
+Use `robo.preview_both` and `robo.move_both` with matching arguments, line paths
+and `robo.KEEP`. The arms start together but the shorter path waits. Compare
+preview `joint_targets` counts and slow the shorter side or subdivide if needed.
+Even equal counts cannot guarantee a fixed relative pose. Stop if either hand
+lags, slips or loses contact. Restore support before correcting either grip.
+Lower together, confirm support at both ends, release separately from descent
+and verify stability.
+
+Register a shared rigid payload once. See `robo.scene()` for the intended
+finger contact with the opposite payload. The checker accepts one contact
+pair per segment. If seating would require another simultaneous exception,
+keep the protections and revise the approach or stage on safe support.
 
 ## Skill catalog
 
@@ -42,6 +72,7 @@ Saved scripts may still use the old names `handoff` and `preview_home`.
 | Consult an official example | `robo.demo()`, `robo.demo(frames=[...])`, `robo.demo(start=30, end=60, count=6)` | Inspect a head-camera grid and estimated gripper events. Request selected three-view frames as needed. Measure poses in the live scene. |
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None, *, gap_mm=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read raw feedback and estimated contact width when available. |
 | Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
+| Carry one load together | `robo.preview_both(left, right)`, `robo.move_both(left, right)` | Plan paired segments from the shared object pose and check both contacts. |
 | Home | `robo.home(arm="both", avoid=None, preview=False)` | Check the lift and joint swing against the table, both arms and optional world boxes supplied as pairs of minimum and maximum corners. Use the same boxes for preview and execution. Inspect carried loads and unlisted objects separately. |
 | Inspect motion-time simulator views | `robo.sim_frames(step=-1, sim_step=None)` | Read ordered RGB frames captured by the RoboDojo bridge during a primitive, optionally selecting a frame within that primitive. This is available when the backend records simulator frames. |
 

@@ -228,10 +228,20 @@ def _vertices(state):
     return vertices
 
 
-def _quiet(state):
-    v, w = np.asarray(state.linear_velocity, float), np.asarray(state.angular_velocity, float)
-    return (v.shape == (3,) and w.shape == (3,) and np.isfinite(v).all() and np.isfinite(w).all()
-            and np.linalg.norm(v) <= .02 and np.linalg.norm(w) <= .18)
+def _speed(value):
+    vector = np.asarray(value, float)
+    if vector.shape != (3,) or not np.isfinite(vector).all():
+        return None
+    speed = float(np.linalg.norm(vector))
+    return speed if math.isfinite(speed) else None
+
+
+def _quiet(state, detail=None):
+    v, w = _speed(state.linear_velocity), _speed(state.angular_velocity)
+    if detail is not None:
+        detail.update(linear_speed_m_s=v, angular_speed_rad_s=w,
+                      max_linear_speed_m_s=.02, max_angular_speed_rad_s=.18)
+    return v is not None and w is not None and v <= .02 and w <= .18
 
 
 def _relative_bounds(item, support):
@@ -240,18 +250,39 @@ def _relative_bounds(item, support):
     return points.min(axis=0), points.max(axis=0)
 
 
-def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceiling=None, *, require_upright=True):
+def _placement(item, support_label, criteria, detail):
+    criteria.update(released=bool(item.released), support_contact=support_label in item.contacts,
+                    quiet=_quiet(item, detail))
+    if detail is not None:
+        detail.update(destination=support_label, contacts=sorted(item.contacts), criteria=criteria,
+                      failed_criteria=[key for key, passed in criteria.items() if not passed])
+    return all(criteria.values())
+
+
+def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceiling=None, *,
+            require_upright=True, detail=None):
     low, high = _relative_bounds(item, support)
     center, half = np.asarray(center_xy), np.asarray(half_xy)
-    return bool(item.released and _quiet(item) and support_label in item.contacts
-                and np.all(low[:2] >= center - half) and np.all(high[:2] <= center + half)
-                and abs(low[2] - floor) <= .007
-                and (ceiling is None or high[2] <= ceiling)
-                and (not require_upright or _rotation(item)[2, 2] >= math.cos(math.radians(12))))
+    lower, upper = center - half, center + half
+    criteria = dict(inside_xy=bool(np.all(low[:2] >= lower) and np.all(high[:2] <= upper)),
+                    on_floor=bool(abs(low[2] - floor) <= .007))
+    if ceiling is not None:
+        criteria["below_ceiling"] = bool(high[2] <= ceiling)
+    up = float(_rotation(item)[2, 2])
+    if require_upright:
+        criteria["upright"] = up >= math.cos(math.radians(12))
+    if detail is not None:
+        detail.update(tray_relative_lower_m=low.tolist(), tray_relative_upper_m=high.tolist(),
+                      allowed_lower_xy_m=lower.tolist(), allowed_upper_xy_m=upper.tolist(),
+                      minimum_xy_clearance_m=float(np.minimum(low[:2]-lower, upper-high[:2]).min()),
+                      floor_height_error_m=float(low[2]-floor), floor_tolerance_m=.007,
+                      tilt_degrees=math.degrees(math.acos(max(-1., min(1., up)))),
+                      max_tilt_degrees=12 if require_upright else None)
+    return _placement(item, support_label, criteria, detail)
 
 
-def _on_table(item):
-    return bool(item.released and "table" in item.contacts and _quiet(item))
+def _on_table(item, detail=None):
+    return _placement(item, "table", {}, detail)
 
 
 def _near_relative(item, support, position, tolerance=.007, angle=8):
@@ -298,6 +329,12 @@ def _result(checks, reasons, *, partial=0, metrics=None):
 class MemoryPackingEvaluator:
     def __init__(self, spec):
         self.spec = spec
+        self.item_info = {}
+        if spec.metadata["kind"] in ("restore", "order"):
+            colors = {tuple(rgb): name for name, rgb in COLORS.items()}
+            for label in dict.fromkeys([*spec.metadata["labels"], *spec.metadata["distractors"]]):
+                part = spec.objects[label]["parts"][0]
+                self.item_info[label] = dict(shape=part["type"], color=colors.get(tuple(part["color"])))
 
     def evaluate(self, states, ctx):
         if ctx.phase != "execution":
@@ -317,24 +354,34 @@ class MemoryPackingEvaluator:
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             return _result({"valid_scene_state": False}, [f"scene_state_unavailable: {exc}"])
 
+    def _memory_result(self, states, checks, details, *, points_per_item):
+        # Private scoring diagnostics only. Evaluate every distractor even if one fails.
+        count = sum(checks.values())
+        total = len(checks)
+        unmatched = [_on_table(states[label], details[label])
+                     for label in self.spec.metadata["distractors"]]
+        checks["unmatched_on_table"] = all(unmatched)
+        return _result(checks, [key for key, ok in checks.items() if not ok],
+                       partial=points_per_item*count,
+                       metrics={"correct_items": count, "total_items": total, "items": details})
+
     def _restore(self, states, ctx):
         m = self.spec.metadata
         tray = states[m["tray"]]
-        checks = {label: _inside(states[label], tray, m["tray"], goal, m["cell_half"], m["floor"])
+        details = {label: info.copy() for label, info in self.item_info.items()}
+        checks = {label: _inside(states[label], tray, m["tray"], goal, m["cell_half"], m["floor"],
+                                 require_upright=self.item_info[label]["shape"] != "box",
+                                 detail=details[label])
                   for label, goal in m["goals"].items()}
-        count = sum(checks.values())
-        checks["unmatched_on_table"] = all(_on_table(states[label]) for label in m["distractors"])
-        return _result(checks, [key for key, ok in checks.items() if not ok], partial=20*count)
+        return self._memory_result(states, checks, details, points_per_item=20)
 
     def _order(self, states, ctx):
         m = self.spec.metadata
+        details = {label: info.copy() for label, info in self.item_info.items()}
         checks = {label: _inside(states[label], states[basket], basket, [0, 0], m["basket_half"],
-                                 m["floor"], require_upright=False)
+                                 m["floor"], require_upright=False, detail=details[label])
                   for label, basket in m["destinations"].items()}
-        count = sum(checks.values())
-        checks["unmatched_on_table"] = all(_on_table(states[label]) for label in m["distractors"])
-        return _result(checks, [key for key, ok in checks.items() if not ok],
-                       metrics={"correct_items": count, "total_items": len(m["order"])})
+        return self._memory_result(states, checks, details, points_per_item=0)
 
     def _packing(self, states, ctx):
         m = self.spec.metadata

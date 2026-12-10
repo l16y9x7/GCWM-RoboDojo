@@ -364,8 +364,11 @@ class GeneralizationEvaluator:
         meta = self.spec.metadata
         metrics['delivery'] = {}
         target = states[meta['target']]
+        # A block may rest on any face. Containment still uses its rotated vertices.
+        shape = meta['initial'][meta['target']]['shape']
         checks['target_delivered'] = _delivered(target, states[meta['tray']], meta['tray'], meta['tray_inner'],
-                                               meta['tray_floor'], metrics['delivery'], upright=_upright(target))
+                                               meta['tray_floor'], metrics['delivery'],
+                                               upright=None if shape == 'block' else _upright(target))
         # Visit every neighbor on every substep so a prior disturbance remains recorded.
         neighbors = metrics['neighbors'] = {}
         for name in meta['protected']:
