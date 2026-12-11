@@ -32,7 +32,9 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, ClassVar
 
-from ._backend import Backend, EpisodeFinished, Ledger, MotionPaused, ToolError, raise_for_error, unwrap
+from ._backend import (
+    Backend, EpisodeFinished, GraspEvidenceRequired, Ledger, MotionPaused, ToolError, raise_for_error, unwrap,
+)
 
 
 def motion_command(method):
@@ -44,6 +46,9 @@ def motion_command(method):
             raise MotionPaused()
         try:
             return method(self, *args, **kwargs)
+        except GraspEvidenceRequired as exc:
+            self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm)
+            raise
         except Exception as exc:
             if not preview:
                 self._ledger.pause_motion(method.__name__, f"{type(exc).__name__}: {exc}")

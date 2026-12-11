@@ -35,8 +35,8 @@ approximate, especially near contact.
   closure during transport. A grip command supplied with a move takes effect
   at the start. Use a separate command for a release that depends on arrival.
 - Request total separation with `gripper=robo.OPEN, gap_mm=span_mm` (up to 88).
-  Include clearance on both sides along the closing axis. Keep it through entry,
-  then CLOSE at grasp depth. Raw openings depend on the controller. After closure,
+  Check the measured clearance on both sides as the fingers enter. Close only
+  after inspecting alignment at grasp depth. Raw openings depend on the controller. After closure,
   `width_m` estimates contact span and `holding=None` is uncertain. Verify visually.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   Omit `speed` for normal travel (default 1). A lower value on move_to or a

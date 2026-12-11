@@ -209,6 +209,9 @@ class Steps:
         return {camera: path.read_bytes() for camera in CAMERAS
                 if (path := self.artifact_path(f"{camera}.png", step)).is_file()}
 
+    def delivered_endpoint_cameras(self, step: int) -> set[str]:
+        return {camera for camera in CAMERAS if (step, camera) in self._defaults}
+
     def on_delivery(self, frames: list[dict]) -> Callable[[], None]:
         """Grant access only after the final request includes this preview and succeeds."""
         # Keep identifiers only for the cameras included in the delivered panels.

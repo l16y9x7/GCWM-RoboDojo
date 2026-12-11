@@ -27,6 +27,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from ._backend import GraspEvidenceRequired
 from ._robot import motion_command
 from .robodojo import (
     ArmState,
@@ -104,6 +105,14 @@ class SeenPoint(WorldPoint):
     surface: str = "table"
 
 
+@dataclass
+class _PrecisionGrasp:
+    evidence_epoch: tuple | None = None
+    at_approach: bool = False
+    opening_target: float | None = None
+    retry_on_open: bool = False
+
+
 class RobodojoOfficialColourRobot(RobodojoRobot):
     """The RoboDojo dual-arm station: two 6-DoF ARX-X5 arms with parallel grippers at a table.
 
@@ -163,6 +172,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._held_points = {}
         self._alignment = {}
         self._supporting = set()
+        self._grasp_checks = {}
 
     def _readonly(self, tool, kwargs, **options):
         result = super()._readonly(tool, kwargs, **options)
@@ -173,26 +183,146 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._supporting.discard(kwargs["arm"])
         return result
 
+    def _grasp_epoch(self):
+        # A rejected path can record a new endpoint without advancing physics.
+        tick = self._backend.env_steps()
+        return ("sim", tick) if tick is not None else ("endpoint", self.state().step)
+
+    @motion_command
+    def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False):
+        """Arm a precision Pick before approach. An executed OPEN with a specified
+        gap also arms it automatically. To permit one stationary close,
+        cite the current delivered endpoint, the shared camera or one camera per
+        pad in order, two distinct pad observations, and their overlap depth
+        on the same grasp feature. Pass aligned=True only if both are visible and
+        aligned at depth. Use aligned=False for occlusion or uncertain alignment,
+        and cancel=True when abandoning this grasp. These are your visual observations.
+        """
+        arm = _arm(arm)
+        has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned))
+        if type(cancel) is not bool or (cancel and has_evidence):
+            raise ValueError("Use cancel=True on its own to abandon a precision grasp")
+        if cancel:
+            self._grasp_checks.pop(arm, None)
+            return {"status": "cancelled", "arm": arm}
+        check = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+        check.evidence_epoch = None
+        check.retry_on_open = False
+        if not has_evidence:
+            return {"status": "awaiting_evidence", "arm": arm}
+        check.at_approach = True
+        if aligned is not None and type(aligned) is not bool:
+            raise ValueError("aligned must be True or False")
+        if aligned is not True:
+            return {"status": "needs_view", "arm": arm, "step": self.state().step}
+        current_step = self.state().step
+        if type(step) is not int or step != current_step:
+            raise GraspEvidenceRequired(arm, current_step, "Use the current numbered approach endpoint in grasp_check")
+        if not isinstance(pads, (list, tuple)) or len(pads) != 2 or not all(
+            isinstance(pad, str) and pad.strip() for pad in pads
+        ) or len({" ".join(pad.split()).casefold() for pad in pads}) != 2:
+            raise GraspEvidenceRequired(arm, current_step, "Describe each pad's distinct position against the grasp feature")
+        if not isinstance(depth, str) or not depth.strip():
+            raise GraspEvidenceRequired(arm, current_step, "Describe both pads' overlap at grasp depth on the same feature")
+        if isinstance(camera, str):
+            cameras = [camera]
+        elif isinstance(camera, (list, tuple)) and len(camera) == 2:
+            cameras = camera
+        elif camera is None:
+            raise GraspEvidenceRequired(arm, current_step, "Name the delivered view used for each pad")
+        else:
+            raise ValueError("Supply one camera for both pads or one camera per pad")
+        for name in dict.fromkeys(_camera(camera_name, self.CAMERAS) for camera_name in cameras):
+            try:
+                self._shown_camera(name, step, None)  # Granted after delivery to the model.
+            except ValueError as exc:
+                raise GraspEvidenceRequired(arm, step, str(exc)) from exc
+        evidence = dict(arm=arm, step=step, camera=camera, pads=list(pads), depth=depth, aligned=True)
+        record = self._ledger.open("grasp_check", evidence, stateful=False)
+        check.evidence_epoch = self._grasp_epoch()
+        record.ok = True
+        record.summary = {"status": "ready", "arm": arm, "step": step}
+        self._ledger.commit(record)
+        return dict(record.summary)
+
+    def _check_precision_strokes(self, specs):
+        guarded = []
+        for arm, check in self._grasp_checks.items():
+            spec = specs.get(arm, {})
+            closing = spec.get("gripper") == self.CLOSE and not check.retry_on_open
+            if "opening" in spec and check.at_approach:
+                # A positive setpoint can still squeeze. Repeating the previous
+                # setpoint while the fingers travel is not a new squeeze.
+                target = spec["opening"]
+                if check.opening_target is None or target < check.opening_target:
+                    closing = target < self._latest_state().arm(arm).gripper
+            if closing:
+                check.at_approach = True
+                if "xyz" in spec:
+                    raise GraspEvidenceRequired(arm, self._latest_state().step,
+                                                f"Finish the {arm} approach, check both pads, then close in place")
+                if check.evidence_epoch != self._grasp_epoch():
+                    raise GraspEvidenceRequired(arm, self._latest_state().step,
+                                                f"Check both {arm} pads on the current view before closing")
+                guarded.append(arm)
+        return guarded
+
     def _stateful(self, tool, kwargs, build):
+        specs = kwargs if tool == "move_both" else {kwargs.get("arm"): kwargs}
+        sized_open = [arm for arm in self.ARMS if "opening" in specs.get(arm, {})]
+        guarded = self._check_precision_strokes(specs)
+
         def update(payload):
             for arm in self.ARMS:
-                spec = kwargs.get(arm, {}) if tool == "move_both" else (
-                    kwargs if kwargs.get("arm") == arm else {})
+                spec = specs.get(arm, {})
                 opening = spec.get("gripper") == self.OPEN
                 if opening and payload.get("steps_used", 0):
                     self._supporting.discard(arm)
+                    if arm in sized_open:
+                        self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+                    check = self._grasp_checks.get(arm)
+                    if check is not None:
+                        check.evidence_epoch = None
+                        check.opening_target = spec.get("opening", 1.0)
+                        check.retry_on_open = False
+                if "xyz" in spec and payload.get("steps_used", 0) and arm in self._grasp_checks:
+                    self._grasp_checks[arm].at_approach = True
                 if (spec.get("gripper") in (self.OPEN, self.CLOSE)
                         or payload.get("blocked") or payload.get("truncated")
                         or payload.get("ik_error") or (kwargs.get("handoff") or {}).get("stage") == "release"):
                     self._held_points.pop(arm, None)
                     self._alignment.pop(arm, None)
-            return build(payload)
+            result = build(payload)
+            if payload.get("steps_used", 0) and payload.get("reached", True):
+                for arm in guarded:
+                    if specs[arm].get("gripper") != self.CLOSE:
+                        continue
+                    stroke = getattr(result, arm) if isinstance(result, DualMove) else result
+                    if stroke.holding is True:
+                        del self._grasp_checks[arm]
+                    else:
+                        check = self._grasp_checks[arm]
+                        check.evidence_epoch = None
+                        check.opening_target = 0.
+                        check.retry_on_open = True
+            return result
 
+        call_index = len(self._ledger)
         try:
             return super()._stateful(tool, kwargs, update)
         except BaseException:
             self._held_points.clear()
             self._alignment.clear()
+            # A failed backend reply may follow partial motion with no new endpoint.
+            if len(self._ledger) > call_index and self._ledger.records[call_index].env_steps != 0:
+                for arm in self.ARMS:
+                    spec = specs.get(arm, {})
+                    if arm in sized_open or (arm in self._grasp_checks and spec.get("gripper") == self.OPEN):
+                        self._grasp_checks[arm] = _PrecisionGrasp(at_approach=True)
+                    elif arm in self._grasp_checks and "xyz" in spec:
+                        self._grasp_checks[arm].at_approach = True
+            for check in self._grasp_checks.values():
+                check.evidence_epoch = None
             raise
 
     def held_tip(self, arm, views=None, *, step=None, clear=False):

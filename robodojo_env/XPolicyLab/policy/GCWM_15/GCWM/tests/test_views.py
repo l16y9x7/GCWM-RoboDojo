@@ -354,6 +354,68 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
     assert any(part["type"] == "image_url" for part in reviews[0]) == (not lost_response)
 
 
+@pytest.mark.parametrize(("opening_images", "independent_failure"), [("none", False), ("final", False), ("final", True)])
+def test_missing_grasp_evidence_reviews_only_observed_failure(robot, tmp_path, monkeypatch, opening_images, independent_failure):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    capture = robot._backend._capture
+    dispatched = []
+    if independent_failure:
+        checkpoint = dict(source=dict(native_step=1, cameras=["cam_head"]),
+                          milestone=dict(name="other physical outcome", status="failed"))
+        def checkpoints():
+            if (robot._ledger.motion_pause or {}).get("kind") == "grasp_evidence_required":
+                return [("other.png", capture.snapshot(1)["cam_head"], "cam_head", checkpoint)]
+            return []
+        tools.image_context_provider = checkpoints
+
+    def simulate(name, args):
+        if name != "view_env_state":
+            dispatched.append((name, args.get("gripper", args.get("steps"))))
+        return {"step": 1, "state": {}, "log": {"result": {"steps_used": int(name != "view_env_state")}}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    denied = "try:\n    robo.set_gripper('right', robo.CLOSE)\nfinally:\n    robo.wait(1)"
+    verify = ("robo.grasp_check('right', step=1, camera='cam_right_wrist', "
+              "pads=('near face under pad', 'far face inside opposite pad'), depth='both overlap the middle', aligned=True); "
+              "g = robo.set_gripper('right', robo.CLOSE)")
+    turns = iter([
+        ("open", "python", dict(code="g = robo.set_gripper('right', robo.OPEN, gap_mm=75)", image_return=opening_images)),
+        ("denied", "python", dict(code=denied, image_return="none")),
+        ("checked", "python", dict(code=verify, image_return="none")),
+        ("done", "finish", dict(status="success", summary="done")),
+    ])
+    replies = []
+
+    def post(url, body, timeout):
+        if "tools" not in body:
+            assert independent_failure
+            content = body["messages"][-1]["content"]
+            assert "stopped_action" not in json.loads(content[0]["text"])
+            assert any(part["type"] == "image_url" for part in content)
+            return 200, {"choices": [{"message": {"content": json.dumps(dict(advice="Inspect the other outcome.", failure=None))}}]}
+        replies.append(deepcopy(body["messages"]))
+        key, tool, args = next(turns)
+        if key == "checked":
+            # The current API request has not yet succeeded. Delivery grants no access early.
+            assert ("cam_right_wrist" in capture.delivered_endpoint_cameras(1)) == (opening_images == "final")
+        call = {"id": key, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
+        return 200, {"choices": [{"message": {"tool_calls": [call]}}]}
+
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             out_dir=tmp_path / "run", max_turns=5, budget_s=60, transport=post,
+                             execution_reviewer=True, execution_reviewer_model="reviewer")
+    assert stats["status"] == "completed" and stats["review_requests"] == int(independent_failure)
+    assert dispatched == [("grip", -1), ("grip", 1), ("wait", 10)]  # Final settle only.
+    feedback = next(json.loads(m["content"]) for m in replies[2] if m.get("tool_call_id") == "denied")
+    pause = feedback["motion_pause"]
+    assert (pause["kind"], pause["arm"], pause["step"]) == ("grasp_evidence_required", "right", 1)
+    assert "grasp_check" in pause["reason"] and "exception" not in feedback
+    after_denial = replies[2][next(i for i, m in enumerate(replies[2]) if m.get("tool_call_id") == "denied") + 1:]
+    assert sum(m["role"] == "user" for m in after_denial) == int(opening_images == "none" or independent_failure)
+    assert capture.delivered_endpoint_cameras(1) == set(CAMERAS)
+    assert not capture.delivered_endpoint_cameras(0)
+
+
 def test_grasp_change_interrupts_later_motion(robot, tmp_path, monkeypatch):
     tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step", feedback="pure")
     capture = robot._backend._capture

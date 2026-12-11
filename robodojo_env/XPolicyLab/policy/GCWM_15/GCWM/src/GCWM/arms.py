@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ._backend import EpisodeFinished, MotionPaused, motion_failure
+from ._backend import EpisodeFinished, GraspEvidenceRequired, MotionPaused, motion_failure
 from ._robot import RobotBase
 from .milestone_status import review_reason
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
@@ -573,6 +573,9 @@ class ArmToolkit:
         overview_sources = {}
         review_contexts = {}
         review_images = {}
+        pause = result.get("motion_pause") or {}
+        needs_grasp_view = pause.get("kind") == "grasp_evidence_required"
+        pending_endpoint_cameras = set()
 
         def attach(label, data, camera=None):
             attached.append(label)
@@ -583,8 +586,7 @@ class ArmToolkit:
             for record in actions:
                 step = int(record.summary["step"])
                 motion_issue = _motion_issue(record)
-                pause = result.get("motion_pause")
-                stopped_here = pause is not None and pause.get("step") == step
+                stopped_here = not needs_grasp_view and pause.get("step") == step
                 failed = (motion_issue or stopped_here
                           or (not pause and record is actions[-1] and bool(result.get("exception"))))
                 send = record is actions[-1] or image_return == "all" or policy == "on-primitive"
@@ -616,6 +618,8 @@ class ArmToolkit:
                                 overview_sources[step, views.frame_digest(frame["images"])] = label
                             if capture is not None:
                                 on_sent[label] = capture.on_delivery([frame])
+                            if needs_grasp_view and step == pause["step"] and (index is None or frame.get("endpoint")):
+                                pending_endpoint_cameras.update(frame["images"])
                         except (OSError, ValueError, TypeError) as exc:
                             result.setdefault("image_warnings", []).append(str(exc))
                 if image_return is None and (failed or policy == "on-sim-step"):
@@ -627,6 +631,19 @@ class ArmToolkit:
                             review_images[step] = label
                         if context:
                             review_contexts[label] = context
+        if needs_grasp_view and capture is not None and pause["step"] == capture.index(-1):
+            step = pause["step"]
+            available = capture.delivered_endpoint_cameras(step) | pending_endpoint_cameras
+            if set(views.CAMERAS) - available:
+                try:
+                    current = capture.snapshot(step)
+                    if current.keys() - available:
+                        label = f"step_{step:04d}_final_overview.jpg"
+                        attach(label, views.overview(current, step=step))
+                        on_sent[label] = capture.on_delivery([dict(step=step, images=current)])
+                        overview_sources[step, views.frame_digest(current)] = label
+                except (OSError, ValueError, TypeError) as exc:
+                    result.setdefault("image_warnings", []).append(f"Grasp view step {step}: {exc}")
         for label, camera, data in requested:
             attach(label, data, camera)
         displayed, self._displayed = self._displayed, []
@@ -692,7 +709,7 @@ class ArmToolkit:
                     )
                     if value is not None:
                         extra["value"] = _trim(repr(value), 4000)
-        except MotionPaused:
+        except (MotionPaused, GraspEvidenceRequired):
             pass  # _feedback reports the first failed action and its observation.
         except EpisodeFinished as exc:
             extra["episode_finished"] = exc.reason
@@ -732,7 +749,8 @@ Each reply pairs a decision with its Python call.
    point together, then triangulate all marked points in the next call.
 4. Chain checks and motions when Python can branch on measured results. End
    the call when you need to interpret an image or review before proceeding,
-   e.g. after a test lift or before releasing a precisely placed object.
+  e.g. after the final approach for a precision grasp, after a test lift,
+  or before releasing a precisely placed object.
    A successful preview of unchanged targets and starts can lead directly to
    execution in the same call. Do not return just to ask whether to execute.
    Stop the chain on refusal, partial motion, unexpected contact or review.
@@ -839,12 +857,17 @@ At the release cue, once the load is supported and the other arm is clear, use
   the proposed path, then re-mark both features after moving the observer.
 - Before entry, open slightly wider than the target at the grasp site along
   the closing axis. Leave clearance on both sides, enough for alignment
-  uncertainty. Keep that gap through the approach. If clearance is tight, make
-  the final entry in short segments. End the entry call and compare the target
+  uncertainty. Keep that gap through the approach. Specifying the opening arms
+  the precision check. With a default opening, call `robo.grasp_check(arm)`
+  before a tight, partly hidden or previously missed grasp. End the entry call and compare the target
   with a fixed scene feature. If the open fingers shifted or turned it, stop,
   back out with the jaws open and realign to its new pose. Close in a separate command once
-  both pads straddle the target at grasp depth. If only the tips reach or
-  squeezing could eject the part, reposition. For off-centre loads, grip nearer the
+  both pads straddle the target at grasp depth. For a precision grasp, use the
+  latest action's numbered view. Identify each pad's opposing face and their
+  overlap at grasp depth, then call `robo.grasp_check(arm, step=s, camera=cam,
+  pads=(a,b), depth=d, aligned=True)`. Use one view or one per pad from that step.
+  If either side is hidden or only the tips reach, keep the jaws open. Inspect
+  another angle or realign, then check the new view. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
 - After closing, make a small test lift or a short pull along a clear path at

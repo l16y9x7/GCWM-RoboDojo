@@ -468,6 +468,118 @@ def test_grip_opens_part_way_and_keep_holds_that_opening(sim):
     assert "error" in tools.grip(prims, "right", -1, opening="wide")
 
 
+def test_short_paired_move_keeps_opening_during_next_approach(sim):
+    env, prims, start = sim
+    assert tools.move_pose(prims, start, [.25, -.15, .93], pitch=90)["reached"]
+    xyz = kin.tcp(_now(env, "right"))
+    target = .8796296296296297
+    env.grip["right"] = .43257
+    paired = tools.move_both(prims, start, {"hold": True},
+                             {"xyz": xyz.tolist(), "gripper": -1, "opening": target})
+    assert paired["reached"] and paired["steps_used"] == 1
+    assert env.grip["right"] == pytest.approx(.73257)
+    env.actions.clear()
+    assert tools.move_pose(prims, start, xyz - [0, 0, .03], arm="right")["reached"]
+    assert env.actions and all(a["right_ee_joint_state"] == [target] for a in env.actions)
+    assert env.grip["right"] == pytest.approx(target)
+
+
+def test_keep_respects_external_close_after_partial_open(sim):
+    env, prims, start = sim
+    assert tools.grip(prims, "right", -1, opening=.75)["opening"] == .75
+    env.grip["right"] = env.block["right"] = .30  # an external controller grasped an object
+    assert tools.move_pose(prims, start, [.25, -.15, .93], arm="right", pitch=90)["reached"]
+    assert env.actions[-1]["right_ee_joint_state"] == [0.0]
+    assert env.grip["right"] == .30
+
+
+def test_lost_open_reply_keeps_measured_gap_and_other_arms_squeeze(sim, monkeypatch):
+    env, prims, start = sim
+    prims._holds = {}
+    env.block["left"] = .4
+    tools.grip(prims, "left", 1)
+    tools.hold(prims, "left")
+    tools.grip(prims, "right", 1)
+    step = env.step
+
+    def lose_reply(action):
+        step(action)
+        raise TimeoutError("reply lost after action")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env, "step", lose_reply)
+        with pytest.raises(TimeoutError):
+            tools.grip(prims, "right", -1, opening=.88)
+    assert env.grip["right"] == pytest.approx(.3)
+    assert tools.wait(prims, 1)["steps_used"] == 1
+    assert env.actions[-1]["right_ee_joint_state"] == pytest.approx([.3])
+    assert env.actions[-1]["left_ee_joint_state"] == [0.]
+    assert "left" in prims._holds
+    assert tools.move_pose(prims, start, [.25, -.15, .93], arm="right", pitch=90)["reached"]
+    assert env.grip["right"] == pytest.approx(.3)
+
+
+def test_unconfirmed_gap_with_stale_feedback_needs_explicit_target(sim, monkeypatch):
+    env, prims, _ = sim
+    tools.grip(prims, "right", 1)
+
+    def lose_before_action(action):
+        raise TimeoutError("delivery unknown")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env, "step", lose_before_action)
+        with pytest.raises(TimeoutError):
+            tools.grip(prims, "right", -1, opening=.88)
+    previous = len(env.actions)
+    with pytest.raises(RuntimeError, match="Unconfirmed right gripper command"):
+        tools.wait(prims, 1)
+    assert len(env.actions) == previous
+    assert tools.grip(prims, "right", -1, opening=.88)["opening"] == pytest.approx(.88)
+
+
+def test_lost_reply_during_unchanged_opening_retains_target(sim, monkeypatch):
+    env, prims, start = sim
+    assert tools.move_pose(prims, start, [.25, -.15, .93], pitch=90)["reached"]
+    endpoint = kin.tcp(_now(env, "right"))
+    tools.grip(prims, "right", 1)
+    assert tools.move_both(prims, start, {"hold": True}, {
+        "xyz": endpoint.tolist(), "gripper": -1, "opening": .88,
+    })["steps_used"] == 1
+    assert env.grip["right"] == pytest.approx(.3)
+    step = env.step
+
+    def lose_reply(action):
+        step(action)
+        raise TimeoutError("lost reply for KEEP")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env, "step", lose_reply)
+        with pytest.raises(TimeoutError):
+            tools.move_pose(prims, start, endpoint, arm="right")
+    assert env.grip["right"] == pytest.approx(.6)
+    assert tools.move_pose(prims, start, endpoint, arm="right")["reached"]
+    assert env.actions[-1]["right_ee_joint_state"] == pytest.approx([.88])
+
+
+def test_lost_paired_stroke_holds_each_changed_hand_at_its_observed_gap(sim, monkeypatch):
+    env, prims, start = sim
+    tools.grip(prims, "right", 1)
+    tools.grip(prims, "left", -1)
+    step = env.step
+
+    def lose_pair_reply(action):
+        step(action)
+        raise TimeoutError("lost pair reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env, "step", lose_pair_reply)
+        with pytest.raises(TimeoutError):
+            tools.move_both(prims, start, {"gripper": 1}, {"gripper": -1, "opening": .88})
+    assert tools.wait(prims, 1)["steps_used"] == 1
+    assert env.actions[-1]["left_ee_joint_state"] == pytest.approx([.7])
+    assert env.actions[-1]["right_ee_joint_state"] == pytest.approx([.3])
+
+
 def test_grip_runs_a_full_stroke_and_reports_what_it_holds(sim):
     env, prims, _start = sim
     env.joints["left"] = [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]

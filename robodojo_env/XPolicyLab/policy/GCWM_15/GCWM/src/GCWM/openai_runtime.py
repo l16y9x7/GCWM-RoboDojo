@@ -46,7 +46,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1172,6 +1172,13 @@ def run_openai_agent(
             return None
         records = arm_toolkit.robo._ledger.records
         pause = result.result.get("motion_pause")
+        review_result = result
+        if pause and pause.get("kind") == "grasp_evidence_required":
+            # No stroke was dispatched. Only review independent physical evidence from this call.
+            if not result.review_images:
+                return None
+            pause = None
+            review_result = replace(result, result={k: v for k, v in result.result.items() if k != "motion_pause"})
         if pause:
             step = pause.get("step")
             label = result.review_images.get(step)
@@ -1190,10 +1197,10 @@ def run_openai_agent(
         if label:
             reviewed_steps.add(step)
         try:
-            plan = reviewed_plan(result, step, before, after, records)
+            plan = reviewed_plan(review_result, step, before, after, records)
             milestone_id = plan.get("milestone_id")
             data = dict(images).get(label)
-            messages = review_messages(result, step, label, image_part(data) if data else None, intent, plan,
+            messages = review_messages(review_result, step, label, image_part(data) if data else None, intent, plan,
                                        records, failures.entries(milestone_id))
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)

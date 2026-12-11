@@ -67,6 +67,19 @@ class MotionPaused(BaseException):
     """A failed action stopped further motion in the current Python call."""
 
 
+class GraspEvidenceRequired(ValueError):
+    """A precision close was withheld before dispatch."""
+
+    def __init__(self, arm: str, step: int, reason: str):
+        super().__init__(
+            f"{reason}. Use action step {step}. Inspect its views (robo.show(camera, step={step}) for full size), then call "
+            "robo.grasp_check with camera, both pad contacts, depth and aligned=True only when all are clear. "
+            "If a contact is hidden, keep the grasping hand open and change the view or realign."
+        )
+        self.arm = arm
+        self.step = step
+
+
 class EpisodeFinished(BaseException):  # noqa: N818 - deliberate BaseException
     """The episode is over; the policy should return.
 
@@ -180,9 +193,13 @@ class Ledger:
         self.motion_pause = None
         self._check_motion = check_motion
 
-    def pause_motion(self, action: str, reason: str, step: int | None = None) -> None:
+    def pause_motion(
+        self, action: str, reason: str, step: int | None = None, *, evidence_arm: str | None = None
+    ) -> None:
         if self.current_cell is not None and self.motion_pause is None:
             self.motion_pause = {"action": action, "reason": reason, "step": step}
+            if evidence_arm is not None:
+                self.motion_pause.update(kind="grasp_evidence_required", arm=evidence_arm)
 
     def _emit(self, phase: str, record: CallRecord) -> None:
         if self._live_hook is None:

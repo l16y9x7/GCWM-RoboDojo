@@ -196,10 +196,40 @@ def _act(
         ]
         if g is None:
             g = _keep(primitives, state, arm)
-        _remember(primitives, arm, g)
         action[f"{arm}_ee_joint_state"] = [float(g)]
-    _obs_step, _reward, done, info = primitives.env.step(action)
-    obs = _obs(primitives)
+    try:
+        _obs_step, _reward, done, info = primitives.env.step(action)
+        obs = _obs(primitives)
+    except Exception:
+        # The simulator may have acted even when its reply was lost. A changed
+        # setpoint is unknown; a hand commanded to keep squeezing still owns it.
+        commands = getattr(primitives, "_grip_commands", {}).copy()
+        readback = getattr(primitives, "_grip_readback", {}).copy()
+        uncertain = getattr(primitives, "_uncertain_grips", {}).copy()
+        for arm in ARMS:
+            before = _opening(state, arm)
+            previous = held[arm][1] if arm in held else commands.get(arm, before)
+            sent = action[f"{arm}_ee_joint_state"][0]
+            if arm not in uncertain and previous == sent:
+                commands[arm], readback[arm] = sent, None
+            else:
+                commands.pop(arm, None)
+                readback.pop(arm, None)
+                held.pop(arm, None)
+                uncertain[arm] = before
+        try:
+            primitives._grip_commands, primitives._grip_readback = commands, readback
+            primitives._uncertain_grips = uncertain
+        except AttributeError:
+            pass  # Preserve the original transport error on stateless adapters.
+        raise
+    try:
+        primitives._grip_commands = {arm: action[f"{arm}_ee_joint_state"][0] for arm in ARMS}
+        primitives._grip_readback = {arm: _opening(obs["state"], arm) for arm in ARMS}
+        if getattr(primitives, "_uncertain_grips", None):
+            primitives._uncertain_grips.clear()
+    except AttributeError:  # An adapter without writable attributes can still use measured KEEP.
+        pass
     for arm in active_arms:
         if arm not in held:
             continue
@@ -213,34 +243,30 @@ def _act(
     return obs["state"], {**status, "over": True} if done else status
 
 
-def _remember(primitives: Any, arm: str, command: float) -> None:
-    commands = getattr(primitives, "_grip_commands", None)
-    if commands is None:
-        commands = {}
-        try:
-            primitives._grip_commands = commands
-        except AttributeError:  # an object that takes no attributes: KEEP measures, as before
-            return
-    commands[arm] = float(command)
+def _observed_grip(primitives, state, arm):
+    measured = _opening(state, arm)
+    before = getattr(primitives, "_uncertain_grips", {}).get(arm)
+    if before is not None and abs(measured - before) <= GRIP_STILL:
+        raise RuntimeError(f"Unconfirmed {arm} gripper command: unchanged feedback. "
+                           "Inspect the hand and explicitly choose its gripper target before continuing.")
+    return measured
 
 
 def _keep(primitives: Any, state: dict[str, Any], arm: str) -> float:
-    """The opening to command for a gripper that keeps what it has.
-
-    The last command again, not the measured opening: commanding the opening a held object
-    leaves takes the squeeze off (a held object was lost after the OTHER arm's motions 9.6 % of
-    the time, after its own 6.1 %).  Unless the gripper is no longer where that command put it
-    (the VLA moved it in between): closed further than commanded -> keep it closed; opened
-    further -> follow it.
-    """
+    """Retain the native setpoint while opening or squeezing a load."""
 
     held = getattr(primitives, "_holds", {})
     if arm in held:
         return held[arm][1]
-    measured = _opening(state, arm)
+    measured = _observed_grip(primitives, state, arm)
     last = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
     if last is None:
         return measured
+    readbacks = getattr(primitives, "_grip_readback", None) or {}
+    # A short arm motion can finish mid-stroke. Its own feedback is still native-owned.
+    if arm in readbacks and (readbacks[arm] is None or abs(measured - readbacks[arm]) <= GRIP_STILL):
+        return last
+    # A different opening between native actions can come from an external controller.
     if last <= 0.05:  # last told to close
         return 0.0 if measured < 0.95 else measured
     if abs(measured - last) <= 0.08:
@@ -413,20 +439,28 @@ def hold(primitives, arm, active=True):
     held = primitives._holds
     if active and arm not in held:
         state = _obs(primitives)["state"]
-        command = getattr(primitives, "_grip_commands", {}).get(arm, _opening(state, arm))
+        command = getattr(primitives, "_grip_commands", {}).get(arm, _observed_grip(primitives, state, arm))
         held[arm] = _joints(state, arm), command
     elif not active:
         held.pop(arm, None)
     return {"arm": arm, "active": active}
 
 
-def _hold_targets(primitives, state, acting=()):
+def _joint_targets(primitives, state, acting=()):
     joints = {arm: _joints(state, arm) for arm in ARMS}
-    last = getattr(primitives, "_grip_commands", {}) or {}
-    grips = {arm: last.get(arm, _opening(state, arm)) for arm in ARMS}
     for arm, target in getattr(primitives, "_holds", {}).items():
         if arm not in acting:
-            joints[arm], grips[arm] = target
+            joints[arm] = target[0]
+    return joints
+
+
+def _hold_targets(primitives, state, acting=()):
+    joints = _joint_targets(primitives, state, acting)
+    last = getattr(primitives, "_grip_commands", {}) or {}
+    grips = {arm: last.get(arm, _observed_grip(primitives, state, arm)) for arm in ARMS}
+    for arm, target in getattr(primitives, "_holds", {}).items():
+        if arm not in acting:
+            grips[arm] = target[1]
     return joints, grips
 
 
@@ -628,7 +662,7 @@ def move_pose(
                 **_collision(issue)}
 
     def check(way, i, previous=None):
-        joints, _ = _hold_targets(primitives, state, acting=(arm,))
+        joints = _joint_targets(primitives, state, acting=(arm,))
         joints[arm] = way
         grips = {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
                  for a in ARMS}
@@ -789,7 +823,7 @@ def grip(
             return {"error": "opening is for an open command, between 0 (excluded) and 1"}
         command = opening
     state = _obs(primitives)["state"]
-    joints, _ = _hold_targets(primitives, state)
+    joints = _joint_targets(primitives, state)
     before = _opening(state, arm)
     steps = 0
     status: dict[str, Any] = {}
@@ -859,6 +893,8 @@ class _RouteProjection:
         self.state = dict(state)
         self._holds = dict(getattr(primitives, "_holds", {}))
         self._grip_commands = dict(getattr(primitives, "_grip_commands", {}) or {})
+        self._grip_readback = dict(getattr(primitives, "_grip_readback", {}) or {})
+        self._uncertain_grips = dict(getattr(primitives, "_uncertain_grips", {}) or {})
 
     def advance(self, target, grips, acting):
         for arm in ARMS:
@@ -867,6 +903,8 @@ class _RouteProjection:
             if command is not None:
                 self.state[f"{arm}_ee_joint_state"] = [command]
                 self._grip_commands[arm] = command
+                self._grip_readback[arm] = command
+                self._uncertain_grips.pop(arm, None)
             if arm in acting and arm in self._holds:
                 previous = self._holds[arm][1]
                 if command is not None and command > previous:

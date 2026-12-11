@@ -257,6 +257,9 @@ def test_hold_can_carry_during_partner_motion(world, tmp_path, monkeypatch):
     assert robot.preview_both(dict(hold=True), partner)["feasible"]
     assert scene.step_count == steps
     assert robot.move_both(dict(hold=True), partner).reached
+    # Both widths above exercise support setpoints; later strokes close on empty space.
+    for arm in robot.ARMS:
+        robot.grasp_check(arm, cancel=True)
     assert scene.joints["left"] == pytest.approx(pose)
     assert scene.grip["left"] == pytest.approx(.4)
     scene.joints["left"][0] += .06
@@ -1878,6 +1881,234 @@ def test_demo_through_agent_tool_is_read_only(world, tmp_path, monkeypatch):
         assert abs(grid.getpixel(xy)[0] - i * 15) < 4
 
 
+@pytest.fixture
+def precision_pick(world, tmp_path):
+    scene, sam, _ = world
+    toolkit = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+
+    def evidence(arm):
+        step = robot.state().step
+        camera = f"cam_{arm}_wrist"
+        toolkit.state.on_delivery([dict(step=step, images={camera: None})])()
+        return dict(step=step, camera=camera, aligned=True, pads=["inner face along near wall", "inner face along far wall"],
+                    depth="both pads extend below the lip of the same section")
+
+    return robot, scene, evidence
+
+
+def test_precision_pick_blocks_all_close_paths_and_can_cancel(precision_pick):
+    robot, scene, _ = precision_pick
+    robot.grasp_check("right")
+    target = [.25, -.15, .9]
+    with pytest.raises(ValueError, match="both right pads"):
+        robot.set_gripper("right", robot.CLOSE)
+    with pytest.raises(ValueError, match="close in place"):
+        robot.move_to(target, "right", robot.CLOSE)
+    with pytest.raises(ValueError, match="both right pads"):
+        robot.move_both(dict(hold=True), dict(gripper=robot.CLOSE))
+    with pytest.raises(ValueError, match="both right pads"):
+        robot.transfer("left", "close")
+    assert scene.step_count == 0
+    robot.set_gripper("left", robot.CLOSE)
+    robot.set_gripper("right", robot.OPEN)
+    assert robot.move_both(dict(hold=True), dict(xyz=target, pitch=90, gripper=robot.KEEP)).reached
+    before = scene.step_count
+    assert robot.grasp_check("right", cancel=True)["status"] == "cancelled"
+    assert scene.step_count == before
+    assert robot.set_gripper("right", robot.CLOSE).commanded == "closed"
+
+
+def test_precision_pick_requires_current_delivered_two_pad_evidence(precision_pick):
+    robot, scene, evidence = precision_pick
+    data = evidence("right")
+    for invalid in (dict(pads=["near", " NEAR "]), dict(pads=["single"]), dict(depth=" "),
+                    dict(step=True), dict(camera="cam_head")):
+        with pytest.raises(ValueError):
+            robot.grasp_check("right", **{**data, **invalid})
+        with pytest.raises(ValueError, match="both right pads"):
+            robot.set_gripper("right", robot.CLOSE)
+    assert robot.grasp_check("right", **data)["status"] == "ready"
+    robot.wait(1)
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    with pytest.raises(ValueError, match="current numbered"):
+        robot.grasp_check("right", **data)
+    # This approach has a new endpoint; the model has not received its image yet.
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.grasp_check("right", **{**data, "step": robot.state().step})
+    assert scene.step_count == 1
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.transfer("left", "close").reached
+
+
+def test_precision_pick_retry_and_two_independent_closes(precision_pick):
+    robot, scene, evidence = precision_pick
+    for arm in robot.ARMS:
+        robot.grasp_check(arm, **evidence(arm))
+    with pytest.raises(ValueError, match="close in place"):
+        robot.move_both(dict(gripper=robot.CLOSE), dict(xyz=[.25, -.15, .9], gripper=robot.CLOSE))
+    refused = robot.move_both(dict(xyz=[10., 10., 10.]), dict(gripper=robot.CLOSE))
+    assert refused.steps_used == 0 and scene.step_count == 0
+    assert robot.move_both(dict(gripper=robot.CLOSE), dict(gripper=robot.CLOSE)).reached
+    # A successful stroke consumes each guard; routine closed-hand carrying still works.
+    assert robot.move_to([.25, -.15, .9], "right", robot.CLOSE, pitch=90).reached
+
+
+def test_precision_pick_one_delivered_view_per_pad(precision_pick):
+    robot, scene, evidence = precision_pick
+    data = evidence("right")
+    data["camera"] = ["cam_left_wrist", "cam_right_wrist"]
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.grasp_check("right", **data)
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == 0
+    evidence("left")
+    assert robot.grasp_check("right", **data)["status"] == "ready"
+    assert robot.move_both(dict(xyz=[-.25, -.15, .90], pitch=90), dict(gripper=robot.CLOSE)).reached
+
+
+def test_precision_pick_unknown_backend_outcome_requires_fresh_check(precision_pick, monkeypatch):
+    robot, scene, evidence = precision_pick
+    robot.grasp_check("right", **evidence("right"))
+    with monkeypatch.context() as patch:
+        def lost_reply(*args):
+            raise RuntimeError("missing motion reply")
+
+        patch.setattr(robot._backend, "execute_tool", lost_reply)
+        with pytest.raises(RuntimeError, match="missing motion reply"):
+            robot.set_gripper("right", robot.CLOSE)
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == 0
+
+
+def test_precision_pick_uncertain_evidence_stays_pending(precision_pick):
+    robot, scene, evidence = precision_pick
+    data = evidence("right")
+    data.pop("aligned")
+    data["pads"] = ["near pad visible", "far pad hidden"]
+    data["depth"] = "unknown"
+    assert robot.grasp_check("right", **data)["status"] == "needs_view"
+    assert robot.grasp_check("right", aligned=False)["status"] == "needs_view"
+    with pytest.raises(ValueError, match="both right pads"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == 0
+
+
+def test_precision_pick_rearms_after_inconclusive_grip_opens(precision_pick):
+    robot, scene, evidence = precision_pick
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.CLOSE).holding is None
+    assert robot.move_to([.25, -.15, .90], arm="right", pitch=90, gripper=robot.KEEP).reached
+    assert robot.set_gripper("right", robot.CLOSE).holding is None
+    robot.set_gripper("right", robot.OPEN)
+    before = scene.step_count
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == before
+    assert robot.set_gripper("left", robot.CLOSE).commanded == "closed"
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.CLOSE).commanded == "closed"
+
+
+def test_precision_pick_narrowing_at_contact_needs_fresh_evidence(precision_pick):
+    robot, scene, evidence = precision_pick
+    robot.set_gripper("right", robot.OPEN, gap_mm=78)
+    # Multiple initial preshapes in free space are legal.
+    robot.set_gripper("right", robot.OPEN, gap_mm=67)
+    approach = dict(xyz=[.25, -.15, .90], pitch=90, gripper=robot.KEEP)
+    assert robot.move_both(dict(hold=True), approach).reached
+    for width in [67, 75]:
+        robot.set_gripper("right", robot.OPEN, gap_mm=width)
+    before = scene.step_count
+    with pytest.raises(ValueError, match="before closing"):
+        robot.move_both(dict(hold=True), dict(gripper=robot.OPEN, gap_mm=1))
+    assert scene.step_count == before
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.OPEN, gap_mm=45).commanded == "open"
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.OPEN, gap_mm=1)
+
+
+def test_precision_pick_refused_close_also_protects_against_partial_squeeze(precision_pick):
+    robot, scene, evidence = precision_pick
+    robot.set_gripper("right", robot.OPEN, gap_mm=78)
+    before = scene.step_count
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.OPEN, gap_mm=1)
+    assert scene.step_count == before
+    robot.grasp_check("right", **evidence("right"))
+    with pytest.raises(ValueError, match="close in place"):
+        robot.move_to([.25, -.15, .90], arm="right", gripper=robot.OPEN, gap_mm=1)
+    assert scene.step_count == before
+
+
+def test_precision_pick_withheld_partial_stroke_latches_python_cell(precision_pick, tmp_path):
+    robot, scene, _ = precision_pick
+    toolkit = ArmToolkit(robot, workspace=tmp_path / "w", images="on-sim-step", feedback="pure")
+    approach = '''robo.move_both(dict(hold=True), dict(xyz=[.25,-.15,.90],pitch=90,gripper=robo.OPEN,gap_mm=78))'''
+    toolkit.execute_tool("python", {"code": approach})
+    before = scene.step_count
+    result = toolkit.execute_tool("python", {"code": (
+        "try:\n    robo.set_gripper('right', robo.OPEN, gap_mm=1)\n"
+        "except ValueError:\n    pass\nrobo.wait(1)"
+    )})
+    assert scene.step_count == before
+    assert result.result["motion_pause"]["step"] == robot.state().step
+
+
+def test_precision_pick_sized_open_catches_unregistered_direct_close(precision_pick):
+    robot, scene, evidence = precision_pick
+    # The right wrist selected a gap during a paired move. No manual check was armed.
+    left = dict(xyz=[-.205, .06, .897], pitch=70., yaw=-62., roll=0.)
+    right = dict(xyz=[.105621, -.152765, .781], gripper=robot.OPEN,
+                 opening=.9074074074074074, pitch=90., yaw=70.387487, roll=0.)
+    assert robot.move_both(left, right).reached
+    before = scene.step_count
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == before
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.CLOSE).commanded == "closed"
+
+
+def test_precision_pick_sized_open_needs_physical_action(precision_pick):
+    robot, scene, _ = precision_pick
+    robot.preview_both(dict(hold=True), dict(gripper=robot.OPEN, gap_mm=34))
+    rejected = robot.move_both(dict(xyz=[10., 10., 10.]), dict(gripper=robot.OPEN, gap_mm=34))
+    assert rejected.steps_used == 0 and scene.step_count == 0
+    robot.set_gripper("right", robot.OPEN)
+    assert robot.set_gripper("right", robot.CLOSE).commanded == "closed"
+    robot.set_gripper("right", robot.OPEN, gap_mm=88)
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    robot.grasp_check("right", cancel=True)
+    assert robot.set_gripper("right", robot.CLOSE).commanded == "closed"
+
+
+def test_precision_pick_partial_open_after_delivery_failure_still_arms(precision_pick, monkeypatch):
+    robot, scene, _ = precision_pick
+    native_tool = robot._backend.execute_tool
+
+    def lost_reply(name, args):
+        native_tool(name, args)
+        raise RuntimeError("lost after moving")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(robot._backend, "execute_tool", lost_reply)
+        with pytest.raises(RuntimeError, match="lost after moving"):
+            robot.set_gripper("right", robot.OPEN, gap_mm=35)
+    before = scene.step_count
+    assert before > 0
+    with pytest.raises(ValueError, match="before closing"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == before
+
+
 def test_handoff_zero_gap_needs_later_visual_confirmation(world, tmp_path):
     scene, sam3, _ = world
     toolkit = native.NativeToolkit(scene, sam3, tmp_path)
@@ -1911,8 +2142,8 @@ def test_handoff_zero_gap_needs_later_visual_confirmation(world, tmp_path):
 
 
 @pytest.mark.parametrize("giver,receiver", [("left", "right"), ("right", "left")])
-def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiver):
-    scene, sam3, _ = world
+def test_handoff_preserves_squeeze_until_verified(precision_pick, giver, receiver):
+    robo, scene, evidence = precision_pick
     step = scene.step
     commands = []
 
@@ -1924,9 +2155,9 @@ def test_handoff_preserves_squeeze_until_verified(world, tmp_path, giver, receiv
         return scene.get_obs(), reward, done, info
 
     scene.step = contact
-    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
     robo.set_gripper(giver, robo.CLOSE)
     assert robo.transfer(giver, "open", opening=.5).reached
+    robo.grasp_check(receiver, **evidence(receiver))
     assert robo.transfer(giver, "close").reached
     with pytest.raises(ValueError, match="evidence"):
         robo.handoff(giver, "release")

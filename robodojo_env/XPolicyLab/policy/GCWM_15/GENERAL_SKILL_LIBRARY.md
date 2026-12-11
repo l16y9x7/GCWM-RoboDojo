@@ -97,6 +97,12 @@ keep the protections and revise the approach or stage on safe support.
   does not preserve a collision-free Cartesian path. Check `reached`, `blocked`, and
   `ik_error` after motion.
 - During Pick, withdraw with the jaws open and realign if entry moves the target.
+  Specifying jaw separation arms the precision check. For a precision pick or
+  retry with default opening, call `robo.grasp_check(arm)` before the final
+  approach. In its returned view, identify the contact for each pad and the
+  overlap at the intended depth. Register `aligned=True` with that evidence
+  for the current action step, then close. If a side is hidden, keep the hand
+  open and change the view or approach. A narrower opening can also squeeze the target.
   After closing, test with a small lift or pull. Continue once the grasped feature
   moves relative to its support and stays fixed between the pads.
   For hand-to-hand transfer,
