@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .preview_search import PreviewSearch, PreviewSearchStopped
+
 
 class Backend(Protocol):
     """Minimal dispatch contract implemented by every backend."""
@@ -184,6 +186,7 @@ class Ledger:
         self._live_hook = live_hook
         self._context: dict[str, Any] = {}
         self.motion_pause: dict[str, Any] | None = None
+        self.preview_search: PreviewSearch | None = None
         self._check_motion: Callable[[CallRecord], str | None] | None = None
 
     @property
@@ -194,6 +197,7 @@ class Ledger:
                     **context: Any) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
+        self.preview_search = PreviewSearch() if self.current_cell is not None else None
         self.motion_pause = None
         self._check_motion = check_motion
 
@@ -225,9 +229,19 @@ class Ledger:
     def records(self) -> list[CallRecord]:
         return list(self._records)
 
-    def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool) -> CallRecord:
-        if stateful and self.motion_pause is not None:
+    def require_motion_allowed(self) -> None:
+        if self.preview_search and self.preview_search.stopped:
+            raise PreviewSearchStopped()
+        if self.motion_pause is not None:
             raise MotionPaused()
+
+    def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool) -> CallRecord:
+        if stateful:
+            self.require_motion_allowed()
+        elif self.preview_search and self.preview_search.stopped and (
+            tool == "hold" or (tool == "scene" and kwargs.get("op") != "scene")
+        ):
+            raise PreviewSearchStopped()
         record = CallRecord(
             index=len(self._records),
             tool=tool,
@@ -243,6 +257,11 @@ class Ledger:
 
     def commit(self, record: CallRecord) -> None:
         """Publish the final state of a call to the optional live hook."""
+        estimates_changed = record.ok and (
+            record.tool == "hold" or (record.tool == "scene" and record.kwargs.get("op") != "scene")
+        )
+        if self.preview_search and (estimates_changed or (record.stateful and record.env_steps != 0)):
+            self.preview_search.geometry_changed()
         if record.stateful and self.current_cell is not None:
             reason = motion_failure(record)
             if not reason and self._check_motion is not None:

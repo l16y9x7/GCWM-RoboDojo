@@ -1454,7 +1454,9 @@ def run_openai_agent(
                         result.result = compact_feedback_output(result.result)
                 if pause := result.result.get("motion_pause"):
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
-                if stopped_call is None and (result.images or not result.ok or pause or result.review_images):
+                if stopped_call is None and (
+                    result.images or not result.ok or pause or result.review_images or result.result.get("preview_search")
+                ):
                     stopped_call = call_id
                 elapsed = time.perf_counter() - t0
                 tool_requests.append(

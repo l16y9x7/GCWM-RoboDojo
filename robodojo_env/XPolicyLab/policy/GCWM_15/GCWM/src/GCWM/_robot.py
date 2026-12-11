@@ -33,7 +33,7 @@ from functools import wraps
 from typing import Any, ClassVar
 
 from ._backend import (
-    Backend, EpisodeFinished, GraspEvidenceRequired, Ledger, MotionPaused, ToolError, raise_for_error, unwrap,
+    Backend, EpisodeFinished, GraspEvidenceRequired, Ledger, ToolError, raise_for_error, unwrap,
 )
 
 
@@ -42,8 +42,8 @@ def motion_command(method):
     @wraps(method)
     def checked(self, *args, **kwargs):
         preview = kwargs.get("preview", False)
-        if not preview and self._ledger.motion_pause is not None:
-            raise MotionPaused()
+        if not preview:
+            self._ledger.require_motion_allowed()
         try:
             return method(self, *args, **kwargs)
         except GraspEvidenceRequired as exc:

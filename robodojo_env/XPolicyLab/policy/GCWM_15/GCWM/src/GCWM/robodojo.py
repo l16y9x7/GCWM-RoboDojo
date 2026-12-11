@@ -1048,7 +1048,7 @@ class RobodojoRobot(RobotBase):
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
         if contact is not None:
             specs["contact"] = contact
-        return self._readonly("preview_both", specs)
+        return self._preview_paths("preview_both", specs, [[{"left": left, "right": right}]])
 
     def preview_routes(self, candidates: list) -> dict:
         """Check up to four alternatives from the current pose, without stepping.
@@ -1073,7 +1073,22 @@ class RobodojoRobot(RobotBase):
                     raise ValueError("each segment requires left, right and optional contact")
                 route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in self.ARMS}})
             routes.append(route)
-        return self._readonly("preview_routes", {"candidates": routes})
+        return self._preview_paths("preview_routes", {"candidates": routes}, candidates)
+
+    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None):
+        search = self._ledger.preview_search
+        if search is None:
+            return self._readonly(tool, kwargs)
+        routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
+        search.before(len(routes))
+        started = time.monotonic()
+        try:
+            result = self._readonly(tool, kwargs)
+        finally:
+            search.seconds += time.monotonic() - started
+        results = result["routes"] if tool == "preview_routes" else [result]
+        search.record(results, routes, submitted, skill)
+        return result
 
     @motion_command
     def move_both(self, left: dict, right: dict, *, contact: dict | None = None) -> DualMove:
@@ -1186,7 +1201,7 @@ class RobodojoRobot(RobotBase):
             specs["handoff"]["evidence"] = evidence.strip()
             specs["handoff"]["confirmed"] = confirmed is True
         if preview:
-            return self._readonly("preview_both", specs)
+            return self._preview_paths("preview_both", specs, skill="transfer")
         result = self._run_pair(specs)
         # A rejected path may still create a ledger step. Keep permission
         # to retry this stage only if the simulator did not advance.
@@ -1289,7 +1304,7 @@ class RobodojoRobot(RobotBase):
         if type(preview) is not bool:
             raise ValueError("preview must be a bool")
         if preview:
-            return self._readonly("preview_home", args)
+            return self._preview_paths("preview_home", args, skill="home")
 
         def build(p: dict[str, Any]) -> Home:
             return Home(

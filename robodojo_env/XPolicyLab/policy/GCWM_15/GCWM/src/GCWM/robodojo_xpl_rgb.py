@@ -43,6 +43,7 @@ from .robodojo import (
     _arm,
     _camera,
     _floats,
+    _side_args,
     _speed,
     _tuple3,
 )
@@ -629,7 +630,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if views is not None:
             return self._measured_insert(args, views, step, pixel_error_px, held, preview)
         if preview:
-            result = self._readonly("preview_insert", args)
+            result = self._preview_paths("preview_insert", args, skill="insert")
         else:
             result = self._stateful("insert", args, dict)
             result["truncated"] = bool(result.get("truncated") or self._latest_state().truncated)
@@ -664,12 +665,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         tcp = np.asarray(self._latest_state().arm(arm).tcp_pos)
         if phase == "advance":
             args.update(entry_xyz=m["surface_xyz"], tip_offset=(m["tip_xyz"] - tcp).tolist())
-            result = (self._readonly("preview_insert", args) if preview
+            result = (self._preview_paths("preview_insert", args, skill="insert") if preview
                       else self._stateful("insert", args, dict))
         else:
             pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"])
             pair = {a: pose if a == arm else {"hold": True} for a in self.ARMS}
-            result = self.preview_both(**pair)
+            specs = {a: _side_args(a, pair[a]) for a in self.ARMS}
+            result = (self._preview_paths("preview_both", specs, skill="insert") if preview
+                      else self._readonly("preview_both", specs))
             if not preview and result["feasible"]:
                 move = self.move_both(**pair)
                 result.update(steps_used=move.steps_used, blocked=move.blocked, truncated=move.truncated,

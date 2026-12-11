@@ -1,0 +1,88 @@
+"""Bound read-only route exploration within one agent Python call."""
+
+from collections import Counter
+from copy import deepcopy
+
+
+class PreviewSearchStopped(BaseException):
+    """Hand control back to the actor before dispatching another preview."""
+
+
+class PreviewSearch:
+    MAX_CANDIDATES = 32
+    MAX_SECONDS = 45.0
+    MAX_SAME_BLOCKER = 12
+
+    def __init__(self):
+        self.checked = 0
+        self.seconds = 0.0
+        self.stopped = None
+        self.blockers = Counter()
+        self.last_failure = None
+        self.feasible_route = None
+        self.feasible_skill = None
+
+    def geometry_changed(self):
+        """Earlier routes and collisions no longer describe the current pose/scene."""
+        self.blockers.clear()
+        self.last_failure = None
+        self.feasible_route = None
+        self.feasible_skill = None
+
+    def before(self, count):
+        if self.stopped:
+            raise PreviewSearchStopped()
+        if max(self.blockers.values(), default=0) >= self.MAX_SAME_BLOCKER:
+            reason = "repeated_collision"
+        elif self.checked + count > self.MAX_CANDIDATES:
+            reason = "candidate_limit"
+        elif self.seconds >= self.MAX_SECONDS:
+            reason = "preview_time_limit"
+        else:
+            self.checked += count
+            return
+
+        self.stopped = {
+            "reason": reason, "candidates_checked": self.checked,
+            "preview_seconds": round(self.seconds, 2),
+            "blockers": [dict(arm=arm, body=body, obstacle=obstacle, count=n)
+                         for (arm, body, obstacle), n in self.blockers.most_common(3)],
+            "next": "Change the blocked approach, contact or hand roles, or inspect the obstruction from another view.",
+        }
+        if self.last_failure:
+            self.stopped["last_failure"] = self.last_failure
+        if self.feasible_route is not None:
+            self.stopped["feasible_route"] = self.feasible_route
+            self.stopped["next"] = (
+                "A route passed from the current pose. If it fits the intended contact, use its next segment "
+                "and check the result. Otherwise change the approach or inspect the obstruction."
+            )
+        elif self.feasible_skill:
+            self.stopped["feasible_skill"] = self.feasible_skill
+            self.stopped["next"] = (
+                f"A {self.feasible_skill} preview passed. If it meets the goal, continue with that "
+                "skill and its contact checks. Otherwise revise the approach."
+            )
+        raise PreviewSearchStopped()
+
+    def record(self, results, routes, submitted, skill):
+        for index, result in enumerate(results):
+            if result.get("feasible"):
+                if skill:
+                    self.feasible_skill = skill
+                elif self.feasible_route is None:
+                    self.feasible_route = deepcopy(routes[index])
+                    # Keep the model's mm unit while using validated, serializable poses.
+                    for segment, source in zip(self.feasible_route, submitted[index]):
+                        for arm in ("left", "right"):
+                            if source[arm].get("gap_mm") is not None:
+                                segment[arm].pop("opening", None)
+                                segment[arm]["gap_mm"] = float(source[arm]["gap_mm"])
+                continue
+            self.last_failure = {
+                k: deepcopy(result[k]) for k in ("failed_segment", "reason", "collision") if k in result
+            }
+            collision = result.get("collision") or {}
+            key = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))
+            if all(isinstance(v, str) and v for v in key):
+                self.blockers[key] += 1

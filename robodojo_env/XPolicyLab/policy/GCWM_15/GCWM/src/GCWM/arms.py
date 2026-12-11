@@ -35,6 +35,7 @@ from typing import Any
 from ._backend import EpisodeFinished, GraspEvidenceRequired, MotionPaused, motion_failure
 from ._robot import RobotBase
 from .milestone_status import review_reason
+from .preview_search import PreviewSearchStopped
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
 
 #: When camera images are attached to a tool result: after a turn that moved,
@@ -709,6 +710,8 @@ class ArmToolkit:
                     )
                     if value is not None:
                         extra["value"] = _trim(repr(value), 4000)
+        except PreviewSearchStopped:
+            pass  # Running out of preview candidates is a planning result.
         except (MotionPaused, GraspEvidenceRequired):
             pass  # _feedback reports the first failed action and its observation.
         except EpisodeFinished as exc:
@@ -719,6 +722,9 @@ class ArmToolkit:
         except Exception as exc:  # noqa: BLE001 - reported to the agent
             self.robo._ledger.pause_motion("python", f"{type(exc).__name__}: {exc}")
             extra["exception"] = _trim(traceback.format_exc(), 4000)
+        search = self.robo._ledger.preview_search
+        if search is not None and search.stopped:
+            extra = {"preview_search": search.stopped, **extra}
         extra["stdout"] = _trim(stdout.getvalue())
         extra["stderr"] = _trim(stderr.getvalue())
         extra["elapsed_s"] = round(time.perf_counter() - started, 2)
