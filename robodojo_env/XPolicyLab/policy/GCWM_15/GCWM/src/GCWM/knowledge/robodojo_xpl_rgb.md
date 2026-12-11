@@ -118,9 +118,10 @@ approximate, especially near contact.
   also mean the feature was too thin or poorly seen. For a known surface
   use `robo.intersect_plane(rc, z=height)`. When the height matters, match
   the same stationary features in two separated views, in the same order.
-  For example, `fit = robo.triangulate([("cam_head", head_rc),
-  ("cam_left_wrist", wrist_rc, step)])`. Inspect `fit["xyz"]`, ray angles
-  and reprojection errors. A small error alone cannot establish identity.
+  `fit = robo.triangulate([("cam_head", head_rc, step),
+  ("cam_left_wrist", wrist_rc, step)])` accepts matched N×2 pixel arrays.
+  Use `fit["consistent"]`, ray angles and reprojection errors to select usable
+  points for the fit in the same cell. Confirm feature identity in the views.
 - For a fine approach, use `robo.approach_gap({"cam_head": [tip_h, face_h],
   "cam_left_wrist": [tip_w, face_w]}, entry_dir, step=frame_step)`. Pick the
   same physical moving feature (pad tip or carried edge) and visible destination in original pixels at the

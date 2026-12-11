@@ -146,6 +146,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "all-or-nothing" in flat and "full goal" in flat
     assert "independent observations for the same decision in one Python call" in flat
     assert "robo.inspect_views(panels)" in flat and "stable measurements" in flat
+    assert "compare plausible matches and fit geometry in one cell" in flat
+    assert "request a view that distinguishes them" in flat
     assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat

@@ -409,6 +409,7 @@ def test_missing_grasp_evidence_reviews_only_observed_failure(robot, tmp_path, m
     feedback = next(json.loads(m["content"]) for m in replies[2] if m.get("tool_call_id") == "denied")
     pause = feedback["motion_pause"]
     assert (pause["kind"], pause["arm"], pause["step"]) == ("grasp_evidence_required", "right", 1)
+    assert pause["issue"] == "visual_evidence"
     assert "grasp_check" in pause["reason"] and "exception" not in feedback
     after_denial = replies[2][next(i for i, m in enumerate(replies[2]) if m.get("tool_call_id") == "denied") + 1:]
     assert sum(m["role"] == "user" for m in after_denial) == int(opening_images == "none" or independent_failure)

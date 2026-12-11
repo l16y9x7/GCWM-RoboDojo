@@ -70,14 +70,18 @@ class MotionPaused(BaseException):
 class GraspEvidenceRequired(ValueError):
     """A precision close was withheld before dispatch."""
 
-    def __init__(self, arm: str, step: int, reason: str):
-        super().__init__(
-            f"{reason}. Use action step {step}. Inspect its views (robo.show(camera, step={step}) for full size), then call "
-            "robo.grasp_check with camera, both pad contacts, depth and aligned=True only when all are clear. "
-            "If a contact is hidden, keep the grasping hand open and change the view or realign."
-        )
+    def __init__(self, arm: str, step: int, reason: str, *, argument_error: bool = False):
+        if argument_error:
+            hint = (f"Reuse the delivered step {step} view if both contacts and their depth are clear. "
+                    "Otherwise keep the jaws open and inspect or realign.")
+        else:
+            hint = (f"Inspect action step {step} (robo.show(camera, step={step}) for full size), then call "
+                    "robo.grasp_check with both pad contacts, depth and aligned=True only when clear. "
+                    "If a contact is hidden, keep the jaws open and change the view or realign.")
+        super().__init__(f"{reason}. {hint}")
         self.arm = arm
         self.step = step
+        self.issue = "argument_format" if argument_error else "visual_evidence"
 
 
 class EpisodeFinished(BaseException):  # noqa: N818 - deliberate BaseException
@@ -194,12 +198,13 @@ class Ledger:
         self._check_motion = check_motion
 
     def pause_motion(
-        self, action: str, reason: str, step: int | None = None, *, evidence_arm: str | None = None
+        self, action: str, reason: str, step: int | None = None, *, evidence_arm: str | None = None,
+        evidence_issue: str = "visual_evidence",
     ) -> None:
         if self.current_cell is not None and self.motion_pause is None:
             self.motion_pause = {"action": action, "reason": reason, "step": step}
             if evidence_arm is not None:
-                self.motion_pause.update(kind="grasp_evidence_required", arm=evidence_arm)
+                self.motion_pause.update(kind="grasp_evidence_required", arm=evidence_arm, issue=evidence_issue)
 
     def _emit(self, phase: str, record: CallRecord) -> None:
         if self._live_hook is None:

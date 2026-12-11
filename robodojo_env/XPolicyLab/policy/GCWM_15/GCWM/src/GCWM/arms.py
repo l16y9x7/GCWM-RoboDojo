@@ -634,7 +634,7 @@ class ArmToolkit:
         if needs_grasp_view and capture is not None and pause["step"] == capture.index(-1):
             step = pause["step"]
             available = capture.delivered_endpoint_cameras(step) | pending_endpoint_cameras
-            if set(views.CAMERAS) - available:
+            if set(views.CAMERAS) - available and (not available or pause.get("issue") != "argument_format"):
                 try:
                     current = capture.snapshot(step)
                     if current.keys() - available:
@@ -742,11 +742,12 @@ Each reply pairs a decision with its Python call.
    Keep exact numeric parameters in Python; do not repeat them in prose or
    reprint the full dictionary. For queries, state only the purpose.
 3. Gather independent observations for the same decision in one Python call.
-   Reuse the latest overview and stable measurements. If you need close-ups,
-   group the relevant cameras or frames in one `robo.inspect_views(panels)`
-   sheet (up to 6 panels). Include any state reads, projections and path checks
-   you can already specify. For example, request both views needed to mark a
-   point together, then triangulate all marked points in the next call.
+   Reuse the latest overview and stable measurements. Request needed views
+   together with `robo.inspect_views(panels)` (up to 6 panels). Once features
+   are marked, compute measurements, compare plausible matches and fit geometry
+   in one cell. Use intermediate numbers to select or reject candidates in
+   Python. Return the quantity needed for the decision and its uncertainty.
+   If matches remain ambiguous, request a view that distinguishes them.
 4. Chain checks and motions when Python can branch on measured results. End
    the call when you need to interpret an image or review before proceeding,
   e.g. after the final approach for a precision grasp, after a test lift,
@@ -865,7 +866,8 @@ At the release cue, once the load is supported and the other arm is clear, use
   both pads straddle the target at grasp depth. For a precision grasp, use the
   latest action's numbered view. Identify each pad's opposing face and their
   overlap at grasp depth, then call `robo.grasp_check(arm, step=s, camera=cam,
-  pads=(a,b), depth=d, aligned=True)`. Use one view or one per pad from that step.
+  pads=(first_pad_text, second_pad_text), depth=overlap_text, aligned=True)`.
+  All three descriptions are strings. Use one view or one per pad from that step.
   If either side is hidden or only the tips reach, keep the jaws open. Inspect
   another angle or realign, then check the new view. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a

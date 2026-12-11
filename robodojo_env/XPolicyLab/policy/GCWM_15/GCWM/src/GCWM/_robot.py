@@ -47,7 +47,7 @@ def motion_command(method):
         try:
             return method(self, *args, **kwargs)
         except GraspEvidenceRequired as exc:
-            self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm)
+            self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm, evidence_issue=exc.issue)
             raise
         except Exception as exc:
             if not preview:

@@ -191,12 +191,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     @motion_command
     def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False):
         """Arm a precision Pick before approach. An executed OPEN with a specified
-        gap also arms it automatically. To permit one stationary close,
-        cite the current delivered endpoint, the shared camera or one camera per
-        pad in order, two distinct pad observations, and their overlap depth
-        on the same grasp feature. Pass aligned=True only if both are visible and
-        aligned at depth. Use aligned=False for occlusion or uncertain alignment,
-        and cancel=True when abandoning this grasp. These are your visual observations.
+        gap also arms it automatically. To permit one stationary close, use
+        grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, other_pad_text),
+        depth=overlap_text, aligned=True). Use three strings describing what is
+        visible: where each pad sits on the feature and how far both overlap it.
+        Cite a delivered view at the current action step, or one camera per pad.
+        Use aligned=False when visibility or alignment is uncertain, and
+        cancel=True when abandoning the grasp.
         """
         arm = _arm(arm)
         has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned))
@@ -212,27 +213,34 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             return {"status": "awaiting_evidence", "arm": arm}
         check.at_approach = True
         if aligned is not None and type(aligned) is not bool:
-            raise ValueError("aligned must be True or False")
+            raise GraspEvidenceRequired(arm, self.state().step, "aligned must be True or False", argument_error=True)
         if aligned is not True:
             return {"status": "needs_view", "arm": arm, "step": self.state().step}
         current_step = self.state().step
-        if type(step) is not int or step != current_step:
+        if type(step) is not int:
+            raise GraspEvidenceRequired(arm, current_step, f"Pass the current integer action step, step={current_step}",
+                                        argument_error=True)
+        if step != current_step:
             raise GraspEvidenceRequired(arm, current_step, "Use the current numbered approach endpoint in grasp_check")
-        if not isinstance(pads, (list, tuple)) or len(pads) != 2 or not all(
-            isinstance(pad, str) and pad.strip() for pad in pads
-        ) or len({" ".join(pad.split()).casefold() for pad in pads}) != 2:
-            raise GraspEvidenceRequired(arm, current_step, "Describe each pad's distinct position against the grasp feature")
-        if not isinstance(depth, str) or not depth.strip():
-            raise GraspEvidenceRequired(arm, current_step, "Describe both pads' overlap at grasp depth on the same feature")
+        valid_pads = (isinstance(pads, (list, tuple)) and len(pads) == 2
+                      and all(isinstance(pad, str) and pad.strip() for pad in pads)
+                      and len({" ".join(pad.split()).casefold() for pad in pads}) == 2)
+        if not valid_pads or not isinstance(depth, str) or not depth.strip():
+            raise GraspEvidenceRequired(
+                arm, current_step, "Use pads=(first_pad_text, other_pad_text), depth=overlap_text: "
+                "two distinct pad descriptions and one text description of their overlap on the same feature",
+                argument_error=True,
+            )
         if isinstance(camera, str):
             cameras = [camera]
         elif isinstance(camera, (list, tuple)) and len(camera) == 2:
             cameras = camera
-        elif camera is None:
-            raise GraspEvidenceRequired(arm, current_step, "Name the delivered view used for each pad")
         else:
-            raise ValueError("Supply one camera for both pads or one camera per pad")
-        for name in dict.fromkeys(_camera(camera_name, self.CAMERAS) for camera_name in cameras):
+            raise GraspEvidenceRequired(arm, current_step, "Set camera to one camera name or a pair in pad order",
+                                        argument_error=True)
+        if not all(isinstance(name, str) and name in self.CAMERAS for name in cameras):
+            raise GraspEvidenceRequired(arm, current_step, f"Use a camera name from {self.CAMERAS}", argument_error=True)
+        for name in dict.fromkeys(cameras):
             try:
                 self._shown_camera(name, step, None)  # Granted after delivery to the model.
             except ValueError as exc:

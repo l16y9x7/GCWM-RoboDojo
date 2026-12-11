@@ -1942,6 +1942,24 @@ def test_precision_pick_requires_current_delivered_two_pad_evidence(precision_pi
     assert robot.transfer("left", "close").reached
 
 
+def test_precision_pick_corrects_argument_types_using_same_delivered_view(precision_pick, tmp_path):
+    robot, scene, evidence = precision_pick
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    data = evidence("right")  # Only this wrist was delivered.
+    malformed = {**data, "pads": [(10, 20), (30, 40)], "depth": 0.01}
+    code = f"try:\n    robo.grasp_check('right', **{malformed!r})\nfinally:\n    robo.set_gripper('right', robo.CLOSE)"
+    blocked = tools.execute_tool("python", {"code": code})
+    pause = blocked.result["motion_pause"]
+    assert (pause["kind"], pause["issue"]) == ("grasp_evidence_required", "argument_format")
+    assert "pads=(first_pad_text, other_pad_text), depth=overlap_text" in pause["reason"]
+    assert not blocked.images and scene.step_count == 0
+
+    corrected = tools.execute_tool("python", {"code": f"robo.grasp_check('right', **{data!r})"})
+    assert "motion_pause" not in corrected.result
+    assert robot._ledger.records[-1].summary["status"] == "ready"
+    assert scene.step_count == 0
+
+
 def test_precision_pick_retry_and_two_independent_closes(precision_pick):
     robot, scene, evidence = precision_pick
     for arm in robot.ARMS:
