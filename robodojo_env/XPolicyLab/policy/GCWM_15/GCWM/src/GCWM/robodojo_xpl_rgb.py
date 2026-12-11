@@ -190,11 +190,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     @motion_command
     def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False):
-        """Arm a precision Pick before approach. An executed OPEN with a specified
-        gap also arms it automatically. To permit one stationary close, use
-        grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, other_pad_text),
-        depth=overlap_text, aligned=True). Use three strings describing what is
-        visible: where each pad sits on the feature and how far both overlap it.
+        """Check visible alignment before closing: robo.grasp_check(arm, step=s,
+        camera=cam, pads=(first_pad_text, other_pad_text), depth=overlap_text,
+        aligned=True). Describe each pad's contact and their overlap in three strings.
+
+        Use grasp_check(arm) to arm a precision Pick before approach. An executed
+        OPEN with a specified gap also arms it automatically.
         Cite a delivered view at the current action step, or one camera per pad.
         Use aligned=False when visibility or alignment is uncertain, and
         cancel=True when abandoning the grasp.

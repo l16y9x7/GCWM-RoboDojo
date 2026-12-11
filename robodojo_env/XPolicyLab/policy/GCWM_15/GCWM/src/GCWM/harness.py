@@ -419,35 +419,27 @@ def seed_workspace(workspace: Path) -> list[str]:
 
 
 MILESTONE_EXAMPLE = """\
-## Initialize once and register outcomes
+## Milestone example
 
 ```python
 import harness
 plan, verify = harness.Plan(), harness.Verify()
-plan.set_goal("place A on its support")
-placed = plan.add_milestone("A placed", target="A on its support",
-                            evidence="A stays after release")["id"]
-plan.set_next(placed)
+plan.set_goal("A and B placed")
+for name in ("A", "B"):
+    plan.add_milestone(name, target=f"{name} on its support", evidence="stays after release", status="active")
+plan.set_next(1)
 ```
 
-Keep IDs when revising. Here placements need separate evidence and can advance
-in parallel. If one set of evidence proves both, use one joint outcome instead.
-The final pose follows both; combine the two arms' required final state in one ID.
+One entry from this parallel plan:
 
 ```json
-[
-  {"id":1,"name":"A placed","target":"A on its support","evidence":"A stays after release","status":"active"},
-  {"id":2,"name":"B placed","target":"B at its destination","evidence":"B stays after release","status":"active"},
-  {"id":3,"name":"final pose","target":"requested arm pose","evidence":"measured pose matches","status":"pending"}
-]
+[{"id":1,"name":"A","target":"A on its support","evidence":"stays after release","status":"active"}]
 ```
 
-After A is approved while B is still in progress, report only changed milestones.
+After approval report only changed milestones:
 
 ```json
-[
-  {"id": 1, "status": "completed"}
-]
+[{"id":1,"status":"completed"}]
 ```
 
 """
@@ -456,14 +448,12 @@ After A is approved while B is still in progress, report only changed milestones
 def build_harness_prompt(base_prompt: str) -> str:
     contract = (
         "# Structured milestone harness\n\n"
-        "After inspecting the scene and any demo, register the requested outcomes in dependency order before motion. "
-        "When planning or revising, group goals whose prerequisites are met into one stage if the two hands "
-        "can advance them together. Merge goals with shared prerequisites and acceptance evidence into one outcome; "
-        "keep separate IDs for different evidence or required ordering. "
-        "Keep supporting observations, mappings and calculations in Python variables. "
-        "Do not create milestones for individual motions or memorizing facts. "
-        "Other ready IDs can advance alongside the focus set by `plan.set_next`.\n\n"
-        "Run `import harness; plan = harness.Plan(); verify = harness.Verify()` once.\n\n"
+        "After inspecting the scene and any demo, register requested outcomes in dependency order before motion. "
+        "Plan or revise ready independent goals as one parallel stage for both hands. "
+        "Share one ID when prerequisites and evidence coincide, including a joint final pose. "
+        "Use separate IDs for distinct evidence or required ordering. Mark future goals pending and current goals active. "
+        "`plan.set_next` sets the focus, allowing other ready IDs to advance. Keep supporting facts and calculations in Python. "
+        "Initialize plan and verify once, as below.\n\n"
         "```text\n"
         "plan.set_goal(goal)\n"
         'plan.add_milestone(name, *, target="", evidence="", status="pending", before=None, critical=True)\n'
@@ -488,7 +478,7 @@ def build_harness_prompt(base_prompt: str) -> str:
         "For example, `panels=[dict(camera='cam_head', step=before), dict(camera='cam_head', step=after)]`, "
         "using recorded step IDs; add needed wrist views or sim_step frames as in robo.inspect_views (up to 6 panels). "
         "Assign `review = verify.check(id, ok=True, evidence=claim, panels=panels)`; "
-        "state the observed result and measurement method in claim. Reviews are returned automatically; do not print them. "
+        "state the observed result and measurement method in claim. "
         "The verifier can inspect images and geometry. For insufficient_evidence, keep the placement "
         "and answer next_check with a new observation before resubmitting. "
         "Rephrasing the same claim is not new evidence. If the outcome slips, record ok=False to reopen it.\n\n"

@@ -29,11 +29,10 @@ _TOOLS = {
     "triangulate": ("World xyz (m) from the same point in two or more current originals. "
                     "views maps each camera to [row,col]. Check reprojection error.",
                     _object(dict(views=_object(dict.fromkeys(CAMERAS, _RC))), ["views"])),
-    "approach_gap": ("Signed (to − from) along a world direction. Match the same two landmarks "
-                     "in at least two current originals as [[from_row,col],[to_row,col]]. "
-                     "For seating use support then edge, [0,0,1] for height. Optional expected_gap_m "
-                     "gives residual = gap − expected. Bounds reflect pixel error only. "
-                     "Status describes the raw gap relative to zero.",
+    "approach_gap": ("Measure (to − from) along the chosen world direction. In at least two current "
+                     "originals mark the same landmarks as [[from_row,from_col],[to_row,to_col]]. "
+                     "Status compares the signed gap to zero. expected_gap_m also returns gap minus expected. "
+                     "Bounds cover pixel error only.",
                      _object(dict(views=_object(dict.fromkeys(CAMERAS, _vector(2, _RC))),
                                   direction=_XYZ, pixel_error_px=_N, expected_gap_m=_N), ["views", "direction"])),
     "project": ("World xyz (m) to current original [row,col]. Default head.",

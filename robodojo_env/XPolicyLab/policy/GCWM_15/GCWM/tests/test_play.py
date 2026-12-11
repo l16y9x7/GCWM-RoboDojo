@@ -123,13 +123,9 @@ def test_import_audit_and_workspace_guard_remain_active(tmp_path):
 
 
 def test_carry_guides_shared_load_moves_and_seating_checks():
-    import json
-
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
-    example = next(line.strip().strip("`") for line in contract.splitlines() if '"skill":"Carry"' in line)
-    assert set(json.loads(example)["args"]) == {
-        "object", "left_contact", "right_contact", "target_pose", "support",
-    }
+    args = contract.split("- Carry ", 1)[1].split("\n- ", 1)[0]
+    assert all(f"`{field}`" in args for field in ("object", "left_contact", "right_contact", "target_pose", "support"))
     carry = " ".join(contract.split("### Carry\n", 1)[1].split("###", 1)[0].split())
     assert "robo.carry(" not in contract
     assert all(name in carry for name in ("robo.preview_both", "robo.move_both", "robo.KEEP"))
@@ -191,8 +187,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "first sign of trouble by step and frame" in flat
     assert "If the view is unclear, inspect another angle" in flat
     assert "'close' keeps the giver gripping" in flat
-    assert "robo.demo()" in flat and "reference scenes" in flat
-    assert "robo.demo(frames=" in flat and "start/end/count" in flat and "gripper events" in flat
+    assert "robo.demo()" in flat and "Measure from live views" in flat
+    assert "up to 8 frames" in flat and "gripper events" in flat
     assert "robo.demo(frames=selected_frames)" in flat and '"arm":"<chosen hand>"' in flat
     assert "measurement error and tracking deviation" in flat
     assert "confirmed=True only after visual confirmation" in flat

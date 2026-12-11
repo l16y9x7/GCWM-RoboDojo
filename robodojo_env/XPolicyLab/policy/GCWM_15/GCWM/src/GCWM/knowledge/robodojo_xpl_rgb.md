@@ -1,8 +1,6 @@
 # Operating knowledge for RoboDojo
 
-Use the current views, measured poses and task description to choose actions.
-The dimensions and tolerances below describe this robot. Treat estimates as
-approximate, especially near contact.
+Use live measurements with the dimensions below. Allow for uncertainty near contact.
 
 ## Coordinates and contact geometry
 
@@ -59,18 +57,12 @@ approximate, especially near contact.
   Use `"gripper"` for fingers, `start=0` for a short move out of contact.
   Table contact is load-only. Home keeps grip and checks all boxes, plus
   optional one-call `avoid=[(min_xyz, max_xyz), ...]`.
-- For insertion, orient first. Preview `robo.insert(target, direction, depth,
-  tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
-  the opening for SAM (two views, or supply plane_point). In world metres,
-  offset runs from TCP to the leading tip. Direction points inward. Check
-  the match. For a rigid load, register its visible tip after a test lift with
-  `robo.held_tip(arm, {camera: rc, ...}, step=N)`; use `use_held_tip=True`
-  after turning. If off centre, call Insert with current `views={camera:
-  [tip_rc, entrance_rc], ...}, step=N` on a clear path. Reobserve after
-  each withdrawal or lateral correction. If evidence stays weak or progress
-  stops, use the existing recovery review. Inspect seating before release. Depth and
-  lateral error assume a rigid grasp and the supplied entrance. For a staged
-  release request a gap slightly wider than the held span.
+- Preview `robo.insert(..., preview=True)` with an inward world direction and
+  a TCP-to-tip offset in world metres. Verify the entrance in live views.
+  For a confirmed rigid grasp, register the visible tip with `robo.held_tip`
+  and use `use_held_tip=True` after turning. For an off-centre tip use
+  `views={camera: [tip_rc, entrance_rc], ...}, step=N`. Reobserve after each
+  correction. Inspect seating before release.
 - `steps_used` counts native actions, shared for paired moves. A rejected
   pair can have a reason and no side results. If `truncated` is true, motion
   has ended. There is one episode, so recover in place while it is active.

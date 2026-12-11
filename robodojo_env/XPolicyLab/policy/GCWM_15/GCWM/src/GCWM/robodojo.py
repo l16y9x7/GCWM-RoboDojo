@@ -920,7 +920,8 @@ class RobodojoRobot(RobotBase):
     # -- motion -------------------------------------------------------------
 
     def scene(self) -> dict:
-        """Return this episode's registered obstacle and load estimates in metres.
+        """Read registered obstacles and loads. Register an obstacle with
+        robo.protect(name, center_xyz, full_size_xyz), in world metres.
 
         Update boxes from observed geometry. Checks sample the commanded path
         and assume rigid loads. Verify clearance for unseen parts and slip.
@@ -979,7 +980,9 @@ class RobodojoRobot(RobotBase):
         gap_mm: float | None = None,
         contact: dict | None = None,
     ) -> Move:
-        """Move one arm's grasp point to a world position, with an orientation.
+        """Move one arm's pad midpoint to world xyz in metres. For a straight
+        approach use robo.move_to(xyz, arm=arm, path="line"). Omit angles
+        to retain orientation. The gripper defaults to KEEP.
 
         The grasp point is the middle of the finger pads (``tcp_pos``).  The
         library solves the arm's inverse kinematics for the full pose and,
@@ -1051,9 +1054,10 @@ class RobodojoRobot(RobotBase):
         return self._readonly("preview_both", specs)
 
     def preview_routes(self, candidates: list) -> dict:
-        """Check up to four alternatives from the current pose, without stepping.
-        Each route is a list of 1–4 move_both argument dicts (left, right, optional
-        contact). Use {"hold": True} for a stationary arm. Segments start at the
+        """Check up to four alternatives without stepping. Each route is a list
+        of 1–4 move_both argument dicts (left, right, optional contact).
+
+        Use {"hold": True} for a stationary arm. Segments start at the
         previous segment's predicted joints and opening. End a route at a change
         of support. Results in routes follow input order; failed_segment is zero-based.
         A pass assumes the modeled scene and nominal tracking. Check the observed

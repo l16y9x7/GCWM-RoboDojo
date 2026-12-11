@@ -35,19 +35,20 @@ def test_prompt_example_registers_outcomes_with_harness_methods(episode_harness)
 
 def test_prompt_shows_parallel_milestones_and_independent_completion(episode_harness):
     prompt = build_harness_prompt("")
+    namespace = {}
+    exec(re.search(r"```python\n(.*?)\n```", prompt, re.S).group(1), namespace)
+    tracker = namespace["plan"]
+    plan = tracker.show()["milestones"]
+    assert [item["status"] for item in plan] == ["active", "active"]
     blocks = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
-    plan, summary = [json.loads(block) for block in blocks]
-    assert [item["id"] for item in plan] == [1, 2, 3]
-    assert [item["status"] for item in plan] == ["active", "active", "pending"]
+    entry, summary = [json.loads(block) for block in blocks]
+    assert entry == [{key: plan[0][key] for key in ("id", "name", "target", "evidence", "status")}]
     assert summary == [{"id": 1, "status": "completed"}]
     assert "only changed milestones" in prompt
     assert all(m["name"] not in {"survey", "verify"} for m in plan)
     assert all("target" in m and "evidence" in m for m in plan)
     assert "observation=" not in prompt
 
-    tracker = episode_harness.Plan()
-    for item in plan:
-        tracker.add_milestone(item["name"], target=item["target"], evidence=item["evidence"], status=item["status"])
     tracker.set_next(2)
     episode_harness.Verify().check(1, ok=True, evidence="A stayed on its support after release")
     progress = tracker.show()

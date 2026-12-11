@@ -149,7 +149,8 @@ def api_reference(
     sections: list[str] = []
     if compact:
         sections.append(
-            "For details use `import inspect` and `print(inspect.getdoc(method_or_type))`."
+            "After `import inspect`, use `print(inspect.getdoc(robo.move_to).split('\\n\\n', 1)[0])` for quick help. "
+            "Use the full docstring for optional arguments."
         )
     else:
         class_doc = inspect.getdoc(robot_cls) or ""

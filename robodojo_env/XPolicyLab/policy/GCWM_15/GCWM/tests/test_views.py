@@ -610,6 +610,11 @@ def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp
         "code": "import inspect\nprint(inspect.getdoc(robo.move_to))"
     })
     assert lookup.result["stdout"].strip() == detail
+    lookup_code = "print(inspect.getdoc(robo.move_to).split('\\n\\n', 1)[0])"
+    assert lookup_code in compact
+    quick = tools.execute_tool("python", {"code": lookup_code})
+    assert quick.result["stdout"].strip() == detail.split("\n\n", 1)[0]
+    assert 'path="line"' in quick.result["stdout"] and "Args:" not in quick.result["stdout"]
     assert not tools.turns[-1]["moved"] and not tools.turns[-1]["sandbox_flags"]
     assert "terminated=true" not in str(tools.get_tools_spec())
 

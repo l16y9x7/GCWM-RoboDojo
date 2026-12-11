@@ -728,19 +728,16 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Plan and act
 
-Compare the live scene with any demo for hand roles, support and release cues.
-Inspect plan-changing details before motion; use live geometry, since demo poses
-belong to reference scenes. `robo.demo()` recalls the grid. Choose frame numbers
-from its tiles or gripper events, then use `robo.demo(frames=selected_frames)` or
-start/end/count (zero-based, inclusive, up to 8 frames).
+Use any demo to plan hand roles, support and release. Measure from live views.
+`robo.demo()` recalls the grid. Use `robo.demo(frames=selected_frames)` for up
+to 8 frames from the tiles or gripper events.
 
-Each reply pairs a decision with its Python call.
+Call `python` to observe or act. Use `finish` for completion or `give_up` for reviewed early termination.
 1. Report only new evidence or changed milestone status. Omit an empty update.
-2. Describe each skill's roles and intent once. Fill this pattern from the live scene:
+2. Describe each new skill once, using the live scene:
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"<chosen hand>","object":"<target>","grasp_part":"<contact feature>","entry":"<approach direction>","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"<direction across contacts>"},"check":"both pads aligned with the chosen contacts"}`
-   On continuation use one line with ID, skill, phase, changed args and next check.
-   Keep exact numeric parameters in Python; do not repeat them in prose or
-   reprint the full dictionary. For queries, state only the purpose.
+   Then give only ID, skill, phase, changed args and next check. Keep numeric
+   values in Python. For queries, give only the purpose.
 3. Gather independent observations for the same decision in one Python call.
    Reuse the latest overview and stable measurements. Request needed views
    together with `robo.inspect_views(panels)` (up to 6 panels). Once features
@@ -755,28 +752,22 @@ Each reply pairs a decision with its Python call.
    A successful preview of unchanged targets and starts can lead directly to
    execution in the same call. Do not return just to ask whether to execute.
    Stop the chain on refusal, partial motion, unexpected contact or review.
-5. Assign returned motion and verification results to variables. They are
-   included in tool feedback; do not print them or leave them as the final
-   expression. Print only new calculations or decision-relevant differences.
+5. Assign motion and verification results to variables so feedback appears once.
+   Print only new values needed for the decision.
 
 ## Skills
 
-Use the skill dictionary as your own execution guide. It runs nothing.
-Translate its parameters into Python using only the listed APIs. For example,
-implement Pick with arm motions and gripper commands. Never infer a method
-from a skill name or pass the whole dictionary to the robot.
+Use the skill dictionary as your own execution guide. Act using only the listed
+APIs. For example, implement Pick with arm motions and gripper commands.
 
 Keep approach, lift, routine transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
 - Grasp secures contact. Pick confirms the load follows before carrying. Place specifies destination,
   relation, orientation, carry_z and release condition.
-- Carry moves one load supported by both hands throughout. Use it when one
-  grip would let the load tip, twist or slip. For example,
-  `{"milestone":2,"skill":"Carry","phase":"test lift","args":{"object":"wide load","left_contact":"left edge","right_contact":"right edge","target_pose":"centered and level","support":"destination surface"},"check":"both ends rise together without tilt or slip"}`
-- Hold is a support role for the same milestone. Name the supporting hand,
-  load-bearing contact, the access or relative motion the working hand needs,
-  and the release cue. The supporting hand can carry or turn the object
-  while the other hand acts.
+- Carry shares one load between both hands. Give `object`, `left_contact`,
+  `right_contact`, `target_pose` and `support`. Check both ends at the test lift.
+- Hold is a support role. Name the supporting hand, contact, access needed
+  by the working hand and release cue. Support may move or turn the load.
 - Push, Pull, Press, Open, Close need contact, stroke or stop cue and any brace.
   Pour needs opening, tilt and stop cue. Adapt other intents as needed.
 - Transfer, Insert and Home have dedicated methods `robo.transfer`, `robo.insert`
@@ -937,16 +928,13 @@ release; if a contact is hidden, change view or measure the axial gap. Keep vali
   For a required entry path, keep a view from before and after crossing.
   When releasing, ease the grip in place and check the object against the receiver.
   If it tips or slides, keep it supported and realign. Withdraw once it holds its pose.
-- Transfer in shared reach. Plan both contacts and space for pads, opening and
-  retreat, often from opposite sides. In tight clearance, measure from the receiver's
-  pad to the exposed grasp site before closing. Confirm support before the giver opens.
-  Change presentation if blocked; when staging,
-  leave the next contact exposed. Use `robo.transfer(giver, stage, ...)` one stage
-  per observation: 'open' sets the receiver gap; 'approach' takes pose=dict(xyz=..., ...);
-  'close' keeps the giver gripping. Inspect both wrists; keep the giver closed if
-  uncertain. Use 'release' with evidence of secure contact; for holding=None set
-  confirmed=True only after visual confirmation. Verify retention, then 'withdraw'
-  the giver with pose. Test that the object follows the receiver.
+- Transfer in shared reach, often from opposite sides. Leave room for pads and
+  retreat. Measure tight receiver clearance. If blocked, re-present or stage with
+  the receiving contact exposed. Use `robo.transfer(giver, stage, ...)` one stage
+  per observation. 'open' sets the gap, 'approach' takes a pose, 'close' keeps the giver gripping.
+  Check both wrists. Use 'release' with evidence of secure contact. For holding=None
+  set confirmed=True only after visual confirmation. Verify retention, then 'withdraw'.
+  Test that the object follows the receiver.
 - Follow the requested final state. For a required hold do not open, withdraw or
   home that hand. Reserve room for required release, retreat and Home once other
   work is complete. If a shared support shifts or a placed part is knocked,
@@ -1020,14 +1008,12 @@ FEEDBACK_NOTES = {
         "Python returns stdout, errors and the final expression. Motion feedback includes "
         "the last action's outcome, measured TCP xyz (metres) and "
         "gripper openings (0–1) where available. Use these with the overview. Read robo.state() "
-        "for additional fields. Milestone reviews are returned automatically. "
-        "Assign motion and verify results to variables; print only new decision-relevant values."
+        "for additional fields. Milestone reviews are returned automatically."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "
         "a trailing expression, the ledger of primitive calls made during "
-        "the call and the robot state. Milestone reviews are returned automatically. "
-        "Assign motion and verify results to variables; print only new decision-relevant values."
+        "the call and the robot state. Milestone reviews are returned automatically."
     ),
 }
 
