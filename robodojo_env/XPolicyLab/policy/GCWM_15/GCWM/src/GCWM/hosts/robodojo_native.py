@@ -337,6 +337,7 @@ class NativeToolkit:
             "move_pose": partial(tools.move_pose, self._primitives, start),
             "move_both": partial(tools.move_both, self._primitives, start),
             "preview_both": partial(tools.preview_both, self._primitives, start),
+            "preview_routes": partial(tools.preview_routes, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
             "hold": partial(tools.hold, self._primitives),
             "wait": partial(tools.wait, self._primitives),
@@ -403,7 +404,7 @@ class NativeToolkit:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None
             try:
-                if name in {"move_pose", "move_both", "preview_both", "grip", "wait",
+                if name in {"move_pose", "move_both", "preview_both", "preview_routes", "grip", "wait",
                             "insert", "preview_insert", "home", "preview_home"}:
                     # Preview and execution must use the same host-owned geometry.
                     kwargs["scene"] = self._scene

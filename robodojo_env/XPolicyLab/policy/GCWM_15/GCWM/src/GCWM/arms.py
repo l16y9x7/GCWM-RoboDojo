@@ -418,7 +418,7 @@ class ArmToolkit:
         if args.get("status") != "success":
             return ArmResult({"error": "Use finish for observed success or give_up for an early stop."})
         if self.milestone_recorder is not None and (pending := self.milestone_recorder.pending_acceptance()):
-            return ArmResult({"error": "Critical outcomes still need approval before finish.",
+            return ArmResult({"error": "Resolve the listed milestone checks before finish.",
                               "pending_milestones": pending})
         # Advance physics while keeping the current pose and grip commands.
         # Native wait stops early on a terminal observation or exhausted budget.
@@ -713,16 +713,15 @@ INTERACTION_PROTOCOL = """\
 
 Compare the live scene with any demo for hand roles, support and release cues.
 Inspect plan-changing details before motion; use live geometry, since demo poses
-belong to reference scenes. `robo.demo()` recalls the grid. Use its gripper events
-to choose details with `robo.demo(frames=[35,40])` or start/end/count (zero-based,
-inclusive, up to 8 frames). Set example=2 to inspect another example.
+belong to reference scenes. `robo.demo()` recalls the grid. Choose frame numbers
+from its tiles or gripper events, then use `robo.demo(frames=selected_frames)` or
+start/end/count (zero-based, inclusive, up to 8 frames).
 
 Each reply pairs a decision with its Python call.
 1. Report only new evidence or changed milestone status. Omit an empty update.
-2. Describe each skill's roles and intent once, e.g.
-   `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"left","object":"part","grasp_part":"rim","entry":"down","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"across rim"},"check":"pads straddle rim"}`
-   On continuation use one line with ID, skill, phase, changed args and next
-   check: `M2 · Pick · approach: correct y by +4 mm; inspect pad alignment.`
+2. Describe each skill's roles and intent once. Fill this pattern from the live scene:
+   `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"<chosen hand>","object":"<target>","grasp_part":"<contact feature>","entry":"<approach direction>","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"<direction across contacts>"},"check":"both pads aligned with the chosen contacts"}`
+   On continuation use one line with ID, skill, phase, changed args and next check.
    Keep exact numeric parameters in Python; do not repeat them in prose or
    reprint the full dictionary. For queries, state only the purpose.
 3. Gather independent observations for the same decision in one Python call.
@@ -778,7 +777,10 @@ replan the affected side and pair again when their paths are independent.
 Take turns if paths conflict or one action needs the other's result.
 For a shared load, follow Carry below. On a clear route, move a verified load directly
 above its destination. Reassess after contact, lift, release or transfer.
-Keep an idle hand still unless it adds support, a needed view or useful work.
+If contact will hide an edge, position a free wrist with `robo.contact_view`
+before entry. Include the far contact in `also_frame`, inspect visibility and
+keep that view through contact. With both hands occupied, pause for another
+view or measurement when a required contact is hidden.
 
 Before working near clutter or completed milestones, protect nearby parts with
 `robo.protect(name, center, size, margin)` from measured world bounds. Leave
@@ -786,22 +788,13 @@ openings clear by boxing solid parts separately. Track bulky loads with
 `robo.payload(arm, size, offset)` in the hand frame. Update boxes after shifts.
 On release clear the load, protect the placed object and check the retreat.
 
-For uncertain reach or separation, preview both intended targets together with
-`robo.preview_both`. Rank candidates by clearance and test at most four total
-before reassessing. Stop at the first suitable path. Avoid Cartesian grids.
-Reuse checks only from unchanged starts.
-Inspect both outcomes. Grip commands act at motion start. Use dict(hold=True)
-to hold still. A moving side takes move_to args without arm. A gripper-only side
-takes dict(gripper=robo.OPEN) or CLOSE. KEEP requires xyz.
-
-With already chosen clear-route targets `left` and `right`:
-```python
-p = robo.preview_both(left, right)
-if p["feasible"]:
-    r = robo.move_both(left, right)
-else:
-    print("Revise path:", p.get("reason", "preview refused"))
-```
+Use `robo.preview_both` for one uncertain segment. Before turning for a tight
+approach, rank up to four routes and call `robo.preview_routes(candidates)` once.
+Each route includes the turn, approach and entry as ordered pairs of arm targets.
+Use the first feasible route; replan on drift, new contact or changed support.
+Inspect both outcomes. Grip commands act at motion start. A stationary side
+takes dict(hold=True); a gripper-only side takes dict(gripper=robo.OPEN) or CLOSE.
+Moving sides take move_to args without arm. KEEP requires xyz.
 
 ## Motion rules
 
@@ -864,8 +857,8 @@ At the release cue, once the load is supported and the other arm is clear, use
 
 Estimate `highest_z` over the full swept width, including obstacles and destination
 edges. Use `carry_z >= highest_z + offset_below_grasp + margin`, where the offset
-covers the lowest load or finger point, tilt, swing and settling. Aim for about
-0.05 m clearance when feasible; increase it with uncertainty or inspect hidden geometry.
+covers the lowest load or finger point across expected tilt and swing. Choose a
+margin for measurement error and tracking deviation. Inspect hidden obstacles before crossing.
 Lift clear before crossing an edge. Check actual height and hold, record clearance,
 and lift higher or reroute if needed. After a loaded turn, contact or change of support, use its returned view to
 compare the same feature against the pads before the next dependent motion.
@@ -903,18 +896,15 @@ edge exposed. Separate release from the next approach; locate a lost object agai
 
 ### Placement
 
-Align while clear. For a tight fit use `robo.approach_gap` from a visible load edge
-to its intended seating point along the placement direction. Compare a second, spaced
-pair if the load can be skewed. Resolve lateral offset and angle outside the opening.
-The rim locates the entrance; confirm support separately before releasing.
+For a tight fit, align angle and offset outside the opening. Advance in short
+strokes. Mark the same [pad, load] features before and after; compare their
+axial travel with `robo.approach_gap(..., previous=before)`. If the load stalls,
+slips or catches on one side, pause with support and remeasure before advancing.
 For an open placement, descend to support height plus the pad-to-bottom offset.
-Check finger, wrist and retreat clearance. Once supported, open fully where room
-allows; confirm disengagement before retreat after a partial release. Verify the
-requested relation and stability. Aim inside the tolerance on first placement.
-For a fit or insertion, verify depth or shoulder height after release. If the
-top view hides a raised edge, inspect from the side or measure the axial gap.
-Once placed, keep any valid result. Correct only a specific violation when
-the benefit justifies disturbing other progress. If uncertain, measure first.
+Check finger, wrist and retreat clearance. Confirm support before release and
+disengagement before retreat. For seating, check each independent contact against
+its support, including the far end. Inspect depth, orientation and stability after
+release; if a contact is hidden, change view or measure the axial gap. Keep valid placements.
 
 ### Insert, Transfer and Home
 
@@ -934,7 +924,9 @@ the benefit justifies disturbing other progress. If uncertain, measure first.
   the giver with pose. Test that the object follows the receiver.
 - Follow the requested final state. For a required hold do not open, withdraw or
   home that hand. Reserve room for required release, retreat and Home once other
-  work is complete. Recheck disturbed milestones and the final state.
+  work is complete. If a shared support shifts or a placed part is knocked,
+  call `plan.recheck(ids, reason=...)` for the affected completed milestones.
+  Reconfirm them from fresh evidence before finish.
 """
 
 

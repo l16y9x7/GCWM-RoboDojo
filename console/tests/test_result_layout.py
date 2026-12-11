@@ -17,6 +17,15 @@ from result_store.migrate_layout import apply_moves, plan_moves
 from XPolicyLab.utils.result_paths import allocate_result_directory, result_directory
 
 
+def episode_allocator(model_path):
+    # Exercise the real adapter's storage entry point without importing its robot SDK.
+    fn = next(node for node in ast.parse(model_path.read_text(encoding="utf-8")).body
+              if isinstance(node, ast.FunctionDef) and node.name == "_episode_directory")
+    scope = dict(Path=Path, Any=object, tempfile=tempfile)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(model_path), "exec"), scope)
+    return scope[fn.name]
+
+
 class ResultLayoutTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -244,6 +253,25 @@ class ResultLayoutTests(unittest.TestCase):
         self.assertEqual(files["prompt.txt"].read_text(), "private workspace")
         self.assertIn("prompt.txt", artifacts)
 
+    def test_gcwm15_workspace_is_anonymous_and_catalogued_without_symlink_privilege(self):
+        path = Path(__file__).resolve().parents[2] / "robodojo_env/XPolicyLab/policy/GCWM_15/model.py"
+        _episode_directory = episode_allocator(path)
+
+        root = self.root / "results"
+        denied = OSError("directory symlink privilege unavailable")
+        denied.winerror = 1314
+        with patch("XPolicyLab.utils.result_paths._DEFAULT_DATABASE", self.database), \
+                patch.object(Path, "symlink_to", side_effect=denied):
+            physical = _episode_directory(root, self.runtime, task="stack_blocks", layout=1, seed=0)
+        self.assertEqual(physical.parent, root)
+        self.assertNotIn("stack_blocks", physical.name)
+        self.assertEqual(root / self.runtime["result_relative_dir"], physical)
+        self.assertEqual(self.runtime["log_task_name"], "stack_blocks")
+        self.assertFalse(any((root / ".workspaces").iterdir()))
+        (physical / "batch_runtime.json").write_text(json.dumps(self.runtime), encoding="utf-8")
+        store = ResultStore(self.root / "uploads", history_root=self.root / "archive", agent_results_root=root)
+        self.assertEqual(store.history._agent_run_index(), {("batch_abc", "sim_one"): physical})
+
     def test_policy_episode_allocates_and_persists_platform_identity(self):
         # Run real adapter episode setup with inference stubbed out; no robot/model required.
         repo = Path(
@@ -296,6 +324,8 @@ class ResultLayoutTests(unittest.TestCase):
                     play_episode=play,
                     allocate_result_directory=allocate,
                 )
+                if any(isinstance(node, ast.Name) and node.id == "_episode_directory" for node in ast.walk(fn)):
+                    scope["_episode_directory"] = episode_allocator(path)
                 exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope)
                 model = SimpleNamespace(
                     cfg={"task_name": "unknown", "model": "test"},
@@ -308,7 +338,8 @@ class ResultLayoutTests(unittest.TestCase):
                 args = [model, bridge, info, "test-robot"]
                 if len(fn.args.args) == 5:
                     args.append(dict(self.runtime))
-                with patch.dict(os.environ, {"ROBODOJO_TRACE_SIMULATION_RUN_ID": "previous-run"}):
+                with patch.dict(os.environ, {"ROBODOJO_TRACE_SIMULATION_RUN_ID": "previous-run"}), \
+                        patch("XPolicyLab.utils.result_paths._DEFAULT_DATABASE", self.database):
                     with self.assertRaises(StopBeforeInference):
                         scope["_play"](*args)
                     if path.parent.name == "GCWM":

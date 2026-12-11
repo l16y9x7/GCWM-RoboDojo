@@ -32,12 +32,17 @@ class MilestoneRecorder:
 
     def pending_acceptance(self) -> list:
         """Check successes against decisions received by this episode's host."""
-        critical = [m for m in self._plan().get("milestones", []) if m.get("critical", True)]
-        if not critical:
-            return ["register the required task outcomes"]
-        return [m.get("id") for m in critical if m.get("status") != "completed"
-                or (m.get("acceptance") or {}).get("verdict") != "approved"
-                or self._approved.get(m.get("id")) != (m.get("target", ""), m.get("evidence", ""))]
+        milestones = self._plan().get("milestones", [])
+        pending = []
+        if not any(m.get("critical", True) for m in milestones):
+            pending.append("register the required task outcomes")
+        for m in milestones:
+            if m.get("recheck") or (m.get("critical", True) and (
+                m.get("status") != "completed" or (m.get("acceptance") or {}).get("verdict") != "approved"
+                or self._approved.get(m.get("id")) != (m.get("target", ""), m.get("evidence", ""))
+            )):
+                pending.append(m.get("id"))
+        return pending
 
     def _plan(self) -> dict[str, Any]:
         try:
@@ -98,6 +103,10 @@ class MilestoneRecorder:
         }
 
     def __call__(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if kind == "plan.recheck":
+            for mid in payload["ids"]:
+                self._approved.pop(mid, None)
+            return {"step": int(self.robo.state().step)}
         if kind == "milestone.accept":
             if self.review_completion is None:
                 return {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
@@ -133,6 +142,7 @@ class MilestoneRecorder:
                     for stage in stages
                 )
             preview: bytes | None = None
+            capture_error = None
             try:
                 state = self.robo.state()
                 step = int(state.step)
@@ -158,20 +168,26 @@ class MilestoneRecorder:
                 preview = data
             except Exception as exc:  # noqa: BLE001 - evidence failure is recorded
                 checkpoint["capture_error"] = f"{type(exc).__name__}: {exc}"
+                capture_error = f"{type(exc).__name__} while capturing the milestone image"
             if issue := review_reason(milestone):
                 reason = milestone["note"] or milestone["evidence"] or issue
                 self.robo._ledger.pause_motion(kind, reason, checkpoint["source"]["native_step"])
-            serialized = json.dumps(checkpoint, ensure_ascii=False)
-            for path in (self.archive / "checks.jsonl", self.workspace / "harness/checkpoints.jsonl"):
+            public_source = {k: v for k, v in checkpoint["source"].items() if k != "image_ref"}
+            public_source["image_id"] = image_name if preview is not None else None
+            public = dict(checkpoint, source=public_source)
+            if capture_error:
+                public["capture_error"] = capture_error
+            for path, record in ((self.archive / "checks.jsonl", checkpoint),
+                                 (self.workspace / "harness/checkpoints.jsonl", public)):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("a", encoding="utf-8") as handle:
-                    handle.write(serialized + "\n")
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             (self.archive / f"{checkpoint_id}.json").write_text(
                 json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
             if preview is not None:
                 self._pending.append((
-                    image_name, preview, "overview", deepcopy(checkpoint)
+                    image_name, preview, "overview", deepcopy(public)
                 ))
             return {
                 "checkpoint_id": checkpoint_id,
@@ -179,9 +195,8 @@ class MilestoneRecorder:
                 "milestone_id": milestone["id"],
                 "status": milestone["status"],
                 "native_step": checkpoint["source"]["native_step"],
-                "image_ref": checkpoint["source"].get("image_ref"),
-                **({"capture_error": checkpoint["capture_error"]}
-                   if "capture_error" in checkpoint else {}),
+                "image_id": public_source["image_id"],
+                **({"capture_error": capture_error} if capture_error else {}),
             }
 
     def drain(self) -> list[tuple[str, bytes, str, dict[str, Any]]]:

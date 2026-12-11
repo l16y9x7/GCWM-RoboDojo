@@ -1050,6 +1050,31 @@ class RobodojoRobot(RobotBase):
             specs["contact"] = contact
         return self._readonly("preview_both", specs)
 
+    def preview_routes(self, candidates: list) -> dict:
+        """Check up to four alternatives from the current pose, without stepping.
+        Each route is a list of 1–4 move_both argument dicts (left, right, optional
+        contact). Use {"hold": True} for a stationary arm. Segments start at the
+        previous segment's predicted joints and opening. End a route at a change
+        of support. Results in routes follow input order; failed_segment is zero-based.
+        A pass assumes the modeled scene and nominal tracking. Check the observed
+        result of each move_both(**segment) before continuing.
+        """
+        if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 4:
+            raise ValueError("candidates must contain 1 to 4 routes")
+        routes = []
+        for candidate in candidates:
+            if not isinstance(candidate, (list, tuple)) or not 1 <= len(candidate) <= 4:
+                raise ValueError("each route must contain 1 to 4 segments")
+            route = []
+            for segment in candidate:
+                if not isinstance(segment, dict) or set(segment) not in (
+                    {"left", "right"}, {"left", "right", "contact"}
+                ):
+                    raise ValueError("each segment requires left, right and optional contact")
+                route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in self.ARMS}})
+            routes.append(route)
+        return self._readonly("preview_routes", {"candidates": routes})
+
     @motion_command
     def move_both(self, left: dict, right: dict, *, contact: dict | None = None) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including

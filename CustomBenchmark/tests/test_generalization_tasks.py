@@ -167,6 +167,40 @@ class GeneralizationTaskTests(unittest.TestCase):
         states[targets[1]]=replace(states[targets[1]],position=states[targets[0]].position.copy())
         self.assertFalse(assess(spec,states)['complete'])
 
+    def test_sorting_accepts_wall_contact_but_rejects_overhang(self):
+        spec = build_task(TASK_IDS[2], 0, 0)
+        states = states_for(spec, True)
+        name = 'sort_item_2'
+        tray = states[spec.metadata['assignments'][name]]
+        body = replace(states[name], quaternion=np.array([math.cos(.2), 0, 0, math.sin(.2)]))
+        vertices = body.local_vertices @ rotation_matrix(body.quaternion).T
+        for gap in (.003019, 0., -.0001):
+            with self.subTest(gap=gap):
+                pos = body.position.copy()
+                pos[1] = tray.position[1] - spec.metadata['tray_inner'][1]/2 - vertices[:,1].min() + gap
+                states[name] = replace(body, position=pos)
+                detail = assess(spec, states)['metrics']['deliveries'][name]
+                self.assertAlmostEqual(detail['wall_clearance_m'], gap)
+                self.assertEqual(detail['required_wall_margin_m'], 0.)
+                self.assertEqual(detail['failed_criteria'], [] if gap >= 0 else ['inside_xy'])
+
+    def test_sorting_near_walls_still_requires_quiet_and_rack_keeps_margin(self):
+        spec = build_task(TASK_IDS[2], 0, 0)
+        states = states_for(spec, True)
+        for name, gap in [('sort_item_2', .003019), ('sort_item_5', .003889)]:
+            tray = states[spec.metadata['assignments'][name]]
+            body = states[name]
+            vertices = body.local_vertices @ rotation_matrix(body.quaternion).T
+            pos = body.position.copy()
+            pos[1] = tray.position[1] - spec.metadata['tray_inner'][1]/2 - vertices[:,1].min() + gap
+            states[name] = replace(body, position=pos)
+        self.assertEqual(assess(spec, states)['score'], 100)
+        states['sort_item_3'] = replace(states['sort_item_3'], linear_velocity=np.array([.08155, 0, 0]))
+        self.assertEqual(assess(spec, states)['score'], 45)
+
+        rack = build_task(TASK_IDS[1], 0, 0)
+        self.assertEqual(assess(rack, states_for(rack, True))['metrics']['delivery']['required_wall_margin_m'], .004)
+
     def test_comparative_fixture_uses_rear_interior_without_moving_trays(self):
         for seed in range(3):
             for layout in range(3):

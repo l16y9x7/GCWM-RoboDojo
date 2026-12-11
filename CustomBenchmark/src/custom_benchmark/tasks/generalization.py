@@ -237,14 +237,16 @@ def _relative_vertices(state, support):
     return (_world_vertices(state)-_position(support)) @ _rotation(support)
 
 
-def _delivered(state, tray, tray_name, inner, floor, metrics, *, upright):
+def _delivered(state, tray, tray_name, inner, floor, metrics, *, upright, wall_margin_m):
     vertices = _relative_vertices(state, tray)
     lo, hi = vertices.min(axis=0), vertices.max(axis=0)
-    lower, upper = -np.asarray(inner)/2+0.004, np.asarray(inner)/2-0.004
+    half = np.asarray(inner)/2
+    wall_clearance = float(np.min(np.minimum(lo[:2]+half, half-hi[:2])))
+    clearance = wall_clearance - wall_margin_m
     criteria = {
         'released': bool(state.released), 'support_contact': tray_name in state.contacts,
         'quiet': _quiet(state), 'tray_upright': _upright(tray),
-        'inside_xy': bool(np.all(lo[:2] >= lower) and np.all(hi[:2] <= upper)),
+        'inside_xy': clearance >= -1e-12,  # Roundoff at exact wall contact.
         'on_floor': abs(float(lo[2])-floor) <= 0.005,
     }
     if upright is not None:
@@ -259,7 +261,8 @@ def _delivered(state, tray, tray_name, inner, floor, metrics, *, upright):
             'failed_criteria': [key for key, passed in criteria.items() if not passed],
             'contacts': sorted(state.contacts),
             'tray_relative_lower_m': lo.tolist(), 'tray_relative_upper_m': hi.tolist(),
-            'minimum_xy_clearance_m': float(min(np.min(lo[:2]-lower), np.min(upper-hi[:2]))),
+            'minimum_xy_clearance_m': clearance,
+            'wall_clearance_m': wall_clearance, 'required_wall_margin_m': wall_margin_m,
             'floor_height_error_m': float(lo[2]-floor),
             'tilt_degrees': math.degrees(math.acos(float(np.clip(_rotation(state)[2, 2], -1, 1)))),
             'linear_speed_m_s': speed(state.linear_velocity),
@@ -368,7 +371,8 @@ class GeneralizationEvaluator:
         shape = meta['initial'][meta['target']]['shape']
         checks['target_delivered'] = _delivered(target, states[meta['tray']], meta['tray'], meta['tray_inner'],
                                                meta['tray_floor'], metrics['delivery'],
-                                               upright=None if shape == 'block' else _upright(target))
+                                               upright=None if shape == 'block' else _upright(target),
+                                               wall_margin_m=.004)
         # Visit every neighbor on every substep so a prior disturbance remains recorded.
         neighbors = metrics['neighbors'] = {}
         for name in meta['protected']:
@@ -389,7 +393,7 @@ class GeneralizationEvaluator:
                 # Both circular ends can support a standing cylinder.
                 upright = bool(abs(_rotation(state)[2, 2]) >= math.cos(math.radians(10)))
             checks[name+'_sorted'] = _delivered(state, states[zone], zone, meta['tray_inner'],
-                                                meta['tray_floor'], detail, upright=upright)
+                                                meta['tray_floor'], detail, upright=upright, wall_margin_m=0.)
         for zone in ('zone_a','zone_b'):
             names = [name for name,destination in meta['assignments'].items() if destination==zone]
             checks[zone+'_items_separate'] = _separate(names,states)

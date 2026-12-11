@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import unicodedata
 import uuid
 
@@ -153,6 +154,17 @@ def allocate_result_directory(root: Path, runtime: dict, *, opaque_workspace=Fal
         except FileExistsError:
             collision += 1
             candidate = root / relative.with_name(f"{relative.name}__{collision + 1}")
+        except OSError as exc:
+            if physical is None:
+                raise
+            physical.rmdir()  # This invocation exclusively created the empty UUID directory.
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            # Windows can disable directory symlinks for regular users. The
+            # catalog also discovers flat runs by their batch_runtime.json.
+            candidate = Path(tempfile.mkdtemp(prefix="episode-", dir=root))
+            physical = None
+            break
     metadata["result_relative_dir"] = candidate.relative_to(root).as_posix()
     runtime.update(metadata)
     directory = physical if physical is not None else candidate

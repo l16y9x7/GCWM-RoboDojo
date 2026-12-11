@@ -53,6 +53,40 @@ def test_grip_checks_sweep_and_limits_permission_to_one_command(rig):
     assert tools.grip(p, gripper=-1, scene=scene)["blocked"]
 
 
+def test_route_preview_chains_pose_and_jaw_sweep_from_one_observation(rig, monkeypatch):
+    p, home = rig
+    held = dict(hold=True)
+    goal = dict(xyz=[.25, .0, .95], pitch=45, gripper=-1, opening=.6)
+    move = dict(left=held, right=goal)
+    stay = dict(left=held, right=held)
+    sweeps = []
+    original = kin.pair_path_issue
+
+    def trace(start, target, spans, **kwargs):
+        sweeps.append((list(start["right"]), spans["right"]))
+        return original(start, target, spans, **kwargs)
+
+    monkeypatch.setattr(kin, "pair_path_issue", trace)
+    first, second = tools.preview_routes(p, home, [[move, stay], [stay]])["routes"]
+    assert first["feasible"] and second["feasible"]
+    endpoint, span = sweeps[-2]
+    assert not np.allclose(endpoint, home["right"])
+    assert span == (.6, .6)
+    assert sweeps[-1] == (home["right"], (1., 1.))
+    assert p.env.get_obs()["state"]["right_arm_joint_state"] == home["right"]
+    assert not p.env.actions
+
+    p.env.get_obs()["state"]["right_ee_joint_state"] = [.4]
+    p._holds = {"right": (home["right"], 0.)}
+    move_loaded = dict(left=held, right=dict(xyz=goal["xyz"], pitch=goal["pitch"]))
+    carry = tools.preview_routes(p, home, [[move_loaded, stay]])["routes"][0]
+    assert carry["feasible"]
+    assert sweeps[-1][1] == (.4, 0.)
+    assert not np.allclose(sweeps[-1][0], home["right"])
+    assert p._holds["right"] == (home["right"], 0.)
+    assert not p.env.actions
+
+
 def test_insert_and_home_refuse_scene_conflicts(rig):
     p, home = rig
     assert tools.move_pose(p, home, [.25, -.15, .93], pitch=90)["reached"]

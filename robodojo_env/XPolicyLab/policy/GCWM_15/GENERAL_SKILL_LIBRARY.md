@@ -69,20 +69,26 @@ keep the protections and revise the approach or stage on safe support.
 | Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path, speed=1, opening=None, gap_mm=None)` | Set speed from 0.05 to 1. Lower values subdivide the same joint path. With OPEN, request the total pad separation in gap_mm (up to 88 mm) or supply the raw opening fraction. Each moving side of `move_both` accepts the same options. |
 | Observe settling | `robo.wait(steps)` | Advance the simulation while holding both arms and repeating their grip commands. Returns steps used and whether the episode ended. |
 | Insert along an axis | `robo.insert(target, direction, depth, arm=arm, tip_offset=offset, preview=True)` | Name an entrance for SAM3 or supply its world position. Use two views or project onto a known entrance plane with `plane_point`. Orient and align the held tip first. Execute with `preview=False` and inspect seating before releasing. |
-| Consult an official example | `robo.demo()`, `robo.demo(frames=[...])`, `robo.demo(start=30, end=60, count=6)` | Inspect a head-camera grid and estimated gripper events. Request selected three-view frames as needed. Measure poses in the live scene. |
+| Consult an official example | `robo.demo()`, `robo.demo(frames=selected_frames)`, `robo.demo(start=first, end=last)` | Choose frames from the labelled grid or gripper events. Inspect the corresponding three-view frames and measure poses in the live scene. |
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None, *, gap_mm=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read raw feedback and estimated contact width when available. |
 | Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
 | Carry one load together | `robo.preview_both(left, right)`, `robo.move_both(left, right)` | Plan paired segments from the shared object pose and check both contacts. |
+| Compare approaches | `robo.preview_routes([[turn, approach, entry], alternate])` | Each segment is a `dict(left=..., right=...)` accepted by `move_both`. Compare up to four routes before moving. Keep the scene and support fixed across a preview. |
+| Frame a contact | `robo.contact_view(arm, tip, seat, also_frame=[far_edge])` | Move a free wrist to the feasible pose before entry. Inspect the returned image for occlusion and keep the view for comparison. |
+| Compare hand and load travel | `robo.approach_gap(marks, axis, previous=before)` | Mark the same pad and load features in calibrated views before and after a short stroke. Compare their measured axial travel and uncertainty. |
 | Home | `robo.home(arm="both", avoid=None, preview=False)` | Check the lift and joint swing against the table, both arms and optional world boxes supplied as pairs of minimum and maximum corners. Use the same boxes for preview and execution. Inspect carried loads and unlisted objects separately. |
 | Inspect motion-time simulator views | `robo.sim_frames(step=-1, sim_step=None)` | Read ordered RGB frames captured by the RoboDojo bridge during a primitive, optionally selecting a frame within that primitive. This is available when the backend records simulator frames. |
 
 ## Shared operating rules
 
 - If no feasible progress remains, call the model tool `give_up(reason, avoid=...)` on its own.
-  Astra reviews the task, current views and attempts. A denial gives a next check.
+  The configured reviewer checks the task, current views and attempts. A denial gives a next check.
   Approval invokes `robo.home("both", avoid=...)` and the policy ends once both arms reach home.
 - Read `robo.task` before planning. It is the benchmark's instruction for the current
   layout and is the only task-specific text supplied by the benchmark.
+- For a fit, verify the depth and orientation of each independent seat and stability
+  on release. If a support shifts, reopen only affected completed outcomes with
+  `plan.recheck(ids, reason=...)` and verify them again from fresh evidence.
 - Use the head view to understand the overall scene and wrist views for close inspection.
   Re-localize after contact or movement because earlier object coordinates may be stale.
 - Treat `locate` confidence, camera agreement, and diagnostic notes as part of its result.

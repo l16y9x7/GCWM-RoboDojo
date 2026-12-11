@@ -146,11 +146,13 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "all-or-nothing" in flat and "full goal" in flat
     assert "independent observations for the same decision in one Python call" in flat
     assert "robo.inspect_views(panels)" in flat and "stable measurements" in flat
-    assert "Recheck disturbed milestones" in flat and "robo.wait" in flat
+    assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
-    assert "at most four total before reassessing" in flat
-    assert "Stop at the first suitable path" in flat and "Avoid Cartesian grids" in flat
+    assert "rank up to four routes" in flat and "robo.preview_routes(candidates)" in flat
+    assert "turn, approach and entry" in flat and "Use the first feasible route" in flat
+    assert "also_frame" in flat and "robo.approach_gap(..., previous=before)" in flat
+    assert "check each independent contact" in flat
     assert "gripper-only side takes dict(gripper=robo.OPEN) or CLOSE" in flat
     assert "before the first tool call" not in contract
     assert "interpret an image or review before proceeding" in flat
@@ -189,6 +191,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "'close' keeps the giver gripping" in flat
     assert "robo.demo()" in flat and "reference scenes" in flat
     assert "robo.demo(frames=" in flat and "start/end/count" in flat and "gripper events" in flat
+    assert "robo.demo(frames=selected_frames)" in flat and '"arm":"<chosen hand>"' in flat
+    assert "measurement error and tracking deviation" in flat
     assert "confirmed=True only after visual confirmation" in flat
     assert "Zero opening can still hold" not in flat
     assert "'release' with evidence of secure contact" in flat

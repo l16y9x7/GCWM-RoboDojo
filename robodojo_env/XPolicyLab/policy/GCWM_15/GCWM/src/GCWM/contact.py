@@ -7,7 +7,7 @@ from .hosts import robodojo_sight as sight
 
 
 def view_quality(view, reference, points):
-    """Worst triangulation angle over the two visible contact landmarks."""
+    """Smallest triangulation angle if all landmarks project into both images."""
     for camera in (view, reference):
         rows, cols, depth = camera.project(points)
         if np.any(depth <= 0) or np.any(rows < 4) or np.any(cols < 4):

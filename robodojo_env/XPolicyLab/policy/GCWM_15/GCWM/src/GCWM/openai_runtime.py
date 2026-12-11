@@ -1084,6 +1084,8 @@ def run_openai_agent(
                        "milestone": {k: item.get(k) for k in ("id", "name", "target", "evidence")},
                        "actor_claim": payload.get("claim"), "state": state, "live_cameras": list(cameras),
                        "recent_actions": recent_actions(robo._ledger.records, step)}
+            if item.get("recheck"):
+                context["disturbance_to_recheck"] = item["recheck"]
             measurements = current_measurements(robo._ledger.records)
             if measurements:
                 context["current_rgb_measurements"] = measurements
@@ -1095,7 +1097,10 @@ def run_openai_agent(
                     raise ValueError(f"Use available, previously shown panels: {info}")
                 context["additional_panels"] = panels
             live = overview(cameras, step=step)
-            messages = visual_request(MILESTONE_PROMPT, context, image_part(live))
+            prompt = MILESTONE_PROMPT
+            if item.get("recheck"):
+                prompt += " Reassess the affected outcome using evidence from after the disturbance."
+            messages = visual_request(prompt, context, image_part(live))
             if extra is not None:
                 messages[-1]["content"].append(image_part(extra))
             # Remember declined evidence for this episode, including earlier submissions.

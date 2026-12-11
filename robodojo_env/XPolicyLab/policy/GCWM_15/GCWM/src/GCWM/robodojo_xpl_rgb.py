@@ -22,6 +22,8 @@ The host is :mod:`GCWM.hosts.xpolicylab_robodojo`.
 from __future__ import annotations
 
 import math
+import time
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -233,20 +235,20 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return dict(status="measured" if views is not None else "predicted", step=state.step,
                     xyz=(np.asarray(wrist.tcp_pos) + offset).tolist(), tip_offset=offset.tolist())
 
-    def contact_view(self, arm, tip_xyz, surface_xyz, *, reference="cam_head"):
-        """Plan a view of two approximate world points with a free wrist. Inspect the
-        scene for obstacles, run move_both(**result["move_both"]), then mark fresh pixels.
-        Planning uses camera geometry, path reach and arm clearance; it cannot see occlusion.
+    def contact_view(self, arm, tip_xyz, surface_xyz, *, also_frame=(), reference="cam_head"):
+        """Plan a free-wrist view of the contact and any additional world landmarks.
+        Both cameras must frame all points. Inspect actual visibility after a feasible
+        move_both(**result["move_both"]); projection alone cannot resolve occlusion.
         """
         import numpy as np
         from .contact import observer_pose
 
         arm = _arm(arm)
-        if arm in self._supporting or arm in self._held_points:
+        if arm in self._supporting or arm in self._held_points or arm in self.scene()["payloads"]:
             return dict(feasible=False, reason="Observer hand is supporting a load")
         if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
             raise ValueError("Use a distinct stationary reference camera")
-        points = np.array([_floats(v, 3, "world point") for v in (tip_xyz, surface_xyz)])
+        points = np.array([_floats(v, 3, "world point") for v in (tip_xyz, surface_xyz, *also_frame)])
         return observer_pose(self, arm, points, reference)
 
     def _reported_success(self) -> bool:
@@ -330,13 +332,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         return geometry.triangulate([observation(*item) for item in observations])
 
-    def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0):
+    def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0, previous=None):
         """Measure from a visible moving feature to its intended destination along a world direction.
 
         Pass {camera: [tip_rc, surface_rc]} in at least two distinct original RGB views.
         Match the same finger or load edge and destination landmark in every view. Pass the
         numbered endpoint of those images. Positive gap means the surface is ahead.
         error_m estimates axial uncertainty; lateral_delta_xyz points sideways from feature to destination.
+        For a short translation mark [pad, load] in both views before and after. Pass the
+        earlier result as previous with the same direction and landmarks. travel gives axial
+        pad (tip_m) and load (surface_m) displacements and their difference bounds from pixel error.
+        A difference can also reflect rotation. A bound spanning zero is inconclusive for slip.
         Unknown means re-observe before advancing. This measures two points, not a swept path.
         """
         from . import geometry
@@ -344,8 +350,23 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         current = self.state().step
         if step != current:
             return {"status": "unknown", "step": current, "reason": "Use images from the current numbered endpoint"}
+        started = time.perf_counter()
         observations = [(self._view(camera, step), pixels) for camera, pixels in views.items()]
-        return {**geometry.approach_gap(observations, direction, pixel_error_px), "step": current}
+        result = {**geometry.approach_gap(observations, direction, pixel_error_px), "step": current}
+        if previous is not None:
+            # Resolve the earlier measurement from this episode, even if the actor edited its copy.
+            index = previous.get("measurement_id") if isinstance(previous, dict) else None
+            records = self._ledger.records
+            prior = records[index] if type(index) is int and 0 <= index < len(records) else None
+            baseline = prior.summary if prior and prior.ok and prior.tool == "approach_gap" else None
+            result["travel"] = geometry.landmark_travel(baseline, result)
+        record = self._ledger.open("approach_gap", {"step": step}, stateful=False)
+        record.summary = deepcopy(result)
+        record.ok = True
+        record.elapsed_s = time.perf_counter() - started
+        self._ledger.commit(record)
+        result["measurement_id"] = record.index
+        return result
 
     def check_projection(self, xyz, camera="cam_head", *, step=-1, observed=None, overlay=False):
         """Return rc and in_frame, plus error_px against optional observed pixel(s).

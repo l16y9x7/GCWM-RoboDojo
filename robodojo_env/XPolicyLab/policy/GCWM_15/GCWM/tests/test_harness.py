@@ -217,6 +217,45 @@ def test_critical_milestone_paths_fail_closed_and_revisions_need_review(episode_
     assert calls == ["secure", "both edges secure"]
 
 
+def test_disturbance_reopens_only_affected_outcomes_until_rechecked(tmp_path, episode_harness):
+    robot = Mock()
+    robot.state.return_value.step = 12
+    recorder = MilestoneRecorder(robot, tmp_path, tmp_path / "result")
+    reviewer = Mock(return_value={"verdict": "approved"})
+    recorder.review_completion = reviewer
+    importlib.import_module("harness.events").bind(recorder)
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    for name, critical in (("first", True), ("second", True), ("support", False)):
+        mid = plan.add_milestone(name, target=name, evidence="visible", critical=critical)["id"]
+        verify.check(mid, ok=True, evidence="stable on release")
+    assert recorder.pending_acceptance() == []
+    assert reviewer.call_count == 2
+
+    robot.state.return_value.step = 17
+    with pytest.raises(KeyError):
+        plan.recheck([1, 99], reason="contact")
+    assert recorder.pending_acceptance() == []
+    previous_checks = verify.recent()
+    assert plan.recheck([1, 3, 1], reason="support shifted") == {"reopened": [1, 3]}
+    assert verify.recent() == previous_checks
+    assert recorder.pending_acceptance() == [1, 3]
+    assert plan.show()["notes"][-1] == {"recheck_ids": [1, 3], "reason": "support shifted", "step": 17}
+    assert plan.show()["milestones"][1]["status"] == "completed"
+    with pytest.raises(ValueError, match="fresh evidence"):
+        plan.mark(1, "completed", note="previous approval")
+    reviewer.return_value = {"verdict": "insufficient_evidence"}
+    verify.check(1, ok=True, evidence="stable on release")
+    assert reviewer.call_count == 3
+    assert reviewer.call_args.args[0]["milestone"]["recheck"] == {"reason": "support shifted", "step": 17}
+    assert recorder.pending_acceptance() == [1, 3]
+    reviewer.return_value = {"verdict": "approved"}
+    verify.check(1, ok=True, evidence="new side view shows the part still seated")
+    assert recorder.pending_acceptance() == [3]
+    verify.check(3, ok=True, evidence="support still aligned in the current view")
+    assert reviewer.call_count == 4
+    assert recorder.pending_acceptance() == []
+
+
 def test_insert_prerequisite_and_resume_original_outcome(episode_harness):
     plan, verify = episode_harness.Plan(), episode_harness.Verify()
     plan.add_milestone("independent outcome")
@@ -304,7 +343,13 @@ def test_milestone_recorder_uses_only_available_views_at_exact_step(tmp_path):
     assert pending[0][2] == "overview"
     assert pending[0][3]["source"]["cameras"] == ["cam_head", "cam_left_wrist"]
     assert pending[0][3]["milestone"]["name"] == "place"
-    assert Path(checkpoint["image_ref"]).read_bytes() == pending[0][1]
+    index = json.loads((tmp_path / "result/milestones/checks.jsonl").read_text(encoding="utf-8"))
+    archive_image = Path(index["source"]["image_ref"])
+    public = json.loads((harness_dir / "checkpoints.jsonl").read_text(encoding="utf-8"))
+    assert public == pending[0][3]
+    assert public["source"]["image_id"] == checkpoint["image_id"] == archive_image.name
+    assert "image_ref" not in public["source"] and "image_ref" not in checkpoint
+    assert archive_image.read_bytes() == pending[0][1]
     assert Image.open(io.BytesIO(pending[0][1])).size == (960, 528)
     assert (tmp_path / "result/milestones/checks.jsonl").is_file()
     recorder.robo._ledger = SimpleNamespace(pause_motion=Mock())
@@ -314,3 +359,18 @@ def test_milestone_recorder_uses_only_available_views_at_exact_step(tmp_path):
     failed_milestone = recorder.drain()[0][3]["milestone"]
     assert failed_milestone["issue"] == "failed"
     assert failed_milestone["verification"]["arm"] == "left"
+
+
+def test_milestone_image_capture_error_keeps_host_paths_in_archive(tmp_path):
+    private_path = str(tmp_path / "task_l1_s0" / "frame.jpg")
+    robo = Mock()
+    robo.state.side_effect = OSError(private_path)
+    workspace = tmp_path / "workspace"
+    recorder = MilestoneRecorder(robo, workspace, tmp_path / "result")
+    response = recorder("plan.mark", {"name": "inspect"})
+    public = json.loads((workspace / "harness/checkpoints.jsonl").read_text(encoding="utf-8"))
+    archived = json.loads((recorder.archive / "checks.jsonl").read_text(encoding="utf-8"))
+    assert private_path in archived["capture_error"]
+    assert response["capture_error"] == public["capture_error"]
+    assert private_path not in public["capture_error"]
+    assert response["image_id"] is None

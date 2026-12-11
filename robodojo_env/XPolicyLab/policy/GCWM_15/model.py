@@ -46,8 +46,10 @@ def _episode_directory(root: Path, runtime: dict[str, Any], *, task: str, layout
         if exc.name != "XPolicyLab.utils.result_paths":
             raise
         root.mkdir(parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix="episode-", dir=root))
-    return allocate_result_directory(root, runtime, task=task, layout=layout, seed=seed)
+        directory = Path(tempfile.mkdtemp(prefix="episode-", dir=root))
+        runtime["result_relative_dir"] = directory.name
+        return directory
+    return allocate_result_directory(root, runtime, task=task, layout=layout, seed=seed, opaque_workspace=True)
 
 
 def _hold(obs: dict[str, Any]) -> dict[str, list[float]]:
@@ -246,7 +248,7 @@ class Model(ModelTemplate):
             "ROBODOJO_TRACE_WORKSTATION_ID": str(platform_identity.get("workstation_id") or ""),
         }
         previous_trace_env = {key: os.environ.get(key) for key in trace_env}
-        if runtime["batch_id"] or runtime["item_id"]:
+        if any(runtime.get(key) for key in ("batch_id", "item_id", "simulation_run_id", "policy_session_id")):
             (out / "batch_runtime.json").write_text(
                 json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",

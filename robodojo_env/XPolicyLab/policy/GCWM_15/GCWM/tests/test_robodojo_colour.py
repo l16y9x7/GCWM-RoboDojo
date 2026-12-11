@@ -565,6 +565,40 @@ def test_approach_gap_requires_current_matching_views_and_resolves_signed_distan
     assert robo.approach_gap(views, axis, step=0)["status"] == "unknown"
 
 
+def test_observed_pad_and_load_travel_with_uncertainty(world, tmp_path):
+    from GCWM.execution_review import current_measurements
+
+    scene, sam, _ = world
+    robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    pair = np.array([[-.18, 0., .8], [-.18, .01, .8]])
+    cameras = ("cam_head", "cam_left_wrist")
+
+    def measure(points, axis=(1., 0., 0.), previous=None):
+        views = {cam: robo.project(points, cam) for cam in cameras}
+        return robo.approach_gap(views, axis, step=robo.state().step, previous=previous)
+
+    baseline = measure(pair)
+    # Two well-triangulated features can have unresolved axial separation at one endpoint.
+    assert baseline["status"] == "unknown" and "tip_xyz" in baseline
+    # The comparison reads back the original measurement from the episode ledger.
+    baseline["tip_xyz"][0] = 1000.
+    assert robo.move_to([.25, 0., .95], arm="right", pitch=45).reached
+    after = pair + [.04, 0., 0.]
+    followed = measure(after, previous=baseline)
+    travel = followed["travel"]
+    assert [travel["tip_m"], travel["surface_m"]] == pytest.approx([.04, .04])
+    lo, hi = travel["surface_minus_tip_bounds_m"]
+    assert lo < 0 < hi and 0 < travel["error_m_per_landmark"][0] < hi
+    after[1] = pair[1]
+    delayed = measure(after, previous=baseline)["travel"]
+    assert [delayed["tip_m"], delayed["surface_m"]] == pytest.approx([.04, 0.])
+    assert delayed["surface_minus_tip_bounds_m"][1] < 0
+    assert current_measurements(robo._ledger.records)[-1]["travel"] == delayed
+    assert measure(after, previous=followed)["travel"]["status"] == "unknown"
+    assert measure(after, axis=(-1., 0., 0.), previous=baseline)["travel"]["status"] == "unknown"
+    assert measure(after, previous={"step": 0})["travel"]["status"] == "unknown"
+
+
 def test_held_tip_prediction_and_release(world, tmp_path):
     scene, sam, _ = world
     robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
@@ -633,6 +667,11 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
     pair = {cam: robo.project([tip, entry], cam) for cam in ("cam_head", "cam_left_wrist")}
     pose = robo.contact_view("left", tip, entry)
     assert pose["feasible"] and pose["move_both"]["right"] == {"hold": True}
+    assert robo.contact_view("left", tip, entry, also_frame=[entry + [.01, 0, 0]])["feasible"]
+    assert not robo.contact_view("left", tip, entry, also_frame=[[10., 10., 10.]])["feasible"]
+    robo.payload("left", size=[.02, .02, .05])
+    assert not robo.contact_view("left", tip, entry)["feasible"]
+    robo.clear_payload("left")
     assert robo.held_tip("left", {cam: rc[0] for cam, rc in pair.items()}, step=0)["status"] == "measured"
     args = dict(arm="left", direction=[0, 0, -1], depth=.01, views=pair,
                 step=0, pixel_error_px=.1, preview=True)
@@ -662,7 +701,7 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
     reference = api_reference(adapter.robot_cls)
-    for method in ("project", "intersect_plane", "triangulate", "approach_gap", "check_projection", "preview_both",
+    for method in ("project", "intersect_plane", "triangulate", "approach_gap", "contact_view", "check_projection", "preview_both", "preview_routes",
                    "protect", "unprotect", "payload", "clear_payload", "scene"):
         assert f"robo.{method}(" in reference
     assert "there is no depth image" in reference and "views" in reference
@@ -740,14 +779,17 @@ class PolicyModel:
 class Client:
     """XPolicyLab's model client, calling the policy model in the same process."""
 
-    def __init__(self, model: Any) -> None:
+    def __init__(self, model: Any, *, identity=None) -> None:
         self.model = model
+        self.identity = identity
         self.calls: list[str] = []
 
     def call(self, func_name=None, obs=None):
         self.calls.append(func_name)
         # the protocol's own messages; any other name is a method of the model
         method = getattr(self.model, {"trial_end": "on_trial_end"}.get(func_name, func_name))
+        if func_name == "update_obs" and self.identity:
+            obs = {**obs, "additional_info": {**obs.get("additional_info", {}), "robodojo_go_identity": self.identity}}
         return method() if obs is None else method(obs)
 
 
@@ -978,6 +1020,11 @@ def _adapter_model(monkeypatch):
     return module
 
 
+def _adapter_result_dirs(root):
+    # The catalog alias and opaque workspace may refer to the same physical run.
+    return {path.parent.resolve() for path in root.rglob("result.json")}
+
+
 def test_the_adapters_model_runs_an_episode_for_each_reset(monkeypatch, tmp_path):
     from GCWM import play
 
@@ -1125,7 +1172,8 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     }
     model = module.Model(cfg)
     task_env = TaskEnv(scene, step_lim=200)
-    _deploy().eval_one_episode(task_env, Client(model))
+    identity = {"simulation_run_id": "sim_first", "policy_session_id": "session_first"}
+    _deploy().eval_one_episode(task_env, Client(model, identity=identity))
     # the client is answered when the episode's record is written: nothing left to wait for
     assert not model._episode.is_alive() and replies == []
     assert [r["status"] for r in model.results] == ["completed"]
@@ -1134,8 +1182,11 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
         "model": "some-model",
         "max_tokens": 64,
     }
-    (out,) = (p.parent for p in (tmp_path / "results").glob("*/*/result.json"))
-    result = json.loads((out / "result.json").read_text())
+    out, = _adapter_result_dirs(model.result_dir)
+    metadata = json.loads((out / "batch_runtime.json").read_text(encoding="utf-8"))
+    assert (model.result_dir / metadata["result_relative_dir"]).resolve() == out
+    assert all(metadata[k] == v for k, v in identity.items())
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
     assert result["robot"] == "robodojo_xpl_rgb" and result["finish"]["status"] == "success"
     assert result["finish"]["final_hold"] == dict(steps_used=10, truncated=False)
     assert len(sent) == 3
@@ -1147,25 +1198,33 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert live["type"] == reference["type"] == "image_url"
     assert live != reference and openings[1] == openings[0]
     assert base64.b64decode(reference["image_url"]["url"].split(",")[1]) == demo.getvalue()
-    saved = json.loads((out / "messages.json").read_text())[0]["content"]
+    saved = json.loads((out / "messages.json").read_text(encoding="utf-8"))[0]["content"]
     assert saved[3] == demo_label
     assert Path(saved[4]["image_ref"]).read_bytes() == demo.getvalue()
     assert result["host"]["boot_options"] == {"bridge": "<Bridge>"}
     assert result["environment_success"] is False and result["status"] == "completed"
     assert result["env_steps"] == task_env.take_action_cnt[0] > 0
     (turn,) = [
-        t for t in json.loads((out / "tool_turns.json").read_text()) if t["tool"] == "python" and t["moved"]
+        t for t in json.loads((out / "tool_turns.json").read_text(encoding="utf-8"))
+        if t["tool"] == "python" and t["moved"]
     ]
     assert turn["ok"] is True and turn["moved"] is True
     # the next episode of the same server: SAM3 is the one already loaded
     replies.append(reply("give_up", {"reason": "An obstruction blocks the remaining work."}, "c3"))
-    _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model))
+    second_identity = {"policy_session_id": "session_second"}
+    _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model, identity=second_identity))
     model._episode.join(30.0)
     assert len(model.results) == 2 and len(loaded) == 1
     assert len(lookups) == 2
     assert sum(p["type"] == "image_url" for p in openings[-1]) == 1
-    second, = (path for path in (tmp_path / "results").glob("*/*/result.json") if path.parent != out)
-    abandoned = json.loads(second.read_text())
+    archives = _adapter_result_dirs(model.result_dir)
+    assert out in archives
+    second, = archives - {out}
+    metadata = json.loads((second / "batch_runtime.json").read_text(encoding="utf-8"))
+    assert metadata["policy_session_id"] == second_identity["policy_session_id"]
+    assert metadata["simulation_run_id"] == ""
+    assert (model.result_dir / metadata["result_relative_dir"]).resolve() == second
+    abandoned = json.loads((second / "result.json").read_text(encoding="utf-8"))
     assert openings[-1][0]["text"].endswith("## Task\n\n" + abandoned["task_language"].strip())
     assert abandoned["finish"]["status"] == "abandoned" and abandoned["finish"]["home"]["reached"]
     assert abandoned["status"] == "completed" and not abandoned["environment_success"]
@@ -1274,8 +1333,8 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
     assert time.perf_counter() - began < 15.0  # the acknowledgement did not wait for a model
     assert not model._episode.is_alive() and asked == [1]
     assert task_env.success == [True] and task_env.take_action_cnt[0] == 3
-    (out,) = (p.parent for p in (tmp_path / "results").glob("*/*/result.json"))
-    result = json.loads((out / "result.json").read_text())
+    out, = _adapter_result_dirs(model.result_dir)
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
     assert result["environment_success"] is True and result["status"] == "completed"
     assert result["generation"]["requests"] == 1 and result["finish"] is None
 
@@ -1656,6 +1715,27 @@ def test_protected_scene_is_local_and_blocks_preview_and_execution(world, tmp_pa
     assert single.ik_error is None and env.step_count == 0
     first.unprotect("fixture")
     assert first.preview_both(**pair)["feasible"]
+
+
+def test_route_preview_checks_later_segments_and_leaves_other_candidates_independent(world, tmp_path):
+    env, sam, _ = world
+    toolkit = native.NativeToolkit(env, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    stationary = dict(hold=True)
+    reposition = dict(left=stationary, right=dict(gripper=robot.OPEN, opening=.6))
+    approach = dict(left=stationary, right=dict(xyz=[.25, 0., .95], pitch=45))
+    grasp = dict(left=dict(gripper=robot.CLOSE), right=stationary)
+    robot.protect("fixture", center=approach["right"]["xyz"], size=[.04]*3)
+    blocked, clear, support = robot.preview_routes([
+        [reposition, approach], [reposition], [grasp, approach]
+    ])["routes"]
+    assert not blocked["feasible"] and blocked["failed_segment"] == 1, blocked
+    assert blocked["collision"]["obstacle"] == "fixture"
+    assert clear["feasible"] and clear["paired_targets"] == 1
+    assert not support["feasible"] and support["failed_segment"] == 0
+    with pytest.raises(ValueError, match="1 to 4"):
+        robot.preview_routes([[approach]*5])
+    assert env.step_count == 0 and len(toolkit.state.records) == 1
 
 
 def test_paired_robot_tool_records_one_shared_observation(world, tmp_path):

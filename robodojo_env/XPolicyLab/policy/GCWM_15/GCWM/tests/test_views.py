@@ -39,6 +39,9 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
         ("python", {"code": "for _ in range(2):\n    print(v.check(1, ok=True, evidence='appears stable'))"}),
         ("finish", {"status": "success", "summary": "looks done"}),
         ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
+        ("python", {"code": "p.recheck(1, reason='support touched during withdrawal')"}),
+        ("finish", {"status": "success", "summary": "previous approval"}),
+        ("python", {"code": "v.check(1, ok=True, evidence='load stable in the live view after contact')"}),
         ("finish", {"status": "success", "summary": "edge checked"}),
     ])
     reviews, feedback = [], []
@@ -65,11 +68,14 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
         harness.events.bind(recorder)
         stats = run_openai_agent("task", [], tools, model="offline-actor", base_url="offline", api_key=None,
                                  execution_reviewer_model="gpt-6.2-sol",
-                                 max_turns=7, budget_s=120, out_dir=run, transport=post,
+                                 max_turns=10, budget_s=120, out_dir=run, transport=post,
                                  review_plan=lambda: {"task_instruction": "Secure the load."})
-    assert stats["milestone_review_requests"] == 2 and stats["review_requests"] == 0
-    assert stats["input_tokens"] == 5 * 20 + 2 * 12
-    assert [len(parts) for parts in reviews] == [2, 3]  # text, overview, optional close-up
+    assert stats["milestone_review_requests"] == 3 and stats["review_requests"] == 0
+    assert stats["input_tokens"] == 8 * 20 + 3 * 12
+    assert [len(parts) for parts in reviews] == [2, 3, 2]  # text, live overview, optional close-up
+    assert json.loads(reviews[-1][0]["text"])["disturbance_to_recheck"] == {
+        "reason": "support touched during withdrawal", "step": 1}
+    assert reviews[-1][1]["type"] == "image_url"
     assert "gpt-6.2-" not in json.dumps(feedback).lower()
     assert "gpt-6.2-" not in (work / "harness/plan.json").read_text().lower()
     assert feedback[1]["milestone_reviews"][0]["next_check"] == "Show the right wrist."
@@ -79,11 +85,12 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert "see milestone_reviews[" in feedback[1]["stdout"]
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
+    assert feedback[5]["pending_milestones"] == [1]
     assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
-    assert [t["moved"] for t in tools.turns if t["tool"] == "finish"] == [False, True]
+    assert [t["moved"] for t in tools.turns if t["tool"] == "finish"] == [False, False, True]
     events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
     metered = [e for e in events if e.get("role") == "milestone_verifier"]
-    assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved"]
+    assert [e["verdict"] for e in metered] == ["insufficient_evidence", "approved", "approved"]
     assert all(e["model"] == "gpt-6.2-sol" and e["usage"]["prompt"] == 12 for e in metered)
 
 
@@ -983,7 +990,7 @@ def test_late_failed_check_uses_its_milestone_even_after_switch():
 
 
 def test_paired_review_uses_only_the_milestone_linked_to_the_blocked_arm():
-    arms = {"left": {"reached": True, "blocked": True, "dist_to_target_m": .009},
+    arms = {"left": {"reached": True, "blocked": True, "dist_to_target_m": .009, "tcp_xyz": [.1, 0., 1.]},
             "right": {"reached": True, "opening_before": .35, "opening": .19}}
     record = CallRecord(0, "move_both", {"left": {"xyz": [0, 0, 1]}, "right": {"xyz": [1, 0, 1]}},
                         0, 1, True, True, summary={"step": 3, "blocked": True, "arms": arms})

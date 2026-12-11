@@ -93,7 +93,7 @@ def approach_gap(observations, direction, pixel_error_px):
     # Include both landmark-picking error and the observed reprojection residual.
     increment = 1e-5
     offsets = np.eye(3) * increment
-    error = 0.0
+    axial_errors = []
     position_error = 0.0
     for xyz, residuals in zip(fit["xyz"], fit["error_px"]):
         jacobian = np.vstack([
@@ -102,15 +102,37 @@ def approach_gap(observations, direction, pixel_error_px):
         ])
         inverse = np.linalg.pinv(jacobian)
         pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
-        error += float(np.abs(axis @ inverse) @ pixel_bounds)
+        axial_errors.append(float(np.abs(axis @ inverse) @ pixel_bounds))
         position_error += float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
     lateral = delta - gap * axis
+    error = sum(axial_errors)
     result.update(gap_m=gap, error_m=error, position_error_m=position_error,
+                  direction=axis.tolist(), axial_errors_m=axial_errors,
                   tip_xyz=tip.tolist(), surface_xyz=surface.tolist(),
                   lateral_offset_m=float(np.linalg.norm(lateral)), lateral_delta_xyz=lateral.tolist())
     if abs(gap) <= error:
         return {**result, "status": "unknown", "reason": "Gap is within the estimated pixel error"}
     return {**result, "status": "measured"}
+
+
+def landmark_travel(previous, current):
+    """Signed travel of the same two marked features across a short translation."""
+    if previous is None or previous["step"] >= current["step"]:
+        return {"status": "unknown", "reason": "Use an earlier numbered measurement of the same pair"}
+    if "tip_xyz" not in previous or "tip_xyz" not in current:
+        return {"status": "unknown", "reason": "Both endpoints need two triangulated landmarks"}
+    axis = current["direction"]
+    if not np.allclose(axis, previous["direction"], atol=1e-7, rtol=0):
+        return {"status": "unknown", "reason": "Use the same world direction for both measurements"}
+    before, after = (np.array([m["tip_xyz"], m["surface_xyz"]]) for m in (previous, current))
+    tip, surface = (after - before) @ axis
+    errors = np.add(previous["axial_errors_m"], current["axial_errors_m"])
+    delta = float(surface - tip)
+    error = float(errors.sum())
+    return {"status": "measured", "from_step": previous["step"], "to_step": current["step"],
+            "tip_m": float(tip), "surface_m": float(surface),
+            "error_m_per_landmark": errors.tolist(),
+            "surface_minus_tip_bounds_m": [delta - error, delta + error]}
 
 
 def check_projection(view, xyz, observed, image):

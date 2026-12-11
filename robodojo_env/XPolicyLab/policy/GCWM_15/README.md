@@ -18,8 +18,9 @@ The footer estimates opening and closing events from the full recording.
 It marks the first frame of each change of at least 0.15 over six frames.
 These observations alone cannot establish contact.
 
-Use `robo.demo(frames=[10, 25])` or `robo.demo(start=30, end=60, count=6)`
-to see the head and both wrists together at each requested frame. Ranges
+Take frame numbers from the grid or its gripper events. Pass the selected numbers
+to `robo.demo(frames=selected_frames)`, or request an interval with
+`robo.demo(start=first, end=last)`. Each frame shows the head and both wrists. Ranges
 include both endpoints and default to six frames. Detail requests accept
 up to eight frames. Frame numbers start at zero. Set `example=2` on both
 calls to inspect another example. Missing data leaves the policy free to proceed.

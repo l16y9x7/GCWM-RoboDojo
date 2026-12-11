@@ -38,7 +38,7 @@ HARNESS_FILES = {
                     return {k: v for k, v in checkpoint.items() if k != "image_ref"}
                 return checkpoint
             except Exception as exc:
-                return {"capture_error": f"{type(exc).__name__}: {exc}"}
+                return {"capture_error": f"{type(exc).__name__} while recording milestone evidence"}
 
         def plan_snapshot():
             import json
@@ -145,6 +145,36 @@ HARNESS_FILES = {
                     self._write(data)
                 return {"id": item["id"], "status": item["status"], "changes": changes}
 
+            def recheck(self, ids, *, reason):
+                data = self._read()
+                ids = [ids] if type(ids) is int else ids
+                if not isinstance(ids, (list, tuple)) or not ids or any(type(mid) is not int for mid in ids):
+                    raise ValueError("Supply the IDs of the affected outcomes.")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("Describe what may have disturbed those outcomes.")
+                affected = []
+                for mid in dict.fromkeys(ids):
+                    item = find_milestone(data, mid)
+                    if item is None:
+                        raise KeyError(f"unknown milestone: {mid!r}")
+                    if item["status"] == "completed" or item.get("recheck"):
+                        affected.append(item)
+                reopened = [item["id"] for item in affected]
+                if reopened:
+                    notice = emit("plan.recheck", {"ids": reopened}) or {}
+                    detail = {"reason": reason.strip()}
+                    if "step" in notice:
+                        detail["step"] = notice["step"]
+                    for item in affected:
+                        item["status"] = "active"
+                        item.pop("acceptance", None)
+                        item["recheck"] = detail
+                    data.setdefault("notes", []).append({"recheck_ids": reopened, **detail})
+                    if data["next_id"] is None:
+                        data["next_id"], data["next"] = reopened[0], affected[0]["name"]
+                    self._write(data)
+                return {"reopened": reopened}
+
             def mark(self, name, status, *, note=""):
                 data = self._update(name, status, note=note, capture=True)
                 item = find_milestone(data, name)
@@ -162,9 +192,11 @@ HARNESS_FILES = {
                 item = find_milestone(data, name)
                 if item is None:
                     raise KeyError(f"unknown milestone: {name!r}")
+                if status == "completed" and item.get("recheck") and not str(claim).strip():
+                    raise ValueError("Use verify.check with fresh evidence after the disturbance.")
                 if status == "completed" and item.get("critical", True):
                     previous = item.get("acceptance") or {}
-                    if item["status"] != "completed" or previous.get("verdict") != "approved":
+                    if item.get("recheck") or item["status"] != "completed" or previous.get("verdict") != "approved":
                         decision = emit("milestone.accept", {"milestone": dict(item), "goal": data.get("goal", ""),
                                                             "claim": str(claim or note), "panels": panels})
                         if not isinstance(decision, dict) or decision.get("verdict") not in (
@@ -176,6 +208,8 @@ HARNESS_FILES = {
                             status = "active"
                 elif status != "completed":
                     item.pop("acceptance", None)
+                if status == "completed":
+                    item.pop("recheck", None)
                 item["status"] = status
                 if note:
                     item["last_note"] = str(note)
@@ -434,6 +468,7 @@ def build_harness_prompt(base_prompt: str) -> str:
         "plan.set_goal(goal)\n"
         'plan.add_milestone(name, *, target="", evidence="", status="pending", before=None, critical=True)\n'
         "plan.revise(milestone, *, reason, name=None, target=None, evidence=None)\n"
+        "plan.recheck(ids, *, reason)\n"
         "plan.set_next(name)\n"
         'plan.mark(name, status, *, note="")\n'
         "plan.show()\n"

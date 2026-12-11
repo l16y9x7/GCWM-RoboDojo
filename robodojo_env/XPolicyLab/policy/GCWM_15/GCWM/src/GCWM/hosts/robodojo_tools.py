@@ -853,17 +853,67 @@ def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
                  scene=scene, contact=contact)
 
 
-def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact):
+class _RouteProjection:
+    def __init__(self, primitives, state):
+        # Only replace these fields; scene estimates and camera frames are never copied.
+        self.state = dict(state)
+        self._holds = dict(getattr(primitives, "_holds", {}))
+        self._grip_commands = dict(getattr(primitives, "_grip_commands", {}) or {})
+
+    def advance(self, target, grips, acting):
+        for arm in ARMS:
+            self.state[f"{arm}_arm_joint_state"] = list(target[arm])
+            command = grips[arm]
+            if command is not None:
+                self.state[f"{arm}_ee_joint_state"] = [command]
+                self._grip_commands[arm] = command
+            if arm in acting and arm in self._holds:
+                previous = self._holds[arm][1]
+                if command is not None and command > previous:
+                    del self._holds[arm]
+                else:
+                    self._holds[arm] = target[arm], previous if command is None else command
+
+
+def preview_routes(primitives, start_joints, candidates, *, scene=None):
+    state = _obs(primitives)["state"]
+    results = []
+    for route in candidates:
+        projected = _RouteProjection(primitives, state)
+        summary = dict(feasible=True, paired_targets=0)
+        for index, segment in enumerate(route):
+            if index + 1 < len(route):
+                loaded = set(projected._holds) | set((scene or {}).get("payloads", {}))
+                if any(segment[arm].get("gripper") == 1 or
+                       (arm in loaded and segment[arm].get("gripper") == -1)
+                       for arm in ARMS):
+                    summary.update(feasible=False, failed_segment=index,
+                                   reason="End the route at grasp or release; observe support before continuing.")
+                    break
+            result = _pair(primitives, start_joints, **segment, preview=True, handoff=None,
+                           scene=scene, projection=projected)
+            if not result["feasible"]:
+                summary.update(result, failed_segment=index)
+                break
+            summary["paired_targets"] += result["paired_targets"]
+            if result.get("notes"):
+                summary.setdefault("notes", []).append({"segment": index, **result["notes"]})
+        results.append(summary)
+    return {"routes": results}
+
+
+def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact=None, projection=None):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
     close_at_target = receiver if stage == "approach" else None
-    state = _obs(primitives)["state"]
+    state = projection.state if projection is not None else _obs(primitives)["state"]
     specs = {"left": left, "right": right}
     start = {a: _joints(state, a) for a in ARMS}
     openings = {a: _opening(state, a) for a in ARMS}
     paths, goals, grips, details = {}, {}, {}, {}
     acting = tuple(a for a in ARMS if not specs[a].get("hold"))
-    held = getattr(primitives, "_holds", {})
+    grip_state = projection if projection is not None else primitives
+    held = getattr(grip_state, "_holds", {})
 
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
@@ -887,7 +937,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     def spans(obs):
         # A closing jaw can stop early on a load. Enclose the full possible
         # stroke even when one hand is commanded to maintain its squeeze.
-        return {a: (_opening(obs, a), _keep(primitives, obs, a) if grips[a] is None else grips[a])
+        return {a: (_opening(obs, a), _keep(grip_state, obs, a) if grips[a] is None else grips[a])
                 for a in ARMS}
 
     targets = [
@@ -918,9 +968,15 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             return refused(issue, "receiver closure at target: ")
 
     if preview:
-        return dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
-                    paired_targets=len(targets),
-                    final_joints={a: list(targets[-1][a]) for a in ARMS})
+        result = dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
+                      paired_targets=len(targets),
+                      final_joints={a: list(targets[-1][a]) for a in ARMS})
+        if projection is not None:
+            projection.advance(targets[-1], grips, acting)
+            notes = {a: d["note"] for a, d in details.items() if d.get("note")}
+            if notes:
+                result["notes"] = notes
+        return result
 
     status: dict[str, Any] = {}
     steps = index = retries = 0
@@ -1663,6 +1719,7 @@ __all__ = [
     "move_pose",
     "move_both",
     "preview_both",
+    "preview_routes",
     "wait",
     "object_geometry",
     "probe",
