@@ -99,7 +99,7 @@ exec env \
     PYTHONWARNINGS=ignore::UserWarning \
     PYTHONPATH="${GCWM_ROOT}/src:${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
-    python "${XPL_ROOT}/setup_policy_server.py" \
+    "$CONDA_PREFIX/bin/python" "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \
         --overrides \
             port="${policy_server_port}" \
