@@ -202,8 +202,21 @@ def recent_actions(records: list[CallRecord], step: int) -> list[dict]:
     return list(reversed(recent))
 
 
+def compact_review_context(context: dict, outer_task: str | None = None) -> dict:
+    """Omit empty envelope fields and exact copies of the authoritative task."""
+    fields = {k: v for k, v in context.items() if v is not None and not (
+        isinstance(v, (str, list, dict, tuple)) and len(v) == 0)}
+    task = fields.get("task_instruction") or fields.get("task") or outer_task
+    if task and fields.get("goal") == task:
+        fields.pop("goal")
+    if outer_task and fields.get("task_instruction") == outer_task:
+        fields.pop("task_instruction")
+    return fields
+
+
 def visual_request(prompt: str, context: dict, image: dict | None) -> list[dict]:
-    parts = [{"type": "text", "text": json.dumps(context, ensure_ascii=False, default=str)}]
+    text = json.dumps(compact_review_context(context), ensure_ascii=False, separators=(",", ":"), default=str)
+    parts = [{"type": "text", "text": text}]
     if image is not None:
         parts.append(image)
     return [
@@ -247,7 +260,7 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
         and (m := c.get("milestone"))
     ]
     current = {
-        "step": step, "task_instruction": plan.get("task_instruction"), "goal": str(plan.get("goal") or "")[:300],
+        "step": step, "task_instruction": plan.get("task_instruction"), "goal": plan.get("goal"),
         "milestone_id": plan.get("milestone_id"), "milestones": plan.get("milestones") or [],
         "milestone": str(plan.get("milestone_hint") or "")[:120],
         "milestone_target": str(plan.get("milestone_target") or "")[:220],

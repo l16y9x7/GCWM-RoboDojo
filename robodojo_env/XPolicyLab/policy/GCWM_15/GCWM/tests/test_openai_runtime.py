@@ -264,6 +264,36 @@ def test_opening_checkpoint_reuses_picture_and_preserves_evidence(tmp_path):
     assert len(t._image_parts) == 1
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("report", ["same", "missing", "other milestone", "other review"])
+def test_caption_shortens_only_an_already_reported_identical_review(tmp_path, reuse, report):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    decision = {"milestone_id": 1, "step": 4, "verdict": "insufficient_evidence",
+                "reason": "The far edge is hidden.", "next_check": "Inspect the far edge."}
+    cp = _checkpoint(1, 4, status="active")
+    cp["source"]["frame_sha256"] = "current"
+    cp["milestone"]["verification"] = {"evidence": "The near end is in place.", "acceptance": decision}
+    frame_name = "step_0004_sim_003_overview.jpg"
+    if reuse:
+        t.add({"role": "user"}, [(frame_name, b"overview")], overview_sources={(4, "current"): frame_name})
+    reports = {"same": [dict(decision)], "missing": [], "other milestone": [dict(decision, milestone_id=2)],
+               "other review": [dict(decision, next_check="Inspect the near edge.")]}[report]
+    if reports:
+        t.add({"role": "tool", "tool_call_id": "test", "content": json.dumps({"milestone_reviews": reports})})
+    prefix = deepcopy(t.messages)
+    t.add({"role": "user"}, [("checkpoint", b"snapshot")], image_cameras=["overview"],
+          image_contexts=[cp], reported_reviews=reports)
+
+    caption = t.messages[-1]["content"][0]["text"]
+    assert "Milestone 1 | stage1 | active" in caption and "step 4" in caption
+    assert decision["verdict"] in caption and "The near end is in place." in caption
+    assert ("View above" in caption) == reuse
+    assert (decision["reason"] in caption) == (report != "same")
+    assert (decision["next_check"] in caption) == (report != "same")
+    assert t.messages[:-1] == prefix
+    assert t._image_parts[-1].context["milestone"]["verification"]["acceptance"] == decision
+
+
 def test_reuse_visible_demo_and_identical_action_without_rewriting_prefix(tmp_path):
     t = _Transcript(tmp_path, history_milestones_only=True)
     demo = ("official_demo_001_overview.jpg", b"grid")
@@ -287,6 +317,38 @@ def test_reuse_visible_demo_and_identical_action_without_rewriting_prefix(tmp_pa
     t.add({"role": "user"}, [("other", b"new")], image_cameras=["overview"],
           image_contexts=[_checkpoint(2, 3)])
     assert t._image_parts[2].milestone_key() == 1
+
+
+def test_truncated_tool_result_keeps_full_review_in_caption(tmp_path, monkeypatch):
+    monkeypatch.setattr("GCWM.openai_runtime.MAX_TEXT_CHARS", 80)
+    decision = {"milestone_id": 2, "verdict": "insufficient_evidence",
+                "reason": "Support is occluded.", "next_check": "Look from the other side."}
+    cp = _checkpoint(2, 8, status="active")
+    cp["milestone"]["verification"] = {"evidence": "Surface visible.", "acceptance": decision}
+    png = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(png, format="PNG")
+    result = ArmResult({"stdout": "x" * 100, "milestone_reviews": [decision]},
+                       images=[png.getvalue()], image_cameras=["overview"], image_contexts=[cp])
+    tools = ArmToolkit(SimpleNamespace(_reported_success=lambda: False), workspace=tmp_path / "work")
+    monkeypatch.setattr(tools, "execute_tool", lambda name, arguments: result)
+    requests = []
+
+    def post(url, body, timeout):
+        requests.append(deepcopy(body["messages"]))
+        if len(requests) == 1:
+            call = {"id": "check", "function": {"name": "python", "arguments": '{"code":"pass"}'}}
+            message = {"content": "", "tool_calls": [call]}
+        else:
+            message = {"content": "done"}
+        return 200, {"choices": [{"message": message}]}
+
+    run_openai_agent("task", [], tools, model="offline", base_url="offline", api_key=None, nudges=0,
+                     max_turns=2, budget_s=10, out_dir=tmp_path / "run", transport=post)
+    report, caption = requests[1][-2:]
+    assert report["role"] == "tool" and report["content"].endswith("[truncated]")
+    assert decision["reason"] not in report["content"]
+    assert decision["reason"] in caption["content"][0]["text"]
+    assert decision["next_check"] in caption["content"][0]["text"]
 
 
 def test_tail_preserves_prefix_only_with_room_and_still_enforces_limit(tmp_path):

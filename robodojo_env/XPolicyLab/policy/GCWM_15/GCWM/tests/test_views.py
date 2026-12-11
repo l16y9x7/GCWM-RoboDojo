@@ -35,7 +35,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
     monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
     actions = iter([
-        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
+        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.set_goal('Secure the load.')\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
         ("python", {"code": "for _ in range(2):\n    print(v.check(1, ok=True, evidence='appears stable'))"}),
         ("finish", {"status": "success", "summary": "looks done"}),
         ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
@@ -44,7 +44,7 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
         ("python", {"code": "v.check(1, ok=True, evidence='load stable in the live view after contact')"}),
         ("finish", {"status": "success", "summary": "edge checked"}),
     ])
-    reviews, feedback = [], []
+    reviews, feedback, review_captions = [], [], []
 
     def post(url, body, timeout):
         if body["model"] != "offline-actor":
@@ -57,6 +57,9 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
             usage = {"prompt_tokens": 12, "completion_tokens": 3}
         else:
             feedback[:] = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
+            review_captions.extend(p["text"] for m in body["messages"] if m["role"] == "user"
+                                   and isinstance(m.get("content"), list) for p in m["content"]
+                                   if p.get("type") == "text" and p["text"].startswith("Milestone "))
             name, args = next(actions)
             message = {"content": "", "tool_calls": [{"id": str(len(feedback)), "type": "function",
                        "function": {"name": name, "arguments": json.dumps(args)}}]}
@@ -73,6 +76,8 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert stats["milestone_review_requests"] == 3 and stats["review_requests"] == 0
     assert stats["input_tokens"] == 8 * 20 + 3 * 12
     assert [len(parts) for parts in reviews] == [2, 3, 2]  # text, live overview, optional close-up
+    first = json.loads(reviews[0][0]["text"])
+    assert first["task"] == "Secure the load." and "goal" not in first
     assert json.loads(reviews[-1][0]["text"])["disturbance_to_recheck"] == {
         "reason": "support touched during withdrawal", "step": 1}
     assert reviews[-1][1]["type"] == "image_url"
@@ -85,6 +90,9 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert "see milestone_reviews[" in feedback[1]["stdout"]
     assert feedback[2]["pending_milestones"] == [1]
     assert feedback[3]["milestone_reviews"][0]["verdict"] == "approved"
+    assert any("Claim — edge visible" in caption and "Review — approved" in caption
+               for caption in review_captions)
+    assert all("Edge visibly supported." not in caption for caption in review_captions)
     assert feedback[5]["pending_milestones"] == [1]
     assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
     assert [t["moved"] for t in tools.turns if t["tool"] == "finish"] == [False, False, True]
@@ -641,9 +649,9 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
 
     def post(url, body, timeout_s):
         # Both the opening overview and calibration stay in the prefix.
-        opening = " ".join(part["text"] for part in body["messages"][0]["content"] if part["type"] == "text")
-        assert "When planning or revising" in opening
-        assert "across all ready milestones" in opening
+        opening = body["messages"][0]
+        assert opening["role"] == "user"
+        assert opening["content"][0] == {"type": "text", "text": prompt}
         assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
                    for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]
@@ -938,7 +946,8 @@ def test_give_up_requires_independent_approval_and_measured_home(robot, tmp_path
 
     stats = run_openai_agent("ACTOR_PRIVATE_HISTORY", [], tools, model="offline-actor", base_url="offline",
                              api_key=None, max_turns=3, budget_s=240, out_dir=tmp_path / "run",
-                             transport=post, retries=0, should_stop=lambda: external_stop, review_plan=lambda: plan,
+                             transport=post, retries=0, should_stop=lambda: external_stop,
+                             review_plan=lambda: {**plan, "task_instruction": task, "goal": task},
                              execution_reviewer=False, execution_reviewer_model="another-model",
                              execution_reviewer_reasoning_effort="high", execution_reviewer_max_tokens=4096,
                              extra_body={"max_completion_tokens": 8192, "reasoning_effort": "low"})
@@ -1069,6 +1078,19 @@ def test_paired_review_uses_only_the_milestone_linked_to_the_blocked_arm():
     assert evidence["milestone_id"] == evidence["checks"][0]["id"] == 5
     assert evidence["checks"][0]["arm"] == "left"
     assert evidence["recent_actions"][0]["outcome"]["arms"] == arms
+
+
+def test_execution_review_preserves_a_distinct_goal_and_omits_empty_fields():
+    task = "Follow the observed order. " * 14 + "Close the box."
+
+    def context(goal):
+        messages = review_messages(ArmResult({}), 0, None, None, "",
+                                   {"goal": goal, "task_instruction": task}, [], [])
+        return json.loads(messages[1]["content"][0]["text"])
+
+    assert context(task) == {"task_instruction": task, "step": 0}
+    for goal in (task[:300], task + " Keep the last item supported."):
+        assert context(goal)["goal"] == goal
 
 
 def test_late_verification_skips_empty_motion_and_respects_release(robot, tmp_path):

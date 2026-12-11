@@ -44,7 +44,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -54,7 +54,7 @@ from typing import Any
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .feedback import compact_feedback_output
 from .execution_review import (
-    GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, current_measurements,
+    GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
 )
 from .milestone_status import milestone_status, review_reason
@@ -188,7 +188,7 @@ def _is_image_policy_block(payload: Any) -> bool:
 # -- the loop -------------------------------------------------------------------
 
 
-def _milestone_caption(context: dict[str, Any]) -> str:
+def _milestone_caption(context: dict[str, Any], reported_reviews: Sequence[dict[str, Any]] = ()) -> str:
     """Only task evidence belongs next to the image. Keep archive metadata on disk."""
     milestone = context["milestone"]
     source = context.get("source") or {}
@@ -206,14 +206,19 @@ def _milestone_caption(context: dict[str, Any]) -> str:
     verification = milestone.get("verification") or {}
     decision = verification.get("acceptance") or {}
     evidence_label = "Claim" if decision else ("Evidence" if verification else "Criterion")
-    seen = set()
-    for label, value in (
+    fields = [
         ("Target", milestone.get("target")),
         (evidence_label, verification.get("evidence") or milestone.get("evidence")),
-        (f"Review ({decision.get('verdict')})", decision.get("reason")),
-        ("Next check", decision.get("next_check")),
-        ("Note", milestone.get("note")),
-    ):
+    ]
+    if (number is not None and decision.get("milestone_id") == number
+            and decision.get("verdict") and decision in reported_reviews):
+        fields.append(("Review", decision["verdict"]))
+    else:
+        fields.extend(((f"Review ({decision.get('verdict')})", decision.get("reason")),
+                       ("Next check", decision.get("next_check"))))
+    fields.append(("Note", milestone.get("note")))
+    seen = set()
+    for label, value in fields:
         text = " ".join(str(value or "").split())
         if text and text not in seen:
             lines.append(f"{label} — {text}")
@@ -326,6 +331,7 @@ class _Transcript:
         image_contexts: list[dict[str, Any] | None] | None = None,
         caption_views: bool = False,
         captions: dict[str, str] | None = None,
+        reported_reviews: Sequence[dict[str, Any]] = (),
         overview_sources: dict[tuple[int, str], str] | None = None,
         on_sent: dict[str, Callable[[], None]] | None = None,
         opening: bool = False,
@@ -409,7 +415,7 @@ class _Transcript:
                             prior.camera = camera
                             prior.on_sent = entry.on_sent
                             latest[key] = prior
-                            caption = _milestone_caption(entry.context)
+                            caption = _milestone_caption(entry.context, reported_reviews)
                             note = {"type": "text", "text": caption + "\nView above at step " + str(frame[0]) + "."}
                             parts_sent.append(note)
                             parts_recorded.append(note)
@@ -422,7 +428,7 @@ class _Transcript:
                 label = (captions or {}).get(name)
                 if key is not None or caption_views or review or label:
                     caption = (
-                        _milestone_caption(entry.context)
+                        _milestone_caption(entry.context, reported_reviews)
                         if key is not None and entry.context is not None
                         else label or review or _view_caption(name)
                     )
@@ -1150,7 +1156,7 @@ def run_openai_agent(
                 return {**decision, "reason": "A current task and live camera observation are required."}
             plan = current_plan()
             context = {
-                "task": task, "give_up_reason": reason, "plan": plan, "state": state,
+                "task": task, "give_up_reason": reason, "plan": compact_review_context(plan, task), "state": state,
                 "recent_actions": recent_actions(robo._ledger.records, step),
                 "prior_failures": failures.entries(plan.get("milestone_id"))[-5:] if failures else [],
                 "home_avoid": avoid or [],
@@ -1412,6 +1418,7 @@ def run_openai_agent(
             pending_callbacks = {}
             pending_overviews = {}
             review_captions = {}
+            reported_reviews = []
             malformed = 0
             mixed_give_up = len(calls) > 1 and any(_requests_give_up(call) for call in calls)
             stopped_call = None
@@ -1483,9 +1490,11 @@ def run_openai_agent(
                         caption = diagnose(result, call_images, intent, call_id, before, active_plan)
                         if caption:
                             review_captions[caption[0]] = caption[1]
-                transcript.add(
-                    {"role": "tool", "tool_call_id": call_id, "content": _tool_result_text(result)}
-                )
+                feedback_text = _tool_result_text(result)
+                transcript.add({"role": "tool", "tool_call_id": call_id, "content": feedback_text})
+                # A truncated tool message cannot stand in for the full image caption.
+                if len(feedback_text) <= MAX_TEXT_CHARS:
+                    reported_reviews.extend(result.result.get("milestone_reviews", []))
                 if call_images:
                     pending_callbacks.update(result.on_sent)
                     pending_overviews.update(result.overview_sources)
@@ -1527,6 +1536,7 @@ def run_openai_agent(
                     image_contexts=pending_contexts,
                     caption_views=True,
                     captions=review_captions,
+                    reported_reviews=reported_reviews,
                     on_sent=pending_callbacks,
                     overview_sources=pending_overviews,
                     image_limit=max_context_images,
