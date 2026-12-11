@@ -1159,6 +1159,7 @@ def run_openai_agent(
                 "task": task, "give_up_reason": reason, "plan": compact_review_context(plan, task), "state": state,
                 "recent_actions": recent_actions(robo._ledger.records, step),
                 "prior_failures": failures.entries(plan.get("milestone_id"))[-5:] if failures else [],
+                "preview_history": robo._ledger.review_previews(plan, allow_unassigned=True),
                 "home_avoid": avoid or [],
             }
             messages = visual_request(GIVE_UP_PROMPT, context, image_part(overview(cameras, step=step)))
@@ -1207,7 +1208,8 @@ def run_openai_agent(
             milestone_id = plan.get("milestone_id")
             data = dict(images).get(label)
             messages = review_messages(review_result, step, label, image_part(data) if data else None, intent, plan,
-                                       records, failures.entries(milestone_id))
+                                       records, failures.entries(milestone_id),
+                                       preview_history=arm_toolkit.robo._ledger.review_previews(plan))
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None

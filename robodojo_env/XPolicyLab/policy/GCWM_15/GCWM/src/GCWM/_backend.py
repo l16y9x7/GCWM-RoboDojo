@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .preview_history import PreviewHistory
 from .preview_search import PreviewSearch, PreviewSearchStopped
 
 
@@ -187,6 +188,11 @@ class Ledger:
         self._context: dict[str, Any] = {}
         self.motion_pause: dict[str, Any] | None = None
         self.preview_search: PreviewSearch | None = None
+        self.preview_history = PreviewHistory()
+        self.preview_plan: Callable[[], dict] = dict
+        self._preview_focus: dict[tuple[int | None, str, str], tuple[str, str]] = {}
+        self.preview_starts: dict = {}
+        self._preview_notice: tuple[int | None, str, str] | None = None
         self._check_motion: Callable[[CallRecord], str | None] | None = None
 
     @property
@@ -198,8 +204,77 @@ class Ledger:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
+        self._preview_notice = None
         self.motion_pause = None
         self._check_motion = check_motion
+
+    @staticmethod
+    def _plan_scope(plan: dict) -> tuple[int | None, str, str]:
+        mid = plan.get("milestone_id")
+        target, hint = plan.get("milestone_target"), plan.get("milestone_hint")
+        return (mid if type(mid) is int else None, target if isinstance(target, str) else "",
+                hint if isinstance(hint, str) else "")
+
+    def set_preview_focus(self, target: str, purpose: str) -> None:
+        if any(not isinstance(v, str) or not v.strip() for v in (target, purpose)):
+            raise ValueError("supply a target and an operation purpose")
+        self._preview_focus[self._plan_scope(self.preview_plan())] = (target.strip(), purpose.strip())
+
+    def _current_preview_scope(self) -> tuple[int | None, str, str]:
+        scope = self._plan_scope(self.preview_plan())
+        if scope in self._preview_focus:
+            target, purpose = self._preview_focus[scope]
+            return scope[0], target, purpose
+        # The plan names an outcome, not necessarily a single object. Use its
+        # own labels verbatim until the actor identifies a more specific goal.
+        return scope
+
+    def record_previews(self, results, routes, *, starts, skill) -> None:
+        mid, target, purpose = self._current_preview_scope()
+        repeated = self.preview_history.record(
+            results, routes, cell=self.current_cell, target=target, purpose=purpose,
+            skill=skill, milestone_id=mid, starts=starts,
+        )
+        if repeated and (mid is not None or target):
+            self._preview_notice = (mid, target, purpose)
+
+    def preview_feedback(self, *, stopped: bool) -> list[dict]:
+        scope = self._preview_notice
+        if scope is None and stopped:
+            scope = self._current_preview_scope()
+        if scope is None:
+            return []
+        mid, target, purpose = scope
+        if mid is None and not target:
+            return []
+        return self.preview_history.summary(target=target, purpose=purpose, milestone_id=mid, limit=3)
+
+    def recall_previews(self, target=None, purpose=None) -> list[dict]:
+        if target is not None:
+            return self.preview_history.summary(target=target, purpose=purpose)
+        mid, focus_target, focus_purpose = self._current_preview_scope()
+        if not focus_target and mid is None:
+            return []
+        return self.preview_history.summary(target=focus_target, purpose=purpose or focus_purpose, milestone_id=mid)
+
+    def review_previews(self, plan: dict, *, allow_unassigned: bool = False) -> list[dict]:
+        scope = self._plan_scope(plan)
+        mid, target, purpose = scope
+        if scope in self._preview_focus and (mid is not None or allow_unassigned):
+            target, purpose = self._preview_focus[scope]
+            focused = self.preview_history.summary(target, purpose, milestone_id=mid, limit=3)
+            same_object = self.preview_history.summary(target, milestone_id=mid, limit=4)
+            return (focused + [row for row in same_object if row["purpose"] != purpose])[:4]
+        if mid is None:
+            return []
+        return self.preview_history.summary(target, purpose, milestone_id=mid, limit=4)
+
+    def observe_preview_starts(self, starts: dict) -> None:
+        """Use only a measured current endpoint, never a historical state read."""
+        if self._records:
+            record = self._records[-1]
+            if record.stateful or (record.tool == "view_env_state" and record.kwargs.get("step") == -1):
+                self.preview_starts = starts
 
     def pause_motion(
         self, action: str, reason: str, step: int | None = None, *, evidence_arm: str | None = None,
@@ -238,6 +313,7 @@ class Ledger:
     def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool) -> CallRecord:
         if stateful:
             self.require_motion_allowed()
+            self.preview_starts = {}
         elif self.preview_search and self.preview_search.stopped and (
             tool == "hold" or (tool == "scene" and kwargs.get("op") != "scene")
         ):
@@ -260,8 +336,11 @@ class Ledger:
         estimates_changed = record.ok and (
             record.tool == "hold" or (record.tool == "scene" and record.kwargs.get("op") != "scene")
         )
-        if self.preview_search and (estimates_changed or (record.stateful and record.env_steps != 0)):
-            self.preview_search.geometry_changed()
+        if estimates_changed or (record.stateful and record.env_steps != 0):
+            self.preview_history.geometry_changed()
+            self._preview_notice = None
+            if self.preview_search:
+                self.preview_search.geometry_changed()
         if record.stateful and self.current_cell is not None:
             reason = motion_failure(record)
             if not reason and self._check_motion is not None:

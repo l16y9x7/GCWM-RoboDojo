@@ -189,6 +189,69 @@ finally:
     assert not backend.moves
 
 
+def test_actor_and_reviewer_recall_predicted_routes_by_focus(tmp_path):
+    robot = RobodojoOfficialColourRobot(PreviewBackend())
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    plan = dict(milestone_id=2, milestone_target="move both parts", milestone_hint="placed")
+    toolkit.milestone_recorder = SimpleNamespace(context=lambda: plan)
+
+    def run(code):
+        report = toolkit.execute_tool("python", {"code": code}).result
+        assert "exception" not in report and "error" not in report, report
+        return report
+
+    run(f"blocked = {_BLOCKED!r}\nrobo.preview_focus('part A', 'pinch')\nrobo.preview_both(**blocked)")
+    repeat = run("robo.preview_routes([[blocked]])")
+    assert repeat["preview_history"][0]["failed"] == 2
+    assert "preview_history" not in run("robo.preview_both(**blocked)")
+    run("robo.preview_focus('part A', 'hook')\nrobo.preview_both(**blocked)")
+    run("robo.preview_focus('part B', 'pinch')\nrobo.preview_both(**blocked)")
+    assert {r["target"] for r in robot._ledger.review_previews(plan)} == {"part B"}
+
+    run("robo.preview_focus('part A', 'hook')")
+    reviewed = robot._ledger.review_previews(plan)
+    assert [(r["target"], r["purpose"]) for r in reviewed] == [("part A", "hook"), ("part A", "pinch")]
+    assert robot.preview_history()[0]["purpose"] == "hook"
+    assert robot.preview_history("part A", "pinch")[0]["failed"] == 3
+    assert not robot._ledger.review_previews({})
+
+    run(f"robo.move_both(**{_CLEAR!r})")
+    assert not robot.preview_history()[0]["current_state"]
+    plan["milestone_id"] = 3
+    run("robo.preview_both(**blocked)")
+    assert robot.preview_history()[0]["target"] == plan["milestone_target"]
+    assert robot.preview_history()[0]["milestone_id"] == 3
+
+
+def test_unassigned_review_requires_explicit_focus_and_intent(tmp_path):
+    robot = RobodojoOfficialColourRobot(PreviewBackend())
+    tools = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    code = f"robo.preview_focus('part', 'pinch')\nrobo.preview_both(**{_BLOCKED!r})"
+    assert "exception" not in tools.execute_tool("python", {"code": code}).result
+    assert robot._ledger.review_previews({}) == []
+    assert robot._ledger.review_previews({}, allow_unassigned=True)[0]["target"] == "part"
+
+
+def test_preview_starts_require_current_observed_poses(monkeypatch):
+    backend = PreviewBackend()
+    native_execute = backend.execute_tool
+
+    def execute(name, args):
+        if name == "view_env_state":
+            x = .8 if args["step"] == -1 else .2
+            return dict(step=1, state={"state": {"right_ee_pose": [x, 0, .7, 1, 0, 0, 0]}})
+        return native_execute(name, args)
+
+    monkeypatch.setattr(backend, "execute_tool", execute)
+    robot = RobodojoOfficialColourRobot(backend)
+    state = robot.state()
+    assert robot._ledger.preview_starts == {"right": state.right.tcp_pos}
+    robot.state(step=0)
+    assert robot._ledger.preview_starts == {"right": state.right.tcp_pos}
+    robot.move_both(**_CLEAR)  # backend advances without measured poses
+    assert robot._ledger.preview_starts == {}
+
+
 def test_backend_errors_caught_in_cell_still_consume_preview_allowance(station, monkeypatch):
     cell, backend = station
 

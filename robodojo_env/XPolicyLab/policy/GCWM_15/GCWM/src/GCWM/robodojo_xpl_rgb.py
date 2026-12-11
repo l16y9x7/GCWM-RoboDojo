@@ -671,8 +671,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"])
             pair = {a: pose if a == arm else {"hold": True} for a in self.ARMS}
             specs = {a: _side_args(a, pair[a]) for a in self.ARMS}
-            result = (self._preview_paths("preview_both", specs, skill="insert") if preview
-                      else self._readonly("preview_both", specs))
+            result = self._preview_paths("preview_both", specs, skill="insert", search_candidates=preview)
             if not preview and result["feasible"]:
                 move = self.move_both(**pair)
                 result.update(steps_used=move.steps_used, blocked=move.blocked, truncated=move.truncated,

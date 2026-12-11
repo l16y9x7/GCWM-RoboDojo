@@ -1050,6 +1050,14 @@ class RobodojoRobot(RobotBase):
             specs["contact"] = contact
         return self._preview_paths("preview_both", specs, [[{"left": left, "right": right}]])
 
+    def preview_focus(self, target: str, purpose: str) -> None:
+        """Label subsequent previews within the current milestone, e.g. object and intended contact."""
+        self._ledger.set_preview_focus(target, purpose)
+
+    def preview_history(self, target: str | None = None, purpose: str | None = None) -> list[dict]:
+        """Recall predicted route outcomes for this focus, or look up a named object and optional purpose."""
+        return self._ledger.recall_previews(target, purpose)
+
     def preview_routes(self, candidates: list) -> dict:
         """Check up to four alternatives from the current pose, without stepping.
         Each route is a list of 1–4 move_both argument dicts (left, right, optional
@@ -1075,19 +1083,22 @@ class RobodojoRobot(RobotBase):
             routes.append(route)
         return self._preview_paths("preview_routes", {"candidates": routes}, candidates)
 
-    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None):
-        search = self._ledger.preview_search
-        if search is None:
-            return self._readonly(tool, kwargs)
+    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
+        search = self._ledger.preview_search if search_candidates else None
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
-        search.before(len(routes))
-        started = time.monotonic()
-        try:
+        if search is None:
             result = self._readonly(tool, kwargs)
-        finally:
-            search.seconds += time.monotonic() - started
+        else:
+            search.before(len(routes))
+            started = time.monotonic()
+            try:
+                result = self._readonly(tool, kwargs)
+            finally:
+                search.seconds += time.monotonic() - started
         results = result["routes"] if tool == "preview_routes" else [result]
-        search.record(results, routes, submitted, skill)
+        if search is not None:
+            search.record(results, routes, submitted, skill)
+        self._ledger.record_previews(results, routes, starts=self._ledger.preview_starts, skill=skill)
         return result
 
     @motion_command
@@ -1354,13 +1365,18 @@ class RobodojoRobot(RobotBase):
     def _state_from_envelope(self, envelope: dict[str, Any]) -> State:
         summary = envelope.get("state") or {}
         raw = summary.get("state") or {}
-        return State(
+        state = State(
             step=int(envelope.get("step", -1)),
             task=str(envelope.get("task_language") or summary.get("instruction") or ""),
             left=_arm_state(raw, "left"),
             right=_arm_state(raw, "right"),
             truncated=bool(envelope.get("truncated")),
         )
+        self._ledger.observe_preview_starts({
+            arm: state.arm(arm).tcp_pos for arm in self.ARMS
+            if len(_sequence(raw.get(f"{arm}_ee_pose"))) == 7
+        })
+        return state
 
     def _absorb(self, envelope: dict[str, Any] | None) -> None:
         """Latch ``truncated`` only.

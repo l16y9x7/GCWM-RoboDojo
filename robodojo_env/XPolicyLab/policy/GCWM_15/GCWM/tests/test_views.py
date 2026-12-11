@@ -794,6 +794,8 @@ def test_successful_lift_with_slip_reviews_the_grasp_before_retry(robot, tmp_pat
 @pytest.mark.parametrize("mode", ["advice", "timeout", "empty", "disabled"])
 def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, monkeypatch, mode):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
+    history = [{"target": "load", "purpose": "lift", "failed": 2}]
+    monkeypatch.setattr(robot._ledger, "review_previews", lambda plan: history if plan.get("milestone_id") == 1 else [])
     execute = tools.execute_tool
     slip = {}
 
@@ -848,7 +850,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
                              execution_reviewer_model=reviewer_model, execution_reviewer_max_tokens=4096,
                              execution_reviewer_reasoning_effort="high" if mode == "advice" else None,
                              execution_reviewer=mode != "disabled", extra_body={"reasoning_effort": "medium"},
-                             review_plan=lambda: {"goal": "lift the load", "milestone_hint": "pickup",
+                             review_plan=lambda: {"goal": "lift the load", "milestone_id": 1, "milestone_hint": "pickup",
                                                   "milestone_target": "clear the support"})
     assert len(actor) == 3 and stats["errors"] == [] and stats["status"] == "completed"
     assert len(reviewer) == stats["review_requests"] == (mode != "disabled")
@@ -874,6 +876,7 @@ def test_expert_diagnoses_once_and_actor_can_inspect_original(robot, tmp_path, m
         context, image = body["messages"][1]["content"]
         evidence = json.loads(context["text"])
         assert evidence["actor_intent"] == intent and evidence["milestone_target"] == "clear the support"
+        assert evidence["preview_history"] == history
         assert [a["action"] for a in evidence["recent_actions"]] == ["grip", "move_pose"]
         assert "0.027" in evidence["motion_evidence"] and "ACTOR_PRIVATE_HISTORY" not in str(body)
         assert image == actor[1][-1]["content"][-1]
@@ -994,6 +997,50 @@ def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
     assert "blocked within pose tolerance (arm stopped short)" in caption
     assert "target reached" not in caption
     assert "Measured opening" in caption
+
+
+@pytest.mark.parametrize("has_milestone", [True, False])
+def test_give_up_sees_new_previews_even_without_another_motion(robot, tmp_path, monkeypatch, has_milestone):
+    work = tmp_path / "work"
+    tools = ArmToolkit(robot, workspace=work, images="on-sim-step", feedback="pure")
+    recorder = MilestoneRecorder(robot, work, tmp_path / "run")
+    tools.milestone_recorder = recorder
+    plan = {"milestone_id": 1, "milestone_hint": "Take the load", "milestone_target": "load held"} if has_milestone else {}
+    monkeypatch.setattr(recorder, "context", lambda: plan)
+    monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
+    monkeypatch.setattr(robot, "_last_state", SimpleNamespace(task="Take the load."))
+
+    def preview(name, args):
+        assert name == "preview_both"
+        return {"feasible": False, "collision": {"arm": "right", "body": "gripper", "obstacle": "guard"}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", preview)
+    probe = "robo.preview_both({'hold': True}, {'xyz': [0.2, 0.1, %s]})"
+    actions = iter([("python", {"code": "robo.preview_focus('load', 'pinch')\n" + probe % ".8"}),
+                    ("give_up", {"reason": "The approach is obstructed."}),
+                    ("python", {"code": probe % ".82"}),
+                    ("give_up", {"reason": "Both heights are obstructed."})])
+    reviews = []
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            name, args = next(actions)
+            message = {"tool_calls": [{"id": f"{name}-{len(reviews)}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}}]}
+        else:
+            reviews.append(json.loads(body["messages"][1]["content"][0]["text"]))
+            message = {"content": json.dumps({"approved": False, "reason": "Try another approach."})}
+        return 200, {"choices": [{"message": message}]}
+
+    run_openai_agent("Sort the load.", [], tools, model="offline", base_url="offline", api_key=None,
+                     transport=post, retries=0, max_turns=5, budget_s=120, review_plan=recorder.context,
+                     should_stop=lambda: len(reviews) == 2, out_dir=tmp_path / "run")
+    assert len(reviews) == 2
+    assert all("recent_actions" not in review for review in reviews)
+    for count, review in enumerate(reviews, 1):
+        attempts = review["preview_history"]
+        assert {entry["target"] for entry in attempts} == {"load"}
+        assert sum(entry["failed"] for entry in attempts) == count
 
 
 def test_expert_remembers_only_observed_failures_for_the_active_milestone(robot, tmp_path, monkeypatch):

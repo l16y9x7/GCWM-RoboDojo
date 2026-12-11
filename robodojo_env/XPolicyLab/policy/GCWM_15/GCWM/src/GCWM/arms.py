@@ -229,6 +229,8 @@ class ArmToolkit:
         self.finish: dict[str, Any] | None = None
         self.review_give_up: Callable[[str, list | None], dict] | None = None
         self.milestone_recorder = None
+        if (ledger := getattr(robo, "_ledger", None)) is not None:
+            ledger.preview_plan = lambda: self.milestone_recorder.context() if self.milestone_recorder else {}
         self.turns: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._displayed: list[Any] = []
@@ -725,6 +727,9 @@ class ArmToolkit:
         search = self.robo._ledger.preview_search
         if search is not None and search.stopped:
             extra = {"preview_search": search.stopped, **extra}
+        history = self.robo._ledger.preview_feedback(stopped=bool(search and search.stopped))
+        if history:
+            extra["preview_history"] = history
         extra["stdout"] = _trim(stdout.getvalue())
         extra["stderr"] = _trim(stderr.getvalue())
         extra["elapsed_s"] = round(time.perf_counter() - started, 2)
@@ -816,6 +821,8 @@ On release clear the load, protect the placed object and check the retreat.
 Use `robo.preview_both` for one uncertain segment. Before turning for a tight
 approach, rank up to four routes and call `robo.preview_routes(candidates)` once.
 Each route includes the turn, approach and entry as ordered pairs of arm targets.
+When a milestone covers several objects or contact goals, set `robo.preview_focus(target, purpose)` before previewing each one.
+If the history shows the same blocker, change the entry, approach direction or clearance before retrying.
 Use the first feasible route; replan on drift, new contact or changed support.
 Inspect both outcomes. Grip commands act at motion start. A stationary side
 takes dict(hold=True); a gripper-only side takes dict(gripper=robo.OPEN) or CLOSE.

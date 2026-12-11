@@ -39,6 +39,8 @@ def test_episode_clears_only_its_own_workspace_before_boot(tmp_path, monkeypatch
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "stale.py").touch()
+    preview_archive = tmp_path / "preview_history.json"
+    preview_archive.write_text('[{"target": "previous episode"}]')
     peer = tmp_path / "another-run" / "workspace" / "active.py"
     peer.parent.mkdir(parents=True)
     peer.touch()
@@ -52,6 +54,7 @@ def test_episode_clears_only_its_own_workspace_before_boot(tmp_path, monkeypatch
     cell = SimpleNamespace(suite="offline", task="", seed=0, max_episode_steps=1, cuda_device=0)
     result = play_episode(cell, tmp_path, model="offline")
     assert result["error"]["message"] == "offline boot" and peer.is_file()
+    assert preview_archive.read_text().strip() == "[]"
 
 
 @pytest.mark.parametrize("mode", ["wall", "calls"])
