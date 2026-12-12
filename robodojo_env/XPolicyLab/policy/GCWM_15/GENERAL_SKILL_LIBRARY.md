@@ -37,6 +37,13 @@ the mapping when only one milestone is active. Submit observed evidence with
 `verify.check(mid, ok=True, evidence=claim)`. To reassess a completed outcome,
 first call `plan.recheck(ids, reason=reason)`. This selects the first reopened ID.
 
+### Preview accuracy
+
+Require both `feasible` and `predicted_reached` for a segment or route.
+Each arm's XYZ command can tighten `position_tol_mm` (default 10) and
+`angle_tol_deg` (default 5). Keep these limits when executing. A nearby IK
+solution (`approximate`) is usable within both limits. Inspect actual arrival.
+
 ### Carry with both hands
 
 Choose Carry when both hands must share one load through the move. Choose Hold
@@ -86,7 +93,7 @@ keep the protections and revise the approach or stage on safe support.
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None, *, gap_mm=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read raw feedback and estimated contact width when available. |
 | Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
 | Carry one load together | `robo.preview_both(left, right)`, `robo.move_both(left, right)` | Plan paired segments from the shared object pose and check both contacts. |
-| Compare approaches | `robo.preview_routes([[turn, approach, entry], alternate])` | Each segment is a `dict(left=..., right=...)` accepted by `move_both`. Compare up to four routes before moving. Keep the scene and support fixed across a preview. |
+| Compare approaches | `robo.preview_routes([[turn, approach, entry], alternate])` | Each route takes a list of 1–4 segments or `dict(name=label, segments=steps)`. Each segment takes `left`, `right` and optional `contact`. Results follow input order. Compare up to four routes with the scene and support fixed. |
 | Recall attempted approaches | `robo.preview_history()` | Previews are recorded automatically for the current episode. Compare reachable endpoints and predicted obstructions before retrying. When changing object or contact goal within a milestone, call `robo.preview_focus(target, purpose)` in the same Python call as the next preview. |
 | Frame a contact | `v = robo.contact_view(arm, tip, seat, also_frame=[far_edge])` | This plans a view. If feasible, move with `robo.move_both(**v["move_both"])` and inspect the new wrist image for occlusion. |
 | Compare hand and load travel | `robo.approach_gap(marks, axis, step=s, previous=before)` | Mark the same pad and load features in calibrated views before and after a short stroke. Compare their measured axial travel and uncertainty. |

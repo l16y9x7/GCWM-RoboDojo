@@ -57,6 +57,20 @@ def test_partway_failure_reports_only_the_last_passing_and_blocked_segment():
     assert "passed_endpoint_bounds" not in row
 
 
+def test_predicted_miss_ends_history_at_the_failed_segment():
+    history = PreviewHistory()
+    route = [waypoint(.04), waypoint(.07), waypoint(-.12)]
+    miss = dict(feasible=True, predicted_reached=False, failed_segment=1, reason="pitch error")
+    assert not add(history, miss, route)
+    row, = history.summary()
+    assert (row["passed"], row["failed"]) == (0, 1)
+    assert row["last_failed_segment"] == 1 and row["last_reason"] == "pitch error"
+    assert row["approach"] == {"right": "line +y"}
+    assert row["passed_prefix_endpoint_bounds"]["right"]["xyz_m"] == [[0, .04, .94]] * 2
+    assert row["blocked_command_bounds"]["right"]["xyz_m"] == [[0, .07, .94]] * 2
+    assert "passed_endpoint_bounds" not in row and "blockers" not in row
+
+
 def test_native_skill_previews_and_unknown_verdicts():
     history = PreviewHistory()
     args = {"arm": "left", "entry_xyz": [0, .1, 1], "direction": [0, 0, -1], "depth": .01}

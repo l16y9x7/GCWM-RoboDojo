@@ -87,6 +87,23 @@ def test_route_preview_chains_pose_and_jaw_sweep_from_one_observation(rig, monke
     assert not p.env.actions
 
 
+def test_route_stops_at_first_precision_miss_and_checks_other_candidates(rig):
+    p, home = rig
+    hold = dict(hold=True)
+    target = dict(xyz=[.25, 0, .95], pitch=45)
+    strict = dict(left=hold, right=dict(target, position_tol_mm=.001))
+    normal = dict(left=hold, right=target)
+    unreachable = dict(left=hold, right=dict(xyz=[3., .1, .9]))
+    miss, clear = tools.preview_routes(p, home, [
+        [dict(left=hold, right=hold), strict, unreachable], [normal],
+    ])["routes"]
+    assert miss["feasible"] and not miss["predicted_reached"]
+    assert miss["failed_segment"] == 1 and "right" in miss["reason"]
+    assert clear["feasible"] and clear["predicted_reached"]
+    assert clear["right"] == miss["right"]
+    assert not p.env.actions
+
+
 def test_insert_and_home_refuse_scene_conflicts(rig):
     p, home = rig
     assert tools.move_pose(p, home, [.25, -.15, .93], pitch=90)["reached"]

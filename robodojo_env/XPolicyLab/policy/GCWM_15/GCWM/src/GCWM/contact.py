@@ -6,6 +6,7 @@ import numpy as np
 
 from .hosts import robodojo_kinematics as kin
 from .hosts import robodojo_sight as sight
+from .preview_search import preview_passed
 
 
 @dataclass
@@ -99,7 +100,7 @@ def observer_pose(robot, arm, points, reference):
     for _, spec in sorted(candidates, key=lambda v: -v[0])[:6]:
         pair = {side: spec if side == arm else {"hold": True} for side in robot.ARMS}
         plan = robot.preview_both(**pair)
-        if not plan.get("feasible"):
+        if not preview_passed(plan):
             continue
         # Check view quality using the wrist pose reached by the plan.
         q = plan["final_joints"][arm]

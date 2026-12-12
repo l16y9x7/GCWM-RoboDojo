@@ -5,6 +5,7 @@ from copy import deepcopy
 from itertools import islice
 from math import dist
 
+from .preview_search import preview_passed
 
 _ANY_MILESTONE = object()
 
@@ -115,11 +116,13 @@ class PreviewHistory:
         """Return True on the first cross-cell recurrence of a predicted obstruction."""
         repeated = False
         for outcome, route in zip(results, routes):
-            feasible = outcome.get("feasible")
-            if type(feasible) is not bool or not route:
+            if type(outcome.get("feasible")) is not bool or not route:
                 continue
+            passed = preview_passed(outcome)
             failed_segment = outcome.get("failed_segment", 0 if len(route) == 1 else None)
-            known_failure = not feasible and type(failed_segment) is int and 0 <= failed_segment < len(route)
+            known_failure = (
+                not passed and type(failed_segment) is int and 0 <= failed_segment < len(route)
+            )
             # A planner that stopped at the entrance checked none of the later waypoints.
             checked_route = route[:failed_segment + 1] if known_failure else route
             approach = _approach(checked_route, starts or {}, skill)
@@ -152,17 +155,22 @@ class PreviewHistory:
             data, blockers, first_seen, reported = self._groups[key]
             self._groups.move_to_end(key)
             data["last_cell"] = cell
-            if feasible:
+            if passed:
                 data["passed"] += 1
                 _include_pose(data.setdefault("passed_endpoint_bounds", {}), route[-1])
                 continue
             data["failed"] += 1
             if known_failure:
+                data["last_failed_segment"] = failed_segment
                 _include_pose(data.setdefault("blocked_command_bounds", {}), route[failed_segment])
                 if failed_segment:
                     _include_pose(data.setdefault("passed_prefix_endpoint_bounds", {}), route[failed_segment - 1])
+            else:
+                data.pop("last_failed_segment", None)
             if outcome.get("reason"):
                 data["last_reason"] = str(outcome["reason"])[:180]
+            else:
+                data.pop("last_reason", None)
             collision = outcome.get("collision")
             if not isinstance(collision, dict):
                 continue

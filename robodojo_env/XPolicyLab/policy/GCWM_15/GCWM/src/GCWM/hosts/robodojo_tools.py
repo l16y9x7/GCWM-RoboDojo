@@ -31,7 +31,10 @@ from typing import Any
 import numpy as np
 
 from ..gripper import closure_width_m, measured_joints
-from ..robodojo import HOME_MAX_ACTIONS, HOME_TOL_RAD, _grip_args, _speed, _wait_steps
+from ..robodojo import (
+    HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
+    _grip_args, _move_tolerances, _speed, _wait_steps,
+)
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 
@@ -39,15 +42,14 @@ ARMS = kin.ARMS
 #: Extra native actions at the end of a motion while the joints settle on the target.
 SETTLE_ACTIONS = 8
 #: The motion has arrived when the grasp point is this close (metres) and turned this little.
-ARRIVE_M = 0.01
-ARRIVE_DEG = 5.0
+ARRIVE_M = MOVE_TOL_M
+ARRIVE_DEG = MOVE_TOL_DEG
 #: A gripper stroke stops when the opening changes less than this in one action.
 GRIP_STILL = 0.004
 GRIP_MAX_ACTIONS = 10
 #: Largest joint change commanded in one action of a joint-space swing (radians).
 JOINT_STEP_RAD = 0.15
-#: A pose the IK misses by no more than this is taken (the closest one), with a note: in the
-#: self-built test scene most refused targets were within 2 cm and 7 degrees of a reachable pose.
+#: Search bounds for an approximate IK candidate. Execution still requires arrival accuracy.
 NEAR_M = 0.02
 NEAR_DEG = 8.0
 #: ``home`` first lifts a grasp point lower than this straight up (by up to HOME_LIFT_M) so the
@@ -354,7 +356,7 @@ def _plan(
     if not res.ok:
         goal = _pose_of(arm, res.q)
         note = (
-            f"the exact pose is out of reach; went to the closest one, {res.pos_err_m:.3f} m "
+            f"the exact pose is out of reach; the closest one is {res.pos_err_m:.3f} m "
             f"and {res.rot_err_deg:.0f} deg from it"
         )
     if path in ("line", "auto"):
@@ -607,6 +609,28 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     return {**out, "reached": True}
 
 
+def _arrival(arm, q, goal, limits):
+    """Use the original requested TCP pose for both planning and measured arrival."""
+    pose = kin.fk(arm, q)
+    mm = float(np.linalg.norm(kin.tcp(pose) - goal[:3, 3])) * 1000
+    deg = kin.rotation_error(pose[:3, :3], goal[:3, :3])
+    return mm, deg, bool(mm <= limits[0] and deg <= limits[1])
+
+
+def _predict(arm, final_q, goal, limits):
+    # The last interpolated waypoint can differ from the IK seed or substitute pose.
+    mm, deg, reached = _arrival(arm, final_q, goal, limits)
+    errors = dict(position_error_mm=round(mm, 2), angle_error_deg=round(deg, 2))
+    if reached:
+        return errors, None
+    exceeded = []
+    if mm > limits[0]:
+        exceeded.append(f"position {mm:.5g} mm > {limits[0]:g} mm")
+    if deg > limits[1]:
+        exceeded.append(f"angle {deg:.5g} deg > {limits[1]:g} deg")
+    return errors, f"{arm} predicted " + (", ".join(exceeded) or "pose error is non-finite")
+
+
 def move_pose(
     primitives: Any,
     start_joints: dict[str, list[float]],
@@ -620,6 +644,8 @@ def move_pose(
     *,
     speed: float = 1.0,
     opening: float | None = None,
+    position_tol_mm: float = MOVE_TOL_MM,
+    angle_tol_deg: float = MOVE_TOL_DEG,
     scene=None,
     contact=None,
 ) -> dict[str, Any]:
@@ -644,6 +670,7 @@ def move_pose(
         return {"error": "xyz must be three numbers"}
     if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
         return {"error": "xyz must be three finite numbers"}
+    limits = _move_tolerances(position_tol_mm, angle_tol_deg)
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
@@ -657,9 +684,13 @@ def move_pose(
 
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
-        out = _finish_move(state, result, xyz, goal, final_q, steps, check_lag=False)
+        out = _finish_move(state, result, goal, final_q, steps, limits, check_lag=False)
         return {**out, "reached": False, "blocked": True, "reason": reason,
                 **_collision(issue)}
+
+    _, miss = _predict(arm, final_q, goal, limits)
+    if miss:
+        return {**refused(miss), "path": None, "ik_error": miss, "predicted_reached": False}
 
     def check(way, i, previous=None):
         joints = _joint_targets(primitives, state, acting=(arm,))
@@ -701,7 +732,7 @@ def move_pose(
                 return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
         steps += 1
-    return _finish_move(state, result, xyz, goal, final_q, steps, check_lag=not _spent(status))
+    return _finish_move(state, result, goal, final_q, steps, limits, check_lag=not _spent(status))
 
 
 def _prepare_move(
@@ -719,9 +750,6 @@ def _prepare_move(
     if ways and kin.rotation_error(kin.fk(arm, q)[:3, :3], rotation) <= ARRIVE_DEG:
         if any(kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) > ARRIVE_DEG for way in ways):
             why = "the path would change the requested approach orientation; try a different pre-approach"
-    elif ways and note and roll is not None:
-        if kin.rotation_error(kin.fk(arm, ways[-1])[:3, :3], rotation) > ARRIVE_DEG:
-            why = "the nearest reachable pose misses the requested wrist orientation"
     result: dict[str, Any] = {
         "arm": arm,
         "target_xyz": [round(v, 4) for v in xyz],
@@ -760,18 +788,17 @@ def _prepare_move(
     return _timed_path(q, ways, speed), target, grip, result
 
 
-def _finish_move(state, result, xyz, goal, final_q, steps, *, check_lag):
+def _finish_move(state, result, goal, final_q, steps, limits, *, check_lag):
     arm = result["arm"]
     q_now = _joints(state, arm)
     now = _pose_summary(arm, q_now)
-    dist = float(np.linalg.norm(np.asarray(kin.tcp(kin.fk(arm, q_now))) - np.asarray(xyz)))
-    turn = kin.rotation_error(kin.fk(arm, q_now)[:3, :3], goal[:3, :3])
+    mm, turn, reached = _arrival(arm, q_now, goal, limits)
     result.update(
         final_xyz=now["xyz"],
         final_angles={k: now[k] for k in ("pitch", "yaw", "roll")},
-        dist_to_target_m=round(dist, 4),
+        dist_to_target_m=round(mm / 1000, 4),
         orientation_error_deg=round(turn, 1),
-        reached=bool(dist <= ARRIVE_M and turn <= ARRIVE_DEG),
+        reached=reached,
         steps_used=steps,
         ik_error=None,
     )
@@ -928,7 +955,7 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
             proposed = {**specs, **{a: {**specs[a], "roll": alternative_rolls[a]} for a in arms}}
             trial = _pair(primitives, start_joints, **proposed,
                           projection=_RouteProjection(source, state), **checks)
-            if trial["feasible"]:
+            if trial["feasible"] and trial["predicted_reached"]:
                 rolls = ", ".join(f"{a} roll={alternative_rolls[a]:.2f}" for a in arms)
                 result["reason"] += (f"; a half-turn passes preflight with {rolls}. "
                                      "Preview an explicit turn in clearance before entry.")
@@ -941,23 +968,33 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None):
     results = []
     for route in candidates:
         projected = _RouteProjection(primitives, state)
-        summary = dict(feasible=True, paired_targets=0)
+        summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         for index, segment in enumerate(route):
             if index + 1 < len(route):
                 loaded = set(projected._holds) | set((scene or {}).get("payloads", {}))
                 if any(segment[arm].get("gripper") == 1 or
                        (arm in loaded and segment[arm].get("gripper") == -1)
                        for arm in ARMS):
-                    summary.update(feasible=False, failed_segment=index,
+                    summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
             result = _preview_pair(primitives, start_joints, **segment, scene=scene, projection=projected)
             if not result["feasible"]:
-                summary.update(result, failed_segment=index)
+                summary.update(feasible=False, predicted_reached=False, failed_segment=index,
+                               reason=result["reason"])
+                if "collision" in result:
+                    summary["collision"] = result["collision"]
                 break
             summary["paired_targets"] += result["paired_targets"]
-            if result.get("notes"):
-                summary.setdefault("notes", []).append({"segment": index, **result["notes"]})
+            summary["approximate"] |= result["approximate"]
+            for arm in ARMS:
+                if arm in result:
+                    worst = summary.setdefault(arm, {})
+                    for key, error in result[arm].items():
+                        worst[key] = max(worst.get(key, 0.), error)
+            if not result["predicted_reached"]:
+                summary.update(predicted_reached=False, failed_segment=index, reason=result["reason"])
+                break
         results.append(summary)
     return {"routes": results}
 
@@ -970,7 +1007,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     specs = {"left": left, "right": right}
     start = {a: _joints(state, a) for a in ARMS}
     openings = {a: _opening(state, a) for a in ARMS}
-    paths, goals, grips, details = {}, {}, {}, {}
+    paths, goals, grips, details, limits = {}, {}, {}, {}, {}
     acting = tuple(a for a in ARMS if not specs[a].get("hold"))
     grip_state = projection if projection is not None else primitives
     held = getattr(grip_state, "_holds", {})
@@ -978,13 +1015,17 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
         if preview:
-            return dict(feasible=False, reason=reason, **_collision(issue))
+            return dict(feasible=False, predicted_reached=False, approximate=False,
+                        reason=reason, **_collision(issue))
         return dict(reached=False, blocked=True, reason=reason, steps_used=0, **_collision(issue))
 
     for a, spec in specs.items():
         primitives._check_cancelled()
         if "xyz" in spec:
-            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **spec)
+            args = dict(spec)
+            limits[a] = _move_tolerances(args.pop("position_tol_mm", MOVE_TOL_MM),
+                                         args.pop("angle_tol_deg", MOVE_TOL_DEG))
+            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **args)
             if not paths[a]:
                 return refused(f"{a}: {details[a]['ik_error']}")
         else:
@@ -1024,16 +1065,27 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         if issue:
             return refused(issue, "receiver closure at target: ")
 
+    # Recompute from the current state even when a caller skipped or reused a preview.
+    # Both sides, including gripper-only commands, wait for every pose to pass.
+    errors, misses = {}, []
+    for a, goal in goals.items():
+        errors[a], miss = _predict(a, targets[-1][a], goal, limits[a])
+        if miss:
+            misses.append(miss)
     if preview:
-        result = dict(feasible=True, joint_targets={a: len(paths[a]) for a in ARMS},
-                      paired_targets=len(targets),
-                      final_joints={a: list(targets[-1][a]) for a in ARMS})
-        if projection is not None:
+        result = dict(feasible=True, predicted_reached=not misses,
+                      approximate=any(d.get("note") for d in details.values()),
+                      joint_targets={a: len(paths[a]) for a in ARMS},
+                      paired_targets=len(targets), **errors)
+        if misses:
+            result["reason"] = " | ".join(misses)
+        if projection is None:
+            result["final_joints"] = {a: [float(v) for v in targets[-1][a]] for a in ARMS}
+        elif not misses:
             projection.advance(targets[-1], grips, acting)
-            notes = {a: d["note"] for a, d in details.items() if d.get("note")}
-            if notes:
-                result["notes"] = notes
         return result
+    if misses:
+        return {**refused(" | ".join(misses)), "predicted_reached": False}
 
     status: dict[str, Any] = {}
     steps = index = retries = 0
@@ -1097,7 +1149,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     for a in ARMS:
         if a in goals:
             results[a] = _finish_move(
-                state, details[a], specs[a]["xyz"], goals[a], paths[a][-1], steps,
+                state, details[a], goals[a], paths[a][-1], steps, limits[a],
                 check_lag=reason is None,
             )
             if a in stalled:

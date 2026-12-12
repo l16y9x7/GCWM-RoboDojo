@@ -347,6 +347,98 @@ def test_gap_mm_uses_command_geometry_before_motion(world, tmp_path, monkeypatch
     assert robot._ledger.records[-1].summary["arms"]["right"]["gap_mm"] == pytest.approx(60.)
 
 
+@pytest.mark.parametrize("name,limit", [("position_tol_mm", 10), ("angle_tol_deg", 5)])
+def test_pose_tolerances_reject_invalid_limits_before_dispatch(world, tmp_path, name, limit):
+    scene, sam, _ = world
+    host = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(host))
+    hold = dict(hold=True)
+    for invalid in (0, -1, limit + .01, True, None, "1", math.nan, math.inf):
+        pose = {"xyz": [.25, 0, .95], name: invalid}
+        with pytest.raises(ValueError, match=name):
+            robot.move_to(**pose)
+        with pytest.raises(ValueError, match=name):
+            robot.preview_both(hold, pose)
+        with pytest.raises(ValueError, match=name):
+            robot.preview_routes([[dict(left=pose, right=hold)]])
+        with pytest.raises(ValueError, match=name):
+            robot.move_both(pose, hold)
+    with pytest.raises(ValueError, match=name):
+        robot.preview_both(hold, {"gripper": robot.OPEN, name: 1})
+    assert scene.step_count == 0 and not robot._ledger.records
+
+
+def test_pose_tolerances_are_per_target_and_defaults_keep_original_commands(world, tmp_path):
+    scene, sam, _ = world
+    host = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(host))
+    left = dict(xyz=[-.25, -.15, .90], pitch=90)
+    right = dict(xyz=[.25, 0, .95], pitch=45)
+    robot.preview_both(left, dict(right, position_tol_mm=10, angle_tol_deg=5))
+    defaults = robot._ledger.records[-1].kwargs
+    for spec in defaults.values():
+        assert "position_tol_mm" not in spec and "angle_tol_deg" not in spec
+
+    left.update(position_tol_mm=3, angle_tol_deg=2)
+    right.update(position_tol_mm=4, angle_tol_deg=1.5)
+    robot.preview_both(left, right)
+    pair = robot._ledger.records[-1].kwargs
+    assert pair["left"] == dict(left, gripper=robot.KEEP, path="auto")
+    assert pair["right"] == dict(right, gripper=robot.KEEP, path="auto")
+    robot.preview_routes([[dict(left=left, right=right)]])
+    assert robot._ledger.records[-1].kwargs["candidates"] == [[pair]]
+    robot.transfer("left", "approach", right, preview=True)
+    assert robot._ledger.records[-1].kwargs["right"] == dict(right, gripper=robot.KEEP, path="line")
+    assert scene.step_count == 0
+    assert robot.move_both(left, right).reached
+    assert robot._ledger.records[-1].kwargs == pair
+    assert robot.move_to(**right).reached
+    assert robot._ledger.records[-1].kwargs == dict(pair["right"], arm="right")
+
+
+def test_preview_print_omits_joint_vectors_without_changing_data(world, tmp_path, capsys):
+    scene, sam, _ = world
+    host = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(host))
+    result = robot.preview_both(dict(hold=True), dict(xyz=[.25, 0, .95], pitch=45))
+    summary = robot._ledger.records[-1].summary
+    for key in ("feasible", "predicted_reached", "approximate"):
+        assert summary[key] == result[key]
+    printed = repr({key: value for key, value in result.items() if key != "final_joints"})
+    print(result)
+    assert capsys.readouterr().out.strip() == repr(result) == printed
+    assert len(result["final_joints"]["right"]) == 6
+    assert json.loads(json.dumps(result)) == result
+    assert scene.step_count == 0
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_predicted_miss_pauses_the_cell_before_either_arm_moves(world, tmp_path, paired):
+    scene, sam, _ = world
+    host = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(host))
+    toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    target = dict(xyz=[.25, 0, .95], pitch=45, position_tol_mm=.001)
+    check = robot.preview_both(dict(gripper=robot.CLOSE), target)
+    assert check["feasible"] and not check["predicted_reached"]
+    assert check["right"]["position_error_mm"] > target["position_tol_mm"]
+    tip = np.array([-.18, 0., .85])
+    views = {cam: robot.project(tip, cam) for cam in ("cam_head", "cam_left_wrist")}
+    assert robot.held_tip("left", views, step=0)["status"] == "measured"
+    motion = ("robo.move_both(dict(gripper=robo.CLOSE), target)" if paired
+              else "robo.move_to(**target)")
+    code = f"target = {target!r}\nresult = {motion}\nrobo.wait(1)"
+    reply = toolkit.execute_tool("python", {"code": code})
+    result = toolkit._globals["result"]
+    assert not result.reached and result.blocked and result.steps_used == scene.step_count == 0
+    assert result.reason == check["reason"] == reply.result["motion_pause"]["reason"]
+    assert robot.held_tip("left")["status"] == "predicted"
+    if paired:
+        assert result.left is result.right is None
+    else:
+        assert result.ik_error == result.reason and result.final_xyz == result.start_xyz
+
+
 def test_speed_opening_and_wait_via_policy(world, tmp_path):
     scene, sam, _ = world
     robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))

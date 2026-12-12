@@ -11,7 +11,7 @@ np = pytest.importorskip("numpy")
 
 from GCWM.hosts import robodojo_kinematics as kin  # noqa: E402
 from GCWM.hosts import robodojo_tools as tools  # noqa: E402
-from GCWM.robodojo import gripper_angles  # noqa: E402
+from GCWM.robodojo import _move_args, gripper_angles  # noqa: E402
 
 #: (arm, the six joints, the reported end-effector pose [x, y, z, w, qx, qy, qz]) from RoboDojo
 #: runs: the start pose and three far from it per arm.
@@ -263,6 +263,102 @@ def test_move_both_refuses_both_before_acting(sim):
     result = tools.move_both(prims, start, same, same)
     assert "too close" in result["reason"] and result["steps_used"] == 0
     assert env.actions == []
+
+
+def _high_line_targets(pitch, *, left=None, right=None):
+    common = dict(path="line", pitch=pitch, roll=0)
+    return {
+        "left": _move_args([-.28, -.235, 1.], yaw=9, **common, **(left or {})),
+        "right": _move_args([.29, -.25, 1.], yaw=18, **common, **(right or {})),
+    }
+
+
+def test_feasible_line_that_misses_both_targets_is_blocked_before_motion(sim):
+    env, prims, start = sim
+    specs = _high_line_targets(90)
+    pair = tools.preview_both(prims, start, **specs)
+    route = tools.preview_routes(prims, start, [[specs]])["routes"][0]
+    assert route["failed_segment"] == 0
+    for preview in (pair, route):
+        assert preview["feasible"] and preview["approximate"]
+        assert preview["predicted_reached"] is False
+        for arm, mm, deg in (("left", 16.14, 3.88), ("right", 18.44, 4.42)):
+            assert preview[arm]["position_error_mm"] == pytest.approx(mm, abs=.1)
+            assert preview[arm]["angle_error_deg"] == pytest.approx(deg, abs=.1)
+    assert not env.actions
+
+    both = tools.move_both(prims, start, **specs)
+    single = tools.move_pose(prims, start, arm="left", **specs["left"])
+    for result in (both, single):
+        assert result["blocked"] is True and result["reached"] is False
+        assert result["steps_used"] == 0 and "mm" in result["reason"]
+    assert not env.actions
+
+
+@pytest.mark.parametrize(
+    ("pitch", "approximate", "left_limits"),
+    [
+        (85, False, None),
+        (87, True, None),
+        # The right arm would fail if it inherited the left arm's tighter limits.
+        (87, True, dict(position_tol_mm=6, angle_tol_deg=1.5)),
+    ],
+)
+def test_line_within_each_arms_tolerances_executes(sim, pitch, approximate, left_limits):
+    env, prims, start = sim
+    specs = _high_line_targets(pitch, left=left_limits)
+    preview = tools.preview_both(prims, start, **specs)
+    assert preview["feasible"] and preview["predicted_reached"]
+    assert preview["approximate"] is approximate
+    assert not env.actions
+    result = tools.move_both(prims, start, **specs)
+    assert result["reached"] and not result["blocked"]
+    assert result["steps_used"] == len(env.actions) > 0
+    for arm, spec in specs.items():
+        endpoint = _now(env, arm)
+        error_mm = 1000 * np.linalg.norm(kin.tcp(endpoint) - spec["xyz"])
+        target = kin.orientation(pitch, spec["yaw"], spec["roll"])
+        error_deg = kin.rotation_error(endpoint[:3, :3], target)
+        assert preview[arm]["position_error_mm"] == pytest.approx(error_mm, abs=.01)
+        assert preview[arm]["angle_error_deg"] == pytest.approx(error_deg, abs=.01)
+
+
+@pytest.mark.parametrize("tolerance", [dict(position_tol_mm=6), dict(angle_tol_deg=1.5)])
+def test_tighter_right_tolerance_blocks_both_arms_and_single_move(sim, tolerance):
+    env, prims, start = sim
+    # At 87 degrees only the right endpoint misses these limits (7.70 mm, 2.07 deg).
+    specs = _high_line_targets(87, right=tolerance)
+    preview = tools.preview_both(prims, start, **specs)
+    assert preview["feasible"] and not preview["predicted_reached"]
+    both = tools.move_both(prims, start, **specs)
+    assert "right" in both["reason"]
+    single = tools.move_pose(prims, start, arm="right", **specs["right"])
+    for result in (both, single):
+        assert result["blocked"] and not result["reached"] and result["steps_used"] == 0
+    assert not env.actions
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_measured_arrival_respects_strict_angle_after_passing_preflight(sim, monkeypatch, paired):
+    env, prims, start = sim
+    target = _high_line_targets(85, right=dict(angle_tol_deg=.26))["right"]
+    hold = dict(hold=True)
+    predicted = tools.preview_both(prims, start, hold, target)
+    assert predicted["predicted_reached"] and not env.actions
+    step = env.step
+
+    def track_with_small_error(command):
+        _, reward, done, info = step(command)
+        env.joints["right"][0] += .004  # Small joint drift after the command is sent.
+        return env.get_obs(), reward, done, info
+
+    monkeypatch.setattr(env, "step", track_with_small_error)
+    if paired:
+        result = tools.move_both(prims, start, hold, target)["right"]
+    else:
+        result = tools.move_pose(prims, start, arm="right", **target)
+    assert env.actions and not result["reached"]
+    assert .26 < result["orientation_error_deg"] < 5
 
 
 def test_move_both_preserves_squeeze_and_stops_on_truncation(sim):

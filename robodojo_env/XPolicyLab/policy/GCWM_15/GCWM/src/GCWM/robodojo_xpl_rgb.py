@@ -29,7 +29,9 @@ from typing import Any, ClassVar
 
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired
 from ._robot import motion_command
+from .preview_search import preview_passed
 from .robodojo import (
+    MOVE_TOL_MM,
     ArmState,
     DualMove,
     Gripper,
@@ -312,6 +314,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._require_contact_check(arm, "release")
 
         def update(payload):
+            if payload.get("predicted_reached") is False and payload.get("steps_used") == 0:
+                # Neither hand moved. Keep the registered tip and its alignment history.
+                return build(payload)
             if payload.get("steps_used", 0):
                 self._precision_release_arms.update(advancing)
             for arm in self.ARMS:
@@ -888,7 +893,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             pair["label"] = label
         result = self._measured_insert(args, measurements[0], held, preview, pair_check=check,
                                        pairs=measurements)
-        return {**result, "pair_alignment": check}
+        result["pair_alignment"] = check
+        return result
 
     def _measured_insert(self, args, m, held, preview, *, pair_check=None, pairs=None):
         import numpy as np
@@ -923,11 +929,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._remember_insertion_path(args, measured=True)
             result = self._insert_stroke(args, preview)
         else:
-            pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"])
+            pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"],
+                        position_tol_mm=min(1000 * args["tolerance"], MOVE_TOL_MM))
             pair = {a: pose if a == arm else {"hold": True} for a in self.ARMS}
             specs = {a: _side_args(a, pair[a]) for a in self.ARMS}
             result = self._preview_paths("preview_both", specs, skill="insert", search_candidates=preview)
-            if not preview and result["feasible"]:
+            if not preview and preview_passed(result):
                 move = self.move_both(**pair)
                 result.update(steps_used=move.steps_used, blocked=move.blocked, truncated=move.truncated,
                               correction_reached=move.reached, reason=move.reason)
@@ -947,9 +954,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                           evidence_arm=arm, evidence_kind="insert_observation")
             else:
                 self._ledger.pause_motion("insert", result.get("reason") or "Insertion motion did not reach its target")
-        return {**result, "steps_used": result.get("steps_used", 0), "phase": phase,
-                "primitive": "insert", "preview": preview, "measurement": m,
-                "status": "failed" if result.get("blocked") or result.get("truncated") else "needs_verification"}
+        # Preserve the compact representation of an alignment preview.
+        result.update(steps_used=result.get("steps_used", 0), phase=phase,
+                      primitive="insert", preview=preview, measurement=m,
+                      status="failed" if result.get("blocked") or result.get("truncated") else "needs_verification")
+        return result
 
     def _entrance(self, target, camera, min_score, plane, axis, detections):
         cameras = [camera]

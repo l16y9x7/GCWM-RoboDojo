@@ -342,6 +342,8 @@ HARNESS_FILES = {
                     return self._append({
                         "milestone": milestone, "kind": "preview", "status": "preview",
                         "feasible": feasible, "reason": value("reason"), "ok": None,
+                        **{key: value(key) for key in ("predicted_reached", "approximate")
+                           if value(key) is not None},
                         "action_ok": None,
                     }, capture=False)
                 missing = object()

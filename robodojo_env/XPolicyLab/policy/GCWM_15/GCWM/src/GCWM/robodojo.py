@@ -39,6 +39,7 @@ import operator
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import Any, ClassVar
 
 from ._robot import RobotBase, motion_command
@@ -46,6 +47,7 @@ from .gripper import closure_width_m, joint_gap_mm, opening_for_gap
 
 #: ``move_to`` has arrived when the grasp point is this close (metres) ...
 MOVE_TOL_M = 0.01
+MOVE_TOL_MM = 1000 * MOVE_TOL_M
 #: ... and the gripper is turned less than this from the asked orientation (degrees).
 MOVE_TOL_DEG = 5.0
 #: The grasp point, between the finger pads, on the pointing axis: metres from the
@@ -129,19 +131,14 @@ class Move:
     orientation_error_deg: how far the final orientation is from the one asked
         (the angles passed, the others as they were).
     pitch / yaw / roll: the orientation the gripper ended with, degrees.
-    reached: within 0.01 m and 5 degrees of the target.
+    reached: measured pose within both requested tolerances (default 10 mm and 5 degrees).
     path: ``"line"`` (the grasp point moved along a straight line),
         ``"joint"`` (the joints swung straight to the solution) or None
         (nothing moved).
-    ik_error: why nothing moved (the pose is out of reach, or every way there
-        goes through the table), or None.  An out-of-reach target names the
-        nearby poses that ARE reachable (a less steep pitch here, or this
-        orientation higher or lower).
-    note: set when the exact pose was out of reach but one within 2 cm and
-        8 degrees was not: the arm went there instead (``dist_to_target_m``
-        and ``orientation_error_deg`` say how far off it is).
-    blocked: the arm stopped short of a planned pose it could reach: something
-        is in the way, or a held object is pushing against something.
+    ik_error: why the requested pose could not be planned, or None.
+    note: describes a nearby IK solution when used.
+    blocked / reason: a rejected or stalled motion and the reason for stopping.
+        A predicted miss beyond either tolerance costs zero actions.
     steps_used: native actions consumed.
     truncated: the episode has ended.
     """
@@ -230,6 +227,13 @@ class DualMove:
     truncated: bool
     reason: str | None
     collision: dict | None = None
+
+
+class _PreviewResult(dict):
+    """Keep joint vectors available for calculations and JSON, out of routine prints."""
+
+    def __repr__(self) -> str:
+        return repr({key: value for key, value in self.items() if key != "final_joints"})
 
 
 @dataclass(frozen=True)
@@ -387,8 +391,25 @@ def _wait_steps(value) -> int:
     return n
 
 
+def _move_tolerances(
+    position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG,
+) -> tuple[float, float]:
+    """Validate per-pose arrival limits for both the public API and the host."""
+
+    def checked(name, value, maximum):
+        if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value <= maximum:
+            raise ValueError(f"{name} must be a number in (0, {maximum:g}]")
+        return float(value)
+
+    return (
+        checked("position_tol_mm", position_tol_mm, MOVE_TOL_MM),
+        checked("angle_tol_deg", angle_tol_deg, MOVE_TOL_DEG),
+    )
+
+
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
-               speed=1.0, opening=None, gap_mm=None) -> dict:
+               speed=1.0, opening=None, gap_mm=None,
+               position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
     spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
@@ -396,6 +417,11 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
     speed = _speed(speed)
     if speed != 1.0:
         spec["speed"] = speed
+    position_tol_mm, angle_tol_deg = _move_tolerances(position_tol_mm, angle_tol_deg)
+    if position_tol_mm != MOVE_TOL_MM:
+        spec["position_tol_mm"] = position_tol_mm
+    if angle_tol_deg != MOVE_TOL_DEG:
+        spec["angle_tol_deg"] = angle_tol_deg
     if opening is not None or gap_mm is not None:
         spec.update(_grip_args(gripper, opening, gap_mm=gap_mm))
     for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
@@ -635,6 +661,8 @@ class RobodojoRobot(RobotBase):
         "estimated_depth",
         "lateral_error",
         "feasible",
+        "predicted_reached",
+        "approximate",
         "orientation_error_deg",
         "final_xyz",
         "path",
@@ -978,6 +1006,8 @@ class RobodojoRobot(RobotBase):
         opening: float | None = None,
         gap_mm: float | None = None,
         contact: dict | None = None,
+        position_tol_mm: float = MOVE_TOL_MM,
+        angle_tol_deg: float = MOVE_TOL_DEG,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -986,8 +1016,7 @@ class RobodojoRobot(RobotBase):
         with ``path="auto"``, moves the grasp point along a straight line to
         it, up to about 2 cm or 8 degrees per native action. When the line leaves
         the arm's reach it swings the joints straight to the solution instead.
-        Nothing moves when the pose is out of reach or every way there takes
-        the arm into the table: ``ik_error`` says why.
+        A predicted miss beyond either tolerance stops the command before motion.
 
         Args:
             xyz: target grasp-point position [x, y, z], metres.
@@ -1010,15 +1039,19 @@ class RobodojoRobot(RobotBase):
             gap_mm: desired total finger gap in (0, 88] mm with gripper=robo.OPEN.
             opening: alternative raw command fraction in (0, 1].
             contact: one intentional contact pair for this path. See scene().
+            position_tol_mm / angle_tol_deg: positive arrival limits, at most
+                10 mm and 5 degrees (the defaults). Tighten for precise contact.
         Returns:
-            Move; test ``reached`` (within 0.01 m and 5 degrees).  ``blocked``
-            means the arm was stopped by something on the way.
+            Move. Check ``reached`` for actual arrival and ``reason`` or
+            ``ik_error`` if refused.
         Raises:
             ValueError: a malformed argument (nothing is sent).
         """
         arm = _arm(arm)
-        kwargs = dict(arm=arm, **_move_args(xyz, gripper, pitch, yaw, roll, path,
-                                            speed=speed, opening=opening, gap_mm=gap_mm))
+        kwargs = dict(arm=arm, **_move_args(
+            xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening, gap_mm=gap_mm,
+            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg,
+        ))
         if contact is not None:
             kwargs["contact"] = contact
         target = tuple(kwargs["xyz"])
@@ -1038,9 +1071,13 @@ class RobodojoRobot(RobotBase):
         return self._readonly("hold", {"arm": _arm(arm), "active": active})
 
     def preview_both(self, left: dict, right: dict, *, contact: dict | None = None) -> dict:
-        """Check move_both paths and contact without milestone assignments. Returns feasible
-        and either a refusal reason or joint_targets per arm and paired_targets.
-        Counts exclude settling and retries. See scene() for registered geometry.
+        """Check a move_both command without stepping or assigning milestones.
+        Require both feasible (path checks pass) and predicted_reached (every
+        planned pose meets its tolerances). approximate flags a nearby IK solution.
+        For each xyz target, read position_error_mm and angle_error_deg under
+        left or right. Set position_tol_mm and angle_tol_deg on that same target.
+        Check reason on refusal. joint_targets and paired_targets exclude settling
+        and retries. Read result["final_joints"] explicitly for the joint vectors.
         """
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
         if contact is not None:
@@ -1057,19 +1094,29 @@ class RobodojoRobot(RobotBase):
 
     def preview_routes(self, candidates: list) -> dict:
         """Check up to four alternatives from the current pose, without stepping.
-        Each route is a list of 1–4 move_both argument dicts (left, right, optional
-        contact). Use {"hold": True} for a stationary arm. Segments start at the
-        previous segment's predicted joints and opening. End a route at a change
-        of support. Results in routes follow input order; failed_segment is zero-based.
+        Each route is a list of 1–4 segments or {"name": label, "segments": list}.
+        The optional name is for the caller only. Each segment takes left, right
+        and optional contact. Use {"hold": True} for a stationary arm. Each segment
+        starts at the prior one's predicted joints and opening. End a route at a change
+        of support. Each xyz target accepts its own move_to tolerances. Results
+        in routes follow input order with the preview_both flags and maximum
+        errors per arm. On refusal read reason and the zero-based failed_segment.
         A pass assumes the modeled scene and nominal tracking. Check the observed
         result of each move_both(**segment) before continuing.
         """
         if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 4:
             raise ValueError("candidates must contain 1 to 4 routes")
-        routes = []
+        routes, submitted = [], []
         for candidate in candidates:
+            if isinstance(candidate, dict):
+                if "segments" not in candidate or candidate.keys() - {"name", "segments"}:
+                    raise ValueError("a route dict requires segments and accepts an optional name")
+                if "name" in candidate and not isinstance(candidate["name"], str):
+                    raise ValueError("route name must be a string")
+                candidate = candidate["segments"]
             if not isinstance(candidate, (list, tuple)) or not 1 <= len(candidate) <= 4:
                 raise ValueError("each route must contain 1 to 4 segments")
+            submitted.append(candidate)
             route = []
             for segment in candidate:
                 if not isinstance(segment, dict) or set(segment) not in (
@@ -1078,7 +1125,7 @@ class RobodojoRobot(RobotBase):
                     raise ValueError("each segment requires left, right and optional contact")
                 route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in self.ARMS}})
             routes.append(route)
-        return self._preview_paths("preview_routes", {"candidates": routes}, candidates)
+        return self._preview_paths("preview_routes", {"candidates": routes}, submitted)
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         search = self._ledger.preview_search if search_candidates else None
@@ -1096,13 +1143,14 @@ class RobodojoRobot(RobotBase):
         if search is not None:
             search.record(results, routes, submitted, skill)
         self._ledger.record_previews(results, routes, starts=self._ledger.preview_starts, skill=skill)
-        return result
+        return _PreviewResult(result) if tool == "preview_both" else result
 
     @motion_command
     def move_both(self, left: dict, right: dict, *, contact: dict | None = None,
                   milestones: dict[str, int] | None = None) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
-        its own speed, omit arm), a gripper command with optional gap_mm,
+        its own speed, position_tol_mm and angle_tol_deg, omit arm),
+        a gripper command with optional gap_mm,
         or dict(hold=True) to preserve joints and squeeze
         (that side returns None).
         Both start together. A gripper command on a move applies from the
@@ -1111,6 +1159,7 @@ class RobodojoRobot(RobotBase):
         For independent outcomes pass milestones=dict(left=left_id, right=right_id).
         The mapping applies only to this call. A shared outcome is recorded once.
         Both paths check reach, table, arm separation and registered boxes.
+        A predicted miss on either side prevents both commands from starting.
         Pass contact once for the pair, as described in scene(). On refusal revise
         the paths. After partial motion inspect both hands before continuing.
         """
@@ -1153,9 +1202,10 @@ class RobodojoRobot(RobotBase):
         evidence of receiver contact. 'withdraw' moves the giver clear. Leave
         gap_mm and opening unset for full release when clear. With a partial release,
         confirm the giver's pads have disengaged before withdrawal.
-        Poses preserve grip. preview=True checks geometry only, without motion
-        or proof of contact. reached reports motion only. If holding is None,
-        release requires confirmed=True after verifying contact in the images.
+        Poses preserve grip and accept move_to tolerances. preview=True checks
+        geometry without motion or proof of contact. reached reports motion only.
+        If holding is None, release requires confirmed=True after verifying
+        contact in the images.
         After release verify retention before withdrawing or lifting.
         See scene() for intentional contact. Update the payload arm and offset
         after handover. Check clearance visually too.
@@ -1439,6 +1489,7 @@ __all__ = [
     "Home",
     "MOVE_TOL_DEG",
     "MOVE_TOL_M",
+    "MOVE_TOL_MM",
     "Move",
     "DualMove",
     "ObjectPose",

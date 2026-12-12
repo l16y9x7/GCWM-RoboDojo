@@ -7,6 +7,7 @@ import pytest
 from GCWM import robodojo
 from GCWM.arms import ArmToolkit
 from GCWM.openai_runtime import run_openai_agent
+from GCWM.preview_search import PreviewSearch
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
 
@@ -77,7 +78,11 @@ def station(tmp_path):
     return cell, backend
 
 
-@pytest.mark.parametrize("preview", ["robo.preview_both(**clear)", "robo.preview_routes([[clear]])"])
+@pytest.mark.parametrize("preview", [
+    "robo.preview_both(**clear)",
+    "robo.preview_routes([[clear]])",
+    "robo.preview_routes([dict(name='open', segments=[clear])])",
+])
 def test_preview_apis_share_collision_count_and_return_executable_route(station, preview):
     cell, backend = station
     result = cell(f"""{preview}
@@ -100,6 +105,34 @@ robo.move_both(**clear)
 """)
     assert len(backend.moves) == 1
     assert "preview_search" not in result
+
+
+def test_mixed_route_formats_keep_order_and_input(station):
+    cell, backend = station
+    cell("""
+options = [dict(name='detour', segments=[clear, blocked]), [clear], dict(segments=[blocked])]
+batch = robo.preview_routes(options)
+assert batch == robo.preview_routes([[clear, blocked], [clear], [blocked]])
+assert batch["routes"][0]["failed_segment"] == 1
+assert batch["routes"][1]["feasible"]
+assert batch["routes"][2]["failed_segment"] == 0
+assert options[0]["name"] == "detour" and options[0]["segments"][0]["right"]["gap_mm"] == 34
+""")
+    assert backend.candidates == 6 and not backend.moves
+
+
+@pytest.mark.parametrize("bad", [
+    {"name": "missing segments"}, {"segments": [], "name": "empty"},
+    {"segments": [_CLEAR] * 5}, {"segments": _CLEAR},
+    {"segments": [_CLEAR], "contact": {}}, {"segments": [_CLEAR], "name": 1},
+    {"segments": [{"left": {"hold": True}}]},
+])
+def test_invalid_route_wrapper_rejected_before_dispatch(bad):
+    backend = PreviewBackend()
+    robot = RobodojoOfficialColourRobot(backend)
+    with pytest.raises(ValueError):
+        robot.preview_routes([[_CLEAR], bad])
+    assert not backend.candidates and not backend.moves
 
 
 @pytest.mark.parametrize("change", ["robo.move_both(**clear)",
@@ -127,6 +160,37 @@ robo.move_both(**clear)
     assert result["preview_search"]["candidates_checked"] == backend.candidates == 32
     assert result["preview_search"]["feasible_route"] == [_CLEAR]
     assert not backend.moves
+
+
+@pytest.mark.parametrize("include_pass", [False, True])
+def test_search_counts_but_never_recommends_predicted_misses(station, monkeypatch, include_pass):
+    cell, backend = station
+
+    def preview(segments):
+        backend.candidates += 1
+        if "xyz" not in segments[-1]["right"]:
+            return dict(feasible=True, predicted_reached=True)
+        return dict(feasible=True, predicted_reached=False, failed_segment=len(segments) - 1,
+                    reason="pose outside tolerance")
+
+    monkeypatch.setattr(backend, "preview", preview)
+    monkeypatch.setattr(PreviewSearch, "MAX_CANDIDATES", 2 + int(include_pass))
+    result = cell(f"""robo.transfer("left", "approach", blocked["right"], preview=True)
+routes = [[clear, blocked]]
+if {include_pass}:
+    routes.append([clear])
+robo.preview_routes(routes)
+robo.preview_both(**clear)
+""")
+    search = result["preview_search"]
+    assert search["candidates_checked"] == backend.candidates == PreviewSearch.MAX_CANDIDATES
+    assert search["last_failure"]["failed_segment"] == 1
+    assert search["last_failure"]["reason"] == "pose outside tolerance"
+    assert not search["blockers"] and "feasible_skill" not in search
+    if include_pass:
+        assert search["feasible_route"] == [_CLEAR]
+    else:
+        assert "feasible_route" not in search and "pose" in search["next"]
 
 
 def test_time_limit_yields_after_completed_preview(station, monkeypatch):

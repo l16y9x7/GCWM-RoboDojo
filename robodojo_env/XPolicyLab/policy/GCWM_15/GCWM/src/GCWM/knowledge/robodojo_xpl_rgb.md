@@ -94,8 +94,7 @@ Home checks all registered boxes without contact exceptions.
 
 ## Unexpected outcomes
 
-- `move_to` allows 0.01 m and 5° error. For tighter fits compare `final_xyz`
-  to target before closing. A blocked push can still move the object.
+- Check the measured pose before closing. A blocked push can still move the object.
   For `ik_error` with zero steps, try shallower pitch, another route or hand.
 - `steps_used` counts shared native actions. Rejected pairs may return only
   a reason. If `truncated` is true, motion has ended.

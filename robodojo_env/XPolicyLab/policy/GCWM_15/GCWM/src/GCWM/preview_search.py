@@ -4,6 +4,11 @@ from collections import Counter
 from copy import deepcopy
 
 
+def preview_passed(result):
+    """Older backends only report whether a path is feasible."""
+    return result.get("feasible") is True and result.get("predicted_reached", True) is True
+
+
 class PreviewSearchStopped(BaseException):
     """Hand control back to the actor before dispatching another preview."""
 
@@ -63,11 +68,15 @@ class PreviewSearch:
                 f"A {self.feasible_skill} preview passed. If it meets the goal, continue with that "
                 "skill and its contact checks. Otherwise revise the approach."
             )
+        elif self.last_failure and self.last_failure.get("predicted_reached") is False:
+            self.stopped["next"] = (
+                "Adjust the pose or approach to meet both tolerances, then preview again."
+            )
         raise PreviewSearchStopped()
 
     def record(self, results, routes, submitted, skill):
         for index, result in enumerate(results):
-            if result.get("feasible"):
+            if preview_passed(result):
                 if skill:
                     self.feasible_skill = skill
                 elif self.feasible_route is None:
@@ -82,6 +91,8 @@ class PreviewSearch:
             self.last_failure = {
                 k: deepcopy(result[k]) for k in ("failed_segment", "reason", "collision") if k in result
             }
+            if result.get("feasible") and result.get("predicted_reached") is False:
+                self.last_failure["predicted_reached"] = False
             collision = result.get("collision") or {}
             key = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))
             if all(isinstance(v, str) and v for v in key):

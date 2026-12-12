@@ -797,6 +797,10 @@ moving side's `move_both` dictionary. Omit them for translation to keep the
 current wrist orientation. Turn only for reach, contact, clearance or a required pose.
 Grip commands apply at motion start. If release depends on arrival, open separately.
 
+`position_tol_mm` and `angle_tol_deg` can only tighten the defaults of 10 mm
+and 5°. Set them on `move_to` or alongside `xyz` in each arm's dictionary.
+Use the same limits for preview and execution.
+
 ## Arm coordination
 
 Move both arms in parallel when paths stay clear whichever finishes first.
@@ -836,7 +840,8 @@ Box solid parts separately to leave openings clear. Track a load with
 before checking retreat.
 
 For tight approaches, rank up to four routes including any preceding turn,
-approach and entry. Use the first feasible route in that ranked order.
+approach and entry. Discard routes that miss the pose limits.
+Use the first feasible route in that ranked order.
 Replan after drift, contact or support changes. For a recurring blocker,
 change the entry, direction or clearance.
 
@@ -847,11 +852,16 @@ and actual contact visually.
 
 - Set `preview_focus` when changing object or purpose. Recall earlier checks
   with `preview_history`.
-- `preview_both` checks one segment. Read `result["feasible"]`.
+- `preview_both` checks one segment. Proceed only if
+  `result["feasible"] and result["predicted_reached"]`. Read
+  `result["final_joints"]` only if you need the joint angles.
 - `preview_routes` checks ranked alternatives. Each route has 1–4 segments
   with `left`, `right` and optional `contact`. End at a support change.
-  Read `result["routes"][i]["feasible"]` in input order. `failed_segment`
-  is zero-based.
+  Require both `result["routes"][i]["feasible"]` and
+  `result["routes"][i]["predicted_reached"]`. `failed_segment` is zero-based.
+- For each `xyz` target, read `position_error_mm` and `angle_error_deg`
+  under `left` or `right`. Routes report each arm's maximum errors over
+  the checked segments. `approximate` flags a nearby IK solution.
 - For Transfer, Insert and Home use `preview=True` on the corresponding call.
 
 ## Motion rules
