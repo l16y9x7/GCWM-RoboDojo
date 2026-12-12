@@ -15,8 +15,9 @@ policy. SAM3 is used for text-conditioned image segmentation.
 
 ## Choosing a skill
 
-The prompt asks for a short dictionary before motion. One milestone may need
-several skills. Approach, routine transport and retreat are phases of the current skill.
+Start each skill with a short dictionary. On later calls for the same skill,
+report only new evidence, changed parameters or the next check. One milestone
+may need several skills. Approach, routine transport and retreat are phases of the current skill.
 For example, Pick names the contact and grip, Place names the destination and
 release condition, and Transfer changes which hand supports the object. Use
 live world coordinates or Python variables. The agent implements each intent
@@ -68,7 +69,7 @@ keep the protections and revise the approach or stage on safe support.
 | Ground an image pixel in the world | `robo.back_project(row, col, camera)` | Map a selected pixel ray to the visible world surface and return its 3D point. Thin parts, edges, or occlusion can make a pixel ambiguous; a segmentation centroid is usually a better target. |
 | Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path, speed=1, opening=None, gap_mm=None)` | Set speed from 0.05 to 1. Lower values subdivide the same joint path. With OPEN, request the total pad separation in gap_mm (up to 88 mm) or supply the raw opening fraction. Each moving side of `move_both` accepts the same options. |
 | Observe settling | `robo.wait(steps)` | Advance the simulation while holding both arms and repeating their grip commands. Returns steps used and whether the episode ended. |
-| Insert along an axis | `robo.insert(target, direction, depth, arm=arm, tip_offset=offset, preview=True)` | Name an entrance for SAM3 or supply its world position. Use two views or project onto a known entrance plane with `plane_point`. Orient and align the held tip first. Execute with `preview=False` and inspect seating before releasing. |
+| Insert along an axis | `robo.insert(target, direction, depth, arm=arm, paired_views=marks, step=s)` | For multiple mating features, register the reference tip with `held_tip(..., required_pairs=names)` and mark every tip and its entrance after the final adjustment. For a single tip use its world `tip_offset` or a registered tip. Supply the entrance's world position or its SAM3 description. After slip, stabilize and remeasure before retrying. Use `preview=True` to check the proposed motion and inspect seating before releasing. |
 | Consult an official example | `robo.demo()`, `robo.demo(frames=selected_frames)`, `robo.demo(start=first, end=last)` | Choose frames from the labelled grid or gripper events. Inspect the corresponding three-view frames and measure poses in the live scene. |
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None, *, gap_mm=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read raw feedback and estimated contact width when available. |
 | Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
@@ -90,7 +91,7 @@ keep the protections and revise the approach or stage on safe support.
 - For a fit, verify the depth and orientation of each independent seat and stability
   on release. If a support shifts, reopen only affected completed outcomes with
   `plan.recheck(ids, reason=...)` and verify them again from fresh evidence.
-- Use the head view to understand the overall scene and wrist views for close inspection.
+- Among stable, collision-free directions, prefer one that keeps the working feature and its target visible in the head view. Use wrist views for close inspection.
   Re-localize after contact or movement because earlier object coordinates may be stale.
 - Treat `locate` confidence, camera agreement, and diagnostic notes as part of its result.
   A single RGB view cannot determine the height of an arbitrary object without assumptions.

@@ -26,6 +26,9 @@ def test_prompt_example_registers_outcomes_with_harness_methods(episode_harness)
     state = namespace["plan"].show()
     milestones = state["milestones"]
     assert state["goal"] and milestones
+    shown = json.loads(re.search(r"```json\n(.*?)\n```", prompt, re.S).group(1))
+    fields = ("id", "name", "target", "evidence", "status")
+    assert [{key: item[key] for key in fields} for item in milestones] == shown
     assert [item["id"] for item in milestones] == list(range(1, len(milestones) + 1))
     assert all(item["target"] and item["evidence"] and item["critical"] for item in milestones)
     assert all(item["status"] in {"pending", "active"} for item in milestones)

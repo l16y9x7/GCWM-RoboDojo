@@ -16,6 +16,7 @@ import json
 import math
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -701,6 +702,146 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
     assert scene.step_count == 0
 
 
+def _insertion_views(robot, tips, entries):
+    return {
+        name: {cam: robot.project([tip, entries[name]], cam) for cam in ("cam_head", "cam_right_wrist")}
+        for name, tip in tips.items()
+    }
+
+
+@pytest.fixture
+def paired_insert(world, tmp_path):
+    scene, sam, _ = world
+    toolkit = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    assert robot.move_to([.25, -.15, .93], pitch=90, gripper=robot.CLOSE).reached
+    state = robot.state()
+    first = np.array(state.right.tcp_pos) - [0, 0, .04]
+    tips = {"first": first, "second": first + [.020, 0, 0]}
+    entries = {name: tip - [0, 0, .024] for name, tip in tips.items()}
+    views = _insertion_views(robot, tips, entries)
+    toolkit.state.on_delivery([dict(step=state.step, images=dict.fromkeys(views["first"]))])()
+    marks = {cam: pair[0] for cam, pair in views["first"].items()}
+    assert robot.held_tip("right", marks, required_pairs=list(tips), step=state.step)["status"] == "measured"
+    args = dict(target=entries["first"], direction=[0, 0, -1], depth=.01, pixel_error_px=.1, step=state.step)
+    return robot, toolkit, scene, tips, entries, args
+
+
+def test_paired_insert_requires_each_declared_feature(paired_insert):
+    robot, _, scene, tips, entries, args = paired_insert
+    views = _insertion_views(robot, tips, entries)
+    off = _insertion_views(robot, tips, {**entries, "second": entries["second"] + [0, .008, 0]})
+    steps_before = scene.step_count
+    for observation in (
+        {"paired_views": off},
+        {"paired_views": {"first": views["first"]}},
+        {"paired_views": {"first": views["first"], "second": views["first"]}},
+        {"views": views["first"]},
+        {"tip_offset": [0, 0, -.04]},
+        {},
+    ):
+        result = robot.insert(**args, **observation)
+        assert not result["feasible"] and result["steps_used"] == 0, result
+    assert scene.step_count == steps_before
+
+    # Lateral errors of opposite signs cancel if a controller uses the midpoint.
+    opposed = {name: entry + [0, dy, 0] for (name, entry), dy in zip(entries.items(), [.006, -.006])}
+    rejected = robot.insert(**{**args, "target": opposed["first"]},
+                            paired_views=_insertion_views(robot, tips, opposed))
+    assert not rejected["feasible"] and scene.step_count == steps_before
+
+    # The named reference remains first even when the observation mapping is reordered.
+    views = {"second": views["second"], "first": views["first"]}
+    plan = robot.insert(**args, paired_views=views, preview=True)
+    assert plan["feasible"] and scene.step_count == steps_before, plan
+    assert all(pair["aligned"] for pair in plan["pair_alignment"]["pairs"])
+    shallow = robot.insert(**{**args, "depth": plan["measurement"]["error_m"] / 2}, paired_views=views)
+    assert shallow["pair_alignment"]["aligned"] and "depth" in shallow["reason"]
+    assert not shallow["feasible"] and scene.step_count == steps_before
+    result = robot.insert(**args, paired_views=views)
+    assert result["reached"] and result["steps_used"] > 0, result
+    assert result["status"] == "needs_verification" and scene.step_count > steps_before
+
+
+def test_paired_insert_rechecks_at_endpoint_after_wrist_rotation(paired_insert):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    old_views = _insertion_views(robot, tips, entries)
+    before = robot.state().right
+    assert robot.move_to(before.tcp_pos, yaw=before.yaw + 12).reached
+    after = robot.state()
+    steps_before = scene.step_count
+    for label_step in (args["step"], after.step):
+        # Even relabelling the pixels with the new step cannot use undelivered views.
+        stale = robot.insert(**{**args, "step": label_step}, paired_views=old_views)
+        assert not stale["feasible"] and stale["steps_used"] == 0, stale
+    assert scene.step_count == steps_before
+
+    rotation = kin.rot_from_quat(after.right.eef_quat) @ kin.rot_from_quat(before.eef_quat).T
+    rotated = {name: after.right.tcp_pos + rotation @ (tip - before.tcp_pos) for name, tip in tips.items()}
+    views = _insertion_views(robot, rotated, entries)
+    toolkit.state.on_delivery([dict(step=after.step, images=dict.fromkeys(views["first"]))])()
+    # Turning around the first pin leaves it aligned while the second swings off its hole.
+    mismatch = robot.insert(**{**args, "step": after.step}, paired_views=views)
+    assert not mismatch["feasible"] and scene.step_count == steps_before, mismatch
+    assert robot.move_to(before.tcp_pos, yaw=before.yaw).reached
+    fixed = robot.state()
+    rotation = kin.rot_from_quat(fixed.right.eef_quat) @ kin.rot_from_quat(before.eef_quat).T
+    corrected = {name: fixed.right.tcp_pos + rotation @ (tip - before.tcp_pos) for name, tip in tips.items()}
+    views = _insertion_views(robot, corrected, entries)
+    toolkit.state.on_delivery([dict(step=fixed.step, images=dict.fromkeys(views["first"]))])()
+    plan = robot.insert(**{**args, "step": fixed.step}, paired_views=views, preview=True)
+    assert plan["feasible"], plan
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["reported-slip", "observed-slip"])
+def test_paired_insert_requires_new_tip_offset_after_slip(paired_insert, reported):
+    robot, _, scene, tips, entries, args = paired_insert
+    steps_before = scene.step_count
+    views = _insertion_views(robot, tips, entries)
+    # Axial slip preserves lateral alignment of both pairs and still invalidates the tip offset.
+    shifted = {name: tip + [0, 0, .012] for name, tip in tips.items()}
+    moved_views = _insertion_views(robot, shifted, entries)
+    if reported:
+        robot.held_tip("right", clear=True)
+    else:
+        drift = robot.insert(**args, paired_views=moved_views)
+        assert not drift["feasible"] and drift["steps_used"] == 0, drift
+    assert not robot.contact_view("right", tips["first"], args["target"])["feasible"]
+    for old in ({"paired_views": views}, {"tip_offset": [0, 0, -.04]}):
+        result = robot.insert(**args, **old)
+        assert not result["feasible"] and result["steps_used"] == 0, result
+
+    marks = {cam: pair[0] for cam, pair in moved_views["first"].items()}
+    assert robot.held_tip("right", {"cam_head": marks["cam_head"]}, step=args["step"])["status"] == "unknown"
+    updated = robot.held_tip("right", marks, step=args["step"])
+    assert updated["tip_offset"] == pytest.approx([0, 0, -.028])
+    assert not robot.insert(**args)["feasible"]
+    plan = robot.insert(**args, paired_views=moved_views, preview=True)
+    assert plan["feasible"] and scene.step_count == steps_before, plan
+
+
+def test_paired_insert_release_and_subsequent_single_tip_slip(paired_insert):
+    robot, toolkit, _, tips, _, args = paired_insert
+    robot.set_gripper("right", robot.OPEN)
+    robot.set_gripper("right", robot.CLOSE)
+    args["step"] = robot.state().step
+    offset = [0, 0, -.04]
+    plan = robot.insert(**args, tip_offset=offset, preview=True)
+    assert plan["feasible"], plan
+    robot.held_tip("right", clear=True)
+    for extra in ({"tip_offset": offset}, {}):
+        stopped = robot.insert(**args, **extra)
+        assert not stopped["feasible"] and stopped["steps_used"] == 0
+    tip = tips["first"] + [0, 0, .012]
+    marks = {cam: robot.project(tip, cam) for cam in ("cam_head", "cam_right_wrist")}
+    assert robot.held_tip("right", marks, step=args["step"])["status"] == "unknown"
+    toolkit.state.on_delivery([dict(step=args["step"], images=dict.fromkeys(marks))])()
+    assert robot.held_tip("right", marks, step=args["step"])["status"] == "measured"
+    assert not robot.insert(**args, tip_offset=offset, preview=True)["feasible"]
+    current = robot.insert(**args, use_held_tip=True, preview=True)
+    assert current["feasible"] and current["estimated_tip_xyz"] == pytest.approx(tip)
+
+
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():
     adapter = get_adapter("robodojo_xpl_rgb")
     reference = api_reference(adapter.robot_cls)
@@ -1137,6 +1278,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     ]
     sent: list[dict[str, Any]] = []
     openings = []
+    tool_schemas = []
 
     def transport(api_key):
         def post(url, body, timeout_s):
@@ -1147,7 +1289,8 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
                                      if "actor_claim" in context else
                                      {"approved": True, "reason": "The obstruction prevents further progress."})
                 return 200, {"choices": [{"message": {"content": verdict}, "finish_reason": "stop"}]}
-            openings.append(list(body["messages"][0]["content"]))
+            openings.append(deepcopy(body["messages"][0]["content"]))
+            tool_schemas.append(json.dumps(body["tools"], ensure_ascii=False))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
             return (200, replies.pop(0)) if replies else (400, "unexpected request")
 
@@ -1199,7 +1342,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert "before writing milestones" in demo_label["text"]
     assert "LIVE opening" in live_label["text"] and "OFFICIAL DEMO" in demo_label["text"]
     assert live["type"] == reference["type"] == "image_url"
-    assert live != reference and openings[1] == openings[0]
+    assert live != reference
+    assert openings[0] == openings[1] == openings[2]
+    assert tool_schemas[0] == tool_schemas[1] == tool_schemas[2]
     assert base64.b64decode(reference["image_url"]["url"].split(",")[1]) == demo.getvalue()
     saved = json.loads((out / "messages.json").read_text(encoding="utf-8"))[0]["content"]
     assert saved[3] == demo_label

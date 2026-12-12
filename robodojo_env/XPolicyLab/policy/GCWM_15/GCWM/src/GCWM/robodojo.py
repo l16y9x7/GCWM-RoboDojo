@@ -1000,11 +1000,8 @@ class RobodojoRobot(RobotBase):
             pitch / yaw / roll: the orientation to arrive with, degrees (the
                 class docstring defines them).  An angle left None keeps its
                 current value, so a plain position move does not turn the
-                gripper.  With an EMPTY open gripper the fingers are
-                interchangeable, so the pose turned half a turn about the
-                pointing direction may be taken when it needs less joint
-                travel (``note`` says so; yaw / roll then read 180 off);
-                holding something, the pose is taken exactly as asked.
+                gripper. An explicit roll is part of the required pose,
+                including with an empty gripper.
             path: ``"auto"`` (default), ``"line"`` (straight line or nothing)
                 or ``"joint"`` (swing the joints: fewer actions, but the grasp
                 point does not follow a line: not near objects).

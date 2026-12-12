@@ -45,7 +45,7 @@ def observer_pose(robot, arm, points, reference):
         plan = robot.preview_both(**pair)
         if not plan.get("feasible"):
             continue
-        # Empty-hand IK can choose a half-turn. Check the actual planned wrist.
+        # Check view quality using the wrist pose reached by the plan.
         q = plan["final_joints"][arm]
         flange = kin.fk(arm, q)
         actual = sight.wrist_view([*flange[:3, 3], *kin.quat_wxyz(flange[:3, :3])])
@@ -57,15 +57,64 @@ def observer_pose(robot, arm, points, reference):
                 reason="No feasible view among the shortlisted wrist paths")
 
 
-def alignment_action(measurement, predicted, entry, axis, tolerance, previous):
+def pair_alignment(measurements, tolerance):
+    """Check every declared tip/opening correspondence using fresh approach_gap results."""
+    pairs = []
+    landmarks = []
+    for index, measurement in enumerate(measurements):
+        pair = dict(index=index, aligned=False)
+        pairs.append(pair)
+        # A gap within axial uncertainty still has a usable lateral fit at the mouth.
+        # Weak parallax, bad pixel matches and stale steps return no position bound.
+        if "position_error_m" not in measurement:
+            pair["reason"] = measurement.get("reason", "Unresolved landmarks")
+            continue
+        position_error = measurement["position_error_m"]
+        lateral_error = measurement["lateral_error_m"]
+        drift = measurement["lateral_offset_m"]
+        points = np.array([measurement["tip_xyz"], measurement["surface_xyz"]])
+        bounds = np.asarray(measurement["position_errors_m"])
+        if not (np.isfinite(points).all() and np.isfinite(bounds).all()
+                and np.isfinite([drift, position_error, lateral_error]).all()):
+            pair["reason"] = "Unresolved landmark geometry"
+            continue
+        pair.update(lateral_offset_m=drift, lateral_error_m=lateral_error,
+                    position_error_m=position_error)
+        if drift + lateral_error <= tolerance:
+            pair["aligned"] = True
+        else:
+            pair["reason"] = "Lateral offset plus measurement uncertainty exceeds tolerance"
+        for other, locations, errors in landmarks:
+            # The model must mark a distinct physical feature and entrance for each pair.
+            unresolved = np.linalg.norm(points - locations, axis=1) <= bounds + errors
+            if np.any(unresolved):
+                feature = "tips" if unresolved[0] else "entrances"
+                reason = f"Indistinguishable {feature} in pairs {other['index'] + 1} and {index + 1}"
+                other.update(aligned=False, reason=reason)
+                pair.update(aligned=False, reason=reason)
+        landmarks.append((pair, points, bounds))
+    if not pairs:
+        return dict(aligned=False, pairs=pairs, reason="Supply all tip/entrance pairs")
+    for pair in pairs:
+        if not pair["aligned"]:
+            reason = f"Pair {pair['index'] + 1}: {pair['reason']}"
+            return dict(aligned=False, pairs=pairs, reason=reason)
+    return dict(aligned=True, pairs=pairs)
+
+
+SLIPPED_TIP = "Tip moved relative to the gripper. Stabilize the grasp and remeasure with held_tip in two current views"
+
+
+def alignment_action(measurement, predicted, entry, axis, tolerance, previous, *, paired=False):
     """One feedback action per observed endpoint. Do not move sideways in contact."""
     tip = np.asarray(measurement["tip_xyz"])
     centre = np.asarray(measurement["surface_xyz"])
     error = measurement["position_error_m"]
-    if error >= tolerance:
-        return "stop", "Measurement uncertainty exceeds the insertion tolerance"
     if np.linalg.norm(tip - predicted) > tolerance + error:
-        return "stop", "Tip moved relative to the gripper. Inspect the grasp"
+        return "stop", SLIPPED_TIP
+    lateral_error = measurement["lateral_error_m"] if paired else error
+    if lateral_error > tolerance or (not paired and error == tolerance):
+        return "stop", "Measurement uncertainty exceeds the insertion tolerance"
     if np.linalg.norm(centre - entry) > tolerance + error:
         return "stop", "Entrance moved or the selected landmark changed"
     delta = centre - tip
@@ -77,11 +126,11 @@ def alignment_action(measurement, predicted, entry, axis, tolerance, previous):
             return "stop", "Inspect the insertion result before a new attempt"
         if previous["phase"] == "retreat" and gap <= previous["gap"] + error:
             return "stop", "Withdrawal made no measurable progress"
-        if previous["phase"] == "align" and drift >= previous["drift"] - error:
+        if previous["phase"] == "align" and drift >= previous["drift"] - lateral_error:
             return "stop", "Lateral correction made no measurable progress"
-    if drift + error <= tolerance:
+    if drift + lateral_error <= tolerance:
         return "advance", None
-    if drift <= error or drift > 5 * tolerance:
+    if drift <= lateral_error or drift > 5 * tolerance:
         return "stop", "Lateral offset is unresolved or too large for a local correction"
     if previous and previous["count"] >= 2:
         return "stop", "Local correction budget spent"

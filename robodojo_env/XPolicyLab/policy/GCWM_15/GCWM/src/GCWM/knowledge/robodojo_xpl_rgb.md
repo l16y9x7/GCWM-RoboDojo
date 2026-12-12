@@ -1,9 +1,5 @@
 # Operating knowledge for RoboDojo
 
-Use the current views, measured poses and task description to choose actions.
-The dimensions and tolerances below describe this robot. Treat estimates as
-approximate, especially near contact.
-
 ## Coordinates and contact geometry
 
 - World positions are metres. Positive x goes right in the head view, positive
@@ -19,11 +15,9 @@ approximate, especially near contact.
   points away (+y), +90 left (-x). Roll rotates the fingers around that
   direction. A level gripper at roll 0 closes horizontally. Straight down,
   yaw sets the closing line counterclockwise from +x as seen from above,
-  and roll reads 0. Omitted angles retain their current values. Joint readings
-  are radians and `eef_quat` uses [w, x, y, z].
-- With an empty open gripper the planner may exchange the fingers by a half
-  turn. Read the actual angles and `note` before using the pose. When turning
-  a held object, account for its swept volume and wrist joint travel.
+  and roll reads 0. Omitted angles keep their values. Omit all three for
+  translation alone. When turning a load, check its swept volume and wrist travel.
+  Joint readings are radians and `eef_quat` uses [w, x, y, z].
 
 ## Commands and measured state
 
@@ -34,10 +28,12 @@ approximate, especially near contact.
   KEEP (0) repeats the previous command, including a partial opening. Maintain
   closure during transport. A grip command supplied with a move takes effect
   at the start. Use a separate command for a release that depends on arrival.
-- Request total separation with `gripper=robo.OPEN, gap_mm=span_mm` (up to 88).
-  Check the measured clearance on both sides as the fingers enter. Close only
-  after inspecting alignment at grasp depth. Raw openings depend on the controller. After closure,
-  `width_m` estimates contact span and `holding=None` is uncertain. Verify visually.
+- With `gripper=robo.OPEN`, `gap_mm` sets the total pad separation (max 88 mm).
+  At entry, use at least `upper_width + 2 * (centering_error + clearance_per_side)`,
+  all in millimetres. Measure width along the closing axis. Keep both outer
+  finger faces clear on entry. At grasp depth, check both pads straddle the target.
+  Raw opening depends on the controller. After closure, `width_m` estimates
+  contact span. If `holding=None`, check the grasp visually.
 - Near contact use `path="line"` for a controlled approach, lift or withdrawal.
   Omit `speed` for normal travel (default 1). A lower value on move_to or a
   moving side of move_both adds steps along the same path. `robo.wait(steps)`
@@ -59,18 +55,25 @@ approximate, especially near contact.
   Use `"gripper"` for fingers, `start=0` for a short move out of contact.
   Table contact is load-only. Home keeps grip and checks all boxes, plus
   optional one-call `avoid=[(min_xyz, max_xyz), ...]`.
-- For insertion, orient first. Preview `robo.insert(target, direction, depth,
-  tip_offset=offset, arm=arm, preview=True)`. Use an entrance xyz or name
-  the opening for SAM (two views, or supply plane_point). In world metres,
-  offset runs from TCP to the leading tip. Direction points inward. Check
-  the match. For a rigid load, register its visible tip after a test lift with
-  `robo.held_tip(arm, {camera: rc, ...}, step=N)`; use `use_held_tip=True`
-  after turning. If off centre, call Insert with current `views={camera:
-  [tip_rc, entrance_rc], ...}, step=N` on a clear path. Reobserve after
-  each withdrawal or lateral correction. If evidence stays weak or progress
-  stops, use the existing recovery review. Inspect seating before release. Depth and
-  lateral error assume a rigid grasp and the supplied entrance. For a staged
-  release request a gap slightly wider than the held span.
+- Insert takes an inward world `direction` and `depth` in metres from the
+  entrance. Supply the entrance xyz or name the opening for SAM (two views
+  or a known `plane_point`). For one tip, `tip_offset` is the world vector in
+  metres from TCP to tip. For measured alignment, register the rigidly held
+  tip after the test lift with `robo.held_tip(arm, views=tip_marks, step=s)`,
+  marking its original pixels in two current views. For multiple pairs, add
+  `required_pairs=names` with distinct names and the reference tip first.
+- At stand-off after the final adjustment, mark each tip and its matching
+  entrance in at least two calibrated views from the same current step.
+  For one pair pass `views={camera: [tip_rc, entrance_rc], ...}, step=s`.
+  For multiple pairs set `marks[name][camera] = [tip_rc, entrance_rc]` for
+  every pair, then call
+  `robo.insert(target, direction, depth, arm=arm, paired_views=marks, step=s)`
+  with the reference entrance as `target`. Set `pixel_error_px` to the marking
+  uncertainty and `tolerance` within the tightest clearance. If any pair is
+  unclear or misaligned, improve the view or realign and re-mark all pairs.
+  After slip or regrasp, call `robo.held_tip(arm, clear=True)`, stabilize the
+  grasp and register the tip and pair names again from fresh views. Check
+  each seat before release. For staged release, open just beyond the held span.
 - `steps_used` counts native actions, shared for paired moves. A rejected
   pair can have a reason and no side results. If `truncated` is true, motion
   has ended. There is one episode, so recover in place while it is active.

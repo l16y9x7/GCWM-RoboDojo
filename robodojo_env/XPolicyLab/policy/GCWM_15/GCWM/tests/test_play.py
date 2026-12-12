@@ -90,9 +90,9 @@ def test_fixed_prompt_is_shared_across_tasks_and_layouts():
         assert instruction in description and instruction not in fixed
         return fixed
 
-    assert render("private_a", 987651, "Lift the target.") == render(
-        "private_b", 987652, "Leave the target supported."
-    )
+    fixed = render("private_a", 987651, "Lift the target.")
+    assert fixed == render("private_b", 987652, "Pour water into the container.")
+    assert "pour" not in fixed.lower()
 
 
 def test_contract_reports_missing_packages_without_restricting_imports(tmp_path, monkeypatch):
@@ -147,28 +147,31 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "## Plan and act" in contract
     assert "partial credit" in flat and "highest attainable tier" in flat
     assert "all-or-nothing" in flat and "full goal" in flat
-    assert "independent observations for the same decision in one Python call" in flat
+    assert "independent observations for one decision in a single call" in flat
     assert "robo.inspect_views(panels)" in flat and "stable measurements" in flat
-    assert "compare plausible matches and fit geometry in one cell" in flat
+    assert "compare matches and fit geometry in the same cell" in flat
     assert "request a view that distinguishes them" in flat
     assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
     assert "rank up to four routes" in flat and "robo.preview_routes(candidates)" in flat
-    assert "turn, approach and entry" in flat and "Use the first feasible route" in flat
+    assert "Keep the current wrist orientation for translation" in flat
+    assert "Omit `pitch`, `yaw` and `roll` unless reach, contact, clearance or the required final pose" in flat
+    assert "visible together in `cam_head` throughout the motion" in flat
+    assert "preceding turn when the approach requires one" in flat and "first feasible route in that ranked order" in flat
     assert "also_frame" in flat and "robo.approach_gap(..., previous=before)" in flat
     assert "check each independent contact" in flat
     assert "gripper-only side takes dict(gripper=robo.OPEN) or CLOSE" in flat
     assert "before the first tool call" not in contract
-    assert "interpret an image or review before proceeding" in flat
+    assert "End the call when you need to see the result" in flat
     assert '"skill":"Pick","phase":"approach"' in flat and '"check":' in flat
     assert '"grasp_xyz":"p"' in flat and "point_2d" not in flat
     assert '"grasp_depth_m":"d"' in flat and "along the entry direction" in flat
     assert "Use that midpoint as `grasp_xyz`" in flat
     assert "within the parent skill" in flat
-    assert "skill dictionary as your own execution guide" in flat
+    assert "skill dictionary guides your actions" in flat
     assert "using only the listed APIs" in flat
-    assert "implement Pick with arm motions and gripper commands" in flat
+    assert "Implement Pick with arm motions and gripper commands" in flat
     assert "even with reached=True" in flat and "reopens a regressed milestone" in flat
     assert "Read the diagnosis before choosing the next action" in flat
     assert "verify.check(milestone_id, ok=False, evidence=...)" in flat
@@ -176,12 +179,15 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "MoveTo" not in flat and "fixed base" in flat
     assert "Transfer, Insert and Home" in flat and "robo.transfer(giver, stage" in flat
     assert "robo.handoff" not in flat and "robo.preview_home" not in flat
-    assert "only new evidence" in flat and "changed args" in flat
+    assert "only a changed decision, milestone status or new evidence" in flat
+    assert "If nothing changed, call the tool directly" in flat
     assert "offset_below_grasp" in contract and "stop lifting or carrying" in flat
     assert "from opposite sides" in contract
     assert "Plan back from release" in flat and "reach both poses" in flat
     assert "closing axis across opposing faces" in flat and "visible pad contacts" in flat
-    assert "open slightly wider than the target" in flat and "Keep that gap through the approach" in flat
+    assert "upper width estimate" in flat and "centering uncertainty plus clearance on each side" in flat
+    assert "outer faces of both open fingers along the entire entry path" in flat
+    assert "Keep that gap through the approach" in flat
     assert "Close in a separate command" in flat and "both pads straddle the target at grasp depth" in flat
     assert "support the far end with the free hand" in flat
     assert "Hold is a support role" in flat and "robo.hold(arm, active=False)" in flat
@@ -194,7 +200,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "first sign of trouble by step and frame" in flat
     assert "If the view is unclear, inspect another angle" in flat
     assert "'close' keeps the giver gripping" in flat
-    assert "robo.demo()" in flat and "reference scenes" in flat
+    assert "robo.demo()" in flat and "Measure poses in the live scene" in flat
     assert "robo.demo(frames=" in flat and "start/end/count" in flat and "gripper events" in flat
     assert "robo.demo(frames=selected_frames)" in flat and '"arm":"<chosen hand>"' in flat
     assert "measurement error and tracking deviation" in flat
@@ -209,7 +215,9 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "do not open, withdraw or home" in flat
     assert "both arms are home" not in flat and "fully open" not in flat
     assert "### Insert, Transfer and Home" in contract
-    assert "See the tip relative to the entrance before insertion" in contract
+    assert "match each leading feature to its own entrance in two current views" in flat
+    assert "required_pairs" in contract and "paired_views" in contract
+    assert "only when all pairs are visible and aligned within clearance, including measurement uncertainty" in flat
     assert "max_context_images" not in contract
     assert "head view and both wrist views" not in contract
     assert "vertically downward orientation" not in contract

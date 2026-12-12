@@ -89,12 +89,14 @@ def approach_gap(observations, direction, pixel_error_px):
     tip, surface = fit["xyz"]
     delta = surface - tip
     gap = float(delta @ axis)
-    # Local sensitivity of the axial measurement to a pixel change in each view.
+    # Local sensitivity of the reconstructed separation to a pixel change in each view.
     # Include both landmark-picking error and the observed reprojection residual.
     increment = 1e-5
     offsets = np.eye(3) * increment
+    lateral_projection = np.eye(3) - np.outer(axis, axis)
     axial_errors = []
-    position_error = 0.0
+    lateral_errors = []
+    position_errors = []
     for xyz, residuals in zip(fit["xyz"], fit["error_px"]):
         jacobian = np.vstack([
             ((project(view, xyz + offsets) - project(view, xyz - offsets)) / (2 * increment)).T
@@ -103,10 +105,14 @@ def approach_gap(observations, direction, pixel_error_px):
         inverse = np.linalg.pinv(jacobian)
         pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
         axial_errors.append(float(np.abs(axis @ inverse) @ pixel_bounds))
-        position_error += float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
+        position_bound = float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
+        position_errors.append(position_bound)
+        lateral_bound = np.linalg.norm(np.abs(lateral_projection @ inverse) @ pixel_bounds)
+        lateral_errors.append(min(position_bound, float(lateral_bound)))
     lateral = delta - gap * axis
     error = sum(axial_errors)
-    result.update(gap_m=gap, error_m=error, position_error_m=position_error,
+    result.update(gap_m=gap, error_m=error, position_error_m=sum(position_errors),
+                  position_errors_m=position_errors, lateral_error_m=sum(lateral_errors),
                   direction=axis.tolist(), axial_errors_m=axial_errors,
                   tip_xyz=tip.tolist(), surface_xyz=surface.tolist(),
                   lateral_offset_m=float(np.linalg.norm(lateral)), lateral_delta_xyz=lateral.tolist())

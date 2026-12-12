@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import zlib
 from collections.abc import Sequence
+from itertools import combinations
 from typing import Any
 
 import numpy as np
@@ -115,7 +116,7 @@ RIM_PX = 3
 ROUGH_MATCH = 0.9
 PROBE_REACH_PX = 2.5
 PROBE_TABLE_SHARE = 0.25
-#: ``move_pose`` may take the half-turned pose (fingers swapped) only with a gripper this open.
+#: Only suggest a half-turn for an empty jaw this open, and only during preview.
 OPEN_FOR_HALF_TURN = 0.9
 
 
@@ -304,12 +305,13 @@ def _pose_summary(arm: str, q: Sequence[float]) -> dict[str, Any]:
 
 
 def _target(arm: str, q: Sequence[float], xyz, pitch, yaw, roll) -> tuple[np.ndarray, tuple]:
-    cur = kin.angles(kin.fk(arm, q)[:3, :3])
+    current_rotation = kin.fk(arm, q)[:3, :3]
+    cur = kin.angles(current_rotation)
     want = tuple(
         float(v) if v is not None else c for v, c in zip((pitch, yaw, roll), cur, strict=True)
     )
     t = np.eye(4)
-    t[:3, :3] = kin.orientation(*want)
+    t[:3, :3] = current_rotation if (pitch, yaw, roll) == (None, None, None) else kin.orientation(*want)
     t[:3, 3] = [float(v) for v in xyz]
     return t, want
 
@@ -624,9 +626,8 @@ def move_pose(
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
 
     ``pitch`` / ``yaw`` / ``roll`` in degrees (:mod:`.robodojo_kinematics`); an angle left None
-    keeps its current value, so a plain position move no longer turns the wrist.  The two
-    fingers are interchangeable, so the target turned half a turn about the pointing axis is
-    tried too and the one needing less joint travel is taken.  ``path``: ``"line"`` moves the
+    keeps its current value. A position-only move preserves the measured orientation.
+    To turn the wrist, request the new roll explicitly. ``path``: ``"line"`` moves the
     grasp point along a straight line (waypoints every 2 cm or 8 degrees, each solved from the
     last), ``"joint"`` swings the joints straight to the solution, ``"auto"`` takes the line and
     falls back to the swing when the line cannot be followed.  Nothing moves when the target is
@@ -646,8 +647,7 @@ def move_pose(
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
-        opening=opening, supporting=(arm in getattr(primitives, "_holds", {})
-                                     or arm in (scene or {}).get("payloads", {})),
+        opening=opening,
     )
     if not ways:
         return result
@@ -706,30 +706,22 @@ def move_pose(
 
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
-    *, speed=1.0, opening=None, supporting=False
+    *, speed=1.0, opening=None
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
     target, want = _target(arm, q, xyz, pitch, yaw, roll)
-    flipped, _ = _target(arm, q, xyz, want[0], want[1], want[2] + 180.0)
-    # The fingers are interchangeable only while they hold nothing: with an object in the hand
-    # the half-turned pose turns the object (172 of 3373 moves made holding something arrived
-    # turned 180 degrees: pours tipped the wrong way, a laptop stood up upside down).
-    empty = not supporting and _opening(state, arm) >= OPEN_FOR_HALF_TURN and (
-        grip is None or grip >= OPEN_FOR_HALF_TURN
-    )
-    options = []
-    first_why: str | None = None
-    for t in (target, flipped) if empty else (target,):
-        ways, taken, why, note = _plan(arm, q, t, path, start_joints)
-        if why is None:
-            travel = float(np.sum(np.abs(np.asarray(ways[-1]) - np.asarray(q))))
-            # an exact solution beats a near miss
-            options.append((note is not None, travel, ways, taken, t, note))
-        elif first_why is None or first_why.startswith("out of reach"):
-            first_why = why
+    ways, taken, why, note = _plan(arm, q, target, path, start_joints)
+    # A joint-space fallback can reach the right endpoint after rolling en route.
+    rotation = target[:3, :3]
+    if ways and kin.rotation_error(kin.fk(arm, q)[:3, :3], rotation) <= ARRIVE_DEG:
+        if any(kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) > ARRIVE_DEG for way in ways):
+            why = "the path would change the requested approach orientation; try a different pre-approach"
+    elif ways and note and roll is not None:
+        if kin.rotation_error(kin.fk(arm, ways[-1])[:3, :3], rotation) > ARRIVE_DEG:
+            why = "the nearest reachable pose misses the requested wrist orientation"
     result: dict[str, Any] = {
         "arm": arm,
         "target_xyz": [round(v, 4) for v in xyz],
@@ -742,10 +734,10 @@ def _prepare_move(
         "steps_used": 0,
         "path": None,
     }
-    if not options:
-        if first_why and first_why.startswith("out of reach"):
+    if why is not None:
+        if why.startswith("out of reach"):
             alts = _alternatives(arm, q, xyz, want, start_joints)
-            first_why += (
+            why += (
                 "; reachable instead: " + ", or ".join(alts)
                 if alts
                 else "; nothing close is reachable either: use the other arm or move the object"
@@ -759,20 +751,13 @@ def _prepare_move(
                 kin.rotation_error(kin.fk(arm, q)[:3, :3], target[:3, :3]), 1
             ),
             reached=False,
-            ik_error=first_why,
+            ik_error=why,
         )
         return [], target, grip, result
-    _near, _travel, ways, taken, goal, note = min(options, key=lambda o: (o[0], o[1]))
     result["path"] = taken
-    if goal is flipped:
-        half = (
-            "took the pose turned half a turn about the pointing direction (the empty "
-            "fingers are interchangeable): yaw / roll read 180 off"
-        )
-        note = f"{note}; {half}" if note else half
     if note:
         result["note"] = note
-    return _timed_path(q, ways, speed), goal, grip, result
+    return _timed_path(q, ways, speed), target, grip, result
 
 
 def _finish_move(state, result, xyz, goal, final_q, steps, *, check_lag):
@@ -872,8 +857,7 @@ def _grip_result(state, arm, command, before, steps, status, joint_feedback):
 def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
                  *, handoff: dict | None = None, scene=None, contact=None) -> dict[str, Any]:
     """Run the same path checks as move_both without sending any actions."""
-    return _pair(primitives, start_joints, left, right, preview=True, handoff=handoff,
-                 scene=scene, contact=contact)
+    return _preview_pair(primitives, start_joints, left, right, handoff=handoff, scene=scene, contact=contact)
 
 
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
@@ -913,6 +897,45 @@ class _RouteProjection:
                     self._holds[arm] = target[arm], previous if command is None else command
 
 
+def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None, contact=None, projection=None):
+    checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact)
+    result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
+    if result["feasible"]:
+        return result
+
+    # Diagnose from the same route segment. A suggested pose must pass the paired
+    # path and obstacle checks, but must never advance the caller's projection.
+    source = projection if projection is not None else primitives
+    state = projection.state if projection is not None else primitives._last_obs["state"]
+    specs = {"left": left, "right": right}
+    alternative_rolls = {}
+    for arm, spec in specs.items():
+        if ("xyz" not in spec or arm in getattr(source, "_holds", {})
+                or arm in (scene or {}).get("payloads", {}) or arm in getattr(source, "_uncertain_grips", {})):
+            continue
+        opening = spec.get("opening", _command(spec.get("gripper", 0)))
+        if opening is None:
+            opening = _keep(source, state, arm)
+        if min(_opening(state, arm), opening) < OPEN_FOR_HALF_TURN:
+            continue
+        roll = spec.get("roll")
+        if roll is None:
+            roll = kin.angles(kin.fk(arm, _joints(state, arm))[:3, :3])[2]
+        alternative_rolls[arm] = float(roll) % 360.0 - 180.0
+
+    for count in range(1, len(alternative_rolls) + 1):
+        for arms in combinations(alternative_rolls, count):
+            proposed = {**specs, **{a: {**specs[a], "roll": alternative_rolls[a]} for a in arms}}
+            trial = _pair(primitives, start_joints, **proposed,
+                          projection=_RouteProjection(source, state), **checks)
+            if trial["feasible"]:
+                rolls = ", ".join(f"{a} roll={alternative_rolls[a]:.2f}" for a in arms)
+                result["reason"] += (f"; a half-turn passes preflight with {rolls}. "
+                                     "Preview an explicit turn in clearance before entry.")
+                return result
+    return result
+
+
 def preview_routes(primitives, start_joints, candidates, *, scene=None):
     state = _obs(primitives)["state"]
     results = []
@@ -928,8 +951,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None):
                     summary.update(feasible=False, failed_segment=index,
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
-            result = _pair(primitives, start_joints, **segment, preview=True, handoff=None,
-                           scene=scene, projection=projected)
+            result = _preview_pair(primitives, start_joints, **segment, scene=scene, projection=projected)
             if not result["feasible"]:
                 summary.update(result, failed_segment=index)
                 break
@@ -962,10 +984,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     for a, spec in specs.items():
         primitives._check_cancelled()
         if "xyz" in spec:
-            paths[a], goals[a], grips[a], details[a] = _prepare_move(
-                state, start_joints, a, **spec,
-                supporting=a in held or a in (scene or {}).get("payloads", {})
-            )
+            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **spec)
             if not paths[a]:
                 return refused(f"{a}: {details[a]['ik_error']}")
         else:

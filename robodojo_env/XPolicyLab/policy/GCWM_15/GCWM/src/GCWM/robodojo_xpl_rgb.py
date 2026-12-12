@@ -172,6 +172,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         super().__init__(backend, ledger=ledger)
         self._held_points = {}
         self._alignment = {}
+        self._insert_pairs = {}
+        self._slipped_grasps = set()
         self._supporting = set()
         self._grasp_checks = {}
 
@@ -287,6 +289,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 opening = spec.get("gripper") == self.OPEN
                 if opening and payload.get("steps_used", 0):
                     self._supporting.discard(arm)
+                    released = spec.get("opening", 1.) == 1. or (kwargs.get("handoff") or {}).get("stage") == "release"
+                    if released and not payload.get("blocked") and not payload.get("truncated"):
+                        self._insert_pairs.pop(arm, None)
+                        self._slipped_grasps.discard(arm)
                     if arm in sized_open:
                         self._grasp_checks.setdefault(arm, _PrecisionGrasp())
                     check = self._grasp_checks.get(arm)
@@ -334,27 +340,56 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 check.evidence_epoch = None
             raise
 
-    def held_tip(self, arm, views=None, *, step=None, clear=False):
+    def _check_insert_views(self, cameras, step):
+        if type(step) is not int or step != self.state().step:
+            raise ValueError("Mark the features in images from the current numbered endpoint")
+        for camera in cameras:
+            self._shown_camera(camera, step, None)
+
+    def _invalidate_tip(self, arm):
+        self._held_points.pop(arm, None)
+        self._alignment.pop(arm, None)
+        self._slipped_grasps.add(arm)
+
+    def held_tip(self, arm, views=None, *, step=None, clear=False, required_pairs=None):
         """After a confirmed rigid grasp, register one visible leading point using
         {camera: original (row,col)} from two or more views at this numbered step.
-        Without views, predict its xyz after moving/turning. On slip use clear=True.
+        For multiple mating features, list their distinct labels in required_pairs.
+        Register the tip of the first pair. Its entrance is the insert target.
+        A full opening or transfer release ends the registration. Without views, predict the tip
+        after moving/turning. On slip use clear=True, then remeasure the same tip
+        in two current views once the grasp is stable.
         """
         import numpy as np
         from .hosts import robodojo_kinematics as kin
 
         arm = _arm(arm)
+        if required_pairs is not None:
+            if (not isinstance(required_pairs, (list, tuple)) or len(required_pairs) < 2
+                    or any(not isinstance(k, str) or not k.strip() for k in required_pairs)
+                    or len(set(required_pairs)) != len(required_pairs)):
+                raise ValueError("List a distinct label for every mating pair, reference tip first")
+            labels = tuple(required_pairs)
+            prior = self._insert_pairs.get(arm)
+            if prior and (labels[0] != prior[0] or not set(prior).issubset(labels)):
+                raise ValueError("Keep the registered reference tip and all mating pairs for this grasp")
+            if views is None or clear:
+                raise ValueError("Declare required_pairs when registering the visible reference tip")
+            self._insert_pairs[arm] = labels
+        if clear:
+            self._invalidate_tip(arm)
+            return dict(status="cleared")
         state = self.state()
         wrist = state.arm(arm)
         rotation = kin.rot_from_quat(wrist.eef_quat)
-        if clear or views is not None:
+        if views is not None:
             self._held_points.pop(arm, None)
             self._alignment.pop(arm, None)
-        if clear:
-            return dict(status="cleared")
-        if views is not None:
             if not isinstance(views, dict) or step != state.step or len(views) < 2:
                 return dict(status="unknown", reason="Mark the same point in two current views")
             try:
+                if arm in self._insert_pairs or arm in self._slipped_grasps:
+                    self._check_insert_views(views, step)
                 fit = self.triangulate([(cam, _floats(rc, 2, "pixel"), step) for cam, rc in views.items()])
             except ValueError as exc:
                 return dict(status="unknown", reason=str(exc))
@@ -364,11 +399,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._held_points[arm] = (local, wrist.gripper)
         record = self._held_points.get(arm)
         if record is None:
-            return dict(status="unknown", reason="Register the visible tip after confirming the grasp")
+            return dict(status="unknown", reason="Register the visible reference tip with held_tip in two current views after confirming the grasp")
         local, opening = record
         if abs(wrist.gripper - opening) > .05:
-            self._held_points.pop(arm)
-            self._alignment.pop(arm, None)
+            self._invalidate_tip(arm)
             return dict(status="unknown", reason="Jaw opening changed; confirm and remeasure the tip")
         offset = rotation @ local
         return dict(status="measured" if views is not None else "predicted", step=state.step,
@@ -383,7 +417,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         from .contact import observer_pose
 
         arm = _arm(arm)
-        if arm in self._supporting or arm in self._held_points or arm in self.scene()["payloads"]:
+        if (arm in self._supporting or arm in self._held_points or arm in self._slipped_grasps
+                or arm in self._insert_pairs or arm in self.scene()["payloads"]):
             return dict(feasible=False, reason="Observer hand is supporting a load")
         if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
             raise ValueError("Use a distinct stationary reference camera")
@@ -561,7 +596,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self, target, direction, depth: float, *, arm: str = "right",
         tip_offset=None, plane_point=None, camera: str = "cam_head",
         min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003,
-        preview: bool = False, use_held_tip=False, views=None, step=None, pixel_error_px=2.,
+        preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.,
         contact: dict | None = None,
     ) -> dict:
         """Advance an already oriented, aligned tip along an inward world vector.
@@ -570,7 +605,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         of the opening itself. For text, give a point on its plane perpendicular
         to direction to project the mask centre from camera. Otherwise match mask
         centres across views. Inspect detections before trusting their identity.
-        Reuse a checked entry_xyz if the stationary opening becomes occluded.
+        For a single tip the checked entry_xyz of a stationary opening may be reused.
 
         tip_offset is the current world vector from TCP to the leading tip.
         depth is measured inward from the entrance. Both grips and wrist attitude
@@ -579,6 +614,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         rigid tip. For measured correction also supply views={camera: [tip_rc,
         entrance_rc]} and their current step. One call may withdraw, centre, or
         advance. Re-mark after each correction. Allow at most two correction motions.
+        For multiple mating features register required_pairs with held_tip and pass
+        paired_views={label: {camera: [tip_rc, entrance_rc], ...}, ...} for every
+        pair at this step after the final pose adjustment. Use the first pair's
+        entrance as target. A missing, unresolved or misaligned pair stops motion.
         tolerance bounds lateral error and tracking error. speed is as in move_to.
         contact (see scene()) applies only to the insertion stroke. Measured
         withdrawal and centring corrections keep all registered boxes active.
@@ -592,9 +631,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if not 0 < length < math.inf:
             raise ValueError("direction must be a nonzero inward world vector")
         axis = [v / length for v in vector]
+        labels = self._insert_pairs.get(arm)
+        if labels:
+            if not isinstance(paired_views, dict) or set(paired_views) != set(labels):
+                return self._insert_stop(f"Mark every registered pair in paired_views: {', '.join(labels)}", preview)
+            if views is not None or tip_offset is not None:
+                return self._insert_stop("Use paired_views and the registered reference tip for this grasp", preview)
+        elif paired_views is not None:
+            return self._insert_stop("Register the reference tip and required_pairs with held_tip first", preview)
+        if arm in self._slipped_grasps and tip_offset is not None:
+            return self._insert_stop("After slip, remeasure with held_tip and use the registered offset", preview)
         if (use_held_tip or views is not None) and tip_offset is not None:
             raise ValueError("Use a registered tip or supply tip_offset, not both")
-        if views is not None or use_held_tip:
+        if views is not None or use_held_tip or labels or arm in self._slipped_grasps:
             held = self.held_tip(arm)
             if held["status"] != "predicted":
                 return self._insert_stop(held["reason"], preview)
@@ -627,8 +676,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     speed=speed, tolerance=tolerance)
         if contact is not None:
             args["contact"] = contact
+        if labels:
+            return self._paired_insert(args, labels, paired_views, step, pixel_error_px, held, preview)
         if views is not None:
-            return self._measured_insert(args, views, step, pixel_error_px, held, preview)
+            measurement = self.approach_gap(views, axis, step=step, pixel_error_px=pixel_error_px)
+            return self._measured_insert(args, measurement, held, preview)
         if preview:
             result = self._preview_paths("preview_insert", args, skill="insert")
         else:
@@ -645,20 +697,50 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return dict(primitive="insert", preview=preview, status="needs_verification",
                     feasible=False, reached=False, steps_used=0, reason=reason)
 
-    def _measured_insert(self, args, views, step, pixel_error_px, held, preview):
+    def _paired_insert(self, args, labels, views, step, pixel_error_px, held, preview):
+        from .contact import pair_alignment
+
+        cameras = set()
+        for label in labels:
+            marks = views[label]
+            if not isinstance(marks, dict) or len(marks) < 2:
+                return self._insert_stop(f"Mark {label} and its own entrance in two distinct current views", preview)
+            cameras.update(marks)
+        try:
+            self._check_insert_views(cameras, step)
+            measurements = [self.approach_gap(views[label], args["direction"], step=step, pixel_error_px=pixel_error_px)
+                            for label in labels]
+        except ValueError as exc:
+            return self._insert_stop(str(exc), preview)
+        check = pair_alignment(measurements, args["tolerance"])
+        for label, pair in zip(labels, check["pairs"]):
+            pair["label"] = label
+        result = self._measured_insert(args, measurements[0], held, preview, pair_check=check)
+        return {**result, "pair_alignment": check}
+
+    def _measured_insert(self, args, m, held, preview, *, pair_check=None):
         import numpy as np
-        from .contact import alignment_action
+        from .contact import SLIPPED_TIP, alignment_action
 
         arm, axis = args["arm"], np.asarray(args["direction"])
-        m = self.approach_gap(views, axis, step=step, pixel_error_px=pixel_error_px)
         if "position_error_m" not in m:
             return self._insert_stop(m["reason"], preview)
-        old = self._alignment.get(arm)
+        # Multi-feature strokes require new observations of every pair for each
+        # advance. Only the single-tip controller carries local correction history.
+        paired = pair_check is not None
+        old = None if paired else self._alignment.get(arm)
         entry = np.asarray(args["entry_xyz"] if old is None else old["entry"])
         if old and (np.linalg.norm(entry - args["entry_xyz"]) > args["tolerance"]
                     or not np.allclose(axis, old["axis"]) or old["depth"] != args["depth"]):
             return self._insert_stop("Target changed. Recheck grasp and register the tip again", preview)
-        phase, action = alignment_action(m, held["xyz"], entry, axis, args["tolerance"], old)
+        phase, action = alignment_action(m, held["xyz"], entry, axis, args["tolerance"], old, paired=paired)
+        if phase == "stop" and action == SLIPPED_TIP:
+            self._invalidate_tip(arm)
+        elif paired and not pair_check["aligned"]:
+            return {**self._insert_stop(pair_check["reason"], preview), "measurement": m}
+        elif paired and m["error_m"] >= args["depth"]:
+            return {**self._insert_stop("Improve the reference view to resolve the requested depth", preview),
+                    "measurement": m}
         if phase == "stop":
             return {**self._insert_stop(action, preview), "measurement": m}
         count = old["count"] if old else 0
@@ -678,9 +760,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                               correction_reached=move.reached, reason=move.reason)
             result.update(reached=False)
         if not preview:
-            self._alignment[arm] = dict(entry=entry, axis=axis, depth=args["depth"], phase=phase,
-                                        count=count + int(phase != "advance"), gap=m["gap_m"],
-                                        drift=m["lateral_offset_m"])
+            if not paired:
+                self._alignment[arm] = dict(entry=entry, axis=axis, depth=args["depth"], phase=phase,
+                                            count=count + int(phase != "advance"), gap=m["gap_m"],
+                                            drift=m["lateral_offset_m"])
             self._ledger.pause_motion("insert", result.get("reason") or "Inspect contact in fresh views")
         return {**result, "steps_used": result.get("steps_used", 0), "phase": phase,
                 "primitive": "insert", "preview": preview, "measurement": m,

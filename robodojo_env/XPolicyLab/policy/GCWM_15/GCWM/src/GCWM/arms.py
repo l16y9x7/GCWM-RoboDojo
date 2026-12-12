@@ -283,8 +283,8 @@ class ArmToolkit:
         main = {
             "name": "python",
             "description": (
-                "Run Python in the persistent session with robo. End the call to receive "
-                "new motion images. Inspect the preview before querying originals in a later call."
+                "Run Python with robo in a persistent session. When the call returns a camera "
+                "overview, use it to choose any original views you need next."
             ),
             "input_schema": {
                 "type": "object",
@@ -739,43 +739,32 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Plan and act
 
-Compare the live scene with any demo for hand roles, support and release cues.
-Inspect plan-changing details before motion; use live geometry, since demo poses
-belong to reference scenes. `robo.demo()` recalls the grid. Choose frame numbers
-from its tiles or gripper events, then use `robo.demo(frames=selected_frames)` or
-start/end/count (zero-based, inclusive, up to 8 frames).
+Use the demo for hand roles, support and release cues. Measure poses in the live
+scene. `robo.demo()` shows the grid. Choose frames from its tiles or gripper
+events with `robo.demo(frames=selected_frames)` or start/end/count (zero-based,
+inclusive, up to 8 frames).
 
-Each reply pairs a decision with its Python call.
-1. Report only new evidence or changed milestone status. Omit an empty update.
-2. Describe each skill's roles and intent once. Fill this pattern from the live scene:
+1. Describe a new skill once, using the live scene:
    `{"milestone":2,"skill":"Pick","phase":"approach","args":{"arm":"<chosen hand>","object":"<target>","grasp_part":"<contact feature>","entry":"<approach direction>","grasp_depth_m":"d","grasp_xyz":"p","closing_axis":"<direction across contacts>"},"check":"both pads aligned with the chosen contacts"}`
-   On continuation use one line with ID, skill, phase, changed args and next check.
-   Keep exact numeric parameters in Python; do not repeat them in prose or
-   reprint the full dictionary. For queries, state only the purpose.
-3. Gather independent observations for the same decision in one Python call.
-   Reuse the latest overview and stable measurements. Request needed views
-   together with `robo.inspect_views(panels)` (up to 6 panels). Once features
-   are marked, compute measurements, compare plausible matches and fit geometry
-   in one cell. Use intermediate numbers to select or reject candidates in
-   Python. Return the quantity needed for the decision and its uncertainty.
-   If matches remain ambiguous, request a view that distinguishes them.
-4. Chain checks and motions when Python can branch on measured results. End
-   the call when you need to interpret an image or review before proceeding,
-  e.g. after the final approach for a precision grasp, after a test lift,
-  or before releasing a precisely placed object.
-   A successful preview of unchanged targets and starts can lead directly to
-   execution in the same call. Do not return just to ask whether to execute.
-   Stop the chain on refusal, partial motion, unexpected contact or review.
-5. Assign returned motion and verification results to variables. They are
-   included in tool feedback; do not print them or leave them as the final
-   expression. Print only new calculations or decision-relevant differences.
+   On later calls, report only a changed decision, milestone status or new
+   evidence. If nothing changed, call the tool directly. Keep numeric arguments in Python.
+2. Gather independent observations for one decision in a single call. Reuse the
+   latest overview and stable measurements. Request up to six views together
+   with `robo.inspect_views(panels)`. Once features are marked, compare matches
+   and fit geometry in the same cell. Return the estimate and its uncertainty.
+   If matches are ambiguous, request a view that distinguishes them.
+3. Branch on measured results in Python. After a successful preview, execute
+   in the same call if the start and target are unchanged. Stop on refusal,
+   partial motion, unexpected contact or review. End the call when you need to
+   see the result before proceeding, including after a precision approach or
+   test lift and before a precision release.
+4. Assign motion and verification results to variables. The tool returns them
+   automatically. Print only new calculations needed for the decision.
 
 ## Skills
 
-Use the skill dictionary as your own execution guide. It runs nothing.
-Translate its parameters into Python using only the listed APIs. For example,
-implement Pick with arm motions and gripper commands. Never infer a method
-from a skill name or pass the whole dictionary to the robot.
+The skill dictionary guides your actions. Execute it in Python using only the
+listed APIs. Implement Pick with arm motions and gripper commands.
 
 Keep approach, lift, routine transport, turning and retreat within the parent skill.
 Choose contact, direction, support and an observable effect. Use relevant args.
@@ -788,8 +777,8 @@ Choose contact, direction, support and an observable effect. Use relevant args.
   load-bearing contact, the access or relative motion the working hand needs,
   and the release cue. The supporting hand can carry or turn the object
   while the other hand acts.
-- Push, Pull, Press, Open, Close need contact, stroke or stop cue and any brace.
-  Pour needs opening, tilt and stop cue. Adapt other intents as needed.
+- For other contact skills, specify where to act, how to move, what needs
+  support and when to stop.
 - Transfer, Insert and Home have dedicated methods `robo.transfer`, `robo.insert`
   and `robo.home`. Follow their signatures. preview=True only checks feasibility.
 - `robo.move_to` moves an arm on this fixed base. Use it directly for a
@@ -807,6 +796,11 @@ replan the affected side and pair again when their paths are independent.
 Take turns if paths conflict or one action needs the other's result.
 For a shared load, follow Carry below. On a clear route, move a verified load directly
 above its destination. Reassess after contact, lift, release or transfer.
+Keep the current wrist orientation for translation. Omit `pitch`, `yaw` and
+`roll` unless reach, contact, clearance or the required final pose calls for a turn.
+Among stable routes with enough clearance, prefer one that keeps the working
+feature and its target visible together in `cam_head` throughout the motion.
+Account for occlusion by the wrist, forearm or load.
 If contact will hide an edge, position a free wrist with `robo.contact_view`
 before entry. Include the far contact in `also_frame`, inspect visibility and
 keep that view through contact. With both hands occupied, pause for another
@@ -820,10 +814,11 @@ On release clear the load, protect the placed object and check the retreat.
 
 Use `robo.preview_both` for one uncertain segment. Before turning for a tight
 approach, rank up to four routes and call `robo.preview_routes(candidates)` once.
-Each route includes the turn, approach and entry as ordered pairs of arm targets.
+Each route includes the approach and entry as ordered pairs of arm targets.
+Include a preceding turn when the approach requires one.
 When a milestone covers several objects or contact goals, set `robo.preview_focus(target, purpose)` before previewing each one.
 If the history shows the same blocker, change the entry, approach direction or clearance before retrying.
-Use the first feasible route; replan on drift, new contact or changed support.
+Use the first feasible route in that ranked order. Replan on drift, new contact or changed support.
 Inspect both outcomes. Grip commands act at motion start. A stationary side
 takes dict(hold=True); a gripper-only side takes dict(gripper=robo.OPEN) or CLOSE.
 Moving sides take move_to args without arm. KEEP requires xyz.
@@ -869,20 +864,24 @@ At the release cue, once the load is supported and the other arm is clear, use
   or the target shifted, use `robo.approach_gap` on fresh views before advancing.
   If the sign is unresolved, use `robo.contact_view` with a free wrist. Check
   the proposed path, then re-mark both features after moving the observer.
-- Before entry, open slightly wider than the target at the grasp site along
-  the closing axis. Leave clearance on both sides, enough for alignment
-  uncertainty. Keep that gap through the approach. Specifying the opening arms
-  the precision check. With a default opening, call `robo.grasp_check(arm)`
-  before a tight, partly hidden or previously missed grasp. End the entry call and compare the target
-  with a fixed scene feature. If the open fingers shifted or turned it, stop,
-  back out with the jaws open and realign to its new pose. Close in a separate command once
-  both pads straddle the target at grasp depth. For a precision grasp, use the
-  latest action's numbered view. Identify each pad's opposing face and their
-  overlap at grasp depth, then call `robo.grasp_check(arm, step=s, camera=cam,
-  pads=(first_pad_text, second_pad_text), depth=overlap_text, aligned=True)`.
-  All three descriptions are strings. Use one view or one per pad from that step.
-  If either side is hidden or only the tips reach, keep the jaws open. Inspect
-  another angle or realign, then check the new view. For off-centre loads, grip nearer the
+- Set the opening for the widest section along the closing axis. Start with the
+  upper width estimate and add centering uncertainty plus clearance on each side.
+  Check the outer faces of both open fingers along the entire entry path. If
+  space is tight, refine the width and center or change the approach or grasp site.
+  Keep that gap through the approach. Turn in free space before entry and hold
+  that orientation through closure. If preview suggests a half-turn, preview the
+  explicit turn and entry together before moving.
+- Specifying an opening arms the precision check. With a default opening, call
+  `robo.grasp_check(arm)` before a tight, partly hidden or previously missed grasp.
+  End the entry call. If the target shifted against a fixed reference, back out
+  with the jaws open and realign to its new pose. Close in a separate command
+  once both pads straddle the target at grasp depth. For a precision grasp,
+  identify each pad's opposing face and their overlap in the latest action's
+  numbered view (or one view per pad from that step). Submit
+  `robo.grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, second_pad_text),
+  depth=overlap_text, aligned=True)`. All three descriptions are strings. If
+  either side is hidden or only the tips reach, keep the jaws open, inspect
+  another angle or realign, then check again. For off-centre loads, grip nearer the
   centre of mass, support the far end with the free hand or pivot on a
   stable support.
 - After closing, make a small test lift or a short pull along a clear path at
@@ -934,8 +933,9 @@ edge exposed. Separate release from the next approach; locate a lost object agai
 
 ### Placement
 
-For a tight fit, align angle and offset outside the opening. Advance in short
-strokes. Mark the same [pad, load] features before and after; compare their
+When mating features must enter corresponding openings along an axis, use Insert
+for the entry. For a tight fit, align outside the opening and use short strokes.
+Mark the same [pad, load] features before and after; compare their
 axial travel with `robo.approach_gap(..., previous=before)`. If the load stalls,
 slips or catches on one side, pause with support and remeasure before advancing.
 For an open placement, descend to support height plus the pad-to-bottom offset.
@@ -946,10 +946,16 @@ release; if a contact is hidden, change view or measure the axial gap. Keep vali
 
 ### Insert, Transfer and Home
 
-- See the tip relative to the entrance before insertion. Brace a moving receiver.
-  For a required entry path, keep a view from before and after crossing.
-  When releasing, ease the grip in place and check the object against the receiver.
-  If it tips or slides, keep it supported and realign. Withdraw once it holds its pose.
+- Brace a moving receiver. After the final pose adjustment, verify the entry
+  direction and match each leading feature to its own entrance in two current
+  views. For multiple pairs, register `required_pairs` and submit every match
+  together in `paired_views`. Start the inward stroke only when all pairs are
+  visible and aligned within clearance, including measurement uncertainty.
+  Otherwise hold clear, change view or realign, then recheck all pairs. If the
+  load shifts in the jaws, stabilize it and remeasure the TCP-to-tip offset
+  before rechecking. For a required entry path, keep views before and after
+  crossing. Ease the grip in place. Support and realign a slipping load.
+  Withdraw once the load holds its pose relative to the receiver.
 - Transfer in shared reach. Plan both contacts and space for pads, opening and
   retreat, often from opposite sides. In tight clearance, measure from the receiver's
   pad to the exposed grasp site before closing. Confirm support before the giver opens.
@@ -1033,14 +1039,12 @@ FEEDBACK_NOTES = {
         "Python returns stdout, errors and the final expression. Motion feedback includes "
         "the last action's outcome, measured TCP xyz (metres) and "
         "gripper openings (0–1) where available. Use these with the overview. Read robo.state() "
-        "for additional fields. Milestone reviews are returned automatically. "
-        "Assign motion and verify results to variables; print only new decision-relevant values."
+        "for additional fields. Milestone reviews are returned automatically."
     ),
     "rich": (
         "The tool returns stdout, stderr, the exception if any, the value of "
         "a trailing expression, the ledger of primitive calls made during "
-        "the call and the robot state. Milestone reviews are returned automatically. "
-        "Assign motion and verify results to variables; print only new decision-relevant values."
+        "the call and the robot state. Milestone reviews are returned automatically."
     ),
 }
 

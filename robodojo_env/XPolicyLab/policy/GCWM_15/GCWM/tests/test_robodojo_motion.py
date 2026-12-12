@@ -363,16 +363,65 @@ def test_move_pose_points_down_over_a_spot_and_holds_the_other_arm(sim):
     assert _now(env, "right")[:3, 0] == pytest.approx((0, 0, -1), abs=0.09)
 
 
-def test_move_pose_takes_the_half_turned_grasp_when_it_is_nearer(sim):
+def test_bottle_pick_preserves_roll_from_pregrasp_to_closure(sim):
     env, prims, start = sim
-    first = tools.move_pose(prims, start, [0.25, -0.15, 0.90], arm="right", pitch=90, yaw=0)
-    assert first["reached"]
-    wrist = env.joints["right"][5]
-    again = tools.move_pose(prims, start, [0.25, -0.15, 0.90], arm="right", pitch=90, yaw=180)
-    # the same fingers, swapped: no half turn of the wrist
-    assert again["reached"] and again["steps_used"] <= tools.SETTLE_ACTIONS
-    assert env.joints["right"][5] == pytest.approx(wrist, abs=0.3)
-    assert "half a turn" in again["note"]
+    hold = {"hold": True}
+    # v108 dustbin L0 yellow bottle: the old planner picked roll=180 at this open pregrasp.
+    pregrasp = dict(xyz=[.209, -.239, .85], pitch=5, yaw=90, roll=0, gripper=-1, opening=.907)
+    want = kin.orientation(5, 90, 0)
+    preview = tools.preview_both(prims, start, hold, pregrasp)
+    assert preview["feasible"] and not env.actions
+    planned = kin.fk("right", preview["final_joints"]["right"])
+    assert kin.rotation_error(planned[:3, :3], want) < 1
+    assert tools.move_both(prims, start, hold, pregrasp)["reached"]
+    assert kin.rotation_error(_now(env, "right")[:3, :3], want) < 1
+
+    count = len(env.actions)
+    # At the recorded final entry a joint-space swing can meet the endpoint
+    # but cannot hold this wrist orientation throughout the approach.
+    long_entry = dict(xyz=[.124, -.239, .872], path="auto")
+    preview = tools.preview_both(prims, start, hold, long_entry)
+    assert not preview["feasible"] and "orientation" in preview["reason"]
+    assert not tools.move_both(prims, start, hold, long_entry)["reached"]
+    assert len(env.actions) == count
+    # Omit all angles for the straight entry, then close without moving the wrist.
+    entry = dict(xyz=[.15, -.239, .85], path="line")
+    assert tools.move_both(prims, start, hold, entry)["reached"]
+    env.block["right"] = .45
+    assert tools.grip(prims, "right", 1)["holding"]
+    for action in env.actions[count:]:
+        rotation = kin.fk("right", action["right_arm_joint_state"])[:3, :3]
+        assert kin.rotation_error(rotation, want) < 2
+
+
+def test_preview_reports_half_turn_as_an_alternative_only(sim):
+    env, prims, start = sim
+    hold = {"hold": True}
+    arm, joints, _ = RECORDED[-1]
+    env.joints[arm] = joints.copy()
+    pose = _now(env, arm)
+    xyz = (kin.tcp(pose) - [.04, 0, 0]).tolist()
+    pitch, yaw, roll = kin.angles(pose[:3, :3])
+    target = dict(xyz=xyz, pitch=pitch, yaw=yaw, roll=roll + 180, path="line")
+
+    preview = tools.preview_both(prims, start, hold, target)
+    assert not preview["feasible"] and "right roll=0" in preview["reason"]
+    route = tools.preview_routes(prims, start, [[dict(left=hold, right=target)]])["routes"][0]
+    assert not route["feasible"] and route["failed_segment"] == 0
+    assert "right roll=0" in route["reason"]
+    actual = tools.move_both(prims, start, hold, target)
+    assert not actual["reached"] and actual["steps_used"] == 0
+    single = tools.move_pose(prims, start, arm=arm, **target)
+    assert not single["reached"] and single["steps_used"] == 0
+    assert not env.actions
+    assert tools.preview_both(prims, start, hold, {**target, "roll": roll})["feasible"]
+
+    # A nearly open gripper can still support a wide load. Its two orientations
+    # are physically different; preview must not suggest exchanging the jaws.
+    prims._holds = {}
+    tools.hold(prims, arm)
+    loaded = tools.preview_both(prims, start, hold, target)
+    assert not loaded["feasible"] and "right roll=0" not in loaded["reason"]
 
 
 def test_move_pose_never_swaps_the_fingers_of_a_gripper_that_holds_something(sim):
