@@ -396,6 +396,18 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(any(event.get('images') for event in replay['events']))
         self.assertEqual(store.simulation_frames('batch-new', 'sim-new', 1)['frames'][0]['sim_step'], 17)
 
+    def test_opening_system_text_stays_separate_from_the_task_and_later_turns(self):
+        self.write("messages.json", [
+            {"role": "system", "content": "Control the robot."},
+            {"role": "user", "content": [{"type": "text", "text": "## Task\nMove the object."}]},
+            {"role": "assistant", "content": "Planning."},
+            {"role": "user", "content": "New observation."},
+        ])
+        events = self.store.replay(self.batch, self.record)["events"]
+        self.assertEqual(events[0], {"type": "user", "text": "## Task\nMove the object.",
+                                     "system_text": "Control the robot.", "images": []})
+        self.assertEqual(events[2], {"type": "user", "text": "New observation.", "images": []})
+
     def test_finished_replay_recovers_prompt_and_picks_up_late_transcript(self):
         agents = self.base / "agents"
         run = agents / "run"

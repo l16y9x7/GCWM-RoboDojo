@@ -1038,7 +1038,7 @@ class RobodojoRobot(RobotBase):
         return self._readonly("hold", {"arm": _arm(arm), "active": active})
 
     def preview_both(self, left: dict, right: dict, *, contact: dict | None = None) -> dict:
-        """Optional read-only check with the same inputs as move_both. Returns feasible
+        """Check move_both paths and contact without milestone assignments. Returns feasible
         and either a refusal reason or joint_targets per arm and paired_targets.
         Counts exclude settling and retries. See scene() for registered geometry.
         """
@@ -1099,7 +1099,8 @@ class RobodojoRobot(RobotBase):
         return result
 
     @motion_command
-    def move_both(self, left: dict, right: dict, *, contact: dict | None = None) -> DualMove:
+    def move_both(self, left: dict, right: dict, *, contact: dict | None = None,
+                  milestones: dict[str, int] | None = None) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
         its own speed, omit arm), a gripper command with optional gap_mm,
         or dict(hold=True) to preserve joints and squeeze
@@ -1107,9 +1108,8 @@ class RobodojoRobot(RobotBase):
         Both start together. A gripper command on a move applies from the
         first frame. Omit it to keep the previous command. The shorter path holds.
 
-        Example for a clear withdrawal and an independent approach
-        robo.move_both(left=dict(xyz=withdraw, path="line"),
-                       right=dict(xyz=approach, path="line"))
+        For independent outcomes pass milestones=dict(left=left_id, right=right_id).
+        The mapping applies only to this call. A shared outcome is recorded once.
         Both paths check reach, table, arm separation and registered boxes.
         Pass contact once for the pair, as described in scene(). On refusal revise
         the paths. After partial motion inspect both hands before continuing.
@@ -1117,9 +1117,9 @@ class RobodojoRobot(RobotBase):
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
         if contact is not None:
             specs["contact"] = contact
-        return self._run_pair(specs)
+        return self._run_pair(specs, milestones=milestones)
 
-    def _run_pair(self, specs: dict) -> DualMove:
+    def _run_pair(self, specs: dict, *, milestones=None) -> DualMove:
         def build(p):
             def side(arm):
                 if p.get(arm) is None:
@@ -1135,7 +1135,7 @@ class RobodojoRobot(RobotBase):
                 collision=p.get("collision"),
             )
 
-        return self._stateful("move_both", specs, build)
+        return self._stateful("move_both", specs, build, milestones=milestones)
 
     @motion_command
     def transfer(

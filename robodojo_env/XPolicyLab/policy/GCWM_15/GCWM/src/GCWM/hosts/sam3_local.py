@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -47,11 +48,18 @@ class Segmented:
 
 
 def _timing_event(event: str, **fields: Any) -> None:
-    print(json.dumps({
+    # Python cells capture both sys.stdout and sys.stderr for model feedback.
+    # Keep telemetry on the host stream, even when segmentation runs inside a cell.
+    stream = sys.__stdout__ or sys.__stderr__
+    if stream is None:
+        return
+    line = json.dumps({
         "event": event,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         **fields,
-    }, ensure_ascii=False, separators=(",", ":")), flush=True)
+    }, ensure_ascii=False, separators=(",", ":"))
+    stream.write(line + "\n")
+    stream.flush()
 
 
 def _array(value: Any) -> np.ndarray:

@@ -33,7 +33,7 @@ from functools import wraps
 from typing import Any, ClassVar
 
 from ._backend import (
-    Backend, EpisodeFinished, GraspEvidenceRequired, Ledger, ToolError, raise_for_error, unwrap,
+    Backend, EpisodeFinished, Ledger, MotionPaused, ToolError, VisualEvidenceRequired, raise_for_error, unwrap,
 )
 
 
@@ -46,8 +46,9 @@ def motion_command(method):
             self._ledger.require_motion_allowed()
         try:
             return method(self, *args, **kwargs)
-        except GraspEvidenceRequired as exc:
-            self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm, evidence_issue=exc.issue)
+        except VisualEvidenceRequired as exc:
+            self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm,
+                                      evidence_issue=exc.issue, evidence_kind=exc.kind)
             raise
         except Exception as exc:
             if not preview:
@@ -338,8 +339,19 @@ class RobotBase:
         tool: str,
         kwargs: dict[str, Any],
         build: Callable[[dict[str, Any]], Any],
+        *,
+        milestones: dict[str, int] | None = None,
     ) -> Any:
         self._guard()
+        bind = self._ledger.bind_action
+        if milestones is not None and bind is None:
+            raise ValueError("Explicit milestones require an active episode plan.")
+        # Resolve the assignment before dispatch. Never forward plan IDs to the simulator.
+        try:
+            check = bind(tool, kwargs, milestones) if bind else None
+        except ValueError as exc:
+            self._ledger.pause_motion("milestone_assignment", str(exc))
+            raise MotionPaused() from exc
         record = self._ledger.open(tool, kwargs, stateful=True)
         steps_before = self._backend.env_steps()
         started = time.perf_counter()
@@ -353,7 +365,6 @@ class RobotBase:
             raise_for_error(tool, payload)
             result = build(payload)
             record.ok = True
-            return result
         except BaseException as exc:
             record.error = f"{type(exc).__name__}: {exc}"
             raise
@@ -363,6 +374,16 @@ class RobotBase:
             if steps_before is not None and steps_after is not None:
                 record.env_steps = max(0, steps_after - steps_before)
             self._ledger.commit(record)
+        # Commit first so a failed motion keeps its original pause and measurements.
+        if check is not None:
+            try:
+                check(record, result)
+            except Exception as exc:
+                # The action already ran. A bookkeeping failure must not suggest a retry.
+                record.summary["recording_error"] = type(exc).__name__
+                self._ledger.pause_motion(tool, "Action returned but progress logging failed. Inspect before continuing.",
+                                          record.summary.get("step"))
+        return result
 
 
 __all__ = ["RobotBase", "ToolError"]

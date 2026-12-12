@@ -33,6 +33,9 @@ def compact_feedback_output(reply: dict[str, Any]) -> dict[str, Any]:
     repeated = set(references)
     if reports and (key := _key(reports)) is not None:
         repeated.add(key)
+    notices = reply.get("milestone_notices") or []
+    if notices:
+        repeated.update(key for notice in [*notices, notices] if (key := _key(notice)) is not None)
     motion = reply.get("motion")
     if isinstance(motion, dict) and (key := _key(motion)) is not None:
         repeated.add(key)

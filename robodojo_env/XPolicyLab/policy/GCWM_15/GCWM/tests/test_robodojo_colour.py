@@ -19,11 +19,12 @@ import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from GCWM._backend import EpisodeFinished
+from GCWM._backend import ContactEvidenceRequired, EpisodeFinished
 from GCWM.arms import ArmToolkit
 from GCWM.hosts import robodojo_kinematics as kin
 from GCWM.hosts import robodojo_native as native
@@ -407,6 +408,16 @@ def test_failed_finish_hold_reports_error_without_finishing(world, tmp_path, mon
     assert tools.finish is None
 
 
+def _witness_insert(robot, entries):
+    """Place the fixture's observing camera over the contacts for this delivered frame."""
+    step, camera = robot.state().step, "cam_left_wrist"
+    view = sight.head_view()
+    robot._backend.toolkit.state.on_delivery([dict(step=step, images={camera: None})])()
+    with patch.object(robot, "_view", return_value=view):
+        edges = {name: robot.project(point, camera) for name, point in entries.items()}
+        assert robot.contact_check("right", "insert", step=step, camera=camera, edges=edges)["status"] == "ready"
+
+
 def test_insert_sam_plane_multiview_and_refusals(world, tmp_path):
     scene, sam, _ = world
     robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
@@ -415,7 +426,7 @@ def test_insert_sam_plane_multiview_and_refusals(world, tmp_path):
         robot.insert("the cube", [0, 0, 0], .01)
     missing = robot.insert("absent", **args)
     assert not missing["feasible"] and not missing["detections"]
-    plane = robot.insert("the cube", plane_point=[0, 0, .8], **args)
+    plane = robot.insert("the cube", plane_point=[0, 0, .8], preview=True, **args)
     assert list(plane["detections"]) == ["cam_head"]
     assert plane["entry_xyz"][2] == pytest.approx(.8)
     assert not plane["reached"] and "Align" in plane["reason"]
@@ -450,6 +461,7 @@ def test_insert_from_two_sam_views_checks_tip_without_claiming_seating(world, tm
     plan = robot.insert("opening", preview=True, **args)
     assert plan["feasible"] and len(plan["detections"]) >= 2, plan
     assert plan["entry_xyz"] == pytest.approx(entry, abs=.003)
+    _witness_insert(robot, {"edge": entry})
     result = robot.insert(plan["entry_xyz"], **args)
     assert result["reached"] and result["status"] == "needs_verification"
     assert result["estimated_depth"] == pytest.approx(.015, abs=.003)
@@ -465,10 +477,48 @@ def test_insert_preserves_grip_and_stops_at_episode_end(world, tmp_path):
     before = robot.state().step
     check = robot.insert(**args, preview=True)
     assert check["feasible"] and robot.state().step == before
+    _witness_insert(robot, {"edge": entry})
     scene.step_limit = scene.step_count + 2
     result = robot.insert(**args)
     assert result["truncated"] and result["steps_used"] == 2 and not result["reached"]
     assert scene.grip["right"] == 0 and robot.state().step == before + 1
+
+
+def test_registered_inward_stroke_needs_fresh_observer_evidence_on_all_motion_routes(world, tmp_path):
+    scene, sam, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
+    assert robot.move_to([.25, -.15, .93], pitch=90, gripper=robot.CLOSE).reached
+    tcp = np.array(robot.state().right.tcp_pos)
+    entry = tcp - [0, 0, .02]
+    args = dict(target=entry, depth=.012, direction=[0, 0, -1], tip_offset=[0, 0, -.01])
+    assert robot.insert(**args, preview=True)["feasible"]
+    inward = dict(xyz=tcp - [0, 0, .018])
+    before = scene.step_count
+    for advance in (lambda: robot.insert(**args), lambda: robot.move_to(**inward),
+                    lambda: robot.move_both(dict(hold=True), inward)):
+        with pytest.raises(ContactEvidenceRequired):
+            advance()
+    assert scene.step_count == before
+
+    _witness_insert(robot, {"edge": entry})
+    robot.insert(**args, preview=True)
+    robot._require_contact_check("right", "insert")
+    robot.insert(**{**args, "target": entry + [.012, 0, 0]}, preview=True)
+    with pytest.raises(ContactEvidenceRequired):
+        robot._require_contact_check("right", "insert")
+    robot.insert(**args, preview=True)
+    _witness_insert(robot, {"edge": entry})
+    # Backing out, moving across outside the mouth and repositioning the observer stay possible.
+    assert robot.move_to(tcp + [0, 0, .014]).reached
+    assert robot.move_to(tcp + [.005, 0, .014]).reached
+    observer = np.array(robot.state().left.tcp_pos)
+    assert robot.move_both(dict(xyz=observer + [0, 0, .012]), dict(hold=True)).reached
+    before = scene.step_count
+    with pytest.raises(ContactEvidenceRequired):
+        robot.move_to(**inward)
+    assert scene.step_count == before
+    _witness_insert(robot, {"edge": entry})
+    assert robot.move_both(dict(hold=True), inward).reached
 
 
 def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
@@ -663,6 +713,62 @@ def test_measured_insert_phases_and_stops():
     assert phase(clear, predicted=close)[0] == "stop"
 
 
+def test_contact_check_needs_current_opposite_view_and_all_edges(world, tmp_path, monkeypatch):
+    scene, sam, _ = world
+    toolkit = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    camera = "cam_left_wrist"
+    pose = np.eye(4)
+    pose[:3, 3] = np.array(robot.state().right.tcp_pos) + [0., 0., .2]
+    view = sight.View(sight.intrinsic_matrix(sight.WRIST_FOCAL_PX), pose)
+    monkeypatch.setattr(robot, "_view", lambda name, step: view)
+    edge_marks = {"near": (180, 280), "far": (210, 260)}
+    args = dict(step=0, camera=camera, edges=edge_marks)
+    robot._insert_pairs["right"] = tuple(edge_marks)
+
+    assert robot.contact_check("right", "release")["status"] == "awaiting_evidence"
+    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+        robot._require_contact_check("right", "release")
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.contact_check("right", "release", **args)
+    toolkit.state.on_delivery([dict(step=0, images={camera: None})])()
+    for invalid in (dict(edges={"near": (180, 280)}), dict(edges={**edge_marks, "far": (480, 0)}),
+                    dict(edges={**edge_marks, "far": edge_marks["near"]}), dict(camera="cam_right_wrist"),
+                    dict(camera="cam_head"), dict(step=True)):
+        assert robot.contact_check("right", "release", **args)["status"] == "ready"
+        with pytest.raises(ValueError):
+            robot.contact_check("right", "release", **{**args, **invalid})
+        with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+            robot._require_contact_check("right", "release")
+    robot.contact_check("right", "release", **args)
+    robot._require_contact_check("right", "release")
+    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+        robot._require_contact_check("right", "insert")
+    pose[0, 3] += 2  # The working hand is completely outside this camera's frame.
+    with pytest.raises(ValueError, match="outside the observer image"):
+        robot.contact_check("right", "insert", **args)
+    assert scene.step_count == 0
+    robot.wait(1)
+    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+        robot._require_contact_check("right", "release")
+    with pytest.raises(ValueError, match="current numbered"):
+        robot.contact_check("right", "release", **args)
+
+
+def test_contact_check_pauses_cell_and_delivers_observer_view(world, tmp_path):
+    scene, sam, _ = world
+    native_tools = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native_tools))
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    result = tools.execute_tool("python", {"code": "try:\n    robo.contact_check('left','insert',step=0,"
+                                "camera='cam_right_wrist',edges={'edge':(20,30)})\nfinally:\n    robo.wait(1)"})
+    assert result.result["motion_pause"]["kind"] == "contact_evidence_required" and scene.step_count == 0
+    assert result.images and not native_tools.state.delivered_endpoint_cameras(0)
+    for grant in result.on_sent.values():
+        grant()
+    assert "cam_right_wrist" in native_tools.state.delivered_endpoint_cameras(0)
+
+
 def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypatch):
     scene, sam, _ = world
     robo = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam, tmp_path)))
@@ -679,6 +785,8 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
     assert robo.held_tip("left", {cam: rc[0] for cam, rc in pair.items()}, step=0)["status"] == "measured"
     args = dict(arm="left", direction=[0, 0, -1], depth=.01, views=pair,
                 step=0, pixel_error_px=.1, preview=True)
+    assert not robo.insert(entry, **args)["feasible"]  # No delivered views at this endpoint yet.
+    robo._backend.toolkit.state.on_delivery([dict(step=0, images=dict.fromkeys(pair))])()
     assert robo.insert(entry, **args)["phase"] == "advance"
     # A measured advance must send the same narrow exception as a plain insert.
     robo.payload("left", size=[.02, .02, .05], offset=[.01, 0, 0])
@@ -709,22 +817,149 @@ def _insertion_views(robot, tips, entries):
     }
 
 
-@pytest.fixture
-def paired_insert(world, tmp_path):
+def _measured_insert_case(world, tmp_path, *, paired):
     scene, sam, _ = world
     toolkit = native.NativeToolkit(scene, sam, tmp_path)
     robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
     assert robot.move_to([.25, -.15, .93], pitch=90, gripper=robot.CLOSE).reached
     state = robot.state()
     first = np.array(state.right.tcp_pos) - [0, 0, .04]
-    tips = {"first": first, "second": first + [.020, 0, 0]}
+    tips = {"first": first}
+    if paired:
+        tips["second"] = first + [.020, 0, 0]
     entries = {name: tip - [0, 0, .024] for name, tip in tips.items()}
     views = _insertion_views(robot, tips, entries)
     toolkit.state.on_delivery([dict(step=state.step, images=dict.fromkeys(views["first"]))])()
     marks = {cam: pair[0] for cam, pair in views["first"].items()}
-    assert robot.held_tip("right", marks, required_pairs=list(tips), step=state.step)["status"] == "measured"
+    labels = list(tips) if paired else None
+    assert robot.held_tip("right", marks, required_pairs=labels, step=state.step)["status"] == "measured"
     args = dict(target=entries["first"], direction=[0, 0, -1], depth=.01, pixel_error_px=.1, step=state.step)
     return robot, toolkit, scene, tips, entries, args
+
+
+@pytest.fixture
+def paired_insert(world, tmp_path):
+    return _measured_insert_case(world, tmp_path, paired=True)
+
+
+def _insert_marks(robot, tips, entries):
+    views = _insertion_views(robot, tips, entries)
+    return dict(paired_views=views) if len(tips) > 1 else dict(views=views["first"])
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("preview", [False, True])
+def test_insert_visual_refinement_preserves_current_witness(world, tmp_path, paired, preview):
+    robot, _, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=paired)
+    # Both observations differ from nominal by 0.5 mm inside 3 mm clearance.
+    shift = np.array([.0005, 0., 0.])
+    observed = {name: p + shift for name, p in entries.items()}
+    args.update(_insert_marks(robot, {name: p + shift for name, p in tips.items()}, observed))
+    before = scene.step_count
+    if preview:
+        assert robot.insert(**args, preview=True)["feasible"]
+    _witness_insert(robot, observed)
+    assert robot.insert(**args)["reached"]
+    assert scene.step_count > before
+
+
+@pytest.mark.parametrize("changed", [{}, {"depth": .015}, {"direction": [.001, 0, -1]}, {"tolerance": .0029}])
+def test_changed_measurement_at_same_endpoint_requires_a_new_witness(paired_insert, changed):
+    robot, _, scene, tips, entries, args = paired_insert
+    assert robot.insert(**args, **_insert_marks(robot, tips, entries), preview=True)["feasible"]
+    _witness_insert(robot, entries)
+    args.update(changed)
+    shifted = entries if changed else {name: entry + [.0005, 0., 0.] for name, entry in entries.items()}
+    args.update(_insert_marks(robot, tips, shifted))
+    before = scene.step_count
+    with pytest.raises(ContactEvidenceRequired):
+        robot.insert(**args)
+    assert scene.step_count == before
+    _witness_insert(robot, shifted)
+    assert robot.insert(**args)["reached"]
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_staged_insert_needs_new_measurement_progress_and_contact(world, tmp_path, paired):
+    robot, toolkit, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=paired)
+    original = _insert_marks(robot, tips, entries)
+    _witness_insert(robot, entries)
+    assert robot.insert(**args, **original)["reached"]
+    before = scene.step_count
+    next_step = robot.state().step
+    next_args = dict(args, depth=.016, step=next_step)
+    # Neither an old step nor simply replacing its number grants a second stroke.
+    assert not robot.insert(**args, **original, preview=True)["feasible"]
+    assert not robot.insert(**next_args, **original, preview=True)["feasible"]
+    tip = np.array(robot.held_tip("right")["xyz"])
+    moved = {name: tip + (pos - tips["first"]) for name, pos in tips.items()}
+    updated = _insert_marks(robot, moved, entries)
+    toolkit.state.on_delivery([dict(step=next_step, images={"cam_head": None, "cam_right_wrist": None})])()
+    assert not robot.insert(**dict(args, step=next_step), **updated, preview=True)["feasible"]
+    if paired:
+        stalled = {**moved, "second": tips["second"]}
+        stopped = robot.insert(**next_args, **_insert_marks(robot, stalled, entries), preview=True)
+        assert not stopped["feasible"] and "progress" in stopped["reason"]
+    assert robot.insert(**next_args, **updated, preview=True)["feasible"]
+    with pytest.raises(ContactEvidenceRequired):
+        robot.insert(**next_args, **updated)
+    assert scene.step_count == before
+    _witness_insert(robot, entries)
+    result = robot.insert(**next_args, **updated)
+    assert result["reached"] and result["estimated_depth"] == pytest.approx(.016, abs=.003)
+
+
+@pytest.mark.parametrize("narrow_grip", [False, True])
+def test_measured_insert_stops_for_observation_and_reviews_only_independent_issues(
+    world, tmp_path, monkeypatch, narrow_grip
+):
+    from GCWM.openai_runtime import run_openai_agent
+
+    scene = world[0]
+    original_state = scene.state
+
+    def measured_state():
+        state = original_state()
+        # A retained load keeps the pads apart. A nearly closed grip still warrants review.
+        if not narrow_grip:
+            state["right_ee_joint_state"] = [max(.5, scene.grip["right"])]
+        return state
+
+    monkeypatch.setattr(scene, "state", measured_state)
+    robot, _, _, tips, entries, args = _measured_insert_case(world, tmp_path, paired=True)
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    args.update(_insert_marks(robot, tips, entries))
+    tools._globals["stroke"] = args
+    assert robot.insert(**args, preview=True)["feasible"]
+    _witness_insert(robot, entries)
+    calls = iter([
+        ("python", {"code": "result = robo.insert(**stroke)\nrobo.wait(3)"}),
+        ("finish", {"status": "success", "summary": "inspected"}),
+    ])
+    feedback = []
+
+    def post(url, body, timeout):
+        if body["model"] == "reviewer":
+            assert narrow_grip
+            context = json.loads(body["messages"][-1]["content"][0]["text"])
+            assert "stopped_action" not in context
+            advice = json.dumps(dict(advice="Check grip.", failure=None))
+            return 200, {"choices": [{"message": {"content": advice}}]}
+        assert body["model"] == "offline"
+        name, params = next(calls)
+        if name == "finish":
+            feedback.append(next(json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"))
+            assert any(part["type"] == "image_url" for part in body["messages"][-1]["content"])
+        call = {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(params)}}
+        return 200, {"choices": [{"message": {"tool_calls": [call]}}]}
+
+    stats = run_openai_agent("test", [], tools, model="offline", base_url="offline", api_key=None,
+                             out_dir=tmp_path / "run", max_turns=3, budget_s=60, transport=post,
+                             execution_reviewer=True, execution_reviewer_model="reviewer")
+    assert stats["status"] == "completed" and stats["review_requests"] == int(narrow_grip)
+    assert feedback[0]["motion_pause"]["kind"] == "insert_observation"
+    assert tools._globals["result"]["reached"]
+    assert [r.kwargs["steps"] for r in robot._ledger.records if r.tool == "wait"] == [10]  # Final settle only.
 
 
 def test_paired_insert_requires_each_declared_feature(paired_insert):
@@ -758,6 +993,10 @@ def test_paired_insert_requires_each_declared_feature(paired_insert):
     shallow = robot.insert(**{**args, "depth": plan["measurement"]["error_m"] / 2}, paired_views=views)
     assert shallow["pair_alignment"]["aligned"] and "depth" in shallow["reason"]
     assert not shallow["feasible"] and scene.step_count == steps_before
+    with pytest.raises(ContactEvidenceRequired):
+        robot.insert(**args, paired_views=views)
+    assert scene.step_count == steps_before
+    _witness_insert(robot, entries)
     result = robot.insert(**args, paired_views=views)
     assert result["reached"] and result["steps_used"] > 0, result
     assert result["status"] == "needs_verification" and scene.step_count > steps_before
@@ -1278,18 +1517,22 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     ]
     sent: list[dict[str, Any]] = []
     openings = []
+    systems = []
     tool_schemas = []
 
     def transport(api_key):
         def post(url, body, timeout_s):
-            if body["messages"][0]["role"] == "system":
+            if not any(t["function"]["name"] == "python" for t in body.get("tools", [])):
                 assert body["model"] == "some-model"  # No review override: follow the actor.
                 context = json.loads(body["messages"][1]["content"][0]["text"])
                 verdict = json.dumps({"verdict": "approved", "reason": "Gripper is at the approach pose."}
                                      if "actor_claim" in context else
                                      {"approved": True, "reason": "The obstruction prevents further progress."})
                 return 200, {"choices": [{"message": {"content": verdict}, "finish_reason": "stop"}]}
-            openings.append(deepcopy(body["messages"][0]["content"]))
+            system, user = body["messages"][:2]
+            assert system["role"] == "system" and user["role"] == "user"
+            systems.append(system["content"])
+            openings.append(deepcopy(user["content"]))
             tool_schemas.append(json.dumps(body["tools"], ensure_ascii=False))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
             return (200, replies.pop(0)) if replies else (400, "unexpected request")
@@ -1339,6 +1582,10 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert len(lookups) == 1
     assert result["prompt"]["opening_demo"] == "official_demo_001_overview.jpg"
     prompt, live_label, live, demo_label, reference = openings[0]
+    assert systems[0] == systems[1] == systems[2]
+    assert "# Task card" not in systems[0] and prompt["text"].startswith("# Task card")
+    assert "Demo grid attached" in prompt["text"]
+    assert (out / "prompt.txt").read_text(encoding="utf-8") == systems[0] + "\n\n" + prompt["text"]
     assert "before writing milestones" in demo_label["text"]
     assert "LIVE opening" in live_label["text"] and "OFFICIAL DEMO" in demo_label["text"]
     assert live["type"] == reference["type"] == "image_url"
@@ -1346,7 +1593,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert openings[0] == openings[1] == openings[2]
     assert tool_schemas[0] == tool_schemas[1] == tool_schemas[2]
     assert base64.b64decode(reference["image_url"]["url"].split(",")[1]) == demo.getvalue()
-    saved = json.loads((out / "messages.json").read_text(encoding="utf-8"))[0]["content"]
+    recorded = json.loads((out / "messages.json").read_text(encoding="utf-8"))
+    assert recorded[0] == {"role": "system", "content": systems[0]}
+    saved = recorded[1]["content"]
     assert saved[3] == demo_label
     assert Path(saved[4]["image_ref"]).read_bytes() == demo.getvalue()
     assert result["host"]["boot_options"] == {"bridge": "<Bridge>"}
@@ -1458,11 +1707,11 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
         "tool_calls": [{"id": "c1", "type": "function", "function": call}],
     }
     replies = [{"choices": [{"message": message, "finish_reason": "tool_calls"}], "usage": {}}]
-    asked: list[int] = []
+    asked: list[list[str]] = []
 
     def transport(api_key):
         def post(url, body, timeout_s):
-            asked.append(len(body["messages"]))
+            asked.append([item["role"] for item in body["messages"]])
             return (200, replies.pop(0)) if replies else (429, "")  # a second request would stall
 
         return post
@@ -1479,7 +1728,7 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
     began = time.perf_counter()
     _deploy().eval_one_episode(task_env, Client(model))
     assert time.perf_counter() - began < 15.0  # the acknowledgement did not wait for a model
-    assert not model._episode.is_alive() and asked == [1]
+    assert not model._episode.is_alive() and asked == [["system", "user"]]
     assert task_env.success == [True] and task_env.take_action_cnt[0] == 3
     out, = _adapter_result_dirs(model.result_dir)
     result = json.loads((out / "result.json").read_text(encoding="utf-8"))
@@ -2085,6 +2334,63 @@ def test_precision_pick_requires_current_delivered_two_pad_evidence(precision_pi
     assert scene.step_count == 1
     robot.grasp_check("right", **evidence("right"))
     assert robot.transfer("left", "close").reached
+
+
+def test_precision_release_blocks_open_before_either_arm_moves(precision_pick):
+    robot, scene, evidence = precision_pick
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.CLOSE).holding is None
+    # Thin-object feedback alone is inconclusive. The caller confirms and registers the load.
+    robot.payload("right", [.04, .04, .02])
+    before, left = scene.step_count, list(scene.joints["left"])
+    target = dict(xyz=[-.25, -.15, .9], pitch=90)
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.move_both(target, dict(gripper=robot.OPEN))
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.set_gripper("right", robot.OPEN, gap_mm=17)
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.move_to([.25, -.15, .9], "right", robot.OPEN)
+    assert scene.step_count == before and scene.joints["left"] == left
+    assert robot.set_gripper("left", robot.OPEN).commanded == "open"
+
+
+def test_confirmed_precision_close_requires_release_evidence(precision_pick, monkeypatch):
+    robot, scene, evidence = precision_pick
+    native_step = scene.step
+
+    def grasped_object(action):
+        gap = max(.35, action["right_ee_joint_state"][0])
+        return native_step({**action, "right_ee_joint_state": [gap]})
+
+    monkeypatch.setattr(scene, "step", grasped_object)
+    robot.grasp_check("right", **evidence("right"))
+    assert robot.set_gripper("right", robot.CLOSE).holding is True
+    before = scene.step_count
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == before
+    # An unchanged setpoint has no widening stroke.
+    assert robot.set_gripper("right", robot.OPEN, opening=.35).commanded == "open"
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.set_gripper("right", robot.OPEN, opening=.6)
+
+    pose = np.eye(4)
+    pose[:3, 3] = np.asarray(robot.state().right.tcp_pos) + [0, 0, .20]
+    view = sight.View(sight.intrinsic_matrix(sight.WRIST_FOCAL_PX), pose)
+    monkeypatch.setattr(robot, "_view", lambda name, step: view)
+
+    def check_release():
+        frame = evidence("left")  # Deliver the observer wrist at the new endpoint.
+        robot.contact_check("right", "release", step=frame["step"], camera=frame["camera"],
+                            edges={"support": (239, 319)})
+
+    check_release()
+    assert robot.set_gripper("right", robot.OPEN, opening=.6).opening == pytest.approx(.6)
+    with pytest.raises(ValueError, match="opposite-wrist"):
+        robot.set_gripper("right", robot.OPEN)
+    check_release()
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1)
+    assert "right" not in robot._precision_release_arms
 
 
 def test_precision_pick_corrects_argument_types_using_same_delivered_view(precision_pick, tmp_path):

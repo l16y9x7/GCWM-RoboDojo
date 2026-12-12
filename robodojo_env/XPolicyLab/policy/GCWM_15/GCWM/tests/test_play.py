@@ -59,7 +59,6 @@ def test_episode_clears_only_its_own_workspace_before_boot(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("mode", ["wall", "calls"])
 def test_prompt_keeps_limits_private_even_when_replaying_an_old_card(mode):
-    from GCWM.harness import build_harness_prompt
     from GCWM.play import build_prompt
     from GCWM.prompt import TaskCard
 
@@ -67,7 +66,7 @@ def test_prompt_keeps_limits_private_even_when_replaying_an_old_card(mode):
         suite="arx_x5", task="", seed=0, task_language="Move the object.", object_names=[],
         max_env_steps=98765, facts={"native action budget": "98765", "opening": "both open"},
     )
-    prompt = build_harness_prompt(build_prompt(card, budget_s=54321, budget_mode=mode))
+    prompt = build_prompt(card, budget_s=54321, budget_mode=mode)
     for private in ("98765", "54321", "native action budget", "simulator step budget", "step_limit"):
         assert private not in prompt
     assert "both open" in prompt and "Move the object." in prompt
@@ -78,21 +77,112 @@ def test_prompt_keeps_limits_private_even_when_replaying_an_old_card(mode):
 
 
 def test_fixed_prompt_is_shared_across_tasks_and_layouts():
-    from GCWM.harness import build_harness_prompt
-    from GCWM.play import build_prompt
+    from GCWM.play import build_prompt, build_prompt_parts
     from GCWM.prompt import TaskCard
 
     def render(task, seed, instruction):
         card = TaskCard("arx_x5", task, seed, instruction, [])
-        prompt = build_harness_prompt(build_prompt(card, images="on-sim-step", feedback="pure"))
+        fixed, description = build_prompt_parts(card, images="on-sim-step", feedback="pure")
+        prompt = build_prompt(card, images="on-sim-step", feedback="pure")
         assert task not in prompt and str(seed) not in prompt
-        fixed, description = prompt.split("# Task card")
+        assert prompt == fixed + "\n\n" + description
+        assert description == card.render() and "# Task card" not in fixed
+        assert "robodojo" not in prompt.lower()
         assert instruction in description and instruction not in fixed
         return fixed
 
     fixed = render("private_a", 987651, "Lift the target.")
     assert fixed == render("private_b", 987652, "Pour water into the container.")
+    assert fixed.startswith("You control a dual-arm robot.")
+    assert fixed.count("# Milestones") == 1
+    assert fixed.count("# Workflow\n") == fixed.count("import harness") == 1
+    assert fixed.index("first Python call") < fixed.index("import harness") < fixed.index("## Camera views")
+    sections = ["# Workflow", "import harness", "plan milestones", "# Controls and observations",
+                "`robo` is already initialized",
+                "python(code)", "## Camera views",
+                "A panel is", "`panels`", "## Observation API", "robo.show(camera=",
+                "robo.inspect_views(panels)", "## Fixed camera intrinsics", "## Measuring a scene",
+                "### Measurement API", "# Demonstrations", "## Demo API",
+                "# Milestones", "## Goal and milestones",
+                "plan.set_goal(goal)", "## Verify outcomes", "## Update the plan", "## Milestone API",
+                "plan.revise(", "# Execution guidelines"]
+    assert [fixed.index(label) for label in sections] == sorted(fixed.index(label) for label in sections)
+    assert "You have `np`" not in fixed and "log(value)" not in fixed
+    assert "image_return" not in fixed
+    views = " ".join(fixed.split("## Camera views", 1)[1].split("## Observation API", 1)[0].split())
+    assert "one previously shown camera view" in views and "ordered list of 1–6 dictionaries" in views
+    assert "object moved with the gripper" in views and "shifted relative to the fingers" in views
+    assert "Review frames may also show L/R gripper openings" in views
+    assert "`motion.arms`" in fixed and "`robo.state().arm(arm).gripper`" in fixed
+    assert "critical outcomes" not in fixed
+    observation = fixed.split("## Observation API\n", 1)[1].split("## Fixed camera intrinsics", 1)[0]
+    assert all(line.startswith("robo.") for line in observation.splitlines() if line.strip())
+    for name in ("state", "image", "show", "inspect_views", "sim_frames", "artifact"):
+        assert fixed.split("## Fixed camera intrinsics", 1)[0].count(f"robo.{name}(") == 1
+    assert fixed.count("robo.inspect_views(panels)") == 1
+    assert "full-resolution view" in views and "endpoint RGB array" in views
+    assert fixed.count("display(image)") == 1 and "NumPy is loaded as `np`" in fixed
+    assert "Each placement" not in fixed and "Both can advance together." not in fixed
     assert "pour" not in fixed.lower()
+    assert fixed.index("robo.demo()") < fixed.index("# Milestones") < fixed.index("plan.add_milestone(")
+    assert "Measure poses in the live scene" in fixed and "gripper events" in fixed
+    assert "robo.demo(frames=selected_frames)" in fixed and "start/end/count" in fixed
+    assert "next_check" not in fixed and "depends_on" not in fixed
+    assert fixed.index("`panels`") < fixed.index("panels=[dict(") < fixed.index("# Execution guidelines")
+    placement = " ".join(fixed.split("### Place\n", 1)[1].split("###", 1)[0].split())
+    assert '`robo.contact_check` with `"release"`' in placement
+    assert all(word in placement for word in ("holding=True", "gap_mm", "opening", "grasp_check"))
+    assert "even on an open surface" in placement and "Recheck before widening" in placement
+    insertion = " ".join(fixed.split("### Insert\n", 1)[1].split("### Home\n", 1)[0].split())
+    assert "required_pairs" in insertion and "paired_views" in insertion
+    assert insertion.index("Preview each stroke") < insertion.index('`robo.contact_check` with `"insert"`')
+    assert "Keep the entrance, axis and tolerance fixed" in insertion
+    assert "check each independent contact before release" in placement
+    assert "keep the grip and confirm seating from a view that exposes it" in placement
+    assert "remeasure the same relation from another view" in placement
+    assert "including its uncertainty, falls outside the allowed range" in placement
+
+
+def test_demo_availability_changes_only_the_task_card():
+    from GCWM.play import build_prompt_parts
+    from GCWM.prompt import TaskCard
+
+    card = TaskCard("arx_x5", "private", 0, "Move the target.", [])
+    options = dict(images="on-sim-step", feedback="pure")
+    fixed, original = build_prompt_parts(card, **options)
+    for status, message in [
+        ("attached", "Demo grid attached"),
+        ("unavailable", "No demo available"),
+        ("on_demand", "Demo availability unchecked"),
+    ]:
+        system, task = build_prompt_parts(card, demo_status=status, **options)
+        header, note, description = task.split("\n", 2)
+        assert system == fixed
+        assert note.startswith("- " + message)
+        assert header + "\n" + description == original
+
+
+@pytest.mark.parametrize("mode, expected", [
+    ("on-motion", "the latest overview"),
+    ("on-primitive", "one overview per action"),
+    ("on-sim-step", "up to six overviews"),
+    ("on-demand", "Request views as needed"),
+    ("none", "Automatic motion images are off"),
+])
+@pytest.mark.parametrize("feedback", ["pure", "rich"])
+def test_definitions_describe_the_selected_feedback_before_planning(mode, expected, feedback):
+    from GCWM.play import build_prompt_parts
+
+    fixed, task = build_prompt_parts(SimpleNamespace(render=lambda: "Local task"), images=mode, feedback=feedback)
+    opening, body = fixed.split("# Milestones")
+    assert expected in opening and expected not in body
+    assert "With `xyz`, omit `gripper` or use `robo.KEEP`" in opening
+    assert "unfinished opening continues to its target" in opening
+    assert ("motion_pause.reason" in opening) == (feedback == "pure")
+    assert ("last action's outcome" in opening) == (feedback == "pure")
+    assert ("stderr" in opening) == (feedback == "rich")
+    assert ("displayed `sim frame` as `sim_step`" in opening) == (mode == "on-sim-step")
+    assert opening.count("## Camera views") == 1 and task == "Local task"
 
 
 def test_contract_reports_missing_packages_without_restricting_imports(tmp_path, monkeypatch):
@@ -125,58 +215,117 @@ def test_import_audit_and_workspace_guard_remain_active(tmp_path):
         cell["__builtins__"]["open"](tmp_path.parent / "outside.txt")
 
 
-def test_carry_guides_shared_load_moves_and_seating_checks():
+def test_skill_table_pairs_examples_and_atomic_phases_with_motion_rules():
     import json
 
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
-    example = next(line.strip().strip("`") for line in contract.splitlines() if '"skill":"Carry"' in line)
-    assert set(json.loads(example)["args"]) == {
+    skills, execution = contract.split("## Skills\n", 1)[1].split("## Motion calls\n", 1)
+    rules = execution.split("## Motion rules\n", 1)[1]
+    assert "robo." not in skills
+    assert skills.lstrip().startswith("A skill is a high-level guide")
+    rows = [[field.strip() for field in row.strip("|").split("|")]
+            for row in skills.splitlines() if row.startswith("| ")][2:]
+    names = ["Grasp", "Pick", "Place", "Carry", "Hold", "Transfer", "Insert", "Home"]
+    assert [row[0] for row in rows] == names
+    examples = {}
+    for name, example, check, phases in rows:
+        examples[name] = json.loads(example.strip("`"))
+        assert examples[name] and check and "→" in phases
+        assert rules.count(f"### {name}\n") == 1
+    assert {"grasp_depth_m", "grasp_xyz", "gap_mm"} <= examples["Pick"].keys()
+    assert set(examples["Carry"]) == {
         "object", "left_contact", "right_contact", "target_pose", "support",
     }
+
+
+def test_carry_guides_shared_load_moves_and_seating_checks():
+    contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
     carry = " ".join(contract.split("### Carry\n", 1)[1].split("###", 1)[0].split())
     assert "robo.carry(" not in contract
     assert all(name in carry for name in ("robo.preview_both", "robo.move_both", "robo.KEEP"))
     assert "shorter path waits" in carry and "partial motion" in carry
     assert "both ends are supported before a separate release" in carry
+    assert 'contact=dict(arm=other, obstacle=payload_name, body="gripper", start=0)' in carry
+    assert '"left_payload"' in carry and '"right_payload"' in carry
     assert "measure the axial gap" in contract
 
 
 def test_the_contract_includes_planning_motion_and_image_context_rules():
     contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
     flat = " ".join(contract.split())
-    assert "## Plan and act" in contract
+    headings = [line for line in contract.splitlines() if line.startswith("## ")]
+    start = headings.index("## Plan and act")
+    assert headings[start:] == [
+        "## Plan and act", "## Skills", "## Motion calls", "## Arm coordination",
+        "## Contact views", "## Path checks", "## Motion rules",
+        "## Unexpected outcomes", "## Scoring and completion",
+    ]
+    assert "### Unexpected outcomes" not in contract
+    recovery, completion = flat.split("## Unexpected outcomes", 1)[1].split("## Scoring and completion")
+    assert "plan.recheck" in recovery and "ok=False" in recovery
+    assert "do not open, withdraw or home" in completion
+    assert "Follow the requested final state" not in flat.split("## Unexpected outcomes", 1)[0]
+    assert "next action" in flat and "A milestone may require several skills" in flat
+    coordination = flat.split("## Arm coordination", 1)[1].split("## Contact views", 1)[0]
+    assert coordination.strip().startswith("Move both arms in parallel")
+    assert "milestone" not in coordination.split(".", 1)[0]
+    assert "When the hands advance different milestones" in coordination
+    assert "check_result" not in flat
+    assert "robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))" in flat
+    assert "shared outcome, use the same ID" in flat
+    assert "gripper-only" in coordination and "omit a side using `dict(hold=True)`" in coordination
     assert "partial credit" in flat and "highest attainable tier" in flat
     assert "all-or-nothing" in flat and "full goal" in flat
     assert "independent observations for one decision in a single call" in flat
-    assert "robo.inspect_views(panels)" in flat and "stable measurements" in flat
+    assert "robo.inspect_views" in flat and "stable measurements" in flat
     assert "compare matches and fit geometry in the same cell" in flat
     assert "request a view that distinguishes them" in flat
     assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
-    assert "rank up to four routes" in flat and "robo.preview_routes(candidates)" in flat
-    assert "Keep the current wrist orientation for translation" in flat
-    assert "Omit `pitch`, `yaw` and `roll` unless reach, contact, clearance or the required final pose" in flat
+    assert "rank up to four routes" in flat
+    preview = flat.split("### Preview API", 1)[1].split("## Motion rules", 1)[0]
+    assert "reachability and collision risk without moving" in preview
+    assert all(f"`preview_{name}`" in preview for name in ("focus", "history", "both", "routes"))
+    assert 'result["routes"][i]["feasible"]' in preview
+    motion = flat.split("## Motion calls", 1)[1].split("## Arm coordination", 1)[0]
+    assert motion.index("robo.move_to(") < motion.index("robo.move_both(") < motion.index("robo.set_gripper(")
+    assert motion.index("robo.set_gripper(") < motion.index("`pitch`, `yaw` and `roll` in degrees")
+    assert "Optionally set `pitch`" in motion
+    assert "on `move_to` or inside each moving side's `move_both` dictionary" in motion
+    assert "Omit them for translation to keep the current wrist orientation" in motion
+    assert "preview=True" not in motion
     assert "visible together in `cam_head` throughout the motion" in flat
-    assert "preceding turn when the approach requires one" in flat and "first feasible route in that ranked order" in flat
-    assert "also_frame" in flat and "robo.approach_gap(..., previous=before)" in flat
+    assert "including any preceding turn" in flat and "first feasible route in that ranked order" in flat
+    assert "also_frame" in flat and "robo.approach_gap(views, direction, step=s, previous=before)" in flat
+    assert 'robo.move_both(**v["move_both"])' in flat
+    assert 'plans without moving' in flat and 'v["feasible"]' in flat and 'v["camera"]' in flat
+    assert "For precision work, the opposite wrist must show" in flat
+    assert "latest action step and opposite wrist camera" in flat
+    assert "one original (row, col) per named contact edge" in flat
+    assert 'robo.contact_check(arm, "release")' not in flat
+    assert 'robo.contact_check(arm, purpose, step=s, camera=opposite, edges=edge_pixels)' in flat
+    assert 'status="ready"' in flat and "Any motion invalidates the check" in flat
     assert "check each independent contact" in flat
-    assert "gripper-only side takes dict(gripper=robo.OPEN) or CLOSE" in flat
+    assert "dict(hold=True)" in motion and "dict(gripper=gripper)" in motion
+    assert "Grip commands apply at motion start" in motion
     assert "before the first tool call" not in contract
-    assert "End the call when you need to see the result" in flat
-    assert '"skill":"Pick","phase":"approach"' in flat and '"check":' in flat
+    plan = flat.split("## Plan and act", 1)[1].split("## Skills", 1)[0]
+    assert "same call only if the start and target are unchanged and all required evidence is available" in plan
+    assert "Stop for a new view" in plan and "precision approach or test lift" in plan
+    assert "`milestone` (ID), `skill`, `phase`, `args` and `check`" in flat
     assert '"grasp_xyz":"p"' in flat and "point_2d" not in flat
     assert '"grasp_depth_m":"d"' in flat and "along the entry direction" in flat
     assert "Use that midpoint as `grasp_xyz`" in flat
     assert "within the parent skill" in flat
-    assert "skill dictionary guides your actions" in flat
+    assert "dictionaries describe intent" not in flat
     assert "using only the listed APIs" in flat
-    assert "Implement Pick with arm motions and gripper commands" in flat
+    assert "Implement Pick" not in flat
     assert "even with reached=True" in flat and "reopens a regressed milestone" in flat
     assert "Read the diagnosis before choosing the next action" in flat
     assert "verify.check(milestone_id, ok=False, evidence=...)" in flat
-    assert "Normally omit image_return" in arm_contract(budget_s=60, max_env_steps=100, images="on-sim-step")
-    assert "MoveTo" not in flat and "fixed base" in flat
+    assert "MoveTo" not in flat and "fixed base" not in flat
+    assert "Slow down for precision work, brief contact or an unstable load" in flat
     assert "Transfer, Insert and Home" in flat and "robo.transfer(giver, stage" in flat
     assert "robo.handoff" not in flat and "robo.preview_home" not in flat
     assert "only a changed decision, milestone status or new evidence" in flat
@@ -190,21 +339,28 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Keep that gap through the approach" in flat
     assert "Close in a separate command" in flat and "both pads straddle the target at grasp depth" in flat
     assert "support the far end with the free hand" in flat
-    assert "Hold is a support role" in flat and "robo.hold(arm, active=False)" in flat
+    assert "maintain that hand's joint and grip targets" in flat and "robo.hold(arm, active=False)" in flat
+    assert "neither moves the arm nor grasps the object" in flat
+    assert "one handover stage per call" in flat
+    assert "one correction or inward stroke per call" in flat
+    assert "initial joint angles in one call, preserving grip commands" in flat
+    assert "directly above the destination" in flat.split("### Place", 1)[1].split("### Carry", 1)[0]
     assert "give both arms targets in the same `robo.move_both` call" in flat
     assert "back out with the jaws open and realign to its new pose" in flat
     assert "small test lift or a short pull" in flat and "fixed relative to both pads" in flat
+    pick = flat.split("### Pick ", 1)[1].split("### Place ", 1)[0]
+    assert "large or slippery objects" in pick and "stable grip" in pick
+    assert pick.index("Use Carry") < pick.index("then close") < pick.index("small test lift")
+    assert "only if the returned views show" in pick and "fixed relative to both pads" in pick
     assert "keep the grip and check another angle" in flat
     assert "Separate release from the next approach" in flat
     assert "end the call" in flat and "Retry a failed approach only after a material change" in flat
     assert "first sign of trouble by step and frame" in flat
     assert "If the view is unclear, inspect another angle" in flat
     assert "'close' keeps the giver gripping" in flat
-    assert "robo.demo()" in flat and "Measure poses in the live scene" in flat
-    assert "robo.demo(frames=" in flat and "start/end/count" in flat and "gripper events" in flat
-    assert "robo.demo(frames=selected_frames)" in flat and '"arm":"<chosen hand>"' in flat
+    assert "robo.demo(" not in flat
     assert "measurement error and tracking deviation" in flat
-    assert "confirmed=True only after visual confirmation" in flat
+    assert "`confirmed=True` only after visual confirmation" in flat
     assert "Zero opening can still hold" not in flat
     assert "'release' with evidence of secure contact" in flat
     assert "Test that the object follows the receiver" in flat
@@ -214,10 +370,13 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Follow the requested final state" in flat
     assert "do not open, withdraw or home" in flat
     assert "both arms are home" not in flat and "fully open" not in flat
-    assert "### Insert, Transfer and Home" in contract
+    assert "### Insert\n" in contract and "### Transfer\n" in contract and "### Home\n" in contract
+    assert "keeps the entrance in the working wrist's view while preserving the insertion axis" in flat
     assert "match each leading feature to its own entrance in two current views" in flat
-    assert "required_pairs" in contract and "paired_views" in contract
     assert "only when all pairs are visible and aligned within clearance, including measurement uncertainty" in flat
+    assert "total target depth in metres from the entrance" in flat
+    assert "measured progress at every pair" in flat
+    assert flat.index("Preview each stroke") < flat.index('`robo.contact_check` with `"insert"`')
     assert "max_context_images" not in contract
     assert "head view and both wrist views" not in contract
     assert "vertically downward orientation" not in contract

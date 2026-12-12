@@ -34,6 +34,14 @@ def test_standalone_python_json_and_pretty_printed_duplicates_are_removed():
         assert actual["milestone_reviews"] == [review] and actual["motion"] == motion
 
 
+def test_notice_echo_is_compacted_without_losing_distinct_evidence():
+    notice = {"milestone_id": 2, "status": "already_completed", "ok": None, "previous_approval_step": 8}
+    extra = {**notice, "my_measurement": 0.002}
+    actual = compact_feedback_output({"milestone_notices": [notice], "value": repr([notice]),
+                                      "stdout": repr(notice) + "\n" + repr(extra) + "\n"})
+    assert actual == {"milestone_notices": [notice], "stdout": repr(extra) + "\n"}
+
+
 def test_mixed_output_keeps_custom_diagnostics_errors_and_extra_fields():
     motion = {"action": "move_to", "reached": False, "reason": "blocked"}
     richer = {**motion, "my_measurement": 0.008}

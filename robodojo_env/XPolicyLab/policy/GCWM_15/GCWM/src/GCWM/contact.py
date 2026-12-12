@@ -1,9 +1,65 @@
 """Contact geometry for the colour policy, using calibrated RGB and arm poses."""
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from .hosts import robodojo_kinematics as kin
 from .hosts import robodojo_sight as sight
+
+
+@dataclass
+class InsertionPath:
+    entry: np.ndarray
+    axis: np.ndarray
+    local_tip: np.ndarray
+    depth: float
+    tolerance: float
+
+    def same_geometry(self, other):
+        return all(np.allclose(a, b, rtol=0, atol=1e-6) for a, b in (
+            (self.entry, other.entry), (self.axis, other.axis), (self.local_tip, other.local_tip),
+            (self.depth, other.depth), (self.tolerance, other.tolerance),
+        ))
+
+    def advances(self, wrist, spec):
+        """Does the requested tip segment travel inward through the registered opening?"""
+        rotation = kin.rot_from_quat(wrist.eef_quat)
+        start = np.asarray(wrist.tcp_pos) + rotation @ self.local_tip - self.entry
+        if any(spec.get(k) is not None for k in ("pitch", "yaw", "roll")):
+            angles = [spec[k] if spec.get(k) is not None else getattr(wrist, k)
+                      for k in ("pitch", "yaw", "roll")]
+            rotation = kin.orientation(*angles)
+        end = np.asarray(spec["xyz"]) + rotation @ self.local_tip - self.entry
+        delta = end - start
+        gain = float(delta @ self.axis)
+        if gain <= 1e-8:
+            return False
+        # Restrict the segment to the depth of the opening, including its uncertainty.
+        depth = float(start @ self.axis)
+        first = max(0., (-self.tolerance - depth) / gain)
+        last = min(1., (self.depth + self.tolerance - depth) / gain)
+        if first > last:
+            return False
+        lateral = start - depth * self.axis
+        drift = delta - gain * self.axis
+        drift_sq = float(drift @ drift)
+        nearest = np.clip(-(lateral @ drift) / drift_sq, first, last) if drift_sq > 1e-16 else first
+        return np.linalg.norm(lateral + nearest * drift) <= self.tolerance
+
+
+@dataclass
+class InsertionCorridor:
+    """Keep the requested geometry separate from a validated visual refinement."""
+
+    request: InsertionPath
+    measured: InsertionPath | None = None
+    step: int | None = None
+
+    def advances(self, wrist, spec):
+        return self.request.advances(wrist, spec) or (
+            self.measured is not None and self.measured.advances(wrist, spec)
+        )
 
 
 def view_quality(view, reference, points):
@@ -105,7 +161,8 @@ def pair_alignment(measurements, tolerance):
 SLIPPED_TIP = "Tip moved relative to the gripper. Stabilize the grasp and remeasure with held_tip in two current views"
 
 
-def alignment_action(measurement, predicted, entry, axis, tolerance, previous, *, paired=False):
+def alignment_action(measurement, predicted, entry, axis, tolerance, previous, *, paired=False,
+                     depth=None, gaps=()):
     """One feedback action per observed endpoint. Do not move sideways in contact."""
     tip = np.asarray(measurement["tip_xyz"])
     centre = np.asarray(measurement["surface_xyz"])
@@ -123,7 +180,19 @@ def alignment_action(measurement, predicted, entry, axis, tolerance, previous, *
     drift = float(np.linalg.norm(sideways))
     if previous:
         if previous["phase"] == "advance":
-            return "stop", "Inspect the insertion result before a new attempt"
+            if not previous.get("reached") or measurement["step"] <= previous["step"]:
+                return "stop", "Inspect the previous stroke and remeasure at a new endpoint"
+            if depth is None or depth <= previous["depth"] or depth + gap <= measurement["error_m"]:
+                return "stop", "Use a deeper absolute target measured from the entrance"
+            if gap + measurement["error_m"] >= 0 or abs(gap + previous["depth"]) > tolerance + measurement["error_m"]:
+                return "stop", "Confirm the previous insertion depth from fresh views before advancing"
+            if not gaps or len(gaps) != len(previous["gaps"]) or any(
+                before - after <= error_before + error_after
+                for (before, error_before), (after, error_after) in zip(previous["gaps"], gaps)
+            ):
+                return "stop", "Remeasure inward progress at every contact before advancing"
+            if drift + lateral_error > tolerance:
+                return "stop", "Lost alignment after entry. Check the grasp and withdraw before correcting"
         if previous["phase"] == "retreat" and gap <= previous["gap"] + error:
             return "stop", "Withdrawal made no measurable progress"
         if previous["phase"] == "align" and drift >= previous["drift"] - lateral_error:

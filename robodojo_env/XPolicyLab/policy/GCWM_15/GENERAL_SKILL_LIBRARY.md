@@ -28,6 +28,15 @@ Transfer, Insert and Home each have one executable method with an optional
 a fixed base. `move_to` positions an arm and does not move the base.
 Saved scripts may still use the old names `handoff` and `preview_home`.
 
+Select the current outcome with `plan.set_next(mid)`. The framework checks
+each returned action locally. For separate outcomes, use
+`robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))`.
+This assignment applies to one call. Include gripper-only commands and omit
+any side using `dict(hold=True)`. Use the same ID for a shared outcome or omit
+the mapping when only one milestone is active. Submit observed evidence with
+`verify.check(mid, ok=True, evidence=claim)`. To reassess a completed outcome,
+first call `plan.recheck(ids, reason=reason)`. This selects the first reopened ID.
+
 ### Carry with both hands
 
 Choose Carry when both hands must share one load through the move. Choose Hold
@@ -53,8 +62,10 @@ lags, slips or loses contact. Restore support before correcting either grip.
 Lower together, confirm support at both ends, release separately from descent
 and verify stability.
 
-Register a shared rigid payload once. See `robo.scene()` for the intended
-finger contact with the opposite payload. The checker accepts one contact
+Register a shared rigid payload on one arm. For a short segment already in
+contact, pass `contact=dict(arm=other, obstacle=payload_name, body="gripper", start=0)`
+to both preview and execution. The registered arm determines the name
+(`"left_payload"` or `"right_payload"`). The checker accepts one contact
 pair per segment. If seating would require another simultaneous exception,
 keep the protections and revise the approach or stage on safe support.
 
@@ -69,15 +80,16 @@ keep the protections and revise the approach or stage on safe support.
 | Ground an image pixel in the world | `robo.back_project(row, col, camera)` | Map a selected pixel ray to the visible world surface and return its 3D point. Thin parts, edges, or occlusion can make a pixel ambiguous; a segmentation centroid is usually a better target. |
 | Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path, speed=1, opening=None, gap_mm=None)` | Set speed from 0.05 to 1. Lower values subdivide the same joint path. With OPEN, request the total pad separation in gap_mm (up to 88 mm) or supply the raw opening fraction. Each moving side of `move_both` accepts the same options. |
 | Observe settling | `robo.wait(steps)` | Advance the simulation while holding both arms and repeating their grip commands. Returns steps used and whether the episode ended. |
-| Insert along an axis | `robo.insert(target, direction, depth, arm=arm, paired_views=marks, step=s)` | For multiple mating features, register the reference tip with `held_tip(..., required_pairs=names)` and mark every tip and its entrance after the final adjustment. For a single tip use its world `tip_offset` or a registered tip. Supply the entrance's world position or its SAM3 description. After slip, stabilize and remeasure before retrying. Use `preview=True` to check the proposed motion and inspect seating before releasing. |
+| Check precision contact | `robo.contact_check(arm, purpose, step=s, camera=opposite, edges=edge_pixels)` | Mark each named edge in the latest opposite wrist image using original (row, col) coordinates. Use `"insert"` before advancing and `"release"` before opening. Renew after motion or partial release. |
+| Insert along an axis | `robo.insert(target, direction, depth, arm=arm, paired_views=marks, step=s)` | Register the held tip and mark each tip and entrance in two current views. For one pair use `views`. For multiple pairs register `required_pairs=names`. Preview, check contact and execute the same stroke. Measure progress at each pair before increasing the absolute depth from the entrance. After slip, stabilize and register the tip again. |
 | Consult an official example | `robo.demo()`, `robo.demo(frames=selected_frames)`, `robo.demo(start=first, end=last)` | Choose frames from the labelled grid or gripper events. Inspect the corresponding three-view frames and measure poses in the live scene. |
 | Open, close, and preserve a grasp | `robo.set_gripper(arm, gripper, opening=None, *, gap_mm=None)`, `robo.OPEN`, `robo.CLOSE`, `robo.KEEP` | Set or maintain the grip. Read raw feedback and estimated contact width when available. |
 | Transfer support between hands | `robo.transfer(giver, stage, pose=None, preview=False)` | Inspect each stage before continuing. Confirm the receiving grip before releasing the giver. |
 | Carry one load together | `robo.preview_both(left, right)`, `robo.move_both(left, right)` | Plan paired segments from the shared object pose and check both contacts. |
 | Compare approaches | `robo.preview_routes([[turn, approach, entry], alternate])` | Each segment is a `dict(left=..., right=...)` accepted by `move_both`. Compare up to four routes before moving. Keep the scene and support fixed across a preview. |
 | Recall attempted approaches | `robo.preview_history()` | Previews are recorded automatically for the current episode. Compare reachable endpoints and predicted obstructions before retrying. When changing object or contact goal within a milestone, call `robo.preview_focus(target, purpose)` in the same Python call as the next preview. |
-| Frame a contact | `robo.contact_view(arm, tip, seat, also_frame=[far_edge])` | Move a free wrist to the feasible pose before entry. Inspect the returned image for occlusion and keep the view for comparison. |
-| Compare hand and load travel | `robo.approach_gap(marks, axis, previous=before)` | Mark the same pad and load features in calibrated views before and after a short stroke. Compare their measured axial travel and uncertainty. |
+| Frame a contact | `v = robo.contact_view(arm, tip, seat, also_frame=[far_edge])` | This plans a view. If feasible, move with `robo.move_both(**v["move_both"])` and inspect the new wrist image for occlusion. |
+| Compare hand and load travel | `robo.approach_gap(marks, axis, step=s, previous=before)` | Mark the same pad and load features in calibrated views before and after a short stroke. Compare their measured axial travel and uncertainty. |
 | Home | `robo.home(arm="both", avoid=None, preview=False)` | Check the lift and joint swing against the table, both arms and optional world boxes supplied as pairs of minimum and maximum corners. Use the same boxes for preview and execution. Inspect carried loads and unlisted objects separately. |
 | Inspect motion-time simulator views | `robo.sim_frames(step=-1, sim_step=None)` | Read ordered RGB frames captured by the RoboDojo bridge during a primitive, optionally selecting a frame within that primitive. This is available when the backend records simulator frames. |
 
@@ -98,6 +110,9 @@ keep the protections and revise the approach or stage on safe support.
 - Use `path="line"` for approaches, descents, and lifts near objects. A joint-space swing
   does not preserve a collision-free Cartesian path. Check `reached`, `blocked`, and
   `ik_error` after motion.
+- For large or slippery objects, choose a stable grip that resists slip and rotation.
+  Prefer a load-bearing edge or broad pad contact near the centre of mass.
+  Switch to Carry when both hands need to share the load.
 - During Pick, withdraw with the jaws open and realign if entry moves the target.
   Specifying jaw separation arms the precision check. For a precision pick or
   retry with default opening, call `robo.grasp_check(arm)` before the final

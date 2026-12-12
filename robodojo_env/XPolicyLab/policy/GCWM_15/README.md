@@ -10,8 +10,9 @@ The team console uses its batch and episode labels for the same logs.
 
 When available, the first request includes the live opening followed by a
 labelled head-camera grid from public example 1. The agent can inspect details
-before registering milestones. Missing footage or a single image slot leaves
-the live opening alone. `robo.demo()` can retrieve the grid again during execution.
+before registering milestones. The task card says whether the grid is attached,
+unavailable or unchecked. A single image slot prioritizes the live opening.
+In that case, request the grid on demand with `robo.demo()`.
 Up to 16 frames span the clip evenly, including
 both endpoints. Each tile shows its frame number and both measured openings.
 The footer estimates opening and closing events from the full recording.
@@ -169,7 +170,7 @@ Extra `deploy.yml` keys beyond the shared set:
 | `robot` | `robodojo_xpl_rgb`: the robot the programs are written against, RoboDojo's default observation (three colour images and the robot's state) |
 | `model` | the model that writes the programs, by its name at the OpenAI-compatible chat-completions endpoint (or `GCWM_MODEL`) |
 | `max_turns`, `budget_s` | Independent episode limits of 300 admitted Python calls and 5,400 seconds by default. The simulator also enforces its own step limit. |
-| `images`, `feedback` | `on-motion`: final camera images attach after movement; `on-primitive`: each state-changing primitive's final view attaches; `on-sim-step`: every Bridge frame received during each primitive attaches in receive order; `on-demand` attaches requested views; `none` disables automatic return. Each `python` call can override this with `image_return=all|final|none`; `display(image)` always attaches explicitly displayed processed images. `pure`: a tool call returns what the program printed and nothing else |
+| `images`, `feedback` | `on-motion` returns the latest overview, `on-primitive` returns one per action and `on-sim-step` adds selected review frames when needed. `on-demand` attaches requested views and `none` disables automatic return. Each `python` call can use `image_return=all`, `final` or `none`. `display(image)` attaches processed images. `pure` includes Python output and compact action feedback, including per-arm measurements when available. |
 | `openai_options` | `max_context_images` defaults to 40. In milestone mode, exceeding the limit trims older previews in one pass toward 60% of capacity (24 by default). The newest view, opening, latest checkpoints and current batch take priority, in that order, subject to the hard limit. `nudges` sets the number of text-only replies tolerated before the episode ends. |
 | `poll_s` | the longest the policy server holds one `get_action` before answering "wait" |
 | `wrap_up_s` | the longest the verdict's acknowledgement waits for the episode's record to be written |
@@ -177,7 +178,9 @@ Extra `deploy.yml` keys beyond the shared set:
 
 Environment variables: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `GCWM_MODEL` (above); `SAM3_CHECKPOINT_PATH` (default `./checkpoints/sam3.pt`); `GCWM_RESULT_DIR` overrides `result_dir`.
 
-The model uses `harness.Plan` and `harness.Verify` to record milestones. New milestones start `pending`. Selecting one makes it `active`. A critical milestone requires independent approval to become `completed`. An unsuccessful check keeps it `active` and records the reason separately. Explicit `verify.check(...)`, a failed `verify.check_result(...)`, or `plan.mark(name, "completed")` captures a synchronized three-view overview. Captions identify the step and, when available, the sim frame. Repeated checks of the same frame and status share the image and retain verification evidence. RoboDojo judges episode success independently. The full records and images remain under `result_dir/<episode>/milestones/`.
+New milestones start `pending`. Selecting one with `plan.set_next(mid)` makes it `active`. The framework automatically calls `verify.check_result` on each returned action for the selected milestone. For independent arm goals use `robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))`. This mapping lasts one call. A shared ID produces one record. Local checks are stored in the episode workspace under `harness/verify.jsonl`.
+
+Submit observed evidence with `verify.check(mid, ok=True, evidence=claim)`. Milestones require independent approval by default. An unsuccessful check keeps the outcome `active`. Repeating a success claim for a completed outcome returns `already_completed` without a new review or screenshot. To reassess it, call `plan.recheck(ids, reason=reason)` and submit fresh evidence. The first reopened ID becomes the default for subsequent actions. The archived checkpoints and three-view images remain under `result_dir/<episode>/milestones/`. RoboDojo judges episode success independently.
 
 The verifier can decide immediately or inspect evidence in up to two rounds of four read-only calls each. It can request original views, measure current geometry and evaluate bounded numeric expressions. Only previously delivered historical views are available. All rounds share the review deadline. Each model request counts toward usage. Inspect `milestone_review_tool` events in `openai_events.jsonl` for measurements and `request_log/request_ids.jsonl` for the corresponding requests.
 

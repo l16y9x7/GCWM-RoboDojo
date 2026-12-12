@@ -1451,9 +1451,17 @@ function renderReplay(replay) {
   }).join('')}</div>`;
 }
 
+function renderOpeningPrompt(row, text) {
+  const fold = (title, content) => `<details class="episode-prompt-fold"><summary>${title}</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(content)}</div></details>`;
+  if (row.system_text) {
+    return fold('SYSTEM · 系统提示词', row.system_text) + fold('USER · 任务输入', text);
+  }
+  return fold('任务输入与策略提示词' + (row.source === 'prompt.txt' ? ' · 从 prompt.txt 恢复，配图取自开场记录' : ''), text);
+}
+
 function renderReplayEntry(row, index, initialPrompt) {
   const type = row.type || 'event';
-  const label = ({user: 'USER', assistant: 'ASSISTANT', function_call: `ASSISTANT · CELL ${String((row.index ?? index) + 1).padStart(3, '0')}`, tool_output: 'TOOL OUTPUT', episode_result: 'EPISODE RESULT'})[type] || type.toUpperCase();
+  const label = ({user: initialPrompt && row.system_text ? '首轮输入' : 'USER', assistant: 'ASSISTANT', function_call: `ASSISTANT · CELL ${String((row.index ?? index) + 1).padStart(3, '0')}`, tool_output: 'TOOL OUTPUT', episode_result: 'EPISODE RESULT'})[type] || type.toUpperCase();
   const cls = ({user: 'user', assistant: 'assistant', function_call: 'call', tool_output: 'output', episode_result: 'result'})[type] || 'assistant';
   const body = type === 'function_call' ? '' : replayText(row);
   const steps = Array.isArray(row.steps) ? row.steps.filter(step => step && typeof step === 'object' && !Array.isArray(step)) : [];
@@ -1466,7 +1474,7 @@ function renderReplayEntry(row, index, initialPrompt) {
     && /^Images returned by tool call .+; they are not part of the text result\.$/s.test(String(body || '').trim());
   const text = imageNotice ? '' : String(body || '');
   const bodyHtml = initialPrompt
-    ? `<details class="episode-prompt-fold"><summary>任务输入与策略提示词${row.source === 'prompt.txt' ? ' · 从 prompt.txt 恢复，配图取自开场记录' : ''}</summary><div class="episode-prompt-scroll episode-markdown">${replayMarkdown(text)}</div></details>`
+    ? renderOpeningPrompt(row, text)
     : text.length > 1600 && type === 'tool_output'
       ? `<details class="episode-long-text"><summary>工具输出 · ${text.length.toLocaleString()} 字符<span>展开全文</span></summary><pre>${escapeHtml(text)}</pre></details>`
     : text ? ['assistant', 'user'].includes(type) ? `<div class="episode-markdown">${replayMarkdown(text)}</div>` : `<pre>${escapeHtml(text)}</pre>` : type === 'function_call' || eventImages.length ? '' : '<span class="muted">无文本内容</span>';

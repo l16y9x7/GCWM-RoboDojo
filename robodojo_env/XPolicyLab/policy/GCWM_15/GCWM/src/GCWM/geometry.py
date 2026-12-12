@@ -10,10 +10,19 @@ def _points(value, size):
     return a
 
 
-def _rays(view, rc):
+def _rays(view, rc, *, observation=None):
     rc = _points(rc, 2)
-    if np.any((rc < 0) | (rc >= view.shape)):
-        raise ValueError("Use (row, col) in the original camera image, not overview pixels")
+    outside = np.any((rc < 0) | (rc >= view.shape), axis=-1)
+    if np.any(outside):
+        index = int(np.argmax(outside))
+        row, col = rc.reshape(-1, 2)[index]
+        height, width = view.shape
+        source = f"observations[{observation}] " if observation is not None else ""
+        pixel = f"rc[{index}]" if rc.ndim == 2 else "rc"
+        raise ValueError(
+            f"{source}{pixel} = ({row}, {col}) is outside the original camera image. "
+            f"Use (row, col) with 0 <= row < {height} and 0 <= col < {width}."
+        )
     return view.rays(rc[..., 0], rc[..., 1])
 
 
@@ -46,7 +55,7 @@ def intersect_plane(view, rc, z, point, normal):
 def triangulate(observations):
     if len(observations) < 2:
         raise ValueError("Supply at least two views of the same point(s)")
-    rays = [_rays(view, rc) for view, rc in observations]
+    rays = [_rays(view, rc, observation=i) for i, (view, rc) in enumerate(observations)]
     if len({r.shape for r in rays}) != 1:
         raise ValueError("Match the number and order of points in all views")
     # (..., views, 3). Minimise summed squared perpendicular distances to rays.

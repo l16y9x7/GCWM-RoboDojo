@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 import io
@@ -17,47 +18,91 @@ from GCWM.evidence import MilestoneRecorder
 from GCWM.harness import build_harness_prompt, seed_workspace
 
 
-def test_prompt_example_registers_outcomes_with_harness_methods(episode_harness):
+def test_prompt_initializes_an_empty_plan_without_prescribing_a_task(episode_harness):
     prompt = build_harness_prompt("")
+    assert "Run this once at the start of your first Python call" in prompt
+    assert "Reuse `plan` and `verify` for the rest of the episode" in prompt
     blocks = re.findall(r"```python\n(.*?)\n```", prompt, re.S)
     assert len(blocks) == 1
     namespace = {}
     exec(blocks[0], namespace)
+    assert isinstance(namespace["plan"], episode_harness.Plan)
     state = namespace["plan"].show()
-    milestones = state["milestones"]
-    assert state["goal"] and milestones
-    shown = json.loads(re.search(r"```json\n(.*?)\n```", prompt, re.S).group(1))
-    fields = ("id", "name", "target", "evidence", "status")
-    assert [{key: item[key] for key in fields} for item in milestones] == shown
-    assert [item["id"] for item in milestones] == list(range(1, len(milestones) + 1))
-    assert all(item["target"] and item["evidence"] and item["critical"] for item in milestones)
-    assert all(item["status"] in {"pending", "active"} for item in milestones)
-    assert state["next_id"] == milestones[0]["id"]
+    assert not state["goal"] and not state["milestones"]
     assert isinstance(namespace["verify"], episode_harness.Verify)
+    assert "placement" not in prompt.lower() and "Place A and B" not in prompt
+    assert all(f"`{key}`" in prompt for key in ("id", "target", "evidence", "status"))
+    assert all(field not in prompt for field in ("name", "critical", "depends_on", "next_check"))
+    demo, milestones = prompt.split("# Milestones")
+    assert demo.index("# Demonstrations") < demo.index("## Demo API") < demo.index("robo.demo()")
+    assert "robo.demo(" not in milestones
+    prose, api = milestones.split("## Milestone API")
+    assert re.findall(r"\b(?:plan|verify)\.\w+\(", prose) == ["plan.set_goal("]
+    goal = prose.split("## Goal and milestones\n", 1)[1].split("## Verify outcomes", 1)[0]
+    assert re.findall(r"^- `(\w+)`", goal, re.M) == ["id", "target", "evidence", "status"]
+    assert "plan.set_goal(goal)" in goal and "plan.set_goal(goal)" in api
+    assert "Planning API" not in prompt
+    assert "before=existing_id" in api and "panels=panels" in api and "ok=False" in api
+    assert "robo.demo(frames=selected_frames)" in prompt and "gripper events" in prompt
+    assert "start/end/count" in prompt and "Measure poses in the live scene" in prompt
+    flat = " ".join(prompt.split())
+    assert flat.index("1–6 previously shown views") < flat.index("panels=[dict(camera='cam_head', step=s)]")
+    flow = ["# Workflow", "first Python call", "import harness", "plan milestones",
+            "robo.demo()", "# Milestones", "A milestone is an observable outcome",
+            "## Goal and milestones", "plan.set_goal(", "Break the goal into milestones",
+            "only changed milestones", "## Verify outcomes", "## Update the plan", "## Milestone API",
+            "mid = plan.add_milestone(", "plan.show(", "plan.set_next(mid)",
+            "verify.check(", "verify.recent(", "plan.recheck(", "plan.revise("]
+    positions = [prompt.index(key) for key in flow]
+    assert positions == sorted(positions)
+    assert prompt.count("plan.set_next") == 1
+
+
+def test_four_field_plan_keeps_ids_and_requires_approval(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    with pytest.raises(ValueError, match="target"):
+        plan.add_milestone(target="  ")
+    initial = plan.add_milestone(target="aligned", evidence="axes coincide")
+    assert initial == {"id": 1, "target": "aligned", "evidence": "axes coincide", "status": "pending"}
+    prerequisite = plan.add_milestone(target="accessible", evidence="clear path", before=1)
+    assert prerequisite == plan.add_milestone(target="accessible", evidence="clear path", before=1)
+    assert plan.show(compact=True) == [prerequisite, initial]
+    assert plan.show()["milestones"][0]["critical"] is True
+    verify.check(2, ok=True, evidence="clear")
+    assert plan.show(compact=True) == [dict(prerequisite, status="completed"), dict(initial, status="active")]
+    verify.check(1, ok=True, evidence="visible")
+    plan.revise(1, target="realigned", reason="shifted")
+    assert plan.show(compact=True)[1] == dict(initial, target="realigned", status="active")
+    assert plan.show()["next"] == "realigned"
+    importlib.import_module("harness.events").bind(None)
+    assert verify.check(1, ok=True, evidence="visible")["ok"] is None
+    assert plan.show(compact=True)[1]["status"] == "active"
 
 
 def test_prompt_shows_parallel_milestones_and_independent_completion(episode_harness):
     prompt = build_harness_prompt("")
-    blocks = re.findall(r"```json\n(.*?)\n```", prompt, re.S)
-    plan, summary = [json.loads(block) for block in blocks]
-    assert [item["id"] for item in plan] == [1, 2, 3]
-    assert [item["status"] for item in plan] == ["active", "active", "pending"]
-    assert summary == [{"id": 1, "status": "completed"}]
+    assert "move_both" not in prompt and "arm=" not in prompt
+    assert "check_result" not in prompt
+    assert "subsequent actions" in prompt and "first reopened ID" in prompt
     assert "only changed milestones" in prompt
-    assert all(m["name"] not in {"survey", "verify"} for m in plan)
-    assert all("target" in m and "evidence" in m for m in plan)
     assert "observation=" not in prompt
 
     tracker = episode_harness.Plan()
-    for item in plan:
-        tracker.add_milestone(item["name"], target=item["target"], evidence=item["evidence"], status=item["status"])
+    for name, status in (("A", "active"), ("B", "pending"), ("C", "pending")):
+        tracker.add_milestone(name, target=f"{name} ready", evidence=f"{name} observed", status=status)
+    plan = tracker.show()["milestones"]
+    assert [item["id"] for item in plan] == [1, 2, 3]
+    assert all(item["target"] and item["evidence"] and item["critical"] for item in plan)
+    assert tracker.show()["next_id"] == 1
     tracker.set_next(2)
+    plan = tracker.show(compact=True)
+    assert [m["status"] for m in plan] == ["active", "active", "pending"]
     episode_harness.Verify().check(1, ok=True, evidence="A stayed on its support after release")
     progress = tracker.show()
     assert progress["next_id"] == 2
     changes = [{"id": new["id"], "status": new["status"]} for old, new in zip(plan, progress["milestones"])
                if old["status"] != new["status"]]
-    assert changes == summary
+    assert changes == [{"id": 1, "status": "completed"}]
 
 
 @pytest.fixture
@@ -81,22 +126,33 @@ def episode_harness(tmp_path, monkeypatch):
 def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, episode_harness):
     harness = episode_harness
     events = []
-    importlib.import_module("harness.events").bind(
-        lambda kind, payload: {"verdict": "approved", "reason": "observed"} if kind == "milestone.accept"
-        else events.append((kind, payload)) or {"checkpoint_id": "c1"}
-    )
+    reviewer = Mock(return_value={"verdict": "approved", "reason": "observed"})
+
+    def on_event(kind, payload):
+        if kind == "milestone.accept":
+            return reviewer(payload)
+        events.append((kind, payload))
+        return {"checkpoint_id": "c1"}
+
+    importlib.import_module("harness.events").bind(on_event)
 
     plan = harness.Plan()
     prompt = build_harness_prompt("")
-    for prefix, obj in (("plan", plan), ("verify", harness.Verify())):
-        for name, method in inspect.getmembers(obj, inspect.ismethod):
-            if name.startswith("_"):
-                continue
-            sig = inspect.signature(method)
-            # The legacy keyword is accepted for replay but omitted from new prompts.
-            params = [p for p in sig.parameters.values() if p.name != "observation"]
-            signature = str(sig.replace(parameters=params)).replace("'", '"')
-            assert f"{prefix}.{name}{signature}" in prompt
+    # Every example must bind to the live methods without exposing legacy parameters.
+    api = "\n".join(re.findall(r"`((?:mid = )?(?:plan|verify)\.\w+\([^`]+)`", prompt))
+    objects = {"plan": plan, "verify": harness.Verify()}
+    calls = set()
+    for statement in ast.parse(api).body:
+        call = statement.value
+        if isinstance(call, ast.Subscript):
+            assert call.value.func.attr == "add_milestone" and ast.literal_eval(call.slice) == "id"
+            call = call.value
+        obj = objects[call.func.value.id]
+        method = getattr(obj, call.func.attr)
+        inspect.signature(method).bind(*call.args, **{kw.arg: kw.value for kw in call.keywords})
+        calls.add(call.func.attr)
+    assert calls == {"set_goal", "add_milestone", "set_next", "show", "revise", "recheck",
+                     "check", "recent"}
     assert plan.set_goal("move the object") == {"goal": "move the object"}
     assert plan.add_milestone("grasp", target="held", evidence="visual confirmation") == {
         "id": 1, "name": "grasp", "status": "pending"}
@@ -110,10 +166,14 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, episo
     )
     assert "observation" not in progress and "old label" not in progress["evidence"]
     assert progress["plan_status"] == "active"
+    reviewer.assert_not_called()
     harness.Verify().check("grasp", ok=False, evidence="not yet lifted")
     assert plan.show()["milestones"][0]["status"] == "active"
+    reviewer.assert_not_called()
     check = harness.Verify().check(1, ok=True, evidence="object lifted with gripper",
                                    observation="old label")
+    reviewer.assert_called_once()
+    assert reviewer.call_args.args[0]["claim"] == "object lifted with gripper"
     assert "observation" not in check and check["evidence"] == "object lifted with gripper"
     assert (check["milestone_id"], check["milestone"]) == (1, "grasp")
     assert plan.show()["milestones"][0]["status"] == "completed"
@@ -150,6 +210,7 @@ def test_workspace_harness_emits_only_explicit_checkpoint_events(tmp_path, episo
     assert refused["status"] == "failed"
     moved = harness.Verify().check_result(3, dict(reached=True))
     assert moved["status"] == "passed" and moved["plan_status"] == "active"
+    reviewer.assert_called_once()
     plan.mark(3, "completed")
     assert events[-1][1]["milestone"]["id"] == 3
     assert [m["status"] for m in plan.show()["milestones"]] == ["completed", "active", "completed"]
@@ -220,6 +281,48 @@ def test_critical_milestone_paths_fail_closed_and_revisions_need_review(episode_
     assert calls == ["secure", "both edges secure"]
 
 
+def test_completed_check_does_not_pair_a_new_claim_with_an_old_approval(episode_harness):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    plan.add_milestone(target="stable", evidence="both edges supported")
+    events = []
+
+    def on_event(kind, payload):
+        events.append(kind)
+        if kind == "milestone.accept":
+            return {"verdict": "approved", "step": 0}
+
+    importlib.import_module("harness.events").bind(on_event)
+    assert verify.check(1, ok=True, evidence="original view")["ok"] is True
+    original, checks = plan.show(), verify.recent()
+    notice = verify.check(1, ok=True, evidence="another view", panels=[{"camera": "cam_head"}])
+    assert notice["status"] == "already_completed" and notice["ok"] is None
+    assert notice["plan_status"] == "completed" and notice["previous_approval_step"] == 0
+    assert "plan.recheck" in notice["reason"]
+    assert not {"evidence", "acceptance", "checkpoint", "verdict"}.intersection(notice)
+    assert plan.show() == original and verify.recent() == checks
+    assert events == ["milestone.accept", "verify.check", "milestone.already_completed"]
+    assert verify.check(1, ok=False, evidence="support slipped")["plan_status"] == "active"
+
+
+@pytest.mark.parametrize("change", ["regression", "target", "evidence"])
+def test_an_explicitly_reopened_outcome_becomes_current(episode_harness, change):
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    plan.add_milestone(target="first")
+    plan.add_milestone(target="second")
+    verify.check(1, ok=True, evidence="confirmed")
+    with pytest.raises(ValueError, match="plan.recheck"):
+        plan.set_next(1)
+    assert plan.show()["next_id"] == 2
+    if change == "regression":
+        verify.check(1, ok=False, evidence="shifted")
+    else:
+        plan.revise(1, reason="updated", **{change: "changed"})
+    state = plan.show()
+    assert state["next_id"] == 1 and state["next"] == ("changed" if change == "target" else "first")
+    assert [m["status"] for m in state["milestones"]] == ["active", "pending"]
+    assert "acceptance" not in state["milestones"][0]
+
+
 def test_disturbance_reopens_only_affected_outcomes_until_rechecked(tmp_path, episode_harness):
     robot = Mock()
     robot.state.return_value.step = 12
@@ -239,7 +342,7 @@ def test_disturbance_reopens_only_affected_outcomes_until_rechecked(tmp_path, ep
         plan.recheck([1, 99], reason="contact")
     assert recorder.pending_acceptance() == []
     previous_checks = verify.recent()
-    assert plan.recheck([1, 3, 1], reason="support shifted") == {"reopened": [1, 3]}
+    assert plan.recheck([1, 3, 1], reason="support shifted") == {"reopened": [1, 3], "next_id": 1}
     assert verify.recent() == previous_checks
     assert recorder.pending_acceptance() == [1, 3]
     assert plan.show()["notes"][-1] == {"recheck_ids": [1, 3], "reason": "support shifted", "step": 17}

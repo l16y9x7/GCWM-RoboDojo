@@ -15,10 +15,10 @@ from GCWM._backend import CallRecord
 from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.evidence import MilestoneRecorder
 from GCWM.execution_review import review_messages, reviewed_plan
-from GCWM.harness import build_harness_prompt, seed_workspace
+from GCWM.harness import seed_workspace
 from GCWM.hosts.robodojo_native import NativeBackend, Steps
 from GCWM.openai_runtime import _Transcript, run_openai_agent
-from GCWM.play import build_prompt
+from GCWM.play import build_prompt, build_prompt_parts
 from GCWM.prompt import api_reference
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 from GCWM.views import CAMERAS, _review_indices
@@ -35,10 +35,11 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     monkeypatch.setattr(robot, "_summary_dict", lambda: {"step": 1, "truncated": False})
     monkeypatch.setattr(robot, "state", lambda: SimpleNamespace(step=1, truncated=False))
     actions = iter([
-        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.set_goal('Secure the load.')\np.add_milestone('secured', target='load stable')\nv.check_result(1, {'reached': True})"}),
+        ("python", {"code": "import harness\np=harness.Plan(); v=harness.Verify()\np.set_goal('Secure the load.')\np.add_milestone(target='load stable', evidence='edge supported')\nv.check_result(1, {'reached': True})"}),
         ("python", {"code": "for _ in range(2):\n    print(v.check(1, ok=True, evidence='appears stable'))"}),
         ("finish", {"status": "success", "summary": "looks done"}),
         ("python", {"code": "v.check(1, ok=True, evidence='edge visible', panels=[{'camera':'cam_right_wrist','step':1}])"}),
+        ("python", {"code": "again = v.check(1, ok=True, evidence='a different claim')"}),
         ("python", {"code": "p.recheck(1, reason='support touched during withdrawal')"}),
         ("finish", {"status": "success", "summary": "previous approval"}),
         ("python", {"code": "v.check(1, ok=True, evidence='load stable in the live view after contact')"}),
@@ -49,6 +50,10 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     def post(url, body, timeout):
         if body["model"] != "offline-actor":
             assert body["model"] == "gpt-6.2-sol"
+            instructions = body["messages"][0]["content"]
+            assert "For a hidden edge, request a view that exposes it" in instructions
+            assert "the same measurement from another view" in instructions
+            assert "Recommend a regrasp only for a confirmed violation" in instructions
             reviews.append(body["messages"][-1]["content"])
             decision = ({"verdict": "insufficient_evidence", "reason": "Edge occluded.",
                          "next_check": "Show the right wrist."} if len(reviews) == 1 else
@@ -74,10 +79,14 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
                                  max_turns=10, budget_s=120, out_dir=run, transport=post,
                                  review_plan=lambda: {"task_instruction": "Secure the load."})
     assert stats["milestone_review_requests"] == 3 and stats["review_requests"] == 0
-    assert stats["input_tokens"] == 8 * 20 + 3 * 12
+    assert stats["input_tokens"] == 9 * 20 + 3 * 12
     assert [len(parts) for parts in reviews] == [2, 3, 2]  # text, live overview, optional close-up
     first = json.loads(reviews[0][0]["text"])
     assert first["task"] == "Secure the load." and "goal" not in first
+    assert first["milestone"] == {"id": 1, "target": "load stable", "evidence": "edge supported", "status": "active"}
+    assert recorder.context()["milestones"] == [dict(first["milestone"], status="completed")]
+    assert any("Target — load stable" in caption for caption in review_captions)
+    assert all(" | load stable | " not in caption for caption in review_captions)
     assert json.loads(reviews[-1][0]["text"])["disturbance_to_recheck"] == {
         "reason": "support touched during withdrawal", "step": 1}
     assert reviews[-1][1]["type"] == "image_url"
@@ -93,7 +102,12 @@ def test_key_milestone_requests_evidence_before_finish(robot, tmp_path, monkeypa
     assert any("Claim — edge visible" in caption and "Review — approved" in caption
                for caption in review_captions)
     assert all("Edge visibly supported." not in caption for caption in review_captions)
-    assert feedback[5]["pending_milestones"] == [1]
+    assert "milestone_reviews" not in feedback[4]
+    notice, = feedback[4]["milestone_notices"]
+    assert notice["status"] == "already_completed" and notice["previous_approval_step"] == 1
+    assert "a different claim" not in (run / "milestones/checks.jsonl").read_text(encoding="utf8")
+    assert "milestone_notices" not in feedback[5] and recorder.review_notice is None
+    assert feedback[6]["pending_milestones"] == [1]
     assert tools.finish["status"] == "success" and not recorder.pending_acceptance()
     assert [t["moved"] for t in tools.turns if t["tool"] == "finish"] == [False, False, True]
     events = [json.loads(line) for line in (run / "openai_events.jsonl").read_text().splitlines()]
@@ -587,13 +601,47 @@ def test_compact_prompt_keeps_signatures_and_supports_live_doc_lookup(robot, tmp
     compact = api_reference(type(robot), compact=True)
     prompt = build_prompt(SimpleNamespace(render=lambda: "Offline task"),
                           images="on-sim-step", feedback="pure")
-    assert compact in prompt and len(compact) < len(full) / 2
+    assert len(compact) < len(full) / 2
+    assert "# API reference" not in prompt and "# Operating knowledge" not in prompt
+    assert "## Additional robot methods" not in prompt
+    # Group the live API by use without dropping or duplicating signatures.
+    lines = prompt.splitlines()
+    for line in compact.splitlines():
+        if line.strip().startswith(("robo.", "class ")):
+            assert lines.count(line.strip()) == 1, line
+    groups = {
+        "## Observation API": ("state", "show", "inspect_views"),
+        "## Fixed camera intrinsics": ("intrinsics", "camera_meta"),
+        "## Measuring a scene": ("triangulate", "locate", "approach_gap"),
+        "## Demo API": ("demo",),
+        "## Motion calls": ("move_to", "move_both", "set_gripper"),
+        "## Contact views": ("contact_view", "contact_check"),
+        "## Path checks": ("protect", "payload", "preview_focus", "preview_history", "preview_both", "preview_routes"),
+        "### Grasp": ("grasp_check",),
+        "### Hold": ("hold",),
+        "### Transfer": ("transfer",),
+        "### Insert": ("held_tip", "insert"),
+        "### Home": ("home",),
+    }
+    for heading, methods in groups.items():
+        body = prompt.split(heading + "\n", 1)[1]
+        body = body.split("\n### " if heading.startswith("### ") else "\n## ", 1)[0].split("\n# ", 1)[0]
+        for method in methods:
+            signature = next(line for line in compact.splitlines()
+                             if line.startswith((f"robo.{method}(", f"robo.{method} ->")))
+            assert signature in body.splitlines()
+    from GCWM.gripper import MAX_GAP_MM
+    assert f"{MAX_GAP_MM:g} mm between pads ({MAX_GAP_MM / 2:g} mm travel per finger)" in prompt
+    results = prompt.split("# Class definitions and exceptions\n", 1)[1]
+    assert "Python attributes" in results and "check `reason` when available" in results
+    assert "class Move(" in results and "EpisodeFinished" in results and "robo." not in results
     skills, primitives = compact.split("Motion, sensing and state:")
     for name in ("transfer", "insert", "home"):
         assert f"robo.{name}(" in skills and f"robo.{name}(" not in primitives
     assert "robo.handoff(" not in compact and "robo.preview_home(" not in compact
     assert "robo.move_to(" in primitives
-    assert "robo.move_both(left, right, *, contact=None) -> DualMove" in compact
+    assert "robo.move_both(left, right, *, contact=None, milestones=None) -> DualMove" in compact
+    assert "check_result" not in prompt
     assert "robo.wait(" in compact and "speed=" in compact
     assert "*, step=-1, sim_step=None" in compact
     assert "robo.intrinsics ->" in compact and "robo.KEEP = 0" in compact
@@ -630,7 +678,7 @@ def test_python_call_limit_allows_long_runs_and_stops_at_configured_boundary(rob
 def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     card = SimpleNamespace(max_env_steps=100, render=lambda: "Offline task")
-    prompt = build_harness_prompt(build_prompt(card, budget_s=60, images="on-sim-step"))
+    prompt, task = build_prompt_parts(card, budget_s=60, images="on-sim-step")
     assert "astra" not in prompt.lower()
     flat = " ".join(prompt.split())
     assert "shorter independent segment" in flat
@@ -649,9 +697,11 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
 
     def post(url, body, timeout_s):
         # Both the opening overview and calibration stay in the prefix.
-        opening = body["messages"][0]
+        system, opening = body["messages"][:2]
+        assert system == {"role": "system", "content": prompt}
+        assert task not in prompt
         assert opening["role"] == "user"
-        assert opening["content"][0] == {"type": "text", "text": prompt}
+        assert opening["content"][0] == {"type": "text", "text": task}
         assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
                    for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]
@@ -662,7 +712,7 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
         return 200, {"choices": [{"finish_reason": "tool_calls", "message": {
             "role": "assistant", "content": "", "tool_calls": [call]}}]}
 
-    run_openai_agent(prompt, initial, tools, model="offline", base_url="http://localhost/v1",
+    run_openai_agent(task, initial, tools, system_prompt=prompt, model="offline", base_url="http://localhost/v1",
                      api_key=None, max_turns=3, budget_s=10, out_dir=tmp_path / "run",
                      transport=post, nudges=0, initial_image_cameras=list(CAMERAS),
                      history_image_cameras=["cam_head"], history_milestones_only=True)

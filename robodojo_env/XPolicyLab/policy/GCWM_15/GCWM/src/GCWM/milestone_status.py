@@ -17,6 +17,16 @@ def milestone_status(value):
     return status
 
 
+def milestone_summary(item):
+    """Expose the same four fields to the planner and reviewers, including older plans."""
+    return {
+        "id": item["id"],
+        "target": item.get("target") or item.get("name", ""),
+        "evidence": item.get("evidence", ""),
+        "status": milestone_status(item.get("status", "pending")),
+    }
+
+
 def review_reason(milestone):
     """Keep unsuccessful checks visible independently of plan progress."""
     if (milestone.get("verification") or {}).get("acceptance"):

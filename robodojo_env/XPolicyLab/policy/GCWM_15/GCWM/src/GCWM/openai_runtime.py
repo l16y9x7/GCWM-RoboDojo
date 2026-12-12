@@ -14,8 +14,8 @@ local SGLang / vLLM server) with function calling, and executes the tools in-pro
 
 Protocol (one episode):
 
-1. The first user message carries the full prompt text and the task card
-   images as ``image_url`` data URIs.
+1. The system message contains the actor's fixed instructions. The first
+   user message carries the task card, opening views and optional demo.
 2. Each assistant reply may carry ``tool_calls``; they are executed in order
    through ``ArmToolkit.execute_tool`` and answered with one ``tool`` message
    each.  Images returned by a tool (``on-motion`` or ``robo.show()``) cannot
@@ -51,13 +51,14 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ._backend import EVIDENCE_PAUSES
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .feedback import compact_feedback_output
 from .execution_review import (
     GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
 )
-from .milestone_status import milestone_status, review_reason
+from .milestone_status import milestone_status, milestone_summary, review_reason
 from .views import frame_label
 
 #: Retries of one chat request on transport / 5xx / 429 errors (env override).
@@ -196,7 +197,10 @@ def _milestone_caption(context: dict[str, Any], reported_reviews: Sequence[dict[
     status = milestone_status(milestone["status"])
     number = milestone.get("id")
     heading = f"Milestone {number}" if number is not None else "Milestone"
-    lines = [f"{heading} | {milestone['name']} | {status}"]
+    name = milestone.get("name")
+    if name and name != milestone.get("target"):
+        heading += f" | {name}"
+    lines = [f"{heading} | {status}"]
     if context.get("also_action"):
         lines.append(_view_caption(context["also_action"]))
     elif step is not None:
@@ -601,6 +605,15 @@ def _tool_result_text(result: ArmResult) -> str:
     payload = dict(result.result)
     payload.pop("cell", None)
     payload.pop("elapsed_s", None)
+    # Keep the stop explanation on the pause. The ledger and review keep both records.
+    motion = payload.get("motion")
+    pause = payload.get("motion_pause")
+    if (
+        isinstance(motion, dict) and isinstance(pause, dict)
+        and motion.get("action") and motion.get("step") is not None and motion.get("reason")
+        and all(motion[key] == pause.get(key) for key in ("action", "step", "reason"))
+    ):
+        payload["motion"] = {k: v for k, v in motion.items() if k != "reason"}
     for stream in ("stdout", "stderr"):
         if payload.get(stream) == "":
             del payload[stream]
@@ -735,6 +748,7 @@ def run_openai_agent(
     max_turns: int | None,
     budget_s: float,
     out_dir: str | Path,
+    system_prompt: str = "",
     temperature: float | None = None,
     max_tokens: int | None = 4096,
     extra_body: dict[str, Any] | None = None,
@@ -840,7 +854,9 @@ def run_openai_agent(
                 + "\n"
             )
 
-    # 1. The prompt + the card images, as one user message.
+    # 1. Only the user message contains episode-specific text and images.
+    if system_prompt:
+        transcript.add({"role": "system", "content": system_prompt})
     card_images: list[tuple[str, bytes]] = []
     scales: list[float] = []
     capture = getattr(getattr(arm_toolkit.robo, "_backend", None), "_capture", None)
@@ -1087,7 +1103,7 @@ def run_openai_agent(
             if not cameras or state["truncated"] or over() or remaining() <= 0:
                 raise ValueError("A current live camera observation is required.")
             context = {"task": current_plan().get("task_instruction") or robo.task, "goal": payload.get("goal"),
-                       "milestone": {k: item.get(k) for k in ("id", "name", "target", "evidence")},
+                       "milestone": milestone_summary(item),
                        "actor_claim": payload.get("claim"), "state": state, "live_cameras": list(cameras),
                        "recent_actions": recent_actions(robo._ledger.records, step)}
             if item.get("recheck"):
@@ -1180,8 +1196,8 @@ def run_openai_agent(
         records = arm_toolkit.robo._ledger.records
         pause = result.result.get("motion_pause")
         review_result = result
-        if pause and pause.get("kind") == "grasp_evidence_required":
-            # No stroke was dispatched. Only review independent physical evidence from this call.
+        if pause and (pause.get("action") == "milestone_assignment" or pause.get("kind") in EVIDENCE_PAUSES):
+            # A request for evidence alone does not indicate a failed motion.
             if not result.review_images:
                 return None
             pause = None
@@ -1444,14 +1460,17 @@ def run_openai_agent(
                 else:
                     if has_give_up:
                         arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id)
-                    reports = []
+                    reports, notices = [], []
                     if recorder is not None:
                         recorder.review_completion = partial(assess_milestone, call_id=call_id, reports=reports)
+                        recorder.review_notice = notices.append
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
+                    if notices:
+                        result.result = {"milestone_notices": notices, **result.result}
                     if name == "python":
                         result.result = compact_feedback_output(result.result)
                 if pause := result.result.get("motion_pause"):
@@ -1564,6 +1583,7 @@ def run_openai_agent(
     finally:
         if recorder is not None:
             recorder.review_completion = None
+            recorder.review_notice = None
         if has_give_up:
             arm_toolkit.review_give_up = None
         if status == "timeout":

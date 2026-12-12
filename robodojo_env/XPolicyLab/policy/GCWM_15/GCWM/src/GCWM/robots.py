@@ -35,7 +35,7 @@ class RobotAdapter:
     host: str
     #: Knowledge file stem (``knowledge/<knowledge>.md``).
     knowledge: str
-    #: How the contract names the robot: "a dual-arm ARX-X5 robot in the RoboDojo benchmark".
+    #: The physical robot or parts controlled through the adapter.
     blurb: str
     #: Example ``robo.show(...)`` calls quoted by the on-demand image note.
     show_examples: str = "`robo.show(<camera>)`"

@@ -29,16 +29,16 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 
 from ._backend import Ledger
-from .arms import ArmToolkit, arm_contract, robot_words
+from .arms import ArmToolkit, arm_contract_parts, robot_words
 from .demonstrations import opening_overview
 from .evidence import MilestoneRecorder
 from .harness import build_harness_prompt, seed_workspace
 from .hosts.common import RESULT_SCHEMA, stop_all
 from .openai_runtime import run_openai_agent
-from .prompt import api_reference, knowledge_text
+from .prompt import knowledge_text, with_robot_details
 from .robots import RobotAdapter, get_adapter
 from .sandbox import DESCRIPTION as SANDBOX_DESCRIPTION
 from .sandbox import module_note
@@ -113,7 +113,7 @@ def _conclude(backend: Any) -> None:
         conclude()
 
 
-def build_prompt(
+def build_prompt_parts(
     card: Any,
     *,
     budget_s: int | None = None,
@@ -121,23 +121,23 @@ def build_prompt(
     feedback: str = "rich",
     budget_mode: str = "wall",
     adapter: RobotAdapter | None = None,
-) -> str:
-    """The agent's prompt: contract, API reference, knowledge, task card."""
+    demo_status: Literal["attached", "unavailable", "on_demand"] | None = None,
+) -> tuple[str, str]:
+    """Keep the actor's fixed instructions separate from all episode inputs."""
 
     adapter = adapter or get_adapter(getattr(card, "robot", "robodojo_xpl_rgb"))
-    contract = arm_contract(
+    definitions, guidelines = arm_contract_parts(
         images=images,
         feedback=feedback,
         budget_mode=budget_mode,
         robot=robot_words(adapter),
     )
-    reference = api_reference(adapter.robot_cls, compact=True)
     calibration = getattr(adapter.robot_cls, "_camera_intrinsics", None)
-    camera_section = []
+    controls = [definitions.rstrip()]
     if calibration is not None:
         cameras = calibration()
-        camera_section.append(
-            "# Fixed camera intrinsics\n\n"
+        controls.append(
+            "## Fixed camera intrinsics\n\n"
             "Use `K = np.asarray(robo.intrinsics[camera]['intrinsic_matrix'])`. "
             "Shape is [height, width, channels]. "
             "K uses original image pixels (x = column, y = row). Convert overview coordinates "
@@ -150,15 +150,26 @@ def build_prompt(
             "at the matching action step. The head pose stays fixed. Refresh wrist poses "
             "after arm motion."
         )
-    return "\n\n".join(
-        [
-            contract.rstrip(),
-            *camera_section,
-            "# API reference (the `robo` object)\n\n" + reference,
-            knowledge_text(adapter.knowledge).strip(),
-            card.render(),
-        ]
-    )
+    controls.append("## Measuring a scene")
+    guide = build_harness_prompt(guidelines.rstrip(), definitions="\n\n".join(controls))
+    task = card.render()
+    if demo_status is not None:
+        note = {
+            "attached": "Demo grid attached (example 1).",
+            "unavailable": "No demo available. Plan from live observations.",
+            "on_demand": "Demo availability unchecked. Request the grid if needed.",
+        }[demo_status]
+        header = "# Task card\n"
+        if task.startswith(header):
+            task = f"{header}- {note}\n" + task.removeprefix(header)
+        else:
+            task = f"{note}\n\n{task}"
+    return with_robot_details(guide, adapter.robot_cls, knowledge_text(adapter.knowledge)), task
+
+
+def build_prompt(card: Any, **options: Any) -> str:
+    """Plain-text preview of the same system and user text saved in prompt.txt."""
+    return "\n\n".join(build_prompt_parts(card, **options))
 
 
 def play_episode(
@@ -293,17 +304,21 @@ def play_episode(
         )
         arm_toolkit.image_context_provider = milestone_recorder.drain
         arm_toolkit.milestone_recorder = milestone_recorder
-        prompt = build_prompt(
+        # Reserve a single image slot for the live scene. A skipped lookup
+        # does not establish that the reference is unavailable.
+        if demonstrations is not None and (openai_options or {}).get("max_context_images") == 1:
+            opening_demo, demo_status = None, "on_demand"
+        else:
+            opening_demo = opening_overview(demonstrations)
+            demo_status = "attached" if opening_demo else "unavailable"
+        system_prompt, task_prompt = build_prompt_parts(
             card,
             images=images,
             feedback=feedback,
             adapter=adapter,
+            demo_status=demo_status,
         )
-        prompt = build_harness_prompt(prompt)
-        # Decode only once, including when the first provider request needs a retry.
-        # With one image slot, keep the live scene.
-        opening_demo = (None if (openai_options or {}).get("max_context_images") == 1
-                        else opening_overview(demonstrations))
+        prompt = system_prompt + "\n\n" + task_prompt
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
             "chars": len(prompt),
@@ -330,9 +345,10 @@ def play_episode(
                 status, returncode = "timeout", None
                 break
             generation = run_openai_agent(
-                prompt,
+                task_prompt,
                 images_in,
                 arm_toolkit,
+                system_prompt=system_prompt,
                 model=model,
                 base_url=base_url,
                 api_key=(
@@ -446,4 +462,4 @@ def play_episode(
     return result
 
 
-__all__ = ["build_prompt", "play_episode"]
+__all__ = ["build_prompt", "build_prompt_parts", "play_episode"]

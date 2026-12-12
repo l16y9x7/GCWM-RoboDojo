@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import views
-from .milestone_status import find_milestone, milestone_status, review_reason
+from .milestone_status import find_milestone, milestone_status, milestone_summary, review_reason
 
 
 class MilestoneRecorder:
@@ -28,6 +28,7 @@ class MilestoneRecorder:
         self._pending: list[tuple[str, bytes, str, dict[str, Any]]] = []
         self._lock = threading.Lock()
         self.review_completion: Callable[[dict], dict] | None = None
+        self.review_notice: Callable[[dict], None] | None = None
         self._approved: dict[int, tuple[str, str]] = {}
 
     def pending_acceptance(self) -> list:
@@ -61,9 +62,48 @@ class MilestoneRecorder:
             "milestone_target": active.get("target"),
             "milestone_evidence": active.get("evidence"),
             "goal": str(plan.get("goal") or ""),
-            "milestones": [{k: m[k] for k in ("id", "name", "status", "before_id") if k in m}
-                           for m in plan.get("milestones", [])],
+            "milestones": [milestone_summary(m) for m in plan.get("milestones", [])],
         }
+
+    def bind_action(self, tool: str, args: dict, milestones: dict[str, int] | None) -> Callable | None:
+        """Freeze the plan at dispatch, even if the cell selects another ID later."""
+        plan = self.context()
+        available = {m["id"]: m["status"] for m in plan["milestones"] if m["status"] != "completed"}
+        current = plan["milestone_id"]
+        paired = tool == "move_both"
+        arms = [a for a in ("left", "right") if not args[a].get("hold")] if paired else [args.get("arm")]
+        if milestones is not None:
+            if not paired or not isinstance(milestones, dict) or set(milestones) != set(arms):
+                raise ValueError("Supply one milestone ID per moving arm in milestones.")
+            if any(type(mid) is not int or mid not in available for mid in milestones.values()):
+                raise ValueError("Use unfinished integer IDs from plan.show(compact=True).")
+            owners = {a: milestones[a] for a in arms}
+        else:
+            if current not in available or not arms:
+                return None
+            if len(arms) == 2 and any(mid != current and s == "active" for mid, s in available.items()):
+                raise ValueError("Multiple active milestones. Pass milestones=dict(left=left_id, right=right_id). "
+                                 "Use the same ID for a shared outcome.")
+            owners = dict.fromkeys(arms, current)
+        if len(owners) == 2 and owners["left"] == owners["right"]:
+            owners = {"both": owners["left"]}
+
+        # This is the episode-local package installed by play._use_workspace.
+        from harness import Verify
+
+        def record_result(record, result):
+            verify = Verify(_action=(tool, record.summary.get("step"), record.index))
+            if tool == "insert":
+                # The raw insertion stroke precedes the public insert() wrapper.
+                # Reaching the TCP target never establishes that the part is seated.
+                result = dict(result, primitive=tool, preview=False, status="needs_verification",
+                              truncated=bool(result.get("truncated") or self.robo._truncated))
+            checks = record.summary["milestone_checks"] = []
+            for arm, mid in owners.items():
+                outcome = verify.check_result(mid, result, arm=arm)
+                checks.append({"id": mid, "arm": arm, "status": outcome["status"]})
+
+        return record_result
 
     def _milestone(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         plan = payload.get("plan") or self._plan()
@@ -103,6 +143,10 @@ class MilestoneRecorder:
         }
 
     def __call__(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if kind == "milestone.already_completed":
+            if self.review_notice is not None:
+                self.review_notice(payload)
+            return {}
         if kind == "plan.recheck":
             for mid in payload["ids"]:
                 self._approved.pop(mid, None)

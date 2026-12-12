@@ -188,6 +188,26 @@ def _checkpoint(number, step, status="completed"):
     }
 
 
+def test_model_sends_the_same_motion_failure_once_without_changing_the_record():
+    pause = dict(action="move_both", step=3, reason="left arm stopped short")
+    motion = dict(pause, reached=False, earlier_issues=[dict(pause, step=1)])
+    result = ArmResult({"motion": motion, "motion_pause": pause})
+    original = deepcopy(result.result)
+    feedback = json.loads(_tool_result_text(result))
+    assert feedback["motion_pause"] == pause
+    assert feedback["motion"] == {k: v for k, v in motion.items() if k != "reason"}
+    assert result.result == original
+
+
+@pytest.mark.parametrize("change", [
+    {"step": 4}, {"action": "grip"}, {"reason": "check the right arm"}, {"step": None},
+])
+def test_model_keeps_distinct_motion_and_pause_reasons(change):
+    motion = dict(action="move_both", step=3, reason="left arm stopped short")
+    payload = {"motion": motion, "motion_pause": {**motion, **change}}
+    assert json.loads(_tool_result_text(ArmResult(payload))) == payload
+
+
 def test_model_error_keeps_only_final_exception_and_agent_line():
     trace = (
         'Traceback (most recent call last):\n  File "/tmp/old.py", line 1\n'

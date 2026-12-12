@@ -804,19 +804,28 @@ class ResultStore:
                 events.append({"type": "user", "text": prompt, "images": image_refs(opening),
                                "source": "prompt.txt"})
 
+        # Keep the first task and its images in one event for live updates and previews.
+        opening_rules = []
         for message in messages:
             if not isinstance(message, dict):
                 continue
             role = message.get("role")
-            if role == "user":
+            if role == "user" or (role == "system" and not events):
                 content = message.get("content") or []
                 text = "\n".join(
                     item.get("text", "") for item in content
                     if isinstance(item, dict) and item.get("type") == "text"
                 ).strip() if isinstance(content, list) else str(content)
+                if role == "system":
+                    if text:
+                        opening_rules.append(text)
+                    continue
                 images = image_refs(message)
                 if text or images:
-                    events.append({"type": "user", "text": text, "images": images})
+                    event = {"type": "user", "text": text, "images": images}
+                    if not events and opening_rules:
+                        event["system_text"] = "\n\n".join(opening_rules)
+                    events.append(event)
             elif role == "assistant":
                 tool_calls = message.get("tool_calls") or []
                 if not tool_calls and message.get("content"):
