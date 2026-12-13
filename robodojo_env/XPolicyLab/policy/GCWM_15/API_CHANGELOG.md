@@ -1,10 +1,14 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-14 · v115（v10.15） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-14 · v116（v10.16） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v116 · 2026-12-14 · 撤手、连续预检与终态复核
+
+公开签名保持不变。预检只返回可用参数，执行仍由策略发起。已验证的分段释放在实测撤离后结束旧支撑检查。审核可以标记必须保持到结束的手部状态。各入口的行为和测试见下文。
 
 ## v115 · 2026-12-13 · 夹爪包络、浅抓、入位诊断与放置取景
 
@@ -58,6 +62,8 @@
 
 #### `MilestoneRecorder.bind_action`
 
+- **2026-12-14 · v116** 此前只核对当前动作归属。现按已验收终态分别监测双手的实测开度或关节角，动作、等待都能触发。失效时保留原有工作手的目标，避免把撤销验收算成新动作。[`test_expired_end_state_does_not_claim_a_hand_in_a_shared_motion`](GCWM/tests/test_maintained_outcomes.py)。
+
 - **v109** 在运动下发时冻结目标。双臂同时运动且有多个活动目标时必须显式按手映射，仅传运动手的未完成 ID。共同目标合并为一次检查，只读调用不绑定。
 - **回归约束** 映射无效须在动作前拒绝，同一目标只记一次。[`test_invalid_mapping_cannot_start_motion`](GCWM/tests/test_auto_action_checks.py)、[`test_shared_motion_has_one_record_and_still_requires_verification`](GCWM/tests/test_auto_action_checks.py)。
 
@@ -76,6 +82,8 @@
 
 #### `run_openai_agent`
 
+- **2026-12-14 · v116** 原先仅动作出错才复核。同一里程碑和预检目标连续三个 Python 回合只有受阻预检、无动作且无优先异常时，启用的执行复核器仅在第三轮给出替代方案。通过、动作、间隔或换目标都会中断计数。禁止当作已执行失败写入。[`test_stalled_previews_request_one_review_before_any_motion`](GCWM/tests/test_preview_stall.py)。
+
 - **v103** 异常复核、里程碑验收和提前放弃各发独立审核请求，统一读取 `execution_reviewer_model`，配置为空时跟随主模型。
 - **v104** 每次请求和重试分别记录客户端、服务端及响应编号，诊断编号不进入模型上下文。
 - **v107** 仅当同轮回包已完整送达相同 ID 和裁决时精简图注，截断或裁决变化时保留完整解释。
@@ -89,6 +97,8 @@
 ### `robo.move_to`
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+
+- **2026-12-14 · v116** 已核验的局部释放允许以 KEEP、直线、原腕姿退出，执行后以实测位移判断是否离开已卸载物体。请求终点不能代替实际反馈。[`test_measured_exit_short_of_payload_keeps_support`](GCWM/tests/test_withdrawal.py)。
 
 - **v108** 省略全部姿态角时沿用实测旋转矩阵，显式 `roll` 不再自动替换为翻转 180° 的解。必要调姿在接触前完成，等价路线优先保留头部视野。
 - **v109** 下发前按规划终点复算位置和角度误差，默认 10 mm、5°，允许按目标收紧。执行后按实测姿态验收，求解失败可读 `ik_error`。
@@ -107,6 +117,8 @@
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-14 · v116** 支持直接展开预检的 `next_move`。仍要为独立目标提供 `milestones`，逐手检查碰撞和接触。不会自动连跑整条路线。[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
+
 - **v0.9、v105** 独立目标可并行，共同搬运按同一物体位姿规划两处接触。短路径先到后保持，双臂不保证刚性同步。
 - **v109** 任一侧预计超差，两侧均不下发。独立目标分手检查，共同结果只验收一次。
 - **v113–v114** 规划时先检查可并行操作和释放顺序，给取证预留空腕。插入松爪期间固定工作手，允许观察腕移动。双持转角检查与 `move_to` 一致。
@@ -122,6 +134,8 @@
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+- **2026-12-14 · v116** 局部释放后，即使清过载荷，也要在实测退出后才能解除旧支撑复核。仍在原位继续张开、测量存疑时仍需新证据。[`test_partial_release_requires_real_separation`](GCWM/tests/test_withdrawal.py)。
 
 - **v103** `gap_mm` 表示两指总间隙，保留 `opening`。自建环境按实测关节估距，官方控制反馈仅用于估计接触宽度。
 - **v107–v108** 双手独立保存开度目标，`KEEP` 继续未完成行程，回包丢失按手核对实测值。规划开口按进入路径最宽处上界和两侧对中余量确定，兼顾指外侧避障。
@@ -140,6 +154,8 @@
 
 `robo.grasp_check(arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False, grasp=None) -> dict`
 
+- **2026-12-14 · v116** 取消抓取不再抹掉已验证释放的退出条件。保持夹距直退可行，旋转和侧向进场不能借用该许可，下一次闭合仍需新证据。[`test_cancelled_pick_preserves_only_the_verified_exit`](GCWM/tests/test_withdrawal.py)。
+
 - **v107** 显式启用或执行定开度张爪后，闭爪或继续收窄前核对当前已送达画面的两侧指垫与重叠深度。纯参数格式错误可在同一有效观测上订正。
 - **v114** `grasp` 用两个世界坐标接触点（米）及宽度上界、误差（毫米）描述抓取。预检和下发前检查计划姿态，闭爪前按实测姿态及开度复核。两点须分处闭合轴两侧，扣除误差后仍落在沿指 −10 至 +5 mm、横向 ±8 mm 的指垫区域。
 - **v114** 所需夹距为 `max(宽度上界, 两点沿闭合轴的投影间距) + 2 × (偏心量 + 误差)`。试提仍须确认负载跟手。
@@ -155,6 +171,8 @@
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+- **2026-12-14 · v116** 新接触检查会覆盖之前的退出依据。失败的复核不会解除精细释放保护。[`test_partial_release_requires_real_separation`](GCWM/tests/test_withdrawal.py)。
+
 - **v109** `purpose` 只接受 `insert` 或 `release`。精细接触须用已送达的当前对侧腕图，标出全部接触边。
 - **v111、v112** 先核对工作区、标记间距和位置，再按名称核对每个已知入口或支撑点的投影。尖端与入口真实重合须有独立参照。
 - **v113** 保存成功推进时的入口直到完全释放。离位、滑移待查、支撑证据不符时撤销松爪授权，部分张爪后也要复核。
@@ -169,6 +187,8 @@
 ### `robo.wait`
 
 `robo.wait(steps: int = 1) -> dict`
+
+- **2026-12-14 · v116** 等待期间若已验收的必要手部终态发生变化，会要求重新验收，沿用原动作归属。[`test_wait_reopens_only_final_state_and_preserves_action_owner`](GCWM/tests/test_maintained_outcomes.py)。
 
 - **v107** 等待时保持双臂关节与各自夹爪指令，正常情况下未完成的开度目标会继续执行。返回实际 `steps_used` 和 `truncated`。
 - **v113** 插入后检测到滑移、尖端存疑或支撑复核失败时撤销剩余张爪行程。等待或移动观察腕均保持暂停时的实测开度，复核后须显式续开。
@@ -215,6 +235,8 @@
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-14 · v116** 与实际运动共用已卸载后的撤离判断，纯预检不消费退出许可。连续无解按 Python 回合统计。[`test_cancelled_pick_preserves_only_the_verified_exit`](GCWM/tests/test_withdrawal.py)。
+
 - **v107** 与路线、技能预检共用每次 Python 调用的预算。下一批会超过 32 条、已用 45 秒或同一手同一部位对同一障碍累计 12 次碰撞预警时，交还控制权。已开始的批次完整返回。
 - **v108** 空爪翻腕可行时仅提示备选，须显式规划后再执行。
 - **v109** 分开返回 `feasible`、`predicted_reached`、`approximate` 及各臂 `position_error_mm`、`angle_error_deg`。关节向量按需读 `final_joints`。
@@ -228,6 +250,8 @@
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-14 · v116** 原有 `routes` 保留。新增 `selected_index` 和 `next_move`，按输入顺序选首条各段均可行且预期到位的路线，仅复制首段的公开参数。无通过路线或缺精度标志时两项均为 `None`。仅适用于当前场景下满足相同任务约束的候选。[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
 
 - **v106** 一次最多四条候选，每条一至四段。各候选从同一真实观测独立起算，段间传递预测关节和开度。接触或支撑改变后按实测重算。
 - **v107、v109** 共用预检预算。支持分段列表和 `{name, segments}` 两种写法，汇总各臂最大误差，首个不可行或预计超差的段以从零开始的 `failed_segment` 标出。
@@ -382,6 +406,8 @@
 ### `robo.clear_payload`
 
 `robo.clear_payload(arm: str) -> dict`
+
+- **2026-12-14 · v116** 之前局部释放撤离后仍绑定旧支撑。现在先保存该载荷的近侧边界，待实测手指退出并留有余量，才清理旧支撑和旧抓取授权。单独调用不会授权开合。[`test_checked_partial_release_can_open_after_measured_withdrawal`](GCWM/tests/test_withdrawal.py)。
 
 - **v104** 确认释放后显式清除该手的随动盒，按实测落点登记静态保护后再撤离。
 - **回归约束** 只清除指定手的负载，保留其他场景记录。[`test_local_registry_snapshot_validation_and_removal`](GCWM/tests/test_robodojo_scene.py)。
@@ -613,6 +639,8 @@
 
 `plan.mark(name, status, *, note='')`
 
+- **2026-12-14 · v116** 完成时与 `verify.check` 同用独立验收。通过后可跟踪必须持续保持的手部终态。历史步骤不受影响。[`test_last_accepted_outcome_can_reopen_without_active_owner`](GCWM/tests/test_maintained_outcomes.py)。
+
 - **v0.9** 兼容旧脚本的状态变更入口。关键项标记完成同样需要审核批准，非关键辅助项可直接完成。已批准结果不重复审核，修改验收条件后须重新申请。
 - **v109** 显式重开已完成项时将其设为当前项，保证后续纠偏动作归属正确。
 - **回归约束** 无审核、审核异常或未获批准时，关键项不能通过。[`test_critical_milestone_paths_fail_closed_and_revisions_need_review`](GCWM/tests/test_harness.py)。
@@ -622,6 +650,8 @@
 ### `verify.check`
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='')`
+
+- **2026-12-14 · v116** 审核可用 `maintain` 标记必须保持的单手或双手全开、归位条件。实测矛盾不能通过，后续失效重开对应 ID。未标注的物品变化仍需 `plan.recheck`。[`test_approval_cannot_override_contradictory_measured_opening`](GCWM/tests/test_maintained_outcomes.py)。
 
 - **v10–v106** 变化或交接看前后帧，顺序和计数看过程帧。精细入座逐处检查深度、姿态、支撑及释放后稳定性。v104 起审核可在时限内只读查图和测量，最多两轮，每轮四项。
 - **v103** 同状态、同目标下重复提交被拒证据可复用裁决。补图、补测、实物或目标变化允许重审，审核返回无效允许重试。
@@ -670,6 +700,8 @@
 ### `finish`
 
 `finish(status: success, summary: string)`
+
+- **2026-12-14 · v116** 保持结束后再次核对终态。若等待时条件失效，返回 `pending_milestones` 与 `final_hold`，不记录成功。保持原有环境终止处理。[`test_finish_rechecks_opening_after_physics_settles`](GCWM/tests/test_maintained_outcomes.py)。
 
 - **v0.9** 成功结束前须有关键任务结果，关键项由宿主核对批准记录。仅登记辅助项不足以成功收尾。
 - **v104** 通过后保持当前双臂姿态及夹爪指令最多 10 个仿真步，环境结束或预算耗尽时提前停止，不再请求模型。

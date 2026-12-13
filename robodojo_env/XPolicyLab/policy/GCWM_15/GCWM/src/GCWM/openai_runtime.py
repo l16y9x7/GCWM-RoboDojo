@@ -1192,8 +1192,10 @@ def run_openai_agent(
                 or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
                 or arm_toolkit.robo._reported_success() or over()):
             return None
-        records = arm_toolkit.robo._ledger.records
+        ledger = arm_toolkit.robo._ledger
+        records = ledger.records
         pause = result.result.get("motion_pause")
+        stall = result.preview_stall
         review_result = result
         if pause and (pause.get("action") == "milestone_assignment" or pause.get("kind") in EVIDENCE_PAUSES):
             # A request for evidence alone does not indicate a failed motion.
@@ -1201,8 +1203,8 @@ def run_openai_agent(
                 return None
             pause = None
             review_result = replace(result, result={k: v for k, v in result.result.items() if k != "motion_pause"})
-        if pause:
-            step = pause.get("step")
+        if pause or stall:
+            step = pause.get("step") if pause else None
             label = result.review_images.get(step)
             if step is None:
                 # Use the last observation as a timeline anchor only. The failed call returned no frame.
@@ -1219,23 +1221,41 @@ def run_openai_agent(
         if label:
             reviewed_steps.add(step)
         try:
-            plan = reviewed_plan(review_result, step, before, after, records)
+            # No action was dispatched for a planning stall. The last physical
+            # action may belong to a different hand or an earlier milestone.
+            plan = after if stall else reviewed_plan(review_result, step, before, after, records)
             milestone_id = plan.get("milestone_id")
             data = dict(images).get(label)
+            if stall:
+                if milestone_id != stall["milestone_id"]:
+                    return None
+                history = ledger.preview_history.summary(stall["target"], stall["purpose"],
+                                                         milestone_id=milestone_id, limit=3)
+                if capture is not None:
+                    try:
+                        if cameras := capture.snapshot(step):
+                            data = overview(cameras, step=step)
+                    except (OSError, IndexError, KeyError, ValueError, RuntimeError):
+                        pass  # The blocked previews still support a text-only diagnosis.
+            else:
+                history = ledger.review_previews(plan)
             messages = review_messages(review_result, step, label, image_part(data) if data else None, intent, plan,
                                        records, failures.entries(milestone_id),
-                                       preview_history=arm_toolkit.robo._ledger.review_previews(plan))
+                                       preview_history=history)
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
         advice, failure = ask_expert(messages, step, call_id, label or "")
         if not advice:
-            if pause:
+            if pause or stall:
                 result.result["execution_review"] = {"step": step, "status": "unavailable",
-                                                     "next": "Inspect the outcome before retrying."}
+                                                     "next": "Change the blocked approach before retrying." if stall
+                                                     else "Inspect the outcome before retrying."}
             return None
         feedback = {"step": step, "advice": advice}
-        if failure and type(milestone_id) is int:
+        if stall:
+            feedback["blocked_preview_cells"] = stall["blocked_cells"]
+        elif failure and type(milestone_id) is int:
             entry = failures.remember(milestone_id, step, failure)
             feedback.update(milestone_id=milestone_id, failed_approach=entry)
             try:
@@ -1476,6 +1496,7 @@ def run_openai_agent(
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
                 if stopped_call is None and (
                     result.images or not result.ok or pause or result.review_images or result.result.get("preview_search")
+                    or (failures is not None and result.preview_stall)
                 ):
                     stopped_call = call_id
                 elapsed = time.perf_counter() - t0
@@ -1507,7 +1528,7 @@ def run_openai_agent(
                         reminder = {"milestone_id": active_id, "total": len(prior),
                                     "entries": [{k: e[k] for k in ("step", "approach", "retry_if")} for e in recent]}
                         result.result = {"prior_failed_approaches": reminder, **result.result}
-                    if result.review_images or result.result.get("motion_pause"):
+                    if result.review_images or result.result.get("motion_pause") or result.preview_stall:
                         intent = content if isinstance(content, str) else ""
                         caption = diagnose(result, call_images, intent, call_id, before, active_plan)
                         if caption:

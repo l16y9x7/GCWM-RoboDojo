@@ -234,6 +234,8 @@ class Ledger:
         self._preview_focus: dict[tuple[int | None, str, str], tuple[str, str]] = {}
         self.preview_starts: dict = {}
         self._preview_notice: tuple[int | None, str, str] | None = None
+        self._blocked_scope: tuple[int | None, str, str] | None = None
+        self._blocked_cells = 0
         self._check_motion: Callable[[CallRecord], str | GraspChange | None] | None = None
         self.bind_action: Callable | None = None
 
@@ -276,12 +278,30 @@ class Ledger:
 
     def record_previews(self, results, routes, *, starts, skill) -> None:
         mid, target, purpose = self._current_preview_scope()
+        if self.preview_search is not None:
+            self.preview_search.note_scope((mid, target, purpose), results)
         repeated = self.preview_history.record(
             results, routes, cell=self.current_cell, target=target, purpose=purpose,
             skill=skill, milestone_id=mid, starts=starts,
         )
         if repeated and (mid is not None or target):
             self._preview_notice = (mid, target, purpose)
+
+    def finish_previews(self, *, eligible: bool) -> dict | None:
+        """Request one diagnosis per streak of three blocked, motionless Python calls."""
+        search = self.preview_search
+        scope = search.scope if eligible and search and search.only_blocked else None
+        if scope and ((scope[0] is None and not scope[1]) or scope != self._current_preview_scope()):
+            scope = None
+        if scope != self._blocked_scope:
+            self._blocked_scope, self._blocked_cells = scope, 0
+        if scope is None:
+            return None
+        self._blocked_cells += 1
+        if self._blocked_cells == 3:
+            mid, target, purpose = scope
+            return dict(milestone_id=mid, target=target, purpose=purpose, blocked_cells=self._blocked_cells)
+        return None
 
     def preview_feedback(self, *, stopped: bool) -> list[dict]:
         scope = self._preview_notice

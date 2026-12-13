@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Any
 
 from . import views
-from .milestone_status import find_milestone, milestone_status, milestone_summary, review_reason
+from .milestone_status import (
+    find_milestone,
+    milestone_status,
+    milestone_summary,
+    reopen_milestones,
+    review_reason,
+)
+from .robodojo import HOME_TOL_RAD
+
+_FULL_OPEN = 1.0 - .03  # Same feedback tolerance as the controller's completed OPEN.
 
 
 class MilestoneRecorder:
@@ -30,9 +39,61 @@ class MilestoneRecorder:
         self.review_completion: Callable[[dict], dict] | None = None
         self.review_notice: Callable[[dict], None] | None = None
         self._approved: dict[int, tuple[str, str]] = {}
+        self._maintain: dict[int, tuple[str, ...]] = {}
+        self._initial = None
+
+    def _violations(self, fields, state) -> list[str]:
+        issues = []
+        for field in fields:
+            side, requirement = field.split("_")
+            arm = state.arm(side)
+            if requirement == "open":
+                if not arm.gripper >= _FULL_OPEN:
+                    issues.append(f"{side} opening {arm.gripper:.3f}, expected fully open")
+            else:
+                if self._initial is None:
+                    self._initial = state if state.step == 0 else self.robo.state(step=0)
+                start = self._initial.arm(side).joints
+                if not start or len(start) != len(arm.joints) or not all(
+                    abs(a - b) <= HOME_TOL_RAD for a, b in zip(start, arm.joints, strict=True)
+                ):
+                    issues.append(f"{side} arm not verified at initial joints")
+        return issues
+
+    def _check_maintained(self) -> None:
+        """Check both measured endpoints, including KEEP travel during another action."""
+        if not self._maintain:
+            return
+        state = self.robo._latest_state()
+        plan = None
+        notices = []
+        for mid, fields in self._maintain.items():
+            issues = self._violations(fields, state)
+            if not issues:
+                continue
+            if plan is None:
+                plan = self._plan()
+            item = find_milestone(plan, mid)
+            if not item or item["status"] != "completed":
+                continue
+            detail = {"reason": ", ".join(issues), "step": int(state.step)}
+            reopen_milestones(plan, [item], detail, select=False)
+            notices.append({"milestone_id": mid, "status": "reopened",
+                            "plan_status": item["status"], **detail})
+        if notices:
+            (self.workspace / "harness/plan.json").write_text(
+                json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            for notice in notices:
+                mid = notice["milestone_id"]
+                self._approved.pop(mid, None)
+                self._maintain.pop(mid, None)
+                if self.review_notice is not None:
+                    self.review_notice(notice)
 
     def pending_acceptance(self) -> list:
         """Check successes against decisions received by this episode's host."""
+        self._check_maintained()
         milestones = self._plan().get("milestones", [])
         pending = []
         if not any(m.get("critical", True) for m in milestones):
@@ -80,7 +141,9 @@ class MilestoneRecorder:
             owners = {a: milestones[a] for a in arms}
         else:
             if current not in available or not arms:
-                return None
+                if not self._maintain:
+                    return None
+                return lambda record, result: self._check_maintained()
             if len(arms) == 2 and any(mid != current and s == "active" for mid, s in available.items()):
                 raise ValueError("Multiple active milestones. Pass milestones=dict(left=left_id, right=right_id). "
                                  "Use the same ID for a shared outcome.")
@@ -92,6 +155,7 @@ class MilestoneRecorder:
         from harness import Verify
 
         def record_result(record, result):
+            self._check_maintained()
             verify = Verify(_action=(tool, record.summary.get("step"), record.index))
             if tool == "insert":
                 # The raw insertion stroke precedes the public insert() wrapper.
@@ -150,12 +214,24 @@ class MilestoneRecorder:
         if kind == "plan.recheck":
             for mid in payload["ids"]:
                 self._approved.pop(mid, None)
+                self._maintain.pop(mid, None)
             return {"step": int(self.robo.state().step)}
         if kind == "milestone.accept":
             if self.review_completion is None:
                 return {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
             decision = self.review_completion(payload)
             item = payload["milestone"]
+            self._maintain.pop(item["id"], None)
+            if decision.get("verdict") == "approved" and decision.get("maintain"):
+                fields = tuple(decision["maintain"])
+                issues = self._violations(fields, self.robo._latest_state())
+                if issues:
+                    # Keep the same decision in the review report and the plan.
+                    decision.update(verdict="not_met", reason=", ".join(issues),
+                                    next_check="Restore and verify the requested hand state.")
+                    decision.pop("maintain")
+                else:
+                    self._maintain[item["id"]] = fields
             if decision.get("verdict") == "approved":
                 self._approved[item["id"]] = item.get("target", ""), item.get("evidence", "")
             else:

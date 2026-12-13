@@ -64,6 +64,7 @@ class ArmResult:
     overview_sources: dict[tuple[int, str], str] = field(default_factory=dict)
     # An observed execution issue and the composite image that shows it.
     review_images: dict[int, str] = field(default_factory=dict)
+    preview_stall: dict | None = None
 
     def combine_matching_overviews(self, labels: list[str]) -> None:
         """One identical observation can serve as both action feedback and milestone evidence."""
@@ -413,6 +414,11 @@ class ArmToolkit:
                     "sandbox_flags": flags,
                 }
             )
+            result.preview_stall = self.robo._ledger.finish_previews(
+                eligible=name == "python" and result.ok and not (
+                    moved_flag or steps_delta or result.review_images or result.result.get("motion_pause")
+                )
+            )
             self.robo._ledger.set_context()
             self._image_return_override = None
             if flags:
@@ -435,6 +441,10 @@ class ArmToolkit:
             hold = self.robo.wait(FINISH_HOLD_STEPS)
         except EpisodeFinished as exc:
             hold = {"truncated": True, "interrupted": exc.reason}
+        else:
+            if self.milestone_recorder is not None and (pending := self.milestone_recorder.pending_acceptance()):
+                return ArmResult({"error": "A required end state changed during the final hold.",
+                                  "pending_milestones": pending, "final_hold": hold})
         self.finish = {
             "status": str(args.get("status", "")),
             "summary": str(args.get("summary", "")),
@@ -837,8 +847,10 @@ Box obstacles and completed work, leaving openings clear. Update shifted boxes.
 Protect placed objects before checking retreat.
 
 Compare up to four distinct routes in one `robo.preview_routes` call, best first.
+Submit only alternatives that preserve the intended contact and support.
 For tight fits, check the full entry including any preceding turn.
 Stop searching once a route passes preview and fits the intended contact.
+When evidence is complete, run its first move in the same Python call.
 After drift or a route change, recheck the object's required face, orientation,
 contact and support. Reject reachable routes that lose these conditions.
 If the hand hits before stable contact, change the approach, grip or setup.
@@ -917,6 +929,8 @@ If the view is unclear, inspect another angle.
 5. Check depth, orientation, stability and disengagement before retreat. Near a
    tolerance limit, remeasure the same relation from another view. Regrasp only
    if the result, including its uncertainty, falls outside the allowed range.
+   After a verified partial release, clear the detached payload, back straight
+   out with KEEP and `path="line"`, then finish opening in place once clear.
 
 ### Carry
 
@@ -994,6 +1008,7 @@ view contradicts the expected result even with reached=True, report
 `verify.check(milestone_id, ok=False, evidence=...)` and end the call.
 This reopens a regressed milestone. For possible disturbance to completed work,
 use `plan.recheck(ids, reason=...)` and verify again.
+Restore any reopened final hand condition before finishing.
 
 Find the first sign of trouble by step and frame. Use `robo.show` for detail.
 Compare pad contact, measured opening and load motion. If unsure, keep the

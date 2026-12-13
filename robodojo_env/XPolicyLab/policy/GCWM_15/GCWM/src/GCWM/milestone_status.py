@@ -27,6 +27,19 @@ def milestone_summary(item):
     }
 
 
+def reopen_milestones(plan, items, detail, *, select=True):
+    """A manual correction takes priority. Automatic expiry preserves unrelated work."""
+    select = select or plan.get("next_id") is None
+    for item in items:
+        # Deferred end-state checks do not own an arm in a paired motion.
+        item["status"] = "active" if select else "pending"
+        item.pop("acceptance", None)
+        item["recheck"] = detail
+    plan.setdefault("notes", []).append({"recheck_ids": [m["id"] for m in items], **detail})
+    if select:
+        plan["next_id"], plan["next"] = items[0]["id"], items[0]["name"]
+
+
 def review_reason(milestone):
     """Keep unsuccessful checks visible independently of plan progress."""
     if (milestone.get("verification") or {}).get("acceptance"):

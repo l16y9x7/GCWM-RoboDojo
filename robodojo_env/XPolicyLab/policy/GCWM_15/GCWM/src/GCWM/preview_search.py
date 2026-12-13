@@ -22,11 +22,21 @@ class PreviewSearch:
         self.checked = 0
         self.seconds = 0.0
         self.stopped = None
+        self.scope = None
+        self.only_blocked = True
         self.blockers = Counter()
         self.layout_blockers = Counter()
         self.last_failure = None
         self.feasible_route = None
         self.feasible_skill = None
+
+    def note_scope(self, scope, results):
+        """Only a single identifiable goal with no usable route counts as stalled."""
+        if self.scope is not None and self.scope != scope:
+            self.only_blocked = False
+        self.scope = scope
+        if not results or any(preview_passed(row) or type(row.get("feasible")) is not bool for row in results):
+            self.only_blocked = False
 
     def geometry_changed(self):
         """Earlier routes and collisions no longer describe the current pose/scene."""

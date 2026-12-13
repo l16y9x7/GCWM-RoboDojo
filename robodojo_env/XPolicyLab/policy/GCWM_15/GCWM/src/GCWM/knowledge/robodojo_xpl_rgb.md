@@ -118,7 +118,7 @@ across views. Use original `rc=(row, col)` pixels.
 
 ### robo.preview_routes
   Args  Each route is a list of 1–4 segments (`left`, `right`, optional `contact`) or `dict(name=label, segments=steps)`. End at a support change.
-  Returns  Choose the first `result["routes"][i]` in input order preserving the required object pose and contact with both `feasible` and `predicted_reached`. Errors are per-arm maxima over checked segments. On failure read `reason` and zero-based `failed_segment`.
+  Returns  `selected_index` identifies the first `result["routes"][i]` in input order with both `feasible` and `predicted_reached`. `next_move` is its first segment or None. With evidence ready and start unchanged, use `if result["next_move"]: r = robo.move_both(**result["next_move"])`. Map independent milestones as usual. Errors are per-arm maxima. Read `reason` and zero-based `failed_segment` on failure.
     Both previews can report `collision.hand_section` and `collision.entry`. Compare estimated advance to first obstruction with minimum stable advance from that segment's start (mm). Recheck any shorter entry before moving.
 
 ### robo.preview_layouts

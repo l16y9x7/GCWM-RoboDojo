@@ -57,7 +57,7 @@ HARNESS_FILES = {
         import json
         from pathlib import Path
         from .events import emit
-        from .status import find_milestone, milestone_status, milestone_summary, number_milestones
+        from .status import find_milestone, milestone_status, milestone_summary, number_milestones, reopen_milestones
 
         _PATH = Path("harness") / "plan.json"
 
@@ -181,14 +181,7 @@ HARNESS_FILES = {
                     detail = {"reason": reason.strip()}
                     if "step" in notice:
                         detail["step"] = notice["step"]
-                    for item in affected:
-                        item["status"] = "active"
-                        item.pop("acceptance", None)
-                        item["recheck"] = detail
-                    data.setdefault("notes", []).append({"recheck_ids": reopened, **detail})
-                    # A corrective motion belongs to the first reopened outcome, even
-                    # when completing it earlier selected another one automatically.
-                    data["next_id"], data["next"] = reopened[0], affected[0]["name"]
+                    reopen_milestones(data, affected, detail)
                     self._write(data)
                 return {"reopened": reopened, "next_id": data["next_id"]}
 

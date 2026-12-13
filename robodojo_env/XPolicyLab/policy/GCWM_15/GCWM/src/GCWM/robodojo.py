@@ -38,6 +38,7 @@ import math
 import operator
 import time
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any, ClassVar
@@ -1172,8 +1173,9 @@ class RobodojoRobot(RobotBase):
         of support. Each xyz target accepts its own move_to tolerances. Results
         in routes follow input order with the preview_both flags and maximum
         errors per arm. On refusal read reason and the zero-based failed_segment.
-        A pass assumes the modeled scene and nominal tracking. Check the observed
-        result of each move_both(**segment) before continuing.
+        Submit interchangeable routes in preference order. selected_index and
+        next_move identify the first passing route and its first move_both
+        segment, or None. No motion is sent. Check the observed result before continuing.
         """
         if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 4:
             raise ValueError("candidates must contain 1 to 4 routes")
@@ -1182,7 +1184,13 @@ class RobodojoRobot(RobotBase):
             route, candidate = self._parse_route(candidate)
             submitted.append(candidate)
             routes.append(route)
-        return self._preview_paths("preview_routes", {"candidates": routes}, submitted)
+        report = self._preview_paths("preview_routes", {"candidates": routes}, submitted)
+        # Only public arguments can be replayed. Never return a normalized host
+        # command, a hypothetical layout or a later segment as an immediate move.
+        selected = next((i for i, row in enumerate(report["routes"])
+                         if row.get("feasible") is True and row.get("predicted_reached") is True), None)
+        return {**report, "selected_index": selected,
+                "next_move": deepcopy(submitted[selected][0]) if selected is not None else None}
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         search = self._ledger.preview_search if search_candidates else None
