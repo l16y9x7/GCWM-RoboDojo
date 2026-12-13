@@ -168,7 +168,7 @@ def build_prompt_parts(
 
 
 def build_prompt(card: Any, **options: Any) -> str:
-    """Plain-text preview of the same system and user text saved in prompt.txt."""
+    """Full opening text, with the task card after the shared instructions."""
     return "\n\n".join(build_prompt_parts(card, **options))
 
 
@@ -311,14 +311,13 @@ def play_episode(
         else:
             opening_demo = opening_overview(demonstrations)
             demo_status = "attached" if opening_demo else "unavailable"
-        system_prompt, task_prompt = build_prompt_parts(
+        prompt = build_prompt(
             card,
             images=images,
             feedback=feedback,
             adapter=adapter,
             demo_status=demo_status,
         )
-        prompt = system_prompt + "\n\n" + task_prompt
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {
             "chars": len(prompt),
@@ -345,10 +344,9 @@ def play_episode(
                 status, returncode = "timeout", None
                 break
             generation = run_openai_agent(
-                task_prompt,
+                prompt,
                 images_in,
                 arm_toolkit,
-                system_prompt=system_prompt,
                 model=model,
                 base_url=base_url,
                 api_key=(

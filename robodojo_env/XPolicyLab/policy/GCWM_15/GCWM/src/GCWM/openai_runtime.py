@@ -14,8 +14,8 @@ local SGLang / vLLM server) with function calling, and executes the tools in-pro
 
 Protocol (one episode):
 
-1. The system message contains the actor's fixed instructions. The first
-   user message carries the task card, opening views and optional demo.
+1. The first user message carries the actor's fixed instructions, task card,
+   opening views and optional demo, in that order.
 2. Each assistant reply may carry ``tool_calls``; they are executed in order
    through ``ArmToolkit.execute_tool`` and answered with one ``tool`` message
    each.  Images returned by a tool (``on-motion`` or ``robo.show()``) cannot
@@ -854,9 +854,7 @@ def run_openai_agent(
                 + "\n"
             )
 
-    # 1. Only the user message contains episode-specific text and images.
-    if system_prompt:
-        transcript.add({"role": "system", "content": system_prompt})
+    # 1. Keep the full actor prompt and opening images in one user message.
     card_images: list[tuple[str, bytes]] = []
     scales: list[float] = []
     capture = getattr(getattr(arm_toolkit.robo, "_backend", None), "_capture", None)
@@ -875,7 +873,8 @@ def run_openai_agent(
         if capture is not None:
             opening_sent["step_0000_overview.jpg"] = capture.on_delivery([dict(step=0, images=original)])
         initial_image_cameras = [None]
-    text = prompt_text
+    # Older direct callers may still pass the fixed prefix separately.
+    text = f"{system_prompt}\n\n{prompt_text}" if system_prompt else prompt_text
     if any(s != 1.0 for s in scales):
         factor = min(scales)
         text += (

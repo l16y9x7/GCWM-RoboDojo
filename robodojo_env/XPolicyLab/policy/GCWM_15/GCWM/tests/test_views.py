@@ -697,11 +697,11 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
 
     def post(url, body, timeout_s):
         # Both the opening overview and calibration stay in the prefix.
-        system, opening = body["messages"][:2]
-        assert system == {"role": "system", "content": prompt}
+        opening = body["messages"][0]
+        assert all(m["role"] != "system" for m in body["messages"])
         assert task not in prompt
         assert opening["role"] == "user"
-        assert opening["content"][0] == {"type": "text", "text": task}
+        assert opening["content"][0] == {"type": "text", "text": prompt + "\n\n" + task}
         assert sum(str(m.get("content")).count("# Fixed camera intrinsics")
                    for m in body["messages"]) == 1
         seen.append([part["image_url"]["url"] for msg in body["messages"]

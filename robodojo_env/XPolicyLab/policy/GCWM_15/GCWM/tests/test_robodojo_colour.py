@@ -201,6 +201,36 @@ def test_a_pixel_is_answered_by_the_object_under_it_or_by_the_table(world):
     assert "error" in tools.probe(prim, 900, 0)
 
 
+@pytest.mark.parametrize("prior_region", [False, True])
+def test_back_project_handles_occlusion(world, tmp_path, monkeypatch, prior_region):
+    scene, sam3, _ = world
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(scene, sam3, tmp_path)))
+    if prior_region:
+        assert robot.locate("the bowl").views == 2
+    rows, cols = np.nonzero(render(sight.head_view(), scene.shapes) == NAMES["the cube"])
+    row, col = int(np.median(rows)), int(np.median(cols))
+    scene.blind = {"cam_left_wrist", "cam_right_wrist"}
+    monkeypatch.setattr(tools, "_behind_robot", lambda mask, outline: True)
+    # The visible part yields a size estimate, but no reliable pixel depths.
+    point = robot.back_project(row, col)
+    assert point.surface == "table" and point.xyz[2] == pytest.approx(kin.TABLE_Z)
+    # A successful second segmentation of the same frame must still be usable.
+    scene.blind.clear()
+    point = robot.back_project(row, col)
+    assert point.surface == "object" and point.xyz[2] > kin.TABLE_Z + .01
+
+
+def test_back_project_does_not_cache_rejected_geometry_as_object(world, monkeypatch):
+    scene, sam3, prim = world
+    rows, cols = np.nonzero(render(sight.head_view(), scene.shapes) == NAMES["the cube"])
+    row, col = int(np.median(rows)), int(np.median(cols))
+    monkeypatch.setattr(tools, "object_geometry", lambda points: None)
+    assert tools.back_project(prim, row, col)["surface"] == "table"
+    before = len(sam3.calls)
+    assert tools.back_project(prim, row, col)["surface"] == "table"
+    assert len(sam3.calls) == before
+
+
 def test_the_toolkit_records_steps_and_wraps_what_changes_the_scene(world, tmp_path):
     scene, sam3, _prim = world
     toolkit = native.NativeToolkit(scene, sam3, tmp_path, verdict=lambda: False)
@@ -2477,21 +2507,20 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     ]
     sent: list[dict[str, Any]] = []
     openings = []
-    systems = []
     tool_schemas = []
 
     def transport(api_key):
         def post(url, body, timeout_s):
             if not any(t["function"]["name"] == "python" for t in body.get("tools", [])):
                 assert body["model"] == "some-model"  # No review override: follow the actor.
+                assert [m["role"] for m in body["messages"]] == ["system", "user"]
                 context = json.loads(body["messages"][1]["content"][0]["text"])
                 verdict = json.dumps({"verdict": "approved", "reason": "Gripper is at the approach pose."}
                                      if "actor_claim" in context else
                                      {"approved": True, "reason": "The obstruction prevents further progress."})
                 return 200, {"choices": [{"message": {"content": verdict}, "finish_reason": "stop"}]}
-            system, user = body["messages"][:2]
-            assert system["role"] == "system" and user["role"] == "user"
-            systems.append(system["content"])
+            user = body["messages"][0]
+            assert user["role"] == "user" and all(m["role"] != "system" for m in body["messages"])
             openings.append(deepcopy(user["content"]))
             tool_schemas.append(json.dumps(body["tools"], ensure_ascii=False))
             sent.append({"url": url, "model": body["model"], "max_tokens": body.get("max_tokens")})
@@ -2542,10 +2571,10 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert len(lookups) == 1
     assert result["prompt"]["opening_demo"] == "official_demo_001_overview.jpg"
     prompt, live_label, live, demo_label, reference = openings[0]
-    assert systems[0] == systems[1] == systems[2]
-    assert "# Task card" not in systems[0] and prompt["text"].startswith("# Task card")
+    fixed, task = prompt["text"].split("\n\n# Task card\n")
+    assert "## Fixed camera intrinsics" in fixed and "## Task\n" in task
     assert "Demo grid attached" in prompt["text"]
-    assert (out / "prompt.txt").read_text(encoding="utf-8") == systems[0] + "\n\n" + prompt["text"]
+    assert (out / "prompt.txt").read_text(encoding="utf-8") == prompt["text"]
     assert "before writing milestones" in demo_label["text"]
     assert "LIVE opening" in live_label["text"] and "OFFICIAL DEMO" in demo_label["text"]
     assert live["type"] == reference["type"] == "image_url"
@@ -2554,8 +2583,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert tool_schemas[0] == tool_schemas[1] == tool_schemas[2]
     assert base64.b64decode(reference["image_url"]["url"].split(",")[1]) == demo.getvalue()
     recorded = json.loads((out / "messages.json").read_text(encoding="utf-8"))
-    assert recorded[0] == {"role": "system", "content": systems[0]}
-    saved = recorded[1]["content"]
+    assert recorded[0]["role"] == "user"
+    saved = recorded[0]["content"]
+    assert saved[0] == prompt
     assert saved[3] == demo_label
     assert Path(saved[4]["image_ref"]).read_bytes() == demo.getvalue()
     assert result["host"]["boot_options"] == {"bridge": "<Bridge>"}
@@ -2574,6 +2604,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     assert len(model.results) == 2 and len(loaded) == 1
     assert len(lookups) == 2
     assert sum(p["type"] == "image_url" for p in openings[-1]) == 1
+    assert openings[-1][0]["text"].startswith(fixed + "\n\n# Task card\n")
     archives = _adapter_result_dirs(model.result_dir)
     assert out in archives
     second, = archives - {out}
@@ -2688,7 +2719,7 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
     began = time.perf_counter()
     _deploy().eval_one_episode(task_env, Client(model))
     assert time.perf_counter() - began < 15.0  # the acknowledgement did not wait for a model
-    assert not model._episode.is_alive() and asked == [["system", "user"]]
+    assert not model._episode.is_alive() and asked == [["user"]]
     assert task_env.success == [True] and task_env.take_action_cnt[0] == 3
     out, = _adapter_result_dirs(model.result_dir)
     result = json.loads((out / "result.json").read_text(encoding="utf-8"))

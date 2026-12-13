@@ -317,8 +317,10 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Follow the requested final state" not in flat.split("## Unexpected outcomes", 1)[0]
     assert "next action" in flat and "A milestone may require several skills" in flat
     coordination = flat.split("## Arm coordination", 1)[1].split("## Contact views", 1)[0]
-    assert coordination.strip().startswith("Move both arms in parallel")
-    assert "milestone" not in coordination.split(".", 1)[0]
+    assert "Before each motion, check ready milestones" in coordination
+    assert "Pair independent moves in `robo.move_both`" in coordination
+    assert "whichever hand finishes first" in coordination
+    assert "a retreat with the next approach" in coordination
     assert "When the hands advance different milestones" in coordination
     assert "check_result" not in flat
     assert "robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))" in flat
@@ -333,7 +335,9 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
-    assert "rank up to four routes" in flat
+    paths = flat.split("## Path checks", 1)[1].split("### Preview API", 1)[0]
+    assert "up to four distinct routes in one `robo.preview_routes` call, best first" in paths
+    assert "Stop searching once a route passes preview and fits the intended contact" in paths
     preview = flat.split("### Preview API", 1)[1].split("## Motion rules", 1)[0]
     assert "reachability and collision risk without moving" in preview
     assert all(f"robo.preview_{name}(" in preview for name in ("focus", "history", "both", "routes"))

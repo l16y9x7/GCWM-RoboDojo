@@ -1601,6 +1601,7 @@ def _measure_in_colour(
         # one camera, nothing to check it against: has the robot got in front of the object?
         outline = sight.robot_pixels(view, state, own=_WRISTS.get(camera), scale=1.0, between=False)
         if _behind_robot(np.asarray(mask, dtype=bool), outline):
+            seen["occluded"] = True
             if res.get("outgrown"):
                 # two cameras measured it taller than what shows now: the rest is behind the arm
                 seen["hidden"] = (
@@ -1648,9 +1649,8 @@ def _measure_in_colour(
             ),
             "done",
         )
-    _scene(primitives, obs)["regions"].append(
-        {"camera": camera, "rows": res["rows"], "cols": res["cols"], "points": points}
-    )
+        seen["region"] = {"camera": camera, "rows": res["rows"], "cols": res["cols"], "points": points}
+        _scene(primitives, obs)["regions"].append(seen["region"])
     return geometry, seen
 
 
@@ -1729,11 +1729,15 @@ def probe(primitives: Any, row: int, col: int, camera: str = "cam_head") -> dict
         if mask is not None and mask[row, col]:
             scene.setdefault("flat", []).append({"camera": camera, "mask": mask})
         return on_table()
-    geo, _seen = _measure_in_colour(primitives, obs, camera, mask, None, 0.0)
-    if geo is not None:
-        hit = in_region(scene["regions"][-1])
+    _, seen = _measure_in_colour(primitives, obs, camera, mask, None, 0.0)
+    if "region" in seen:
+        hit = in_region(seen["region"])
         if hit is not None:
             return hit
+    elif seen.get("occluded"):
+        # An occluded mask may give a rough size without reliable pixel depths.
+        # Don't reuse an unrelated region or remember the whole mask as flat.
+        return on_table()
     scene.setdefault("flat", []).append({"camera": camera, "mask": mask})
     return on_table()
 

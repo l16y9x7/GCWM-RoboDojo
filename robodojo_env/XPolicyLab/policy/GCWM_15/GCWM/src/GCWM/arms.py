@@ -789,9 +789,11 @@ clearance or a required pose. Match preview and execution tolerances.
 
 ## Arm coordination
 
-Move both arms in parallel when paths stay clear whichever finishes first.
-If paths converge, use a shorter independent segment or take turns. Check
-both results before proceeding. Preserve the other grip if one fails.
+Before each motion, check ready milestones for work each hand can do.
+Pair independent moves in `robo.move_both`, including a retreat with the next
+approach. Both paths must stay clear whichever hand finishes first.
+If paths converge, use a shorter independent segment or take turns.
+Check both results. Preserve the other grip if one fails.
 
 When the hands advance different milestones, use
 `robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))`.
@@ -816,9 +818,11 @@ hold the working pose and improve the view with `robo.contact_view`. For
 Box obstacles and completed work, leaving openings clear. Update shifted boxes.
 Protect placed objects before checking retreat.
 
-For tight approaches, rank up to four routes including any preceding turn
-and entry. Replan after drift, contact or support changes. For a recurring
-blocker, change the entry, direction or clearance.
+Compare up to four distinct routes in one `robo.preview_routes` call, best first.
+For tight fits, check the full entry including any preceding turn.
+Stop searching once a route passes preview and fits the intended contact.
+Replan after drift, contact or support changes. For a recurring blocker,
+change the entry, direction or clearance.
 
 ### Preview API
 
