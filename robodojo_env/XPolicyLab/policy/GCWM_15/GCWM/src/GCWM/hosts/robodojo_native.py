@@ -55,6 +55,7 @@ class _Primitives:
         self.env = env
         self.sam3_client = sam3_client
         self._last_obs: dict[str, Any] | None = None
+        self.endpoint_pending = False
         self._holds: dict[str, tuple[list[float], float]] = {}
         self.cancelled = threading.Event()
 
@@ -390,13 +391,26 @@ class NativeToolkit:
             "log": {"tool": tool, "result": payload},
         }
 
+    def _record_endpoint(self) -> int:
+        obs = tools._obs(self._primitives)
+        step = self.state.record(obs, self._status())
+        self._primitives.endpoint_pending = False
+        return step
+
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> dict[str, Any]:
         """Run one tool; a state-changing one answers with the step it recorded."""
 
         kwargs = dict(input_dict or {})
         if name == "view_env_state":
+            step = int(kwargs.get("step", -1))
+            # env.step may have run without ever reaching the normal recorder.
+            # Do not serve the pre-action record as the latest observation.
+            if step == -1 and self._primitives.endpoint_pending:
+                with self._lock:
+                    if self._primitives.endpoint_pending:
+                        step = self._record_endpoint()
             try:
-                return self._envelope(int(kwargs.get("step", -1)), name, {})
+                return self._envelope(step, name, {})
             except IndexError as exc:
                 return {"error": str(exc)}
         handler = self._tools.get(name)
@@ -427,8 +441,7 @@ class NativeToolkit:
                         self._capture_tool = None
             if name not in STATEFUL:
                 return payload
-            obs = tools._obs(self._primitives)
-            step = self.state.record(obs, self._status())
+            step = self._record_endpoint()
             return self._envelope(step, name, payload)
 
     def conclude(self) -> None:

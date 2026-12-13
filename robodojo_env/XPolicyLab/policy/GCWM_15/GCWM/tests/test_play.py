@@ -156,7 +156,7 @@ def test_core_api_notes_follow_the_live_signatures():
         "segment", "locate", "back_project", "intersect_plane", "project",
         "check_projection", "triangulate", "approach_gap", "move_to", "move_both",
         "set_gripper", "contact_view", "contact_check", "protect", "payload",
-        "preview_focus", "preview_history", "preview_both", "preview_routes",
+        "preview_focus", "preview_history", "preview_both", "preview_routes", "preview_layouts",
         "grasp_check", "transfer", "held_tip", "insert", "home",
     ):
         signature = signatures["robo." + method]
@@ -169,6 +169,9 @@ def test_core_api_notes_follow_the_live_signatures():
     assert "current_state" in blocks["preview_history"] and "last_reason" in blocks["preview_history"]
     assert 'result["feasible"] and result["predicted_reached"]' in blocks["preview_both"]
     assert 'result["routes"][i]' in blocks["preview_routes"] and "zero-based" in blocks["preview_routes"]
+    assert all(key in blocks["preview_layouts"] for key in (
+        "First omit `shifts_xy`", "pickup=dict(name=part, xyz=grasp_tcp, gap_mm=held_width)",
+        "last_n", "layouts[0]", "passing_indices", "coverage", "head.px_per_cm", "relocation"))
     assert "result.reason or result.ik_error" in blocks["move_to"]
     assert "also_frame=[far_edge_xyz]" in blocks["contact_view"]
     assert all(key in blocks["contact_view"] for key in (
@@ -318,6 +321,19 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "next action" in flat and "A milestone may require several skills" in flat
     coordination = flat.split("## Arm coordination", 1)[1].split("## Contact views", 1)[0]
     assert "Before each motion, check ready milestones" in coordination
+    assert "repositioning a movable support or target" in flat
+    assert "Start with default shifts and `pickup`" in flat
+    assert "Protect the support, part and neighbours first" in flat and "fixed pickup exit" in flat
+    assert "remeasure moved features" in flat
+    assert "plan both releases" in coordination and "stagger independent pickups" in coordination
+    assert "local correction and release" in coordination
+    assert "Never turn a loaded hand for a camera view" in flat
+    assert "single turns ≥45° are blocked" in flat and "flat_support=True" in flat
+    assert "task_turn" not in flat
+    assert "grasp=dict(contacts=[p,q], width_mm=w, error_mm=e)" in flat
+    assert "Never narrow below the required gap" in flat
+    assert "required face, orientation, contact and support" in flat
+    assert "measured opening" in completion
     assert "Pair independent moves in `robo.move_both`" in coordination
     assert "whichever hand finishes first" in coordination
     assert "a retreat with the next approach" in coordination
@@ -340,7 +356,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Stop searching once a route passes preview and fits the intended contact" in paths
     preview = flat.split("### Preview API", 1)[1].split("## Motion rules", 1)[0]
     assert "reachability and collision risk without moving" in preview
-    assert all(f"robo.preview_{name}(" in preview for name in ("focus", "history", "both", "routes"))
+    assert all(f"robo.preview_{name}(" in preview for name in ("focus", "history", "both", "routes", "layouts"))
     assert "`feasible` and `predicted_reached`" in preview
     motion = flat.split("## Motion calls", 1)[1].split("## Arm coordination", 1)[0]
     assert motion.index("robo.move_to(") < motion.index("robo.move_both(") < motion.index("robo.set_gripper(")

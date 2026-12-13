@@ -1,4 +1,4 @@
-"""Tie opposite-wrist evidence to the observed grasp and intended contacts."""
+"""Tie visual evidence to the observed grasp and intended contacts."""
 
 from copy import deepcopy
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ class ContactWitness:
     epoch: tuple
     view: object
     marks: dict
+    flat_support: bool = False
 
     def _matches(self, mark, xyz, radius):
         """Distance from this sight line to an expected world point, allowing pixel rounding."""
@@ -62,6 +63,10 @@ class ContactWitness:
 
     def check_region(self, wrist, anchors, payload, *, required=()):
         """Before a target exists, check proximity only. Recheck the entry before dispatch."""
+        if self.flat_support:
+            # A clear support needs multiple visible edges. A single plausible mark
+            # cannot vouch for the rest of the footprint in the head image.
+            required = self.marks
         # Each finger is at most half a full span from the grip centre.
         regions = [(point, MAX_GAP_MM / 2000) for point in anchors]
         if payload:

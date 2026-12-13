@@ -408,12 +408,18 @@ def _move_tolerances(
 
 
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
-               speed=1.0, opening=None, gap_mm=None,
+               speed=1.0, opening=None, gap_mm=None, grasp=None,
                position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
     spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
             "gripper": _command(gripper, allow_keep=True)}
+    if grasp is not None:
+        from .grasp_geometry import normalize_grasp
+
+        if spec["gripper"] == 1:
+            raise ValueError("Enter with the jaws open. Check the grasp before closing in place.")
+        spec["grasp"] = normalize_grasp(grasp)
     speed = _speed(speed)
     if speed != 1.0:
         spec["speed"] = speed
@@ -1008,6 +1014,7 @@ class RobodojoRobot(RobotBase):
         contact: dict | None = None,
         position_tol_mm: float = MOVE_TOL_MM,
         angle_tol_deg: float = MOVE_TOL_DEG,
+        grasp: dict | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -1039,6 +1046,8 @@ class RobodojoRobot(RobotBase):
             gap_mm: desired total finger gap in (0, 88] mm with gripper=robo.OPEN.
             opening: alternative raw command fraction in (0, 1].
             contact: one intentional contact pair for this path. See scene().
+            grasp: on final entry, two opposing load-bearing contacts in world metres,
+                upper width and position uncertainty. See grasp_check.
             position_tol_mm / angle_tol_deg: positive arrival limits, at most
                 10 mm and 5 degrees (the defaults). Tighten for precise contact.
         Returns:
@@ -1050,7 +1059,7 @@ class RobodojoRobot(RobotBase):
         arm = _arm(arm)
         kwargs = dict(arm=arm, **_move_args(
             xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening, gap_mm=gap_mm,
-            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg,
+            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg, grasp=grasp,
         ))
         if contact is not None:
             kwargs["contact"] = contact
@@ -1092,6 +1101,68 @@ class RobodojoRobot(RobotBase):
         """Recall predicted route outcomes for this focus, or look up a named object and optional purpose."""
         return self._ledger.recall_previews(target, purpose)
 
+    def preview_layouts(self, support: str, route: list, shifts_xy=None, *, last_n: int = 1,
+                        arm: str | None = None, pickup: dict | None = None) -> dict:
+        """Compare the current position of one movable protected box with 1–3 table shifts.
+
+        Call protect first. Supply a single preview_routes route in the original
+        layout. Only xyz and grasp contacts in its last_n segments move with the box.
+        Specify arm if both arms move. Use arm='both' for a coordinated shift.
+        shifts_xy is a list of (dx, dy) displacements in world metres. Omit it to
+        try 10 cm nearer and centred options, or 5 and 15 cm nearer if centred.
+
+        Before taking a part, protect it and use pickup=dict(name=part, xyz=grasp_tcp,
+        gap_mm=held_width). The support sweep includes the stationary part. The first
+        fixed segment is then a post-lift reference pose with the grasp orientation
+        (explicit pitch and yaw, roll defaults to zero). Only the exit pose and the
+        subsequent transport are checked. Pickup and travel to that exit are unverified.
+        The world box becomes a conservative TCP-local load for this comparison only.
+
+        layouts[0] is the baseline. Each row separates route feasibility from
+        the box's straight sweep past registered obstacles and table edges.
+        head.px_per_cm estimates local image scale along x and y at the top centre.
+        It cannot detect occlusion. passing_indices require both path checks and,
+        for shifts, a clear sweep. No grasp for relocation or stability is verified.
+        coverage lists the other obstacles, attached loads and fixed route prefix.
+        Neither arm moves. The real scene and executable preview history stay unchanged.
+        """
+        from .layout import layout_pickup, layout_report, layout_routes, layout_shifts
+
+        if not isinstance(support, str) or not support.strip():
+            raise ValueError("Use the name of a movable support registered with protect")
+        steps, _ = self._parse_route(route)
+        scene = self.scene()
+        box = scene["obstacles"].get(support)
+        if box is None:
+            raise ValueError(f"Register the movable support {support!r} with protect first")
+        offsets = layout_shifts(box["center"], shifts_xy)
+        candidates = layout_routes(steps, offsets, last_n, arm)
+        layout = dict(support=support, shifts_xy=offsets)
+        if pickup is not None:
+            pickup = layout_pickup(pickup, support, scene, steps, last_n, arm)
+            layout["pickup"] = pickup
+        result = self._preview_paths("preview_routes", dict(candidates=candidates, layout=layout))
+        return layout_report(support, result, scene, len(steps) - last_n, pickup)
+
+    @staticmethod
+    def _parse_route(candidate):
+        if isinstance(candidate, dict):
+            if "segments" not in candidate or candidate.keys() - {"name", "segments"}:
+                raise ValueError("a route dict requires segments and accepts an optional name")
+            if "name" in candidate and not isinstance(candidate["name"], str):
+                raise ValueError("route name must be a string")
+            candidate = candidate["segments"]
+        if not isinstance(candidate, (list, tuple)) or not 1 <= len(candidate) <= 4:
+            raise ValueError("each route must contain 1 to 4 segments")
+        route = []
+        for segment in candidate:
+            if not isinstance(segment, dict) or set(segment) not in (
+                {"left", "right"}, {"left", "right", "contact"}
+            ):
+                raise ValueError("each segment requires left, right and optional contact")
+            route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in ("left", "right")}})
+        return route, candidate
+
     def preview_routes(self, candidates: list) -> dict:
         """Check up to four alternatives from the current pose, without stepping.
         Each route is a list of 1–4 segments or {"name": label, "segments": list}.
@@ -1108,37 +1179,30 @@ class RobodojoRobot(RobotBase):
             raise ValueError("candidates must contain 1 to 4 routes")
         routes, submitted = [], []
         for candidate in candidates:
-            if isinstance(candidate, dict):
-                if "segments" not in candidate or candidate.keys() - {"name", "segments"}:
-                    raise ValueError("a route dict requires segments and accepts an optional name")
-                if "name" in candidate and not isinstance(candidate["name"], str):
-                    raise ValueError("route name must be a string")
-                candidate = candidate["segments"]
-            if not isinstance(candidate, (list, tuple)) or not 1 <= len(candidate) <= 4:
-                raise ValueError("each route must contain 1 to 4 segments")
+            route, candidate = self._parse_route(candidate)
             submitted.append(candidate)
-            route = []
-            for segment in candidate:
-                if not isinstance(segment, dict) or set(segment) not in (
-                    {"left", "right"}, {"left", "right", "contact"}
-                ):
-                    raise ValueError("each segment requires left, right and optional contact")
-                route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in self.ARMS}})
             routes.append(route)
         return self._preview_paths("preview_routes", {"candidates": routes}, submitted)
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         search = self._ledger.preview_search if search_candidates else None
+        layout = "layout" in kwargs
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
         if search is None:
             result = self._readonly(tool, kwargs)
         else:
-            search.before(len(routes))
+            search.before(len(routes), layout=layout)
             started = time.monotonic()
             try:
                 result = self._readonly(tool, kwargs)
             finally:
                 search.seconds += time.monotonic() - started
+        if layout:
+            # Charge every hypothetical route to the search budget, but never
+            # recommend it as an executable route from the current scene.
+            if search is not None:
+                search.count_collisions(result["routes"], layout=True)
+            return result
         results = result["routes"] if tool == "preview_routes" else [result]
         if search is not None:
             search.record(results, routes, submitted, skill)
@@ -1203,7 +1267,9 @@ class RobodojoRobot(RobotBase):
         gap_mm and opening unset for full release when clear. With a partial release,
         confirm the giver's pads have disengaged before withdrawal.
         Poses preserve grip and accept move_to tolerances. preview=True checks
-        geometry without motion or proof of contact. reached reports motion only.
+        geometry and rejects stale handoff records. A preview before close or
+        release lists the prerequisite and cannot prove contact. Use read-only
+        checks between close, release and withdrawal. reached reports motion only.
         If holding is None, release requires confirmed=True after verifying
         contact in the images.
         After release verify retention before withdrawing or lifting.
@@ -1230,26 +1296,39 @@ class RobodojoRobot(RobotBase):
             action = {"gripper": self.CLOSE}
         else:
             raise ValueError("stage must be open, approach, close, release or withdraw")
-        if stage == "release" and not preview:
-            if not isinstance(evidence, str) or not evidence.strip():
+        prerequisite = issue = None
+        if stage == "release":
+            if not preview and (not isinstance(evidence, str) or not evidence.strip()):
                 raise ValueError("inspect the receiver and describe its secure contact in evidence")
-            state = self.state()
             grasp = getattr(self, "_handoff_contact", None)
-            if grasp is None or grasp[:2] != (giver, state.step):
-                raise ValueError("release requires a fresh transfer close")
-            _, _, cell, uncertain = grasp
-            if cell is not None and cell == self._ledger.current_cell:
-                raise ValueError("end this call and inspect the receiver before release")
-            if uncertain and confirmed is not True:
-                raise ValueError("opening is inconclusive. Verify contact visually before using confirmed=True")
-            raw = state.arm(giver).gripper
-            width = closure_width_m(raw, measured=getattr(self, "_joint_feedback", False))
-            target = action.get("opening", 1.)
-            if target <= raw or joint_gap_mm(target) <= 1000 * (width or 0):
-                raise ValueError("release must widen the giver's grip")
-        if stage == "withdraw" and not preview:
-            if getattr(self, "_handoff_release", None) != (giver, self.state().step):
-                raise ValueError("release the giver and inspect retention before withdrawal")
+            if preview and grasp is None:
+                prerequisite = "Close the receiver and inspect contact before release."
+            else:
+                state = self.state()
+                if grasp is None or grasp[:2] != (giver, state.step):
+                    issue = (f"Release requires a fresh transfer close for giver {giver}. "
+                             "Check alignment, close the receiver and inspect both arms in place.")
+                else:
+                    _, _, cell, uncertain = grasp
+                    if not preview and cell is not None and cell == self._ledger.current_cell:
+                        raise ValueError("end this call and inspect the receiver before release")
+                    if not preview and uncertain and confirmed is not True:
+                        raise ValueError("opening is inconclusive. Verify contact visually "
+                                         "before using confirmed=True")
+                    raw = state.arm(giver).gripper
+                    width = closure_width_m(raw, measured=getattr(self, "_joint_feedback", False))
+                    target = action.get("opening", 1.)
+                    if target <= raw or joint_gap_mm(target) <= 1000 * (width or 0):
+                        issue = "release must widen the giver's grip"
+        if stage == "withdraw":
+            release = getattr(self, "_handoff_release", None)
+            if preview and release is None:
+                prerequisite = "Release the giver and inspect retention before withdrawal."
+            elif release != (giver, self.state().step):
+                issue = ("release the giver and inspect retention before withdrawal, "
+                         "without intervening motion")
+        if issue and not preview:
+            raise ValueError(issue)
         acting = giver if stage in ("release", "withdraw") else receiver
         specs = {a: _side_args(a, action) if a == acting else {"hold": True} for a in self.ARMS}
         specs["handoff"] = {"stage": stage, "receiver": receiver}
@@ -1259,7 +1338,22 @@ class RobodojoRobot(RobotBase):
             specs["handoff"]["evidence"] = evidence.strip()
             specs["handoff"]["confirmed"] = confirmed is True
         if preview:
-            return self._preview_paths("preview_both", specs, skill="transfer")
+            if issue:
+                # Reject before geometry can record a passing skill in the search history.
+                result = _PreviewResult(feasible=False, predicted_reached=False,
+                                        approximate=False, reason=issue)
+                routes = [[specs]]
+                search = self._ledger.preview_search
+                if search is not None:
+                    search.before(1)
+                    search.record([result], routes, None, "transfer")
+                self._ledger.record_previews([result], routes, starts=self._ledger.preview_starts,
+                                             skill="transfer")
+                return result
+            result = self._preview_paths("preview_both", specs, skill="transfer")
+            if prerequisite:
+                result["prerequisite"] = prerequisite
+            return result
         result = self._run_pair(specs)
         # A rejected path may still create a ledger step. Keep permission
         # to retry this stage only if the simulator did not advance.

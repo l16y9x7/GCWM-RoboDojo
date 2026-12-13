@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired
 from ._robot import motion_command
+from .grasp_geometry import grasp_issue, normalize_grasp
+from .gripper import joint_gap_mm
 from .preview_search import preview_passed
 from .robodojo import (
     MOVE_TOL_MM,
@@ -135,6 +137,11 @@ class _PrecisionGrasp:
     at_approach: bool = False
     opening_target: float | None = None
     retry_on_open: bool = False
+    releasing: bool = False
+    geometry_required: bool = False
+    grasp: dict | None = None
+    disputed_at: ArmState | None = None
+    local_only: bool = False  # An otherwise unguarded hand may abandon this site.
 
 
 class RobodojoOfficialColourRobot(RobodojoRobot):
@@ -204,8 +211,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._slipped_grasps = set()
         self._supporting = set()
         self._grasp_checks = {}
+        self._refresh_after_motion = False
+        # Membership tracks placement even before a Pick is armed. Only an
+        # achieved move associates a nominal target with its observed endpoint.
+        self._positioned = {}
+        self._preapproaches = []  # Exact first segments of checked, two-stage entries.
         self._contact_evidence = {}
         self._precision_release_arms = set()
+        self._fit_grasps = set()  # A partial opening can erase the registered tip.
         self._release_supports = {}  # Fixed entrances survive tip changes and staged opening.
         self._pending_open = {}
 
@@ -217,10 +230,39 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         )
 
     def _readonly(self, tool, kwargs, **options):
+        staged = []
+        if tool in ("preview_both", "preview_routes") and "layout" not in kwargs:
+            if tool == "preview_both":
+                kwargs = self._guard_entry_route([kwargs], preview=True)[0]
+            else:
+                routes = kwargs["candidates"]
+                kwargs = {**kwargs, "candidates": [self._guard_entry_route(r, preview=True) for r in routes]}
+                staged = [(r[0], {a: r[1][a]["grasp"] for a in self.ARMS if self._staged_entry(r, a)})
+                          for r in routes]
         if tool in ("preview_both", "preview_routes") and (loaded := self._loaded_arms()):
-            # Keep the preview context separate from the executable motion arguments.
+            # Match the live load context used by motion dispatch.
             kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
         result = super()._readonly(tool, kwargs, **options)
+        if tool in ("hold", "pause_open") or (tool == "scene" and kwargs.get("op") != "scene"):
+            self._preapproaches.clear()
+        if tool in ("preview_both", "preview_routes") and self._pending_open:
+            routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
+            results = result["routes"] if tool == "preview_routes" else [result]
+            for route, preview in zip(routes, results, strict=True):
+                for index, segment in enumerate(route):
+                    if index > preview.get("failed_segment", index):
+                        break
+                    issue = self._check_release_motion("move_both", segment, preview=True)
+                    if issue:
+                        preview.clear()
+                        preview.update(feasible=False, predicted_reached=False, approximate=False, reason=issue)
+                        if tool == "preview_routes":
+                            preview.update(failed_segment=index, paired_targets=0)
+                        break
+        if staged:
+            for (first, references), outcome in zip(staged, result["routes"], strict=True):
+                if references and preview_passed(outcome):
+                    self._preapproaches.append(deepcopy((first, references)))
         if tool == "hold":
             if kwargs["active"]:
                 self._supporting.add(kwargs["arm"])
@@ -240,28 +282,159 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         tick = self._backend.env_steps()
         return ("sim", tick) if tick is not None else ("endpoint", self.state().step)
 
+    @staticmethod
+    def _live_grasp_issue(wrist, grasp, committed=None, target=None):
+        from .hosts import robodojo_kinematics as kin
+
+        opening = wrist.gripper
+        if committed is not None and committed > 0:
+            opening = min(opening, committed)
+        if target is not None:
+            opening = min(opening, target)
+        return grasp_issue(grasp, wrist.tcp_pos, kin.rot_from_quat(wrist.eef_quat), joint_gap_mm(opening))
+
+    @staticmethod
+    def _same_grasp_pose(wrist, xyz, rotation):
+        from .hosts import robodojo_kinematics as kin
+
+        # Use the precise solver's window. Exact equality loses normal tracking
+        # error, while the ordinary move tolerance can include another feature.
+        return (math.dist(wrist.tcp_pos, xyz) <= kin.IK_POS_TOL_M
+                and kin.rotation_error(kin.rot_from_quat(wrist.eef_quat), rotation) <= kin.IK_ROT_TOL_DEG)
+
+    @classmethod
+    def _at_grasp_endpoint(cls, wrist, endpoint):
+        from .hosts import robodojo_kinematics as kin
+
+        return cls._same_grasp_pose(wrist, endpoint.tcp_pos, kin.rot_from_quat(endpoint.eef_quat))
+
+    def _record_grasp_position(self, arm, target, reached):
+        wrist = self._latest_state().arm(arm)
+        if target is not None:
+            self._positioned[arm] = (target, wrist) if reached else None
+        elif reached:  # Returning home ends the previous approach.
+            self._positioned.pop(arm, None)
+        check = self._grasp_checks.get(arm)
+        if (check and check.disputed_at is not None
+                and not self._at_grasp_endpoint(wrist, check.disputed_at)):
+            check.disputed_at = None
+            if check.local_only and check.opening_target in (None, 1.):
+                del self._grasp_checks[arm]
+
+    def _dispute_grasp(self, arm):
+        old = self._grasp_checks.get(arm)
+        self._grasp_checks[arm] = _PrecisionGrasp(
+            # A measurement alone is not an executed approach. In particular a
+            # free hand can still make a first, geometrically checked entry.
+            at_approach=bool(old and old.at_approach),
+            geometry_required=True, disputed_at=self._latest_state().arm(arm),
+            opening_target=old.opening_target if old else None, local_only=old is None or old.local_only)
+        self._preapproaches = [(first, refs) for first, refs in self._preapproaches if arm not in refs]
+
+    def _matches_grasp_site(self, arm, wrist, target):
+        """Match the live pose, or a repeated goal while still at its observed endpoint."""
+        from .hosts import robodojo_kinematics as kin
+
+        xyz, rotation = target
+        if self._same_grasp_pose(wrist, xyz, rotation):
+            return True
+        last = self._positioned.get(arm)
+        if not last:
+            return False
+        (requested_xyz, requested_rotation), endpoint = last
+        # Different Euler triples may describe the same rotation. Allow only
+        # float32 roundoff in the three input angles when comparing requests.
+        eps = 2**-23
+        return (all(math.isclose(a, b, rel_tol=eps) for a, b in zip(requested_xyz, xyz, strict=True))
+                and self._at_grasp_endpoint(wrist, endpoint)
+                and (kin.rotation_error(kin.rot_from_quat(wrist.eef_quat), rotation) <= kin.IK_ROT_TOL_DEG
+                     or (requested_rotation is not None
+                         and kin.rotation_error(requested_rotation, rotation) <= 3 * 360 * eps)))
+
+    def _reconcile_grasp_measurements(self, specs):
+        """Resolve targets before motion and reconcile both hands before any guard can reject."""
+        from .hosts import robodojo_kinematics as kin
+
+        targets = {}
+        for arm in self.ARMS:
+            spec = specs.get(arm, {})
+            if "xyz" not in spec:
+                continue
+            angles = spec.get("pitch"), spec.get("yaw"), spec.get("roll")
+            # A plain KEEP has no independent orientation target. Avoid an
+            # extra state request for free travel or fully specified poses.
+            if angles == (None, None, None) and "grasp" not in spec and self._last_state is None:
+                rotation = None
+            elif None not in angles:
+                rotation = kin.orientation(*angles)
+            else:
+                start = self._latest_state().arm(arm)
+                rotation, _ = kin.requested_orientation(kin.rot_from_quat(start.eef_quat), *angles)
+            targets[arm] = (tuple(spec["xyz"]), rotation)
+            if "grasp" not in spec:
+                continue
+            wrist = self._latest_state().arm(arm)
+            if not self._matches_grasp_site(arm, wrist, targets[arm]):
+                continue
+            check = self._grasp_checks.get(arm)
+            # A proposed gap has not been sent. Only the live opening and
+            # already committed setpoint can contradict the current grasp.
+            if self._live_grasp_issue(wrist, spec["grasp"], check and check.opening_target):
+                self._dispute_grasp(arm)
+        return targets
+
+    def _check_grasp_fit(self, arm, check, target=None):
+        """Check the live pad frame and opening independently of visual descriptions."""
+        if not check.geometry_required and not (target is not None and arm in self._positioned):
+            return
+        state = self._latest_state()
+        if check.grasp is None:
+            raise GraspEvidenceRequired(
+                arm, state.step, "After a sized or guarded approach, supply grasp=dict(contacts=[p, q], "
+                "width_mm=w, error_mm=e) with opposing stable contact points in world metres, "
+                "upper entry width and position error in mm", argument_error=True)
+        issue = self._live_grasp_issue(state.arm(arm), check.grasp, check.opening_target, target)
+        if issue:
+            raise GraspEvidenceRequired(arm, state.step, f"{arm} grasp: {issue.rstrip('.')}")
+
     @motion_command
-    def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False) -> dict:
+    def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None,
+                    cancel=False, grasp=None) -> dict:
         """Arm a precision Pick before approach. An executed OPEN with a specified
         gap also arms it automatically. To permit one stationary close, use
         grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, other_pad_text),
         depth=overlap_text, aligned=True). Use three strings describing what is
         visible: where each pad sits on the feature and how far both overlap it.
         Cite a delivered view at the current action step, or one camera per pad.
+        For a sized or guarded entry, supply grasp=dict(contacts=[p,q], width_mm=w,
+        error_mm=e) here or on the final entry pose. p,q are opposing stable
+        contact points in world metres. w is the widest upper span along closure.
+        e covers position and centring uncertainty. Re-measure after a shift.
         Use aligned=False when visibility or alignment is uncertain, and
         cancel=True when abandoning the grasp.
         """
         arm = _arm(arm)
-        has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned))
+        has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned, grasp))
         if type(cancel) is not bool or (cancel and has_evidence):
             raise ValueError("Use cancel=True on its own to abandon a precision grasp")
         if cancel:
-            self._grasp_checks.pop(arm, None)
+            old = self._grasp_checks.pop(arm, None)
+            # Cancelling a plan does not reset the physical controller setpoint.
+            if old and old.disputed_at is not None:
+                old.evidence_epoch = old.grasp = None
+                old.local_only = True
+                self._grasp_checks[arm] = old
+            elif old and old.opening_target is not None and 0 < old.opening_target < 1:
+                self._grasp_checks[arm] = _PrecisionGrasp(
+                    opening_target=old.opening_target, at_approach=arm in self._positioned,
+                    geometry_required=arm in self._positioned)
+            self._preapproaches.clear()
             return {"status": "cancelled", "arm": arm}
         check = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
         check.evidence_epoch = None
         check.retry_on_open = False
         if not has_evidence:
+            check.local_only = False
             return {"status": "awaiting_evidence", "arm": arm}
         check.at_approach = True
         if aligned is not None and type(aligned) is not bool:
@@ -298,6 +471,23 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             except ValueError as exc:
                 raise GraspEvidenceRequired(arm, step, str(exc)) from exc
         evidence = dict(arm=arm, step=step, camera=camera, pads=list(pads), depth=depth, aligned=True)
+        if grasp is not None:
+            check.geometry_required = True
+            try:
+                check.grasp = normalize_grasp(grasp)
+            except ValueError as exc:
+                check.grasp = None
+                raise GraspEvidenceRequired(arm, step, str(exc), argument_error=True) from exc
+        try:
+            self._check_grasp_fit(arm, check)
+        except GraspEvidenceRequired:
+            if grasp is not None:
+                self._dispute_grasp(arm)
+            raise
+        check.disputed_at = None
+        check.local_only = False
+        if check.grasp is not None:
+            evidence["grasp"] = deepcopy(check.grasp)
         record = self._ledger.open("grasp_check", evidence, stateful=False)
         check.evidence_epoch = self._grasp_epoch()
         record.ok = True
@@ -305,10 +495,94 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._ledger.commit(record)
         return dict(record.summary)
 
+    @staticmethod
+    def _staged_entry(route, arm):
+        """A free waypoint may carry the same aperture into a measured entry."""
+        if len(route) < 2 or route[0].get("contact"):
+            return False
+        pre, entry = route[0][arm], route[1][arm]
+        return ("xyz" in pre and "grasp" not in pre and "grasp" in entry
+                and entry.get("gripper") == 0 and pre["xyz"] != entry["xyz"])
+
+    def _guard_entry_route(self, route, *, preview=False):
+        """Project each hand's aperture without granting any visual approval."""
+        if route[0].get("handoff"):
+            return route  # Transfer checks receiver clearance and closure separately.
+        checked = [dict(segment) for segment in route]
+        for arm in self.ARMS:
+            check = self._grasp_checks.get(arm)
+            target = check.opening_target if check else None
+            positioned = arm in self._positioned
+            measured = None
+            for index, segment in enumerate(checked):
+                spec = segment.get(arm, {})
+                if not spec or spec.get("hold"):
+                    continue
+                opening = spec.get("opening")
+                moving = "xyz" in spec
+                reason = None
+                guarded = check and check.at_approach
+                if preview and opening is not None and (guarded or (positioned and not moving)):
+                    if measured is None:
+                        measured = self._latest_state().arm(arm).gripper
+                    if opening < measured and (target is None or opening < target):
+                        try:
+                            self._require_precision_stroke(arm, None if index else check, spec)
+                        except GraspEvidenceRequired as exc:
+                            reason = str(exc)
+                if spec.get("gripper") == self.OPEN:
+                    target = measured = spec.get("opening", 1.)
+                elif spec.get("gripper") == self.CLOSE:
+                    target = measured = 0.
+                releasing = check and check.releasing and opening is None
+                if moving and opening is not None and arm in self._precision_release_arms:
+                    wrist = self._latest_state().arm(arm)
+                    releasing = opening > wrist.gripper and not self._pose_changes(spec, wrist)
+                if moving and target is not None and 0 < target < 1 and "grasp" not in spec and not releasing:
+                    # A successful route can authorize only the exact first waypoint
+                    # from this state. The final entry always runs its own fit check.
+                    reference = None
+                    if index == 0 and self._staged_entry(route, arm):
+                        reference = route[1][arm]["grasp"]
+                    elif index == 0:
+                        reference = next((refs[arm] for first, refs in reversed(self._preapproaches)
+                                          if arm in refs and first == route[0]), None)
+                    if reference:
+                        segment[arm] = {**spec, "_approach_grasp": ("waypoint", reference)}
+                    elif index == 0 and check and check.grasp and opening is None:
+                        segment[arm] = {**spec, "_approach_grasp": ("adjust", check.grasp)}
+                    else:
+                        reason = (f"Supply grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) for "
+                                  f"the {arm} sized entry. For a free waypoint preview it together "
+                                  "with the final KEEP entry, or travel fully open.")
+                if reason:
+                    segment[arm] = {**spec, "_entry_refusal": reason}
+                positioned |= moving
+        return checked
+
+    def _require_precision_stroke(self, arm, check, spec):
+        if "xyz" in spec:
+            raise GraspEvidenceRequired(arm, self._latest_state().step,
+                                        f"Finish the {arm} approach, check both pads, then close in place")
+        if not check or check.evidence_epoch != self._grasp_epoch():
+            raise GraspEvidenceRequired(arm, self._latest_state().step,
+                                        f"Check both {arm} pads on the current view before closing")
+        self._check_grasp_fit(arm, check, spec.get("opening"))
+
     def _check_precision_strokes(self, specs):
         guarded = []
-        for arm, check in self._grasp_checks.items():
+        for arm in self.ARMS:
             spec = specs.get(arm, {})
+            check = self._grasp_checks.get(arm)
+            if ((arm in self._positioned or (check and check.disputed_at is not None))
+                    and "opening" in spec and "xyz" not in spec
+                    and not specs.get("handoff") and spec["opening"] < self._latest_state().arm(arm).gripper):
+                # OPEN can still be a squeeze, even if no precision Pick existed
+                # when the hand moved. Rejection also protects a later direct close.
+                check = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+                check.at_approach = check.geometry_required = True
+            if check is None:
+                continue
             closing = spec.get("gripper") == self.CLOSE and not check.retry_on_open
             if "opening" in spec and check.at_approach:
                 # A positive setpoint can still squeeze. Repeating the previous
@@ -318,12 +592,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     closing = target < self._latest_state().arm(arm).gripper
             if closing:
                 check.at_approach = True
-                if "xyz" in spec:
-                    raise GraspEvidenceRequired(arm, self._latest_state().step,
-                                                f"Finish the {arm} approach, check both pads, then close in place")
-                if check.evidence_epoch != self._grasp_epoch():
-                    raise GraspEvidenceRequired(arm, self._latest_state().step,
-                                                f"Check both {arm} pads on the current view before closing")
+                self._require_precision_stroke(arm, check, spec)
                 guarded.append(arm)
         return guarded
 
@@ -333,6 +602,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._insert_pairs.pop(arm, None)
         self._insert_corridors.pop(arm, None)
         self._precision_release_arms.discard(arm)
+        self._fit_grasps.discard(arm)
         self._slipped_grasps.discard(arm)
         self._held_points.pop(arm, None)
         self._alignment.pop(arm, None)
@@ -341,10 +611,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def _pause_open(self, arm):
         """Cancel the controller's target, including residual travel inside the grip tolerance."""
-        if arm in self._pending_open and arm in self._release_supports:
-            self._readonly("pause_open", {"arm": arm})
-            self._pending_open.pop(arm)
+        # A flat placement has no insertion seat. The controller may also retain
+        # a wider setpoint after the measured gap entered the completion tolerance.
         self._forget_contact_evidence(arm)
+        self._readonly("pause_open", {"arm": arm})
+        self._pending_open.pop(arm, None)
 
     def _pause_disputed_open(self, arm):
         seat = self._release_supports.get(arm)
@@ -352,41 +623,68 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._latest_state().arm(arm), self._held_points.get(arm)):
             self._pause_open(arm)
 
-    def _check_release_motion(self, tool, specs):
-        """Keep the working hand stationary while its fingers open at a measured seat."""
-        for arm in self._release_supports:
+    @staticmethod
+    def _pose_changes(spec, wrist):
+        return (math.dist(spec["xyz"], wrist.tcp_pos) > 1e-6
+                or any(abs(math.remainder(spec[a] - getattr(wrist, a), 360)) > .01
+                       for a in ("pitch", "yaw", "roll") if a in spec))
+
+    def _check_release_motion(self, tool, specs, *, preview=False):
+        """Keep the working hand still until its measured release stroke is complete."""
+        guarded = self._release_supports.keys() | (self._pending_open.keys() & self._precision_release_arms)
+        for arm in sorted(guarded):
             spec = specs.get(arm, {})
             wrist = self._latest_state().arm(arm)
             # Even wait and observer-only motion replay the controller's setpoint.
             # Cancel a disputed opening before any of them can advance physics.
-            self._pause_disputed_open(arm)
+            if not preview:
+                self._pause_disputed_open(arm)
             widening = spec.get("gripper") == self.OPEN and spec.get("opening", 1.) > wrist.gripper
             if not widening and arm not in self._pending_open:
                 continue
             moving = ((tool == "home" and (arm in specs or "both" in specs))
                       or (tool == "insert" and arm in specs))
             if "xyz" in spec:
-                moving = (math.dist(spec["xyz"], wrist.tcp_pos) > 1e-6
-                          or any(abs(math.remainder(spec[a] - getattr(wrist, a), 360)) > .01
-                                 for a in ("pitch", "yaw", "roll") if a in spec))
+                moving = self._pose_changes(spec, wrist)
             if moving:
                 # A staged opening may settle just short of its target. Freeze any
                 # residual travel before moving the arm, even inside grip tolerance.
                 pending = self._pending_open.get(arm, 1.)
                 if not widening and pending < 1. and pending - wrist.gripper <= .03:
-                    self._pause_open(arm)
+                    if not preview:
+                        self._pause_open(arm)
                     continue
-                raise ValueError(f"Keep the {arm} hand still during release. Open in place with "
-                                 "set_gripper and wait for the measured opening before withdrawing.")
+                message = (f"Keep the {arm} hand still during release. Open in place with "
+                           "set_gripper and wait for the measured opening before withdrawing.")
+                if preview:
+                    return message
+                raise ValueError(message)
 
     def _stateful(self, tool, kwargs, build, *, milestones=None):
+        if self._refresh_after_motion:
+            # Even wait or an action on the other hand can replay a setpoint.
+            # A failed read must leave the refresh pending and send no action.
+            self._latest_state()
+            self._refresh_after_motion = False
         specs = kwargs if tool == "move_both" else {kwargs.get("arm"): kwargs}
+        targets = self._reconcile_grasp_measurements(specs) if tool in ("move_pose", "move_both") else {}
         self._check_release_motion(tool, specs)
         sized_open = [arm for arm in self.ARMS if "opening" in specs.get(arm, {})]
         guarded = self._check_precision_strokes(specs)
         advancing = [kwargs["arm"]] if tool == "insert" else []
         if tool in ("move_pose", "move_both"):
             advancing = self._check_insertion_path(specs)
+            if tool == "move_both":
+                kwargs = self._guard_entry_route([specs])[0]
+            else:
+                # Match the normalized pair in preview_routes even for single-arm execution.
+                side = dict(kwargs)
+                arm = side.pop("arm")
+                pair = {a: side if a == arm else {"hold": True} for a in self.ARMS}
+                if "contact" in side:
+                    pair["contact"] = side.pop("contact")
+                kwargs = {**kwargs, **self._guard_entry_route([pair])[0][arm]}
+        widening = set()
         for arm in self._precision_release_arms:
             spec = specs.get(arm, {})
             if spec.get("gripper") != self.OPEN:
@@ -397,20 +695,31 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     and handoff[1] == self._latest_state().step and arm not in self._release_supports):
                 continue
             opening = spec.get("opening", 1.)
-            check = self._grasp_checks.get(arm)
-            if check and check.opening_target == opening and arm not in self._release_supports:
-                continue  # Reissuing the same setpoint while the fingers travel.
             if opening > self._latest_state().arm(arm).gripper:
-                self._require_contact_check(arm, "release")
+                widening.add(arm)
+            check = self._grasp_checks.get(arm)
+            if (check and check.opening_target == opening and arm not in self._release_supports
+                    and self._pending_open.get(arm) == opening):
+                continue  # Only an uninterrupted stroke may reuse its previous authorization.
+            if arm in widening:
+                contact = kwargs.get("contact")
+                cross_arm = isinstance(contact, dict) and contact.get("obstacle") in (
+                    "left_payload", "right_payload")
+                plain_open = "xyz" not in spec and "handoff" not in kwargs and not cross_arm
+                self._require_contact_check(arm, "release", plain_open=plain_open)
 
         def update(payload):
             if payload.get("steps_used") == 0:
-                # Neither hand moved. Keep the registered tip and its alignment history.
+                # Measurements were reconciled before dispatch. No motion to record.
                 return build(payload)
             if payload.get("steps_used", 0):
                 self._precision_release_arms.update(advancing)
+                self._preapproaches.clear()
             for arm in self.ARMS:
                 spec = specs.get(arm, {})
+                if "xyz" in spec or (tool == "home" and (arm in specs or "both" in specs)):
+                    outcome = payload.get(arm) if tool == "move_both" else payload
+                    self._record_grasp_position(arm, targets.get(arm), outcome and outcome.get("reached"))
                 if spec.get("gripper") in (self.OPEN, self.CLOSE):
                     # A new setpoint supersedes an unfinished opening. KEEP does not.
                     self._pending_open.pop(arm, None)
@@ -428,15 +737,33 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                           and arm not in self._release_supports
                           and not payload.get("blocked") and not payload.get("truncated")):
                         self._finish_release(arm)
+                    elif arm in widening:
+                        # An in-place pose can arrive before the commanded finger gap.
+                        self._pending_open[arm] = target
                     if arm in sized_open:
-                        self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+                        entry = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+                        if arm in self._positioned and "handoff" not in kwargs and arm not in widening:
+                            entry.at_approach = entry.geometry_required = True
                     check = self._grasp_checks.get(arm)
                     if check is not None:
                         check.evidence_epoch = None
                         check.opening_target = spec.get("opening", 1.0)
                         check.retry_on_open = False
-                if "xyz" in spec and payload.get("steps_used", 0) and arm in self._grasp_checks:
-                    self._grasp_checks[arm].at_approach = True
+                        check.releasing = arm in widening
+                if "xyz" in spec and payload.get("steps_used", 0):
+                    if "grasp" in spec:
+                        entry = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+                        entry.grasp = deepcopy(spec["grasp"])
+                        entry.retry_on_open = False
+                        entry.local_only = False
+                        entry.evidence_epoch = None
+                    if arm in self._grasp_checks:
+                        entry = self._grasp_checks[arm]
+                        approach = kwargs.get(arm, kwargs).get("_approach_grasp")
+                        if approach and approach[0] == "waypoint":
+                            entry.grasp = None
+                        entry.at_approach = True
+                        entry.geometry_required = True
                 if (spec.get("gripper") in (self.OPEN, self.CLOSE)
                         or payload.get("blocked") or payload.get("truncated")
                         or payload.get("ik_error") or (kwargs.get("handoff") or {}).get("stage") == "release"):
@@ -471,6 +798,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         call_index = len(self._ledger)
         try:
+            if tool in ("move_pose", "move_both") and (loaded := self._loaded_arms()):
+                kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
             return super()._stateful(tool, kwargs, update, milestones=milestones)
         except BaseException:
             if (self._ledger.motion_pause or {}).get("action") == "milestone_assignment":
@@ -482,14 +811,25 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._contact_evidence.clear()
             # A failed backend reply may follow partial motion with no new endpoint.
             if len(self._ledger) > call_index and self._ledger.records[call_index].env_steps != 0:
+                self._last_state = None
+                self._refresh_after_motion = True
+                self._preapproaches.clear()
                 self._precision_release_arms.update(advancing)
                 self._precision_release_arms.update(guarded)
                 for arm in self.ARMS:
                     spec = specs.get(arm, {})
-                    if arm in sized_open or (arm in self._grasp_checks and spec.get("gripper") == self.OPEN):
-                        self._grasp_checks[arm] = _PrecisionGrasp(at_approach=True)
+                    if "xyz" in spec:
+                        self._positioned[arm] = None
+                    if ("grasp" in spec or arm in sized_open
+                            or (arm in self._grasp_checks and spec.get("gripper") == self.OPEN)):
+                        # The arm may have entered the grasp even if its reply was lost.
+                        # Do not grant a close based on the commanded pose.
+                        self._grasp_checks[arm] = _PrecisionGrasp(
+                            at_approach=True, geometry_required=True, opening_target=spec.get("opening"))
                     elif arm in self._grasp_checks and "xyz" in spec:
                         self._grasp_checks[arm].at_approach = True
+                        self._grasp_checks[arm].geometry_required = True
+                        self._grasp_checks[arm].grasp = None
             for check in self._grasp_checks.values():
                 check.evidence_epoch = None
             raise
@@ -625,6 +965,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 anchor = record.anchor if record else local
                 record = _HeldTip(local, anchor, wrist.gripper, error, step, axial_error_m=axial_error)
                 self._held_points[arm] = record
+            self._fit_grasps.add(arm)
             check = self._grasp_checks.get(arm)
             if check and check.retry_on_open:
                 self._precision_release_arms.add(arm)
@@ -638,13 +979,28 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             result["status"] = "measured"
         return result
 
+    def _flat_support_allowed(self, arm, step):
+        """Keep precision fits and both participants in a handoff on wrist evidence."""
+        fits = (
+            self._fit_grasps, self._held_points, self._insert_pairs, self._insert_corridors,
+            self._alignment, self._pair_references, self._release_supports, self._slipped_grasps,
+        )
+        if any(arm in active for active in fits):
+            return False
+        return not any(marker and marker[1] == step for marker in (
+            getattr(self, "_handoff_contact", None), getattr(self, "_handoff_release", None)))
+
     @motion_command
-    def contact_check(self, arm, purpose, *, step=None, camera=None, edges=None) -> dict:
-        """Arm a precision 'release' or 'insert'. Before acting, mark each needed
+    def contact_check(self, arm, purpose, *, step=None, camera=None, edges=None,
+                      flat_support=False) -> dict:
+        """Arm a 'release' or 'insert'. Before acting, mark each needed
         contact edge in the delivered opposite wrist image at this numbered step.
         edges maps distinct feature names to original (row, col) pixels. Include
         all registered mating pairs. Submit only if you see the required relation.
-        If an edge is hidden, keep the grip and reposition the observer first.
+        For an unobstructed flat placement only, use 'release', camera='cam_head'
+        and flat_support=True. Mark at least two separate visible support edges,
+        including the far edge, then open in place. Fits and handoffs need the wrist.
+        If an edge is hidden, keep the grip and reposition a free wrist first.
         """
         import numpy as np
 
@@ -657,36 +1013,56 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._precision_release_arms.add(arm)
         self._contact_evidence[arm, purpose] = None
         state = self.state()
-        if step is None and camera is None and edges is None:
-            if purpose == "release":
-                self._pause_open(arm)
-            return dict(status="awaiting_evidence", arm=arm, purpose=purpose, step=state.step)
+        flat_allowed = purpose == "release" and self._flat_support_allowed(arm, state.step)
 
         def refuse(reason, *, argument_error=False):
             if purpose == "release":
                 self._pause_open(arm)
-            raise ContactEvidenceRequired(arm, purpose, state.step, reason, argument_error=argument_error)
+            raise ContactEvidenceRequired(arm, purpose, state.step, reason,
+                                          argument_error=argument_error, flat_allowed=flat_allowed)
 
+        if type(flat_support) is not bool:
+            refuse("flat_support must be True or False", argument_error=True)
+        if flat_support and not flat_allowed:
+            refuse("Flat support cannot verify a precision fit or handoff. Use the opposite wrist")
+        if purpose == "insert":
+            self._fit_grasps.add(arm)
+        if step is None and camera is None and edges is None and not flat_support:
+            if purpose == "release":
+                self._pause_open(arm)
+            return dict(status="awaiting_evidence", arm=arm, purpose=purpose, step=state.step)
         opposite = "cam_right_wrist" if arm == "left" else "cam_left_wrist"
         if type(step) is not int or step != state.step:
             refuse("Use the current numbered action step")
-        if camera != opposite:
-            refuse(f"The observing camera for this arm is {opposite}")
+        expected = "cam_head" if flat_support else opposite
+        if camera != expected:
+            refuse(f"The observing camera for this arm is {expected}")
         try:
-            image = self.image(opposite, step=step)  # Available only after delivery to the model.
+            image = self.image(expected, step=step)  # Available only after delivery to the model.
         except (ValueError, OSError) as exc:
             refuse(str(exc))
-        if not isinstance(edges, dict) or not edges or any(not isinstance(k, str) or not k.strip() for k in edges):
-            refuse("Mark each visible contact edge by name and original (row, col)", argument_error=True)
+        if (not isinstance(edges, dict) or not edges
+                or any(not isinstance(k, str) or not k.strip() for k in edges)):
+            refuse("Mark each visible contact edge by name and original (row, col)",
+                   argument_error=True)
+        if flat_support:
+            names = {" ".join(k.split()).casefold() for k in edges}
+            if len(names) < 2 or len(names) != len(edges):
+                refuse("Mark at least two distinct visible support edges, including the far edge")
         required = self._insert_pairs.get(arm, ())
         if missing := set(required).difference(edges):
             refuse(f"Missing registered contacts: {', '.join(sorted(missing))}")
         marks = {}
         for label, rc in edges.items():
-            point = np.asarray(rc)
+            try:
+                point = np.asarray(rc)
+            except (TypeError, ValueError):
+                refuse("Use finite (row, col) pixels within the original image",
+                       argument_error=True)
             if (point.shape != (2,) or point.dtype.kind not in "iuf" or not np.isfinite(point).all()
                     or np.any(point < 0) or np.any(point >= image.shape[:2])):
-                refuse("Use finite (row, col) pixels within the original wrist image", argument_error=True)
+                refuse("Use finite (row, col) pixels within the original image",
+                       argument_error=True)
             marks[label] = tuple(float(v) for v in point)
         pixels = np.asarray(list(marks.values()))
         if any(np.any(np.max(np.abs(pixels[:i] - rc), axis=1) <= 4.)
@@ -697,12 +1073,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             tip = self.held_tip(arm)
             if "xyz" in tip:
                 anchors.append(tip["xyz"])
-        view = self._view(opposite, step)
+        view = self._view(expected, step)
         rows, cols, depths = view.project(np.asarray(anchors))
         height, width = image.shape[:2]
         if not np.any((depths > 0) & (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)):
             refuse("The working gripper and its registered tip are outside the observer image")
-        witness = ContactWitness(step, self._grasp_epoch(), view, marks)
+        witness = ContactWitness(step, self._grasp_epoch(), view, marks, flat_support=flat_support)
         corridor = self._insert_corridors.get(arm)
         seated = self._release_supports.get(arm) if purpose == "release" else None
         supports = required if purpose == "release" else ()
@@ -717,21 +1093,36 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             refuse(issue)
         self._contact_evidence[arm, purpose] = witness
         args = dict(arm=arm, purpose=purpose, step=step, camera=camera, edges=marks)
+        if flat_support:
+            args["flat_support"] = True
         record = self._ledger.open("contact_check", args, stateful=False)
         record.ok = True
         record.summary = dict(status="ready", arm=arm, purpose=purpose, step=step)
         self._ledger.commit(record)
         return dict(record.summary)
 
-    def _require_contact_check(self, arm, purpose):
+    def _require_contact_check(self, arm, purpose, *, plain_open=True):
         state = self.state()
         step = state.step
         evidence = self._contact_evidence.get((arm, purpose))
         labels = self._insert_pairs.get(arm, ())
+        flat_allowed = purpose == "release" and plain_open and self._flat_support_allowed(arm, step)
         issue = None
         if (not evidence or (evidence.step, evidence.epoch) != (step, self._grasp_epoch())
                 or not set(labels).issubset(evidence.marks)):
             issue = "Current opposite-wrist evidence required"
+            if flat_allowed:
+                issue += " by default"
+        elif evidence.flat_support:
+            # Even without motion a new insertion preview or payload edit can
+            # change what these head-camera marks would authorize.
+            if not flat_allowed:
+                issue = ("Flat support only permits opening in place. "
+                         "Use the opposite wrist for a precision fit or handoff")
+            else:
+                wrist = state.arm(arm)
+                payload = self.scene()["payloads"].get(arm)
+                issue = evidence.check_region(wrist, [wrist.tcp_pos], payload)
         elif purpose == "insert" and arm in self._insert_corridors:
             issue = evidence.check_entries(self._insert_corridors[arm], labels,
                                            self._pair_references.get(arm))
@@ -743,7 +1134,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._pause_open(arm)
             else:
                 self._forget_contact_evidence(arm)
-            raise ContactEvidenceRequired(arm, purpose, step, issue)
+            raise ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed)
 
     def contact_view(self, arm, tip_xyz, surface_xyz, *, also_frame=(), reference="cam_head",
                      direction=None, tolerance=None, axial_tolerance=None,
@@ -768,7 +1159,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 raise ValueError("Pass a nonzero direction together with tolerance")
         if arm in self._loaded_arms() or arm in self.scene()["payloads"]:
             return dict(feasible=False, precision_ok=False,
-                        reason="Observer hand is supporting a load")
+                        reason="Observer hand is supporting a load. Keep its pose. Use the current "
+                               "view, a free wrist or secure one load before taking another view.")
         if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
             raise ValueError("Use a distinct stationary reference camera")
         landmarks = (tip_xyz, surface_xyz, *also_frame)

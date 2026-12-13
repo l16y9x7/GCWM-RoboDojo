@@ -490,6 +490,60 @@ def test_bottle_pick_preserves_roll_from_pregrasp_to_closure(sim):
         assert kin.rotation_error(rotation, want) < 2
 
 
+@pytest.mark.parametrize("arm,q,xyz,angles,turn", [
+    ("right", [.106365, 1.297359, 1.317791, -1.591153, .000002, -.172585],
+     [.25, -.236, .96], (60, 45, 80), 58.7),
+    ("right", [.106365, 1.297359, 1.317791, -1.591153, .000002, -.172585],
+     [.27, -.254, .93], (50, 105, -60), 150.9),
+    ("right", [-.331940, 1.554025, 1.309953, -1.75, -.562008, 2.943295],
+     [.27, -.25, .915], (28, 15, 45), 172.5),
+    ("left", [-.046105, 2.254901, 2.265661, -1.581667, 0., -.054153],
+     [-.27, -.05, .915], (28, -45, -45), 62.0),
+])
+def test_dual_load_view_turns_stop_before_dispatch(sim, arm, q, xyz, angles, turn):
+    # v113 recorded lid placements. The second hand is occupied at each turn.
+    env, prims, start = sim
+    env.joints[arm] = q
+    target = dict(xyz=xyz, pitch=angles[0], yaw=angles[1], roll=angles[2])
+    segment = dict(left=dict(hold=True), right=dict(hold=True))
+    segment[arm] = target
+    both = ("left", "right")
+    preview = tools.preview_both(prims, start, **segment, loaded_arms=both)
+    route = tools.preview_routes(prims, start, [[segment]], loaded_arms=both)["routes"][0]
+    for check in (preview, route):
+        assert not check["feasible"] and "Both hands carry" in check["reason"]
+    assert route["failed_segment"] == 0
+    pair = tools.move_both(prims, start, **segment, loaded_arms=both)
+    single = tools.move_pose(prims, start, arm=arm, **target, loaded_arms=both)
+    for result in (pair, single):
+        assert result["blocked"] and not result["reached"] and result["steps_used"] == 0
+        assert "Both hands carry" in result["reason"]
+    assert single["orientation_error_deg"] == pytest.approx(turn, abs=.1)
+    assert not env.actions
+
+
+def test_dual_load_turn_uses_physical_rotation_and_projected_start(sim):
+    env, prims, start = sim
+    held = dict(hold=True)
+    both = ("left", "right")
+    goal = dict(xyz=[.25, -.15, .95], pitch=35, yaw=0, roll=0)
+    first = dict(left=held, right=goal)
+    second = dict(left=held, right=dict(goal, roll=360))
+    change = dict(left=held, right=dict(goal, pitch=-25))
+    same, turned = tools.preview_routes(prims, start, [[first, second], [first, change]],
+                                        loaded_arms=both)["routes"]
+    assert same["feasible"] and same["predicted_reached"]
+    assert not turned["feasible"] and turned["failed_segment"] == 1
+    assert "Both hands carry" in turned["reason"]
+    assert tools.preview_both(prims, start, held, dict(goal, pitch=90), loaded_arms=("right",))["feasible"]
+    assert tools.move_both(prims, start, **first, loaded_arms=both)["reached"]
+    assert tools.move_pose(prims, start, arm="right", xyz=[.25, -.15, .96], loaded_arms=both)["reached"]
+    count = len(env.actions)
+    miss = tools.move_pose(prims, start, arm="right", xyz=[3., 0., .9], pitch=0,
+                           loaded_arms=both)
+    assert not miss["reached"] and miss["ik_error"] and len(env.actions) == count
+
+
 def test_preview_reports_half_turn_as_an_alternative_only(sim):
     env, prims, start = sim
     hold = {"hold": True}

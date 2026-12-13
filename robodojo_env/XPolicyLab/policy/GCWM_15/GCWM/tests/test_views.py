@@ -321,8 +321,13 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
     original = robot._backend.execute_tool
     dispatched = []
+    refreshed = []
 
     def simulate(name, args):
+        if name == robot.STATE_TOOL:
+            assert args == {"step": -1}
+            refreshed.append(tuple(dispatched))
+            return {"step": 1, "state": {}, "log": {"result": {}}}
         if name not in ("wait", "move_pose", "grip"):
             return original(name, args)
         dispatched.append(name)
@@ -366,6 +371,7 @@ def test_batched_motion_stops_before_release_and_resumes_after_review(robot, tmp
                              execution_reviewer=True, execution_reviewer_model="gpt-6.2-sol")
     assert stats["status"] == "completed" and stats["review_requests"] == len(reviews) == 1
     assert dispatched == ["wait", "move_pose", "wait", "wait", "wait"]
+    assert refreshed == ([("wait", "move_pose")] if lost_response else [])
     feedback = {m["tool_call_id"]: json.loads(m["content"]) for m in replies[1] if m["role"] == "tool"}
     pause = feedback["chain"]["motion_pause"]
     assert pause["action"] == "move_pose"

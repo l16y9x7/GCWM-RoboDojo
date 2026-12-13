@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from . import views
+from ._backend import GraspChange
 from .gripper import STROKE_MM, closure_width_m, joint_gap_mm
 
 
@@ -122,11 +123,13 @@ def _grasp_state(records, step):
 
 
 def changed_grasp(capture, records, step, reviewed):
-    """Flag a new change in a held jaw before the next primitive is dispatched."""
+    """Track all newly changed jaws, including the hand held during another action."""
     actions, starts = _grasp_state(records, step)
     if not starts or not _moved(actions[step]):
         return None
     current = openings(capture.records[step].get("state") or {})
+    changed = {}
+    reasons = []
     for arm, start in starts.items():
         if start >= step:
             continue
@@ -137,8 +140,9 @@ def changed_grasp(capture, records, step, reviewed):
         warning = _warning(initial, current.get(arm), joint_feedback)
         last_warning = reviewed.get((arm, start), (None, None))[1]
         if warning and warning not in (_warning(initial, initial, joint_feedback), last_warning):
-            return f"{arm} gripper {warning} after closure; verify object retention"
-    return None
+            changed[arm] = start
+            reasons.append(f"{arm} gripper {warning} after closure; verify object retention")
+    return GraspChange(". ".join(reasons), changed) if changed else None
 
 
 def grasp_review(capture, records, step, failed, reviewed):

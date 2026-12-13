@@ -23,6 +23,7 @@ class PreviewSearch:
         self.seconds = 0.0
         self.stopped = None
         self.blockers = Counter()
+        self.layout_blockers = Counter()
         self.last_failure = None
         self.feasible_route = None
         self.feasible_skill = None
@@ -30,14 +31,16 @@ class PreviewSearch:
     def geometry_changed(self):
         """Earlier routes and collisions no longer describe the current pose/scene."""
         self.blockers.clear()
+        self.layout_blockers.clear()
         self.last_failure = None
         self.feasible_route = None
         self.feasible_skill = None
 
-    def before(self, count):
+    def before(self, count, *, layout=False):
         if self.stopped:
             raise PreviewSearchStopped()
-        if max(self.blockers.values(), default=0) >= self.MAX_SAME_BLOCKER:
+        blockers = self.layout_blockers if layout else self.blockers
+        if max(blockers.values(), default=0) >= self.MAX_SAME_BLOCKER:
             reason = "repeated_collision"
         elif self.checked + count > self.MAX_CANDIDATES:
             reason = "candidate_limit"
@@ -51,7 +54,7 @@ class PreviewSearch:
             "reason": reason, "candidates_checked": self.checked,
             "preview_seconds": round(self.seconds, 2),
             "blockers": [dict(arm=arm, body=body, obstacle=obstacle, count=n)
-                         for (arm, body, obstacle), n in self.blockers.most_common(3)],
+                         for (arm, body, obstacle), n in blockers.most_common(3)],
             "next": "Change the blocked approach, contact or hand roles, or inspect the obstruction from another view.",
         }
         if self.last_failure:
@@ -74,7 +77,18 @@ class PreviewSearch:
             )
         raise PreviewSearchStopped()
 
+    def count_collisions(self, results, *, layout=False):
+        blockers = self.layout_blockers if layout else self.blockers
+        for result in results:
+            if preview_passed(result):
+                continue
+            collision = result.get("collision") or {}
+            key = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))
+            if all(isinstance(v, str) and v for v in key):
+                blockers[key] += 1
+
     def record(self, results, routes, submitted, skill):
+        self.count_collisions(results)
         for index, result in enumerate(results):
             if preview_passed(result):
                 if skill:
@@ -93,7 +107,3 @@ class PreviewSearch:
             }
             if result.get("feasible") and result.get("predicted_reached") is False:
                 self.last_failure["predicted_reached"] = False
-            collision = result.get("collision") or {}
-            key = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))
-            if all(isinstance(v, str) and v for v in key):
-                self.blockers[key] += 1

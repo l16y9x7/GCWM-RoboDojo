@@ -320,7 +320,10 @@ class RobotBase:
             if envelope is not None:
                 # The state tool returns the observation envelope itself; for a
                 # read-only tool that envelope *is* the payload.
-                self._absorb(envelope)
+                # A historical state or camera lookup must never replace the
+                # live endpoint used by the next motion, even after a timeout.
+                if tool != self.STATE_TOOL or kwargs.get("step", -1) == -1:
+                    self._absorb(envelope)
                 payload = envelope
             if allow_error_key is None or allow_error_key not in payload:
                 raise_for_error(tool, payload)

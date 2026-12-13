@@ -66,6 +66,7 @@ across views. Use original `rc=(row, col)` pixels.
 
 ### robo.move_to
   Args  `xyz` is the pad midpoint in world metres. Omit `pitch`, `yaw` and `roll` (degrees) for translation at the current orientation. Use `path="line"` near contact. `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space. Lower `speed` (0.05–1) adds steps. Tolerances can only tighten 10 mm and 5°.
+    With both hands loaded, single turns ≥45° are blocked. For a required tilt or alignment, free one hand first or verify support between work stages. Never split a camera turn into smaller moves.
   Returns  Check `.reached`. On a miss read `result.reason or result.ik_error`, `.dist_to_target_m` and `.orientation_error_deg`.
 
 ### robo.move_both
@@ -82,6 +83,7 @@ across views. Use original `rc=(row, col)` pixels.
 
 ### robo.contact_check
   Args  Use the working arm, `step=s` and the opposite wrist camera. In `edges={name: (row, col)}` mark distinct original pixels for each named entrance (`purpose="insert"`) or support edge (`purpose="release"`).
+    Only for a stationary release on a clear flat surface, `camera="cam_head", flat_support=True` accepts two or more visible support edges including the far edge. Keep opposite-wrist checks for fits, insertion, handoff, uncertainty or occlusion.
   Returns  Require `result["status"] == "ready"` and visual confirmation. If hidden, change view. Any motion invalidates the check.
 
 ## Path checks
@@ -116,7 +118,12 @@ across views. Use original `rc=(row, col)` pixels.
 
 ### robo.preview_routes
   Args  Each route is a list of 1–4 segments (`left`, `right`, optional `contact`) or `dict(name=label, segments=steps)`. End at a support change.
-  Returns  Choose the first `result["routes"][i]` in input order with both `feasible` and `predicted_reached`. Errors are per-arm maxima over checked segments. On failure read `reason` and zero-based `failed_segment`.
+  Returns  Choose the first `result["routes"][i]` in input order preserving the required object pose and contact with both `feasible` and `predicted_reached`. Errors are per-arm maxima over checked segments. On failure read `reason` and zero-based `failed_segment`.
+
+### robo.preview_layouts
+  Args  Pass a protected support name and one original `preview_routes` route. First omit `shifts_xy` for nearer and centred options. Later try 1–3 nonzero (dx,dy) shifts in metres. Only the last segment follows the support unless you set `last_n`. Select `arm` if both move.
+    Before pickup use `robo.preview_layouts(base, [exit_pose, approach], pickup=dict(name=part, xyz=grasp_tcp, gap_mm=held_width))`. Keep the part protected for the support sweep. Its box becomes a temporary load for transport. Give the world grasp point before lifting and estimated held gap in mm. First segment is a fixed clear exit at grasp pitch, yaw and roll, other arm held. Omit gripper commands. Without `pickup` start from current hands.
+  Returns  `layouts[0]` is current. `passing_indices` require a passing work route and, for shifts, a clear straight box sweep past registered obstacles and table edges. Read `coverage`, each `route`, `sweep` and `head.px_per_cm` (scale only). Verify relocation, pickup through exit, visibility and stability separately.
 
 ### Grasp
 
@@ -127,13 +134,14 @@ Raw opening depends on the controller.
 
 ### robo.grasp_check
   Args  At `step=s` give `pads=(first_pad_text, second_pad_text)` with distinct descriptions, `depth` as overlap text and one camera or two in pad order. Set `aligned=True` only when both contacts are clear. Use `cancel=True` alone to abandon.
+    Put `grasp=dict(contacts=[p,q], width_mm=w, error_mm=e)` on each candidate's final entry pose and execute with it. Use opposing load-bearing points in world metres, maximum entry width across the jaws and position uncertainty in mm. Sized or guarded approaches require these measurements before closing. Supply them here if missing or remeasured.
   Returns  `result["status"] == "ready"` permits one stationary close. `aligned=False` sets status to `"needs_view"`.
 
 ### robo.transfer
   Args  `stage` selects the acting hand. Only 'open' (receiver) and 'release' (giver) accept `gap_mm` or `opening`. Only 'approach' (receiver) and 'withdraw' (giver) take `pose=dict(xyz=..., gripper=robo.KEEP)`.
     Repeat `contact` while touching a registered load. After a sized open, pass the receiver's `grasp_check` before 'close'. The giver stays closed. End the Python call and inspect both wrists.
     For a precision grip, run the giver's release `contact_check`. Use 'release' with nonempty `evidence` of receiver support before further motion. If the receiver's `.holding` is None, set `confirmed=True` only after visual confirmation. If unsure, keep the giver closed. Verify retention and disengagement before 'withdraw' as the next motion.
-  Returns  Preview requires `feasible` and `predicted_reached`. Execution `.reached` confirms motion only.
+  Returns  Preview requires `feasible` and `predicted_reached`. Complete any `prerequisite` and preview again before acting. Execution `.reached` confirms motion only.
 
 ### Insert
 

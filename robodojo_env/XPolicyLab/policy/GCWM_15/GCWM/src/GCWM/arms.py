@@ -748,6 +748,21 @@ class ArmToolkit:
 INTERACTION_PROTOCOL = """\
 ## Plan and act
 
+At the start of a multi-stage task, compare working in place with
+repositioning a movable support or target closer to the robot and within
+shared reach. For repeated placement on a movable base or a delivery near
+reach limits, use `robo.preview_layouts` before the first grasp. Protect the
+support, part and neighbours first. Start with default shifts and `pickup`.
+Compare transport from a fixed pickup exit clear of adjacent objects to
+the destination approach. Back out along the entry before crossing a crowded
+area. For a common blocker fix the exit first. Refine shifts only if needed.
+If a nearer layout avoids a collision, transfer or regrasp, check moving the
+support there first. Prefer it when safe and simpler. State the choice and why
+in one sentence. Preserve a clear head view of contacts.
+Respect fixed locations, completed work and required support.
+Check the relocation first. After moving, remeasure moved features and
+update their obstacle boxes, then preview the actual route.
+
 1. Choose a skill for the next action. A milestone may require several skills.
    When continuing, report only a changed decision, milestone status or new evidence.
    If nothing changed, call the tool directly.
@@ -790,6 +805,10 @@ clearance or a required pose. Match preview and execution tolerances.
 ## Arm coordination
 
 Before each motion, check ready milestones for work each hand can do.
+Before taking a second load, plan both releases and their camera views.
+If one needs a free wrist, stagger independent pickups. Once aligned or
+in contact, keep that hand on its task through local correction and release
+unless blocked or unsafe. Secure the load before switching tasks.
 Pair independent moves in `robo.move_both`, including a retreat with the next
 approach. Both paths must stay clear whichever hand finishes first.
 If paths converge, use a shorter independent segment or take turns.
@@ -799,14 +818,17 @@ When the hands advance different milestones, use
 `robo.move_both(left, right, milestones=dict(left=left_id, right=right_id))`.
 Map both moving hands whenever multiple milestones are active. For a shared
 outcome, use the same ID. Include gripper-only commands and omit a side
-using `dict(hold=True)`. Without a mapping, actions follow `plan.set_next(mid)`.
+using `dict(hold=True)`. For single-arm calls without a mapping, set
+`plan.set_next(mid)` to that hand's actual goal, including grip commands.
 
 ## Contact views
 
 Among clear paths, prefer one that keeps the working feature and target visible
 together in `cam_head` throughout the motion. For precision work, the opposite
-wrist must show the working fingers or tip and all contact edges. Move the free
-wrist in parallel when safe. Preserve supporting grips. Stagger contacts if needed.
+wrist must show the working fingers or tip and all contact edges. Reuse a
+clear view or move a free wrist. Never turn a loaded hand for a camera view.
+If a previous plan searched for a view using a loaded hand, drop that search.
+Preserve the object's pose during observation.
 
 For precise Pick, Place, Transfer or Insert, use `robo.approach_gap` with the
 working direction and clearance. If `alignment` is `uncertain` or `unknown`,
@@ -821,8 +843,9 @@ Protect placed objects before checking retreat.
 Compare up to four distinct routes in one `robo.preview_routes` call, best first.
 For tight fits, check the full entry including any preceding turn.
 Stop searching once a route passes preview and fits the intended contact.
-Replan after drift, contact or support changes. For a recurring blocker,
-change the entry, direction or clearance.
+After drift or a route change, recheck the object's required face, orientation,
+contact and support. Reject reachable routes that lose these conditions.
+For repeated blockers, reconsider the setup, entry or grip.
 
 ### Preview API
 
@@ -850,7 +873,8 @@ check the trigger before waiting again.
 - Use the upper width estimate across the widest section. Add centering
   uncertainty plus clearance on each side. Check the outer faces of both open
   fingers along the entire entry path. In tight spaces refine width and centre
-  or change the grasp. Keep that gap through the approach. Turn in free space
+  or change the grasp. Never narrow below the required gap to pass collision
+  checks. Keep that gap through the approach. Turn in free space
   and hold orientation through closure. Preview any suggested half-turn and entry
   together as a new route.
 - Specifying an opening enables `robo.grasp_check`. With default opening,
@@ -887,8 +911,11 @@ If the view is unclear, inspect another angle.
    from a view that exposes it. If needed, measure the axial gap.
 4. Before opening, run `robo.contact_check` with `"release"` for precision fits
    and after insertion. A `holding=True` grasp made with `gap_mm`, `opening` or
-   `grasp_check` also requires it, even on an open surface.
-   For staged release, open just beyond the held span. Recheck before widening.
+   `grasp_check` also requires it, even on an open surface. Use the flat
+   support option only for a clearly supported ordinary placement.
+   Open in place to the required final gap when clear. Recheck before widening
+   a staged release. Read back the opening before retreat. Pose arrival alone
+   does not prove the jaws arrived.
 5. Check depth, orientation, stability and disengagement before retreat. Near a
    tolerance limit, remeasure the same relation from another view. Regrasp only
    if the result, including its uncertainty, falls outside the allowed range.
@@ -931,7 +958,9 @@ call `robo.hold(arm, active=False)` before opening or withdrawing.
 
 Execute one handover stage per call. Leave the receiver a clear grasp site in
 shared reach, often from opposite sides. Allow room to open and retreat.
-Measure tight gaps. After handover update the payload. Test that the object
+Measure tight gaps. Arrange views before closing. Between close, release and
+withdrawal, inspect without moving either hand. Any intervening motion
+invalidates the previous stage. Update the payload. Test that the object
 follows the receiver.
 
 ### Insert
@@ -1065,10 +1094,12 @@ FEEDBACK_NOTES = {
 #: leaves behind and reports nothing meanwhile.
 SCORING_NOTES = (
     """Protect partial credit while pursuing the highest attainable tier. For
-all-or-nothing tasks pursue the full goal. If blocked, change approach or
-advance an independent milestone.
+all-or-nothing tasks pursue the full goal. When blocked, protect the current
+progress before changing approach or advancing an independent milestone.
 
-Follow the requested final state. For a required hold, do not open, withdraw or
+Follow the requested final state. If open jaws are required, check each
+measured opening against the requested target (full range if unspecified).
+Disengagement alone is insufficient. For a required hold, do not open, withdraw or
 home that hand. Call `finish` once all milestones are approved and the state holds.""",
     """If progress appears impossible, send `give_up(reason, avoid=...)` alone.
 Describe the blocker, attempts, alternatives, held loads and return clearance.

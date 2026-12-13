@@ -30,7 +30,8 @@ from typing import Any
 
 import numpy as np
 
-from ..gripper import closure_width_m, measured_joints
+from ..grasp_geometry import grasp_issue
+from ..gripper import closure_width_m, joint_gap_mm, measured_joints
 from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
     _grip_args, _move_tolerances, _speed, _wait_steps,
@@ -44,6 +45,8 @@ SETTLE_ACTIONS = 8
 #: The motion has arrived when the grasp point is this close (metres) and turned this little.
 ARRIVE_M = MOVE_TOL_M
 ARRIVE_DEG = MOVE_TOL_DEG
+# Do not allow a load-bearing wrist to make a large swing while both hands are occupied.
+DUAL_LOAD_TURN_DEG = 45.0
 #: A gripper stroke stops when the opening changes less than this in one action.
 GRIP_STILL = 0.004
 GRIP_MAX_ACTIONS = 10
@@ -200,6 +203,8 @@ def _act(
         if g is None:
             g = _keep(primitives, state, arm)
         action[f"{arm}_ee_joint_state"] = [float(g)]
+    if hasattr(primitives, "endpoint_pending"):
+        primitives.endpoint_pending = True
     try:
         _obs_step, _reward, done, info = primitives.env.step(action)
         obs = _obs(primitives)
@@ -308,12 +313,8 @@ def _pose_summary(arm: str, q: Sequence[float]) -> dict[str, Any]:
 
 def _target(arm: str, q: Sequence[float], xyz, pitch, yaw, roll) -> tuple[np.ndarray, tuple]:
     current_rotation = kin.fk(arm, q)[:3, :3]
-    cur = kin.angles(current_rotation)
-    want = tuple(
-        float(v) if v is not None else c for v, c in zip((pitch, yaw, roll), cur, strict=True)
-    )
     t = np.eye(4)
-    t[:3, :3] = current_rotation if (pitch, yaw, roll) == (None, None, None) else kin.orientation(*want)
+    t[:3, :3], want = kin.requested_orientation(current_rotation, pitch, yaw, roll)
     t[:3, 3] = [float(v) for v in xyz]
     return t, want
 
@@ -650,6 +651,21 @@ def _predict(arm, final_q, goal, limits):
     return errors, f"{arm} predicted " + (", ".join(exceeded) or "pose error is non-finite")
 
 
+def _both_loaded(source, scene, loaded_arms):
+    loads = set(loaded_arms).union(getattr(source, "_holds", {}), (scene or {}).get("payloads", {}))
+    return all(arm in loads for arm in ARMS)
+
+
+def _entry_issue(source, state, arm, final_q, command, grasp, approach=None):
+    """Evaluate the achievable endpoint and narrowest available gap on entry."""
+    if grasp is None and approach is None:
+        return None
+    pose = kin.fk(arm, final_q)
+    gap = min(_opening(state, arm), _keep(source, state, arm) if command is None else command)
+    phase, reference = ("entry", grasp) if grasp is not None else approach
+    return grasp_issue(reference, kin.tcp(pose), pose[:3, :3], joint_gap_mm(gap), phase=phase)
+
+
 def move_pose(
     primitives: Any,
     start_joints: dict[str, list[float]],
@@ -667,6 +683,10 @@ def move_pose(
     angle_tol_deg: float = MOVE_TOL_DEG,
     scene=None,
     contact=None,
+    loaded_arms=(),
+    grasp=None,
+    _entry_refusal=None,
+    _approach_grasp=None,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
 
@@ -693,7 +713,7 @@ def move_pose(
     state = _obs(primitives)["state"]
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
-        opening=opening,
+        opening=opening, both_loaded=_both_loaded(primitives, scene, loaded_arms),
     )
     if not ways:
         return result
@@ -728,6 +748,9 @@ def move_pose(
             previous, issue = check(way, i, previous)
             if issue:
                 return refused(issue, f"planned step {i + 1}: ")
+    issue = _entry_refusal or _entry_issue(primitives, state, arm, final_q, grip, grasp, _approach_grasp)
+    if issue:
+        return refused(issue)
     for i, way in enumerate(ways):
         primitives._check_cancelled()
         if guarded:
@@ -756,19 +779,13 @@ def move_pose(
 
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
-    *, speed=1.0, opening=None
+    *, speed=1.0, opening=None, both_loaded=False,
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
     q = _joints(state, arm)
     start = _tcp(arm, q)
     target, want = _target(arm, q, xyz, pitch, yaw, roll)
-    ways, taken, why, note = _plan(arm, q, target, path, start_joints)
-    # A joint-space fallback can reach the right endpoint after rolling en route.
-    rotation = target[:3, :3]
-    if ways and kin.rotation_error(kin.fk(arm, q)[:3, :3], rotation) <= ARRIVE_DEG:
-        if any(kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) > ARRIVE_DEG for way in ways):
-            why = "the path would change the requested approach orientation; try a different pre-approach"
     result: dict[str, Any] = {
         "arm": arm,
         "target_xyz": [round(v, 4) for v in xyz],
@@ -781,6 +798,19 @@ def _prepare_move(
         "steps_used": 0,
         "path": None,
     }
+    rotation = target[:3, :3]
+    turn = kin.rotation_error(kin.fk(arm, q)[:3, :3], rotation)
+    large_turn = both_loaded and turn >= DUAL_LOAD_TURN_DEG - 1e-8
+    if large_turn:
+        why = (f"Both hands carry loads. This would rotate the {arm} load {turn:.1f} deg. "
+               "Keep its pose for observation. Use an existing view or secure one load first. "
+               "Do not split a camera turn into smaller moves.")
+    else:
+        ways, taken, why, note = _plan(arm, q, target, path, start_joints)
+        # A joint-space fallback can reach the right endpoint after rolling en route.
+        if ways and turn <= ARRIVE_DEG:
+            if any(kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) > ARRIVE_DEG for way in ways):
+                why = "the path would change the requested approach orientation; try a different pre-approach"
     if why is not None:
         if why.startswith("out of reach"):
             alts = _alternatives(arm, q, xyz, want, start_joints)
@@ -794,12 +824,13 @@ def _prepare_move(
             final_xyz=now["xyz"],
             final_angles={k: now[k] for k in ("pitch", "yaw", "roll")},
             dist_to_target_m=round(float(np.linalg.norm(np.asarray(now["xyz"]) - xyz)), 4),
-            orientation_error_deg=round(
-                kin.rotation_error(kin.fk(arm, q)[:3, :3], target[:3, :3]), 1
-            ),
+            orientation_error_deg=round(turn, 1),
             reached=False,
-            ik_error=why,
         )
+        if large_turn:
+            result.update(blocked=True, reason=why)
+        else:
+            result["ik_error"] = why
         return [], target, grip, result
     result["path"] = taken
     if note:
@@ -909,14 +940,14 @@ def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
 
 
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
-              *, handoff: dict | None = None, scene=None, contact=None) -> dict[str, Any]:
+              *, handoff: dict | None = None, scene=None, contact=None, loaded_arms=()) -> dict[str, Any]:
     """Execute two commands in one stream of joint actions.
 
     Both paths must pass preflight before the first action, including any grip
     command. The shorter path holds its last target while the other finishes.
     """
     return _pair(primitives, start_joints, left, right, preview=False, handoff=handoff,
-                 scene=scene, contact=contact)
+                 scene=scene, contact=contact, loaded_arms=loaded_arms)
 
 
 class _RouteProjection:
@@ -947,7 +978,7 @@ class _RouteProjection:
 
 def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None,
                   contact=None, projection=None, loaded_arms=()):
-    checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact)
+    checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact, loaded_arms=loaded_arms)
     result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
     if result["feasible"] and result["predicted_reached"]:
         return result
@@ -988,23 +1019,86 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     return result
 
 
-def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=()):
+def _pickup_exit(primitives, state, start_joints, pose, pickup, loaded_arms):
+    """Solve a fixed transport start once, without fabricating a loaded path from home."""
+    arm = pickup["arm"]
+    if (arm in loaded_arms or arm in getattr(primitives, "_holds", {})
+            or arm in getattr(primitives, "_uncertain_grips", {})):
+        raise ValueError("Cannot assume a new pickup on an occupied or unconfirmed arm")
+    primitives._check_cancelled()
+    current = _joints(state, arm)
+    target, _ = _target(arm, current, pose["xyz"], pose["pitch"], pose["yaw"], pose.get("roll", 0.))
+    solution = kin.best_solution(arm, target, current, extra_seeds=[start_joints[arm]])
+    limits = _move_tolerances(pose.get("position_tol_mm", MOVE_TOL_MM),
+                              pose.get("angle_tol_deg", MOVE_TOL_DEG))
+    errors, miss = _predict(arm, solution.q, target, limits)
+    if solution.collides:
+        miss = "pickup exit intersects the table"
+    elif not solution.ok and (solution.pos_err_m > NEAR_M or solution.rot_err_deg > NEAR_DEG):
+        miss = _unreachable(solution)
+    joints = {a: solution.q if a == arm else _joints(state, a) for a in ARMS}
+    report = dict(feasible=not miss, predicted_reached=not miss, approximate=not solution.ok,
+                  paired_targets=0, **{arm: errors})
+    if miss:
+        report["reason"] = f"Pickup exit: {miss}"
+    return target[:3, :3], joints, report
+
+
+def _start_transport(projection, scene, pickup, exit_pose):
+    """Check the exit posture with its load, then continue through ordinary route checks."""
+    from .layout_geometry import attach_pickup
+
+    rotation, joints, report = exit_pose
+    if not report["feasible"]:
+        return report
+    attach_pickup(scene, pickup, rotation)
+    arm = pickup["arm"]
+    grips = {a: pickup["opening"] if a == arm else None for a in ARMS}
+    projection.advance(joints, grips, (arm,))
+    spans = {a: (_opening(projection.state, a), _keep(projection, projection.state, a)) for a in ARMS}
+    issue = kin.pair_path_issue(joints, joints, spans, scene=scene)
+    if issue:
+        return dict(feasible=False, predicted_reached=False, reason=f"Pickup exit: {issue}", **_collision(issue))
+    return report
+
+
+def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=(), layout=None):
     state = _obs(primitives)["state"]
     results = []
-    for route in candidates:
+    geometry = []
+    pickup = (layout or {}).get("pickup")
+    if layout is not None:
+        from .layout_geometry import head_resolution, shifted_scene
+
+        if len(layout["shifts_xy"]) != len(candidates):
+            raise ValueError("Each layout needs one route")
+        if pickup:
+            first = candidates[0][0][pickup["arm"]]
+            exit_pose = _pickup_exit(primitives, state, start_joints, first, pickup, loaded_arms)
+    for i, route in enumerate(candidates):
+        local_scene = scene
+        if layout is not None:
+            support, delta = layout["support"], layout["shifts_xy"][i]
+            local_scene, sweep = shifted_scene(scene, support, delta)
+            box = local_scene["obstacles"][support]
+            geometry.append(dict(shift_xy=delta, center=box["center"], sweep=sweep,
+                                 head=head_resolution(box)))
         projected = _RouteProjection(primitives, state)
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         for index, segment in enumerate(route):
             if index + 1 < len(route):
-                loaded = set(loaded_arms).union(projected._holds, (scene or {}).get("payloads", {}))
+                loaded = set(loaded_arms).union(projected._holds, (local_scene or {}).get("payloads", {}))
                 if any(segment[arm].get("gripper") == 1 or
                        (arm in loaded and segment[arm].get("gripper") == -1)
                        for arm in ARMS):
                     summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
-            result = _preview_pair(primitives, start_joints, **segment, scene=scene,
-                                   projection=projected, loaded_arms=loaded_arms)
+            if pickup and index == 0:
+                result = _start_transport(projected, local_scene, pickup, exit_pose)
+            else:
+                result = _preview_pair(primitives, start_joints, **segment, scene=local_scene,
+                                       projection=projected, loaded_arms=loaded_arms)
             if not result["feasible"]:
                 summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                reason=result["reason"])
@@ -1022,10 +1116,13 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 summary.update(predicted_reached=False, failed_segment=index, reason=result["reason"])
                 break
         results.append(summary)
+    if layout is not None:
+        return {"routes": results, "layout_geometry": geometry}
     return {"routes": results}
 
 
-def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact=None, projection=None):
+def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact=None,
+          projection=None, loaded_arms=()):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
     close_at_target = receiver if stage == "approach" else None
@@ -1037,6 +1134,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     acting = tuple(a for a in ARMS if not specs[a].get("hold"))
     grip_state = projection if projection is not None else primitives
     held = getattr(grip_state, "_holds", {})
+    both_loaded = _both_loaded(grip_state, scene, loaded_arms)
 
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
@@ -1049,11 +1147,15 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         primitives._check_cancelled()
         if "xyz" in spec:
             args = dict(spec)
+            args.pop("grasp", None)
+            args.pop("_entry_refusal", None)
+            args.pop("_approach_grasp", None)
             limits[a] = _move_tolerances(args.pop("position_tol_mm", MOVE_TOL_MM),
                                          args.pop("angle_tol_deg", MOVE_TOL_DEG))
-            paths[a], goals[a], grips[a], details[a] = _prepare_move(state, start_joints, a, **args)
+            paths[a], goals[a], grips[a], details[a] = _prepare_move(
+                state, start_joints, a, both_loaded=both_loaded, **args)
             if not paths[a]:
-                return refused(f"{a}: {details[a]['ik_error']}")
+                return refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
         else:
             paths[a] = [held[a][0] if a in held else start[a]]
             grips[a] = None if spec.get("hold") else spec.get("opening", _command(spec["gripper"]))
@@ -1098,6 +1200,14 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         errors[a], miss = _predict(a, targets[-1][a], goal, limits[a])
         if miss:
             misses.append(miss)
+        issue = _entry_issue(grip_state, state, a, targets[-1][a], grips[a], specs[a].get("grasp"),
+                             specs[a].get("_approach_grasp"))
+        if issue:
+            return refused(issue, f"{a} grasp: ")
+    if not misses:
+        for spec in specs.values():
+            if spec.get("_entry_refusal"):
+                return refused(spec["_entry_refusal"])
     if preview:
         result = dict(feasible=True, predicted_reached=not misses,
                       approximate=any(d.get("note") for d in details.values()),

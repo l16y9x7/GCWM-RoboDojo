@@ -237,6 +237,13 @@ def angles(rot: np.ndarray) -> tuple[float, float, float]:
     return pitch, _wrap(yaw), _wrap(roll)
 
 
+def requested_orientation(current: np.ndarray, pitch, yaw, roll) -> tuple[np.ndarray, tuple]:
+    """Resolve omitted angles against the starting wrist, preserving an exact KEEP."""
+    requested = (pitch, yaw, roll)
+    want = tuple(float(v) if v is not None else c for v, c in zip(requested, angles(current), strict=True))
+    return (current if requested == (None, None, None) else orientation(*want)), want
+
+
 def _wrap(deg: float) -> float:
     return (deg + 180.0) % 360.0 - 180.0
 
@@ -603,6 +610,10 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
     return None
 
 
+IK_POS_TOL_M = 0.002
+IK_ROT_TOL_DEG = 1.0
+
+
 def solve(
     arm: str,
     target: np.ndarray,
@@ -610,8 +621,8 @@ def solve(
     *,
     offset: float = TCP_OFFSET,
     rot_weight: float = 0.2,
-    pos_tol: float = 0.002,
-    rot_tol_deg: float = 1.0,
+    pos_tol: float = IK_POS_TOL_M,
+    rot_tol_deg: float = IK_ROT_TOL_DEG,
     iterations: int = 150,
 ) -> IKResult:
     """Damped least squares from ``seed`` for a 4x4 target of the point ``offset`` along link6's x.

@@ -227,7 +227,7 @@ _SECTION_APIS = {
     "## Motion calls": ("### Motion API", ("move_to", "move_both", "set_gripper")),
     "## Contact views": ("### Contact API", ("contact_view", "contact_check")),
     "## Path checks": ("### Scene API", ("scene", "protect", "unprotect", "payload", "clear_payload")),
-    "### Preview API": ("", ("preview_focus", "preview_history", "preview_both", "preview_routes")),
+    "### Preview API": ("", ("preview_focus", "preview_history", "preview_both", "preview_routes", "preview_layouts")),
     "## Motion rules": ("", ("wait",)),
     "### Grasp": ("", ("grasp_check",)),
     "### Hold": ("", ("hold",)),

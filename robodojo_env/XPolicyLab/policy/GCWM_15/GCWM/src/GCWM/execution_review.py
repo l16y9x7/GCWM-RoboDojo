@@ -16,9 +16,11 @@ REVIEW_PROMPT = (
     "Check the actor's assumption against the montage and measurements. Cite the frame if legible. "
     "If the outcome holds, advise continuing. Otherwise name the discrepancy, one alternative "
     "action and its visible check. For a blocked preview, say what must change for clearance. "
-    "If the plan no longer fits, propose a revision or prerequisite for the affected ID and preserve the requested outcome. "
-    "Compare the affected hand and load over the same stroke. If their travel differs, check rotation, "
-    "slip or obstruction. If contact is hidden, say which contact to inspect and from where. "
+    "If the plan no longer fits, propose a revision or prerequisite for the affected ID and "
+    "preserve the requested outcome. Compare the affected hand and load over the same stroke. "
+    "If their travel differs, check rotation, slip or obstruction. When aligned or in contact, "
+    "preserve the load's pose unless evidence requires adjustment. Name any hidden contact "
+    "and a view that keeps the loaded wrist still. "
     'Use at most 75 words. Return {"advice":"...","failure":null}. For an observed failure, '
     'set failure to {"approach":"method and conditions","evidence":"observed outcome",'
     '"retry_if":"material change","repeat_of":null}. For a repeat under the same conditions, '
@@ -27,8 +29,11 @@ REVIEW_PROMPT = (
 
 MILESTONE_PROMPT = (
     "Verify the named outcome against the observations and requested tolerances. Use before/after "
-    "frames for transitions. For a multi-contact fit, check each contact and, where relevant, depth "
-    "and tilt at both ends. For a hidden edge, request a view that exposes it. Use approach_gap "
+    "frames for transitions. After a route change, recheck object orientation and support. "
+    "If jaw opening matters, compare the specified hand's measured opening (state.left_gripper "
+    "or state.right_gripper) with the task requirement. Release alone cannot prove full opening. "
+    "For a multi-contact fit, check each contact and, where relevant, depth and tilt at both "
+    "ends. For a hidden edge, request a view that exposes it. Use approach_gap "
     "on visible matching landmarks. Never assume the height being measured. "
     "Decide when clear. If needed, use read-only tools for up to two rounds, at most four calls "
     "per round. Batch independent checks. Measure on original pixels from the same step. "
@@ -139,40 +144,93 @@ class FailedApproaches:
         tmp.replace(self.path)
 
 
+def _grasp_owner(
+    arm: str, start: int, motion: CallRecord, records: Sequence[CallRecord],
+) -> int | None:
+    """Resolve an acting hand at dispatch and a passive hand at its latest closure."""
+    if arm not in ("left", "right") or type(start) is not int or start >= motion.summary["step"]:
+        return None
+
+    # Walk only the affected action and its recorded closure. An intervening
+    # reach or wait on the other hand carries no evidence of grasp ownership.
+    for record in reversed(records):
+        if not record.stateful or (record is not motion and record.summary.get("step") != start):
+            continue
+        if record.summary.get("recording_error"):
+            return None
+        checks = [c for c in record.summary.get("milestone_checks", ())
+                  if c.get("arm") in (arm, "both")]
+        if not checks and record is motion:
+            continue
+        owners = {c["id"] for c in checks
+                  if c["status"] in ("passed", "needs_verification", "failed")}
+        return next(iter(owners)) if len(owners) == 1 else None
+    return None
+
+
 def reviewed_plan(result: ArmResult, step: int, before: dict, after: dict,
                   records: Sequence[CallRecord] = ()) -> dict:
+    unassigned = {k: after[k] for k in ("goal", "task_instruction") if k in after}
+    # A pause without a frame borrows the last step only as a timeline anchor.
+    pause = result.result.get("motion_pause")
+    if pause and pause.get("step") != step:
+        return unassigned
+
     # An explicit failed check can refer to another milestone, even after set_next().
-    checked = {}
+    failed = {}
     for context in result.image_contexts:
         if not context or (context.get("source") or {}).get("native_step") != step:
             continue
         item = context.get("milestone") or {}
         if item.get("id") and review_reason(item):
-            checked[item["id"]] = item
-    motion = next((r for r in reversed(records) if r.stateful and r.summary.get("step") == step), None)
-    # Capture can fail or be suppressed. Keep the original ownership in that case too.
-    milestones = {m["id"]: m for m in after.get("milestones", []) if "id" in m}
-    if motion is not None:
-        for check in motion.summary.get("milestone_checks", ()):
-            if check["status"] == "failed":
-                mid = check["id"]
-                checked.setdefault(mid, milestones.get(mid, {"id": mid}))
-    if len(checked) == 1:
-        item = next(iter(checked.values()))
-        expected = milestones.get(item["id"], {}).get("evidence")
-        if item["id"] == after.get("milestone_id"):
-            expected = after.get("milestone_evidence") or expected
-        return {**after, "milestone_id": item["id"], "milestone_hint": item.get("name") or item.get("target"),
-                "milestone_target": item.get("target"), "milestone_evidence": expected}
-    # Without a failed milestone check, two acting hands do not identify the
-    # owner of a failure. Still review the motion without writing to either ID.
-    unassigned_pair = (motion is not None and motion.tool == "move_both" and not motion.kwargs.get("handoff")
-                       and all(side in motion.kwargs and not motion.kwargs[side].get("hold")
-                               for side in ("left", "right")))
-    switched = before.get("milestone_id") is not None and before["milestone_id"] != after.get("milestone_id")
-    if checked or unassigned_pair or switched:
-        return {k: after[k] for k in ("goal", "task_instruction") if k in after}
-    return after
+            failed[item["id"]] = item
+    motion = next((r for r in reversed(records)
+                   if r.stateful and r.summary.get("step") == step), None)
+    summary = motion.summary if motion else {}
+    checks = summary.get("milestone_checks", ())
+    for check in checks:
+        if check["status"] == "failed":
+            failed.setdefault(check["id"], {})
+
+    # A primitive can reach its pose while the load slips. Use the IDs bound at
+    # dispatch, excluding arms that never acted. A shared outcome has one ID.
+    if changes := summary.get("grasp_changes"):
+        owners = set(failed)
+        for arm, start in changes.items():
+            owner = _grasp_owner(arm, start, motion, records)
+            if owner is None:
+                return unassigned
+            owners.add(owner)
+    elif failed:
+        owners = set(failed)
+    elif summary.get("recording_error"):
+        return unassigned
+    elif "milestone_checks" in summary:
+        owners = {c["id"] for c in checks if c["status"] in ("passed", "needs_verification")}
+    else:
+        # Legacy records lack bindings. Preserve a stable, unambiguous plan only.
+        previous = before.get("milestone_id")
+        if previous is not None and previous != after.get("milestone_id"):
+            return unassigned
+        if (motion and motion.tool == "move_both" and not motion.kwargs.get("handoff")
+                and all(side in motion.kwargs and not motion.kwargs[side].get("hold")
+                        for side in ("left", "right"))):
+            return unassigned
+        return after
+
+    if len(owners) != 1:
+        return unassigned
+    mid = next(iter(owners))
+    item = failed.get(mid, {})
+    milestone = next((m for m in after.get("milestones", []) if m.get("id") == mid), {})
+    active = next((p for p in (after, before) if p.get("milestone_id") == mid), {})
+    target = item.get("target") or milestone.get("target") or active.get("milestone_target")
+    return {
+        **after, "milestone_id": mid,
+        "milestone_hint": item.get("name") or active.get("milestone_hint") or target,
+        "milestone_target": target,
+        "milestone_evidence": milestone.get("evidence") or active.get("milestone_evidence"),
+    }
 
 
 def recent_actions(records: list[CallRecord], step: int) -> list[dict]:

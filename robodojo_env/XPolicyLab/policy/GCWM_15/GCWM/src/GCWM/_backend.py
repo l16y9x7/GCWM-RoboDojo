@@ -97,15 +97,20 @@ class GraspEvidenceRequired(VisualEvidenceRequired):
 
 
 class ContactEvidenceRequired(VisualEvidenceRequired):
-    """A precision release or insertion needs the opposite wrist's current view."""
+    """The current contact must be visible before release or insertion."""
 
     kind = "contact_evidence_required"
 
-    def __init__(self, arm: str, purpose: str, step: int, reason: str, *, argument_error: bool = False):
+    def __init__(self, arm: str, purpose: str, step: int, reason: str, *,
+                 argument_error: bool = False, flat_allowed: bool = False):
         wrist = "cam_right_wrist" if arm == "left" else "cam_left_wrist"
-        hint = ("Keep the grip. If an edge is hidden, change the observer angle and inspect the new image. "
-                f"Call robo.contact_check('{arm}', '{purpose}', step=..., camera='{wrist}', edges=...) "
-                f"with visible contact pixels from the current endpoint (now {step}).")
+        hint = ("Keep the grip. Use the current view or reposition a free wrist. "
+                "Never turn a load for a camera view. "
+                f"Call robo.contact_check('{arm}', '{purpose}', step={step}, "
+                f"camera='{wrist}', edges=...) with visible contact pixels.")
+        if flat_allowed and purpose == "release":
+            hint += (" For clear, ordinary flat support only, camera='cam_head', flat_support=True "
+                     "with two visible support edges is also valid.")
         super().__init__(arm, step, f"{reason}. {hint}", argument_error=argument_error)
 
 
@@ -186,6 +191,14 @@ class CallRecord:
         return record
 
 
+@dataclass(frozen=True)
+class GraspChange:
+    """A jaw warning and the closure step of each affected hand."""
+
+    reason: str
+    starts: dict[str, int]
+
+
 def motion_failure(record: CallRecord) -> str | None:
     """Describe a failed command using its measured outcome."""
     if error := getattr(record, "error", None):
@@ -219,15 +232,17 @@ class Ledger:
         self._preview_focus: dict[tuple[int | None, str, str], tuple[str, str]] = {}
         self.preview_starts: dict = {}
         self._preview_notice: tuple[int | None, str, str] | None = None
-        self._check_motion: Callable[[CallRecord], str | None] | None = None
+        self._check_motion: Callable[[CallRecord], str | GraspChange | None] | None = None
         self.bind_action: Callable | None = None
 
     @property
     def current_cell(self) -> int | None:
         return self._context.get("cell")
 
-    def set_context(self, *, check_motion: Callable[[CallRecord], str | None] | None = None,
-                    bind_action: Callable | None = None, **context: Any) -> None:
+    def set_context(
+        self, *, check_motion: Callable[[CallRecord], str | GraspChange | None] | None = None,
+        bind_action: Callable | None = None, **context: Any,
+    ) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
@@ -371,8 +386,14 @@ class Ledger:
                 self.preview_search.geometry_changed()
         if record.stateful and self.current_cell is not None:
             reason = motion_failure(record)
-            if not reason and self._check_motion is not None:
-                reason = self._check_motion(record)
+            # A command failure and a change in the opposite jaw can coincide.
+            # Preserve the original pause and retain both causes for attribution.
+            if self._check_motion is not None:
+                issue = self._check_motion(record)
+                if isinstance(issue, GraspChange):
+                    record.summary["grasp_changes"] = issue.starts
+                    issue = issue.reason
+                reason = reason or issue
             if reason:
                 self.pause_motion(record.tool, reason, record.summary.get("step"))
         self._emit("end", record)
