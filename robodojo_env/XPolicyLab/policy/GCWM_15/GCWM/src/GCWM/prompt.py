@@ -177,8 +177,7 @@ def _results(robot_cls: type, *, compact: bool) -> str:
     if "done" not in absent:
         reasons = "terminated | " + reasons
     return (
-        "Read these fields as Python attributes, e.g. `result.reached`. "
-        "The automatic summary may omit fields. On failure, check `reason` when available.\n"
+        "These Python attributes may be omitted from summaries. On failure, check `reason` when available.\n"
         + sep.join(results) + "\n\n"
         "Exceptions:\n"
         "    ToolError(RuntimeError) indicates rejection or service failure.\n"
@@ -248,9 +247,17 @@ def with_robot_details(guide: str, robot_cls: type, knowledge: str) -> str:
             continue
         if title in notes:
             raise ValueError(f"Duplicate robot notes for {title!r}")
-        notes[title] = body.strip()
+        notes[title] = textwrap.dedent(body).strip()
 
     members = _signatures(robot_cls, "robo", compact=True)
+
+    def entry(name: str) -> str:
+        # A method heading supplies only usage notes. Its live signature is
+        # shared with the CLI, so defaults and return types cannot diverge.
+        signature = members.pop(name)
+        detail = notes.pop(f"### robo.{name}", "")
+        return signature + "\n" + textwrap.indent(detail, "  ") if detail else signature
+
     sections = []
     for block in headings.split(guide):
         title = block.partition("\n")[0]
@@ -261,15 +268,16 @@ def with_robot_details(guide: str, robot_cls: type, knowledge: str) -> str:
             sections.append("\n".join(_constants(robot_cls, "robo")))
         if title in _SECTION_APIS:
             label, names = _SECTION_APIS[title]
-            lines = [members.pop(name) for name in names if name in members]
+            lines = [entry(name) for name in names if name in members]
             if lines:
-                sections.extend((label, "\n".join(lines)))
+                separator = "\n\n" if any("\n" in line for line in lines) else "\n"
+                sections.extend((label, separator.join(lines)))
 
-    if notes:
-        raise ValueError(f"Unmatched robot notes: {list(notes)}")
     if members:
         # Keep new adapter methods discoverable until assigned to a section.
-        sections.extend(("## Additional robot methods", "\n".join(members.values())))
+        sections.extend(("## Additional robot methods", "\n".join(entry(name) for name in list(members))))
+    if notes:
+        raise ValueError(f"Unmatched robot notes: {list(notes)}")
     sections.extend(("# Class definitions and exceptions", _results(robot_cls, compact=True)))
     return "\n\n".join(part for part in sections if part)
 

@@ -169,13 +169,15 @@ def execute(robo, name, args, step, *, remaining=None):
     elif name == "intersect_plane":
         result = dict(xyz=geometry.intersect_plane(view(cam), args["rc"], args["z"], None, None))
     else:
-        observations = [(view(camera), rc) for camera, rc in args["views"].items()]
+        observations = {camera: (view(camera), rc) for camera, rc in args["views"].items()}
         if len(observations) < 2:
             raise ValueError("Supply at least two current camera views")
         if name == "triangulate":
-            result = geometry.triangulate(observations)
+            result = geometry.triangulate(list(observations.values()))
         else:
-            result = geometry.approach_gap(observations, args["direction"], args.get("pixel_error_px", 2.))
+            from .measurements import measure_gap
+
+            result = measure_gap(observations, args["direction"], args.get("pixel_error_px", 2.))
             if "expected_gap_m" in args and "gap_m" in result:
                 # The raw gap's status describes separation from zero, not fit.
                 residual = result["gap_m"] - args["expected_gap_m"]

@@ -783,23 +783,9 @@ Use variables for measured values in the dictionary. Put the numbers in Python.
 
 ## Motion calls
 
-Execute in Python using only the listed APIs.
-
-- `robo.move_to(xyz, arm=arm)` positions the pad midpoint in world metres.
-- `robo.move_both(left, right)` starts both sides together. Give each side
-  `move_to` arguments without `arm`, `dict(hold=True)` to stay still or
-  `dict(gripper=gripper)` for the gripper alone.
-- `robo.set_gripper(arm, gripper)` applies `robo.OPEN` or `robo.CLOSE` in place.
-  For a specific opening with `robo.OPEN`, use total `gap_mm` or fractional `opening`.
-
-Optionally set `pitch`, `yaw` and `roll` in degrees on `move_to` or inside each
-moving side's `move_both` dictionary. Omit them for translation to keep the
-current wrist orientation. Turn only for reach, contact, clearance or a required pose.
-Grip commands apply at motion start. If release depends on arrival, open separately.
-
-`position_tol_mm` and `angle_tol_deg` can only tighten the defaults of 10 mm
-and 5°. Set them on `move_to` or alongside `xyz` in each arm's dictionary.
-Use the same limits for preview and execution.
+Execute in Python using only the listed APIs. Grip commands apply at motion start.
+If release depends on arrival, open separately. Turn only for reach, contact,
+clearance or a required pose. Match preview and execution tolerances.
 
 ## Arm coordination
 
@@ -820,49 +806,24 @@ together in `cam_head` throughout the motion. For precision work, the opposite
 wrist must show the working fingers or tip and all contact edges. Move the free
 wrist in parallel when safe. Preserve supporting grips. Stagger contacts if needed.
 
-`v = robo.contact_view(free_arm, tip_xyz, surface_xyz, also_frame=[far_edge])`
-plans without moving. Give world points in metres. If `v["feasible"]`,
-`robo.move_both(**v["move_both"])` moves only the observer. Inspect
-`v["camera"]` for actual visibility.
-
-For a contact check use
-`robo.contact_check(arm, purpose, step=s, camera=opposite, edges=edge_pixels)`.
-Use the working arm, latest action step and opposite wrist camera. Supply
-one original (row, col) per named contact edge, including every registered pair.
-If hidden, change view. Proceed only on `status="ready"`. Any motion invalidates
-the check.
+For precise Pick, Place, Transfer or Insert, use `robo.approach_gap` with the
+working direction and clearance. If `alignment` is `uncertain` or `unknown`,
+hold the working pose and improve the view with `robo.contact_view`. For
+`offset`, realign in free space. `aligned` alone does not prove contact.
 
 ## Path checks
 
-Use `robo.protect(name, center, size, margin)` for obstacles and completed work.
-Box solid parts separately to leave openings clear. Track a load with
-`robo.payload(arm, size, offset)`. Update shifted boxes. Protect placed objects
-before checking retreat.
+Box obstacles and completed work, leaving openings clear. Update shifted boxes.
+Protect placed objects before checking retreat.
 
-For tight approaches, rank up to four routes including any preceding turn,
-approach and entry. Discard routes that miss the pose limits.
-Use the first feasible route in that ranked order.
-Replan after drift, contact or support changes. For a recurring blocker,
-change the entry, direction or clearance.
+For tight approaches, rank up to four routes including any preceding turn
+and entry. Replan after drift, contact or support changes. For a recurring
+blocker, change the entry, direction or clearance.
 
 ### Preview API
 
-Test reachability and collision risk without moving. Inspect unmodelled objects
-and actual contact visually.
-
-- Set `preview_focus` when changing object or purpose. Recall earlier checks
-  with `preview_history`.
-- `preview_both` checks one segment. Proceed only if
-  `result["feasible"] and result["predicted_reached"]`. Read
-  `result["final_joints"]` only if you need the joint angles.
-- `preview_routes` checks ranked alternatives. Each route has 1–4 segments
-  with `left`, `right` and optional `contact`. End at a support change.
-  Require both `result["routes"][i]["feasible"]` and
-  `result["routes"][i]["predicted_reached"]`. `failed_segment` is zero-based.
-- For each `xyz` target, read `position_error_mm` and `angle_error_deg`
-  under `left` or `right`. Routes report each arm's maximum errors over
-  the checked segments. `approximate` flags a nearby IK solution.
-- For Transfer, Insert and Home use `preview=True` on the corresponding call.
+Check reachability and collision risk without moving. Inspect unmodelled contacts
+visually. For Transfer, Insert and Home use `preview=True`.
 
 ## Motion rules
 
@@ -880,25 +841,21 @@ check the trigger before waiting again.
   feature, with visible pad contacts and clearance from supports.
 - Measure `grasp_depth_m` along the entry direction from the near edge to
   the intended pad midpoint. Use that midpoint as `grasp_xyz`. Aim for enough
-  pad overlap with fingertip and palm clearance. For uncertain depth, conflicting
-  views or a shifted target, measure `robo.approach_gap`. If the sign remains
-  unclear, reposition the observer with `robo.contact_view` and re-mark both features.
+  pad overlap with fingertip and palm clearance. Remeasure if depth is
+  uncertain, views disagree or the target shifts.
 - Use the upper width estimate across the widest section. Add centering
   uncertainty plus clearance on each side. Check the outer faces of both open
   fingers along the entire entry path. In tight spaces refine width and centre
   or change the grasp. Keep that gap through the approach. Turn in free space
-  and hold orientation through closure. Preview a half-turn and entry together.
+  and hold orientation through closure. Preview any suggested half-turn and entry
+  together as a new route.
 - Specifying an opening enables `robo.grasp_check`. With default opening,
   arm it with `robo.grasp_check(arm)` before a tight, obscured or previously
   missed grasp. Stop after entry. If the target shifted against a fixed reference,
   back out with the jaws open and realign to its new pose.
-- Before a precision close, inspect the latest numbered wrist view. If a face
-  is hidden or only the tips reach, change view or realign first.
-  Describe each opposing face and pad overlap as three strings in
-  `robo.grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, second_pad_text),
-  depth=overlap_text, aligned=True)`. Use one camera name or two in pad order
-  from that step. Close in a separate command once both pads straddle the
-  target at grasp depth and the check returns `ready`.
+- Inspect the latest wrist view. If a face is hidden or only the tips reach,
+  change view or realign. Close in a separate command once both pads straddle
+  the target at grasp depth and the check passes.
 
 ### Pick
 
@@ -968,22 +925,14 @@ call `robo.hold(arm, active=False)` before opening or withdrawing.
 
 ### Transfer
 
-`robo.transfer(giver, stage, ...)` executes one handover stage per call.
-Inspect each result. Leave the receiver a clear grasp site in shared reach,
-often from opposite sides. Allow room to open and retreat. Measure tight gaps.
-
-- 'open' sets the receiver gap. 'approach' takes `pose=dict(xyz=..., ...)`.
-- 'close' keeps the giver gripping. Check both wrists for receiver support.
-- Use 'release' with evidence of secure contact. For `holding=None` set
-  `confirmed=True` only after visual confirmation. If unsure, keep the giver closed.
-- Check retention before 'withdraw' with a new pose. Update the payload.
-  Test that the object follows the receiver.
+Execute one handover stage per call. Leave the receiver a clear grasp site in
+shared reach, often from opposite sides. Allow room to open and retreat.
+Measure tight gaps. After handover update the payload. Test that the object
+follows the receiver.
 
 ### Insert
 
-`robo.insert` makes one correction or inward stroke per call. Set `target` to
-the entrance, `direction` to the inward world vector and `depth` to the total
-target depth in metres from the entrance.
+Make one correction or inward stroke per call.
 
 - Brace any moving receiver. Choose a pose that keeps the entrance in the
   working wrist's view while preserving the insertion axis. After alignment,
@@ -991,20 +940,21 @@ target depth in metres from the entrance.
 - Advance only when all pairs are visible and aligned within clearance,
   including measurement uncertainty. Otherwise hold clear and realign or
   change view. Recheck every pair.
-- Preview each stroke with `preview=True`. For a feasible advance, use
-  `robo.contact_check` with `"insert"`, then execute with the same arguments
-  except for `preview=True`.
+- Preview each stroke with `preview=True`. Require both `feasible` and
+  `predicted_reached` for corrections and advances. Before advancing, use
+  `robo.contact_check` with `"insert"`. Execute the checked arguments with
+  `preview=False`.
 - Use short strokes for tight fits. Re-mark after each correction or stroke.
   Increase `depth` only after a successful advance and measured progress at every pair.
-  Compare axial travel with `robo.approach_gap(views, direction, step=s, previous=before)`.
+  Compare travel with `result = robo.approach_gap(views, direction, step=s, previous=before)`.
   On stall, slip or one-sided contact, support the load and remeasure.
 - Keep before and after views of required crossings. Follow Place before
   release. Withdraw only when the load stays seated.
 
 ### Home
 
-`robo.home` returns the selected arms to their initial joint angles in one
-call, preserving grip commands. Check `reached` on return.
+Return the selected arms to their initial joint angles in one call, preserving
+grip commands. Check the path with all registered boxes and no contact exceptions.
 
 ## Unexpected outcomes
 
@@ -1032,6 +982,7 @@ CONTROL_NOTES = """\
 `robo` is already initialized in the Python workspace.
 Use `python(code)` to control {robot_blurb} through `robo`.
 Python keeps definitions and imports across calls. NumPy is loaded as `np`.
+Read dict keys as `result["status"]` and object attributes as `result.reached`.
 {feedback_note}
 
 {module_note}
@@ -1048,12 +999,14 @@ A closed grip keeps squeezing.
 {image_note}
 
 Use `robo.show` for a full-resolution view, `robo.image` for an endpoint RGB array
-and `display(image)` for your own crop or overlay.
+(`resolution="high"` only) and `display(image)` for a crop or overlay.
+For PNG bytes pass `camera + ".png"` to `robo.artifact`.
 
-A panel is one previously shown camera view. `robo.inspect_views` combines
-panels on one sheet. For inspection or review, `panels` is an ordered list
-of 1–6 dictionaries. Each specifies a `camera` and optionally `step` and
-`sim_step`. Omit `sim_step` for the action endpoint.
+A panel is one previously shown camera view. `panels` is an ordered list
+of 1–6 dictionaries with `camera` and optional `step`, `sim_step` (omit for
+endpoint), `bbox=(x0,y0,x1,y1)` and `marks` in original (row, col) pixels.
+`robo.inspect_views` combines panels on one sheet, skipping and reporting
+missing views in `unavailable`.
 
 ## Observation API"""
 

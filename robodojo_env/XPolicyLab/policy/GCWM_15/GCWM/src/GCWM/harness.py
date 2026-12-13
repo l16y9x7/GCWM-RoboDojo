@@ -507,8 +507,8 @@ Measure poses in the live scene.
 
 - `robo.demo()` retrieves the grid and gripper events on demand. Reuse an
   attached grid. If `available=False`, plan from live observations.
-- For details at any stage, `robo.demo(frames=selected_frames)` shows up to
-  8 frames. Use zero-based indices or start/end/count for an inclusive range.
+- Examples start at 1, frames at 0. Choose either `robo.demo(frames=selected_frames)`
+  or an inclusive start/end/count range (default count 6). Both allow up to 8 frames.
 
 # Milestones
 
@@ -528,31 +528,34 @@ Report the initial list once, then only changed milestones by ID and status.
 
 ## Verify outcomes
 
-Submit what you observed. Independent approval marks the milestone completed.
-The reviewer sees the current overview. For changes, add before and
-after views. For sequences, counts or crossings, add ordered frames. Use `panels`
-to attach 1–6 previously shown views, e.g. `panels=[dict(camera='cam_head', step=s)]`.
+The reviewer sees the current overview and must approve each milestone.
+Show before and after views for changes, ordered frames for sequences, counts
+or crossings. Attach 1–6 previously shown views with `panels`, e.g.
+`panels=[dict(camera='cam_head', step=s)]`. A missing view prevents review.
 
 ## Update the plan
 
-Revise targets or criteria under the original ID. Insert new prerequisites
-before the blocked milestone. To reassess a completed outcome, reopen it,
-select the outcome to correct and submit fresh evidence.
+Changing a target or its evidence criteria clears approval and reopens a completed
+milestone under the same ID. For a fresh review of the same criteria, reopen
+the outcome and submit new observations.
 
 ## Milestone API
 
-- `plan.set_goal(goal)` records the overall goal.
+- `plan.set_goal(goal)` records the goal.
 - `mid = plan.add_milestone(target=target, evidence=evidence)["id"]` registers
   one outcome. Add `before=existing_id` to insert a prerequisite.
-- `plan.show(compact=True)` lists the four fields for each milestone.
-- `plan.set_next(mid)` selects the unfinished milestone for subsequent actions.
-- `verify.check(mid, ok=True, evidence=claim)` submits an observation for review.
-  Add `panels=panels` for extra views. Use `ok=False` to report an unmet or lost outcome.
+- `plan.show(compact=True)` lists each milestone's four fields.
+- `plan.set_next(mid)` selects an unfinished milestone for subsequent actions.
+- `verify.check(mid, ok=True, evidence=claim, panels=panels)`
+  Args  Pass a bool. `ok=True` requests review. `ok=False` reports an unmet or lost
+  outcome. Describe what you saw in `claim`. Panels are optional.
+  Returns  Check `result["plan_status"] == "completed"`. `result["ok"]` may be
+  None for insufficient evidence or an already completed outcome.
 - `verify.recent(n=5)` returns recent checks.
 - `plan.recheck(ids, reason=reason)` reopens affected outcomes and selects
   the first reopened ID.
-- `plan.revise(mid, reason=reason, target=target, evidence=evidence)` updates
-  the target or its success criteria. Pass only the fields that changed."""
+- `plan.revise(mid, reason=reason, target=target, evidence=evidence)` takes
+  a reason and only the fields that changed."""
 
 
 def build_harness_prompt(base_prompt: str, *, definitions: str = "") -> str:

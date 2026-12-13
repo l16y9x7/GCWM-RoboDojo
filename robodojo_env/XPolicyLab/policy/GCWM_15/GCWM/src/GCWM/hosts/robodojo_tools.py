@@ -436,6 +436,23 @@ def _timed_path(q, ways, speed):
     return out
 
 
+def pause_open(primitives, arm):
+    """Cancel an unfinished widening command at the measured gap without stepping."""
+    if arm not in ARMS:
+        return {"error": "pause_open needs a left or right arm"}
+    measured = _observed_grip(primitives, _obs(primitives)["state"], arm)
+    # Both KEEP and wait reuse native targets. An explicit hold also stores
+    # its own target, which can override KEEP when the opposite arm moves.
+    commands = getattr(primitives, "_grip_commands", {})
+    if commands.get(arm, measured) > measured:
+        commands[arm] = measured
+        primitives._grip_readback[arm] = measured
+    held = getattr(primitives, "_holds", {})
+    if arm in held and held[arm][1] > measured:
+        held[arm] = held[arm][0], measured
+    return {"arm": arm, "opening": measured}
+
+
 def hold(primitives, arm, active=True):
     """Remember or clear a support joint target without advancing physics."""
     if arm not in ARMS or type(active) is not bool:
@@ -537,7 +554,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     out = dict(entry_xyz=entry.tolist(), align_xyz=align.tolist(), direction=axis.tolist(),
                depth=depth, estimated_depth=initial_depth, estimated_tip_xyz=initial_tip.tolist(),
                lateral_error=lateral,
-               feasible=False, reached=False, blocked=False, steps_used=0, truncated=False)
+               feasible=False, predicted_reached=False, reached=False, blocked=False,
+               steps_used=0, truncated=False)
 
     def stop(reason):
         collision = _collision(reason)
@@ -574,7 +592,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         previous = target
     if not plan or abs(last_depth - depth) > depth_tol:
         return stop("IK cannot reach the requested depth within tolerance")
-    out.update(feasible=True, planned_steps=len(plan), target_xyz=goal[:3, 3].tolist())
+    out.update(feasible=True, predicted_reached=True, planned_steps=len(plan),
+               target_xyz=goal[:3, 3].tolist())
     if preview:
         return out
 
@@ -882,9 +901,11 @@ def _grip_result(state, arm, command, before, steps, status, joint_feedback):
 
 
 def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
-                 *, handoff: dict | None = None, scene=None, contact=None) -> dict[str, Any]:
+                 *, handoff: dict | None = None, scene=None, contact=None,
+                 loaded_arms=()) -> dict[str, Any]:
     """Run the same path checks as move_both without sending any actions."""
-    return _preview_pair(primitives, start_joints, left, right, handoff=handoff, scene=scene, contact=contact)
+    return _preview_pair(primitives, start_joints, left, right, handoff=handoff,
+                         scene=scene, contact=contact, loaded_arms=loaded_arms)
 
 
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
@@ -924,10 +945,11 @@ class _RouteProjection:
                     self._holds[arm] = target[arm], previous if command is None else command
 
 
-def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None, contact=None, projection=None):
+def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None,
+                  contact=None, projection=None, loaded_arms=()):
     checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact)
     result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
-    if result["feasible"]:
+    if result["feasible"] and result["predicted_reached"]:
         return result
 
     # Diagnose from the same route segment. A suggested pose must pass the paired
@@ -937,13 +959,16 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     specs = {"left": left, "right": right}
     alternative_rolls = {}
     for arm, spec in specs.items():
-        if ("xyz" not in spec or arm in getattr(source, "_holds", {})
+        if ("xyz" not in spec or arm in loaded_arms or arm in getattr(source, "_holds", {})
                 or arm in (scene or {}).get("payloads", {}) or arm in getattr(source, "_uncertain_grips", {})):
             continue
+        # A wide object can hold the pads apart under a closing command. A requested
+        # opening at the next pose does not establish that the current grasp is free.
+        current = _keep(source, state, arm)
         opening = spec.get("opening", _command(spec.get("gripper", 0)))
         if opening is None:
-            opening = _keep(source, state, arm)
-        if min(_opening(state, arm), opening) < OPEN_FOR_HALF_TURN:
+            opening = current
+        if min(_opening(state, arm), current, opening) < OPEN_FOR_HALF_TURN:
             continue
         roll = spec.get("roll")
         if roll is None:
@@ -963,7 +988,7 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     return result
 
 
-def preview_routes(primitives, start_joints, candidates, *, scene=None):
+def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=()):
     state = _obs(primitives)["state"]
     results = []
     for route in candidates:
@@ -971,14 +996,15 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None):
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         for index, segment in enumerate(route):
             if index + 1 < len(route):
-                loaded = set(projected._holds) | set((scene or {}).get("payloads", {}))
+                loaded = set(loaded_arms).union(projected._holds, (scene or {}).get("payloads", {}))
                 if any(segment[arm].get("gripper") == 1 or
                        (arm in loaded and segment[arm].get("gripper") == -1)
                        for arm in ARMS):
                     summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
-            result = _preview_pair(primitives, start_joints, **segment, scene=scene, projection=projected)
+            result = _preview_pair(primitives, start_joints, **segment, scene=scene,
+                                   projection=projected, loaded_arms=loaded_arms)
             if not result["feasible"]:
                 summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                reason=result["reason"])

@@ -5,7 +5,7 @@
 - There is no depth image. Use the head for layout and wrists for contact.
   Only delivered views are accessible. Once its overview arrives, read the
   original in a later call. If lookup fails, check state before repeating motion.
-- `step=0` is the opening, `step=-1` the latest endpoint. Within an action,
+- Browse `step=0` (opening) or `step=-1` (latest endpoint). Within an action,
   `sim_step` starts at 1 and may skip numbers. `robo.sim_frames` returns RGB
   arrays in `record["images"][camera]`.
 - Mark original (row, col) pixels from top left. Camera axes use -z forward,
@@ -13,28 +13,42 @@
 
 ## Measuring a scene
 
-- `locate`, `segment` and `back_project` use current views. Describe one object.
-  Check identity, score and centroid. Different descriptions can match the same
-  mask. For `s = robo.locate(description, camera)`, `s.bbox` is None or original
-  bounds (x0,y0,x1,y1). Crop with `image[y0:y1, x0:x1]`.
-- `found` confirms only a mask. Check `center_xyz`, `note` and prefer `views >= 2`.
-  The estimate assumes table support, half-height and a footprint including
-  protrusions. `top_z` can be a rim. `long_axis_deg` starts at +x. `grasp_yaw`
-  suggests a top grasp across the narrow side. Verify contacts visually.
-- Single views and held, raised, obscured or irregular shapes can bias pose.
-  A repeated query may reuse height. Remeasure from another angle after motion,
-  tilt or contact. Recheck support heights.
-- `back_project` may hit the table. For known height use
-  `robo.intersect_plane(rc, z=height)`. Otherwise match stationary points in
-  order across separated views as N×2 arrays. For
-  `fit = robo.triangulate([("cam_head", head_rc, s), ("cam_left_wrist", wrist_rc, s)])`
-  check `consistent`, `angle_deg` and `error_px` in `fit`.
-- For `robo.approach_gap(views, entry_dir, step=s)` mark the same
-  `views[camera] = [tip_rc, surface_rc]` in at least two current endpoint
-  views. Set `pixel_error_px` to marking uncertainty. Positive `gap_m` means
-  the destination lies ahead. `error_m` estimates axial uncertainty for correct
-  matches and calibration. Compare `lateral_delta_xyz` and `position_error_m`
-  to clearance. Change views if unresolved. Remeasure after moving.
+Use `s = robo.state().step` and delivered images from that endpoint for
+`approach_gap`, measured `held_tip` or `insert`, and grasp or contact checks.
+Refresh `s` even after zero-step refusals. Match stationary features in order
+across views. Use original `rc=(row, col)` pixels.
+
+### robo.segment
+  Args  Describe one visible object. `min_score` filters masks.
+  Returns  Check `.found`, `.score` and `.centroid`. Verify identity visually.
+
+### robo.locate
+  Args  As for `segment`, starting from `camera`.
+  Returns  `.found` confirms a mask only. Check `.note` and `.center_xyz` (possibly None). Prefer `views >= 2`. Optional `.bbox=(x0,y0,x1,y1)` crops `image[y0:y1,x0:x1]`. Centre assumes table support and includes protrusions. `.top_z` may be a rim. `.long_axis_deg` starts at +x. `.grasp_yaw` spans the narrow side from above. Height may be cached. Recheck after motion.
+
+### robo.back_project
+  Args  Separate row and column.
+  Returns  Surface `.xyz`. Check `.surface` for table fallback.
+
+### robo.intersect_plane
+  Args  Pixel(s) and either `z` or a plane `point` and `normal`.
+  Returns  World xyz. Parallel or backward rays raise ValueError.
+
+### robo.project
+  Args  One xyz or N×3 points at the camera step.
+  Returns  Unclipped rc or N×2 pixels.
+
+### robo.check_projection
+  Args  As for `project`. Match `observed` pixels to projected shape.
+  Returns  `rc`, `in_frame`, plus `error_px` if observed. With `overlay=True` use `display(result["image"])`.
+
+### robo.triangulate
+  Args  List of `(camera, rc, step)` from 2+ separated views. Match one point or N×2 pixels.
+  Returns  Check `consistent` per point before using `xyz` (ray `angle_deg` ≥5°, each `error_px` ≤5). Weak parallax can raise ValueError.
+
+### robo.approach_gap
+  Args  Mark the same two features in 2+ originals at `step=s` with `views[camera]=[tip_rc, surface_rc]`. Give the world approach vector. Set lateral `tolerance` and optional `axial_tolerance` in metres. Use `refine=True` only for distinct matching corners. Keep `pixel_error_px` at 2 unless calibrated. Pass `previous` with `measurement_id` for the same features and direction.
+  Returns  `cameras` are selected by uncertainty. Read `gap_m` only if `result["status"] == "measured"`. Positive means ahead. Check axial `error_m` and `lateral_error_m`. With `tolerance`, `precision_ok` checks uncertainty, `alignment` checks lateral fit. Follow `next_action` if present. Use `travel` only when measured.
 
 ## Motion calls
 
@@ -47,50 +61,100 @@
   Straight down, yaw sets the closing line counterclockwise from +x as seen
   from above and roll reads 0°. Joints use radians, `eef_quat` is [w,x,y,z].
 - Commands block. Check `tcp_pos` after contact or partial travel and
-  `robo.state().arm(arm).gripper` for current opening.
-- Use `path="line"` near contact. `"auto"` can fall back to a joint swing.
-  Reserve `"joint"` for clear space. Lower `speed` (0.05–1, default 1)
-  adds steps along the same path. `robo.wait(steps)` maintains both grips and poses.
+  `robo.state().arm(arm).gripper` for current opening. `robo.wait(steps)`
+  maintains both grips and poses.
+
+### robo.move_to
+  Args  `xyz` is the pad midpoint in world metres. Omit `pitch`, `yaw` and `roll` (degrees) for translation at the current orientation. Use `path="line"` near contact. `"auto"` may fall back to a joint swing. Reserve `"joint"` for clear space. Lower `speed` (0.05–1) adds steps. Tolerances can only tighten 10 mm and 5°.
+  Returns  Check `.reached`. On a miss read `result.reason or result.ik_error`, `.dist_to_target_m` and `.orientation_error_deg`.
+
+### robo.move_both
+  Args  Each side takes a `move_to` dict without `arm` or `contact`, `dict(hold=True)` to stay still or `dict(gripper=gripper)` for OPEN/CLOSE only. Pass `contact` alongside both sides. Only execution takes `milestones`.
+  Returns  Check `.reached`, then `.left` and `.right` (Move, Gripper or None on hold or rejection). On rejection read `.reason` and `.steps_used`.
+
+### robo.set_gripper
+  Args  `robo.CLOSE` or `robo.OPEN` in place. OPEN takes `gap_mm` in (0, 88] or raw `opening` in (0, 1]. Omit both for full opening.
+  Returns  Check `.opening` and estimated `.width_m`. If `.holding` is None, verify visually.
+
+### robo.contact_view
+  Args  The free arm's wrist and stationary `reference` must frame all points. Give work `direction` and lateral `tolerance` (m) for precision planning. Optional `axial_tolerance` limits depth uncertainty. In `also_frame`, list extra feature pairs in order. A trailing point only needs framing, e.g. `also_frame=[far_edge_xyz]`.
+  Returns  Plans without moving. Require `v["feasible"]` for the path and, with `tolerance`, `v["precision_ok"]`. Check `predicted_lateral_error_m`, `predicted_axial_error_m` and `cameras`. `robo.move_both(**v["move_both"])` moves only the observer. Inspect `v["camera"]` for occlusion and remeasure.
+
+### robo.contact_check
+  Args  Use the working arm, `step=s` and the opposite wrist camera. In `edges={name: (row, col)}` mark distinct original pixels for each named entrance (`purpose="insert"`) or support edge (`purpose="release"`).
+  Returns  Require `result["status"] == "ready"` and visual confirmation. If hidden, change view. Any motion invalidates the check.
 
 ## Path checks
 
-- Check wrist and load sweep through turns. Box sizes are full lengths in
-  metres. Allow for uncertainty. On pickup replace the world box with a
-  TCP-local payload. Call `robo.clear_payload(arm)` after release.
+- Check wrist and load sweep through turns. Box sizes are full lengths (m).
+  On pickup replace the world box with a TCP-local payload. Call
+  `robo.clear_payload(arm)` after release.
 - Pass identical `contact=dict(arm=arm, obstacle=name, body="payload", start=.9)`
   to preview and execution. This allows just that pair in the final tenth
   of the path. Use `body="gripper"` for fingers. Only loads may touch the
   table. Reserve `start=0` for short segments already in contact.
+
+### robo.protect
+  Args  World axes, `margin` in metres. Reuse the name to update.
+  Returns  `result["obstacles"][name]`.
+
+### robo.payload
+  Args  `size` and TCP-to-centre `offset` use TCP axes (x along fingers, y across gap). Update after slip or transfer.
+  Returns  `result["payloads"][arm]`.
+
+### robo.preview_focus
+  Args  Use stable nonempty text labels for object (`target`) and action (`purpose`).
+  Returns  None. Labels persist within this milestone.
+
+### robo.preview_history
+  Args  Defaults to current focus. Pass exact `target` across milestones, optionally filtering by `purpose`.
+  Returns  Newest first. Check `current_state`, counts `passed`/`failed` and any `last_reason` or `blockers`.
+
+### robo.preview_both
+  Args  One `move_both` segment without `milestones`.
+  Returns  Require `result["feasible"] and result["predicted_reached"]`. On refusal read `reason`. Feasible plans include `final_joints` and, for xyz targets, `position_error_mm` and `angle_error_deg` under `left` or `right`. `approximate` flags nearby IK.
+
+### robo.preview_routes
+  Args  Each route is a list of 1–4 segments (`left`, `right`, optional `contact`) or `dict(name=label, segments=steps)`. End at a support change.
+  Returns  Choose the first `result["routes"][i]` in input order with both `feasible` and `predicted_reached`. Errors are per-arm maxima over checked segments. On failure read `reason` and zero-based `failed_segment`.
 
 ### Grasp
 
 With `robo.OPEN`, set `gap_mm` ≥
 `upper_width + 2 * (centering_error + clearance_per_side)` in millimetres.
 If it exceeds 88 mm between pads (44 mm travel per finger), change grasp.
-Raw opening depends on the controller. `Gripper.width_m` estimates contact
-span when measurable. Check `holding=None` visually.
+Raw opening depends on the controller.
+
+### robo.grasp_check
+  Args  At `step=s` give `pads=(first_pad_text, second_pad_text)` with distinct descriptions, `depth` as overlap text and one camera or two in pad order. Set `aligned=True` only when both contacts are clear. Use `cancel=True` alone to abandon.
+  Returns  `result["status"] == "ready"` permits one stationary close. `aligned=False` sets status to `"needs_view"`.
+
+### robo.transfer
+  Args  `stage` selects the acting hand. Only 'open' (receiver) and 'release' (giver) accept `gap_mm` or `opening`. Only 'approach' (receiver) and 'withdraw' (giver) take `pose=dict(xyz=..., gripper=robo.KEEP)`.
+    Repeat `contact` while touching a registered load. After a sized open, pass the receiver's `grasp_check` before 'close'. The giver stays closed. End the Python call and inspect both wrists.
+    For a precision grip, run the giver's release `contact_check`. Use 'release' with nonempty `evidence` of receiver support before further motion. If the receiver's `.holding` is None, set `confirmed=True` only after visual confirmation. If unsure, keep the giver closed. Verify retention and disengagement before 'withdraw' as the next motion.
+  Returns  Preview requires `feasible` and `predicted_reached`. Execution `.reached` confirms motion only.
 
 ### Insert
 
-- Give entrance xyz or a SAM description with two views or a known `plane_point`.
-  For one tip, `tip_offset` is the world TCP-to-tip vector (m). Omit it with
-  `views`, `paired_views` or `use_held_tip=True`.
-- For measured insertion after test lift, register a rigid tip using
-  `robo.held_tip(arm, views=tip_marks, step=s)` with `tip_marks[camera] = tip_rc`
-  in two current views. For multiple pairs add `required_pairs=names`,
-  reference tip first. Use the reference entrance as `target`.
-- At each endpoint pass `views={camera: [tip_rc, entrance_rc], ...}, step=s`
-  for one pair. For multiple pairs pass `paired_views=marks, step=s` where
-  `marks[name][camera] = [tip_rc, entrance_rc]`. Match names in `contact_check`.
-  Set `pixel_error_px` to marking uncertainty and `tolerance` within the
-  tightest clearance. Keep the entrance, axis and tolerance fixed across strokes.
-- After slip or regrasp, call `robo.held_tip(arm, clear=True)` and register
-  again from fresh views once stable.
+Keep the entrance, axis and tolerance fixed across strokes. Set `tolerance`
+within the tightest clearance. After slip or regrasp, clear and register the tip again.
 
-### Home
+### robo.held_tip
+  Args  After test lift, mark one rigid tip with `views={camera: tip_rc, ...}` at `step=s` in 2+ views. List multiple `required_pairs` by name, reference first. Reset with `clear=True`.
+  Returns  `xyz` and world `tip_offset` when measured or predicted (no views). Remeasure on `unknown`.
 
-Home checks all registered boxes without contact exceptions.
-`avoid=[(min_xyz, max_xyz), ...]` adds boxes for this call only.
+### robo.insert
+  Args  `target` is entrance xyz or text. `direction` points inward in world axes. For text only, use two views or `plane_point=[x, y, z]` on the entrance plane (world metres, normal `direction`). `depth` is total depth from the entrance (m).
+    Supply world TCP-to-tip `tip_offset` or `use_held_tip=True`. For measured strokes register the tip, omit both and pass `step=s` with 2+ views per pair.
+    One pair uses `views[camera]=[tip_rc, entrance_rc]`. `refine` follows `approach_gap`.
+    For multiple pairs replace `views` with `paired_views={name: {cam: [tips[name][cam], entries[name][cam]] for cam in cameras} for name in required_pairs}`. Match `contact_check` names and target the reference entrance.
+    Require `lateral_offset_m + lateral_error_m <= tolerance` for every pair. The reference also needs `error_m < depth` and `error_m < gap_m + depth`.
+  Returns  On refusal read `reason` and any `next_action`. For `align` or `retreat` check `correction_reached`. For `advance` or a direct stroke check `reached`.
+
+### robo.home
+  Args  Select one arm or `"both"`. `avoid=[(min_xyz, max_xyz), ...]` adds boxes for this call only.
+  Returns  Require `result["feasible"]` for preview and `result.reached` for execution.
 
 ## Unexpected outcomes
 

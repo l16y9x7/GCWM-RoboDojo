@@ -520,6 +520,25 @@ def test_preview_reports_half_turn_as_an_alternative_only(sim):
     assert not loaded["feasible"] and "right roll=0" not in loaded["reason"]
 
 
+def test_preview_suggests_half_turn_for_a_feasible_path_outside_angle_tolerance(sim):
+    env, prims, start = sim
+    target = dict(xyz=[.25, 0, .95], pitch=45, yaw=0, roll=175, angle_tol_deg=.2)
+    segment = dict(left={"hold": True}, right=target)
+    alternative = dict(segment, right=dict(target, roll=-5))
+
+    pair = tools.preview_both(prims, start, **segment)
+    routes = tools.preview_routes(prims, start, [[segment], [alternative]])["routes"]
+    for preview in (pair, routes[0]):
+        assert preview["feasible"] and not preview["predicted_reached"]
+        assert preview["right"]["angle_error_deg"] > target["angle_tol_deg"]
+        assert "right roll=-5" in preview["reason"]
+    assert routes[0]["failed_segment"] == 0
+    assert routes[1]["predicted_reached"]
+    assert target["roll"] == 175
+    assert tools.move_both(prims, start, **segment)["blocked"]
+    assert not env.actions
+
+
 def test_move_pose_never_swaps_the_fingers_of_a_gripper_that_holds_something(sim):
     env, prims, start = sim
     assert tools.move_pose(prims, start, [0.25, -0.15, 0.90], arm="right", pitch=90, yaw=0)[
@@ -627,6 +646,30 @@ def test_short_paired_move_keeps_opening_during_next_approach(sim):
     assert tools.move_pose(prims, start, xyz - [0, 0, .03], arm="right")["reached"]
     assert env.actions and all(a["right_ee_joint_state"] == [target] for a in env.actions)
     assert env.grip["right"] == pytest.approx(target)
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_pause_open_freezes_one_gap_during_wait_and_observation(sim, supported):
+    env, prims, start = sim
+    prims._holds = {}
+    env.block["left"] = .4
+    tools.grip(prims, "left", 1)
+    tools.grip(prims, "right", 1)
+    assert tools.move_pose(prims, start, [.25, -.15, .93], pitch=90)["reached"]
+    xyz = kin.tcp(_now(env, "right"))
+    assert tools.move_pose(prims, start, xyz, gripper=-1)["steps_used"] == 1
+    assert env.grip["right"] == pytest.approx(.3)
+    if supported:
+        tools.hold(prims, "right")
+    before = env.step_count
+    assert tools.pause_open(prims, "right")["opening"] == pytest.approx(.3)
+    assert env.step_count == before
+    assert tools.wait(prims, 4)["steps_used"] == 4
+    assert tools.move_pose(prims, start, [-.25, -.15, .93], arm="left", pitch=90)["reached"]
+    for action in env.actions[before:]:
+        assert action["right_ee_joint_state"] == pytest.approx([.3])
+        assert action["left_ee_joint_state"] == [0.]  # keep squeezing
+    assert tools.grip(prims, "right", -1)["opening"] == 1.
 
 
 def test_keep_respects_external_close_after_partial_open(sim):

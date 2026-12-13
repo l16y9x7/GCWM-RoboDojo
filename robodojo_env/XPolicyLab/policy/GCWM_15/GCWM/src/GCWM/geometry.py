@@ -77,6 +77,44 @@ def triangulate(observations):
                 consistent=(angle >= 5) & (errors.max(axis=-1) <= 5))
 
 
+def marks_distinct(observations, pixel_error_px):
+    """The two pixel uncertainty boxes do not overlap in any selected view."""
+    return all(np.max(np.abs(np.diff(rc, axis=0))) > 2 * pixel_error_px for _, rc in observations)
+
+
+def indistinguishable_features(points, errors, other_points, other_errors):
+    """Compare like landmarks across pairs using their individual 3D error radii."""
+    distance = np.linalg.norm(np.subtract(points, other_points), axis=1)
+    return distance <= np.add(errors, other_errors)
+
+
+def precision_rank(distinct, lateral, axial, position, tolerance, axial_tolerance):
+    """Rank predicted and observed camera sets by uncertainty, never apparent alignment."""
+    ratio = position if tolerance is None else lateral / tolerance
+    if axial_tolerance is not None:
+        ratio = max(ratio, axial / axial_tolerance)
+    return not distinct, ratio, position
+
+
+def position_uncertainty(views, xyz, residuals, pixel_error_px=2., axis=None):
+    """First-order spatial bounds for the same pixel model in tip and gap measurements."""
+    increment = 1e-5
+    offsets = np.eye(3) * increment
+    jacobian = np.vstack([
+        ((project(view, xyz + offsets) - project(view, xyz - offsets)) / (2 * increment)).T
+        for view in views
+    ])
+    inverse = np.linalg.pinv(jacobian)
+    pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
+    position = float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
+    if axis is None:
+        return position
+    axial = float(np.abs(axis @ inverse) @ pixel_bounds)
+    transverse = (np.eye(3) - np.outer(axis, axis)) @ inverse
+    lateral = float(np.linalg.norm(np.abs(transverse) @ pixel_bounds))
+    return position, axial, min(position, lateral)
+
+
 def approach_gap(observations, direction, pixel_error_px):
     """Signed separation from a visible moving feature to its destination along a world axis."""
     axis = _points(direction, 3)
@@ -86,7 +124,8 @@ def approach_gap(observations, direction, pixel_error_px):
     if not np.isfinite(pixel_error_px) or pixel_error_px <= 0:
         raise ValueError("pixel_error_px must be positive")
     if any(np.shape(rc) != (2, 2) for _, rc in observations):
-        raise ValueError("Each view needs two original (row, col) pixels: moving feature, then destination")
+        raise ValueError("Each view needs two original (row, col) pixels: "
+                         "moving feature, then destination")
     try:
         fit = triangulate(observations)
     except ValueError as exc:
@@ -94,37 +133,31 @@ def approach_gap(observations, direction, pixel_error_px):
     result = {"min_ray_angle_deg": float(fit["angle_deg"].min()),
               "max_reprojection_error_px": float(fit["error_px"].max())}
     if not fit["consistent"].all():
-        return {**result, "status": "unknown", "reason": "Weak parallax or disagreeing pixel matches"}
+        return {**result, "status": "unknown",
+                "reason": "Weak parallax or disagreeing pixel matches"}
     tip, surface = fit["xyz"]
     delta = surface - tip
     gap = float(delta @ axis)
-    # Local sensitivity of the reconstructed separation to a pixel change in each view.
-    # Include both landmark-picking error and the observed reprojection residual.
-    increment = 1e-5
-    offsets = np.eye(3) * increment
-    lateral_projection = np.eye(3) - np.outer(axis, axis)
+    views = [view for view, _ in observations]
     axial_errors = []
     lateral_errors = []
     position_errors = []
-    for xyz, residuals in zip(fit["xyz"], fit["error_px"]):
-        jacobian = np.vstack([
-            ((project(view, xyz + offsets) - project(view, xyz - offsets)) / (2 * increment)).T
-            for view, _ in observations
-        ])
-        inverse = np.linalg.pinv(jacobian)
-        pixel_bounds = np.repeat(pixel_error_px + residuals, 2)
-        axial_errors.append(float(np.abs(axis @ inverse) @ pixel_bounds))
-        position_bound = float(np.linalg.norm(np.abs(inverse) @ pixel_bounds))
-        position_errors.append(position_bound)
-        lateral_bound = np.linalg.norm(np.abs(lateral_projection @ inverse) @ pixel_bounds)
-        lateral_errors.append(min(position_bound, float(lateral_bound)))
+    for xyz, residuals in zip(fit["xyz"], fit["error_px"], strict=True):
+        position, axial, transverse = position_uncertainty(
+            views, xyz, residuals, pixel_error_px, axis)
+        position_errors.append(position)
+        axial_errors.append(axial)
+        lateral_errors.append(transverse)
     lateral = delta - gap * axis
     error = sum(axial_errors)
     result.update(gap_m=gap, error_m=error, position_error_m=sum(position_errors),
                   position_errors_m=position_errors, lateral_error_m=sum(lateral_errors),
+                  lateral_errors_m=lateral_errors,
+                  distinct_views=sum(marks_distinct([obs], pixel_error_px) for obs in observations),
                   direction=axis.tolist(), axial_errors_m=axial_errors,
                   tip_xyz=tip.tolist(), surface_xyz=surface.tolist(),
-                  lateral_offset_m=float(np.linalg.norm(lateral)), lateral_delta_xyz=lateral.tolist())
+                  lateral_offset_m=float(np.linalg.norm(lateral)),
+                  lateral_delta_xyz=lateral.tolist())
     if abs(gap) <= error:
         return {**result, "status": "unknown", "reason": "Gap is within the estimated pixel error"}
     return {**result, "status": "measured"}
@@ -133,7 +166,8 @@ def approach_gap(observations, direction, pixel_error_px):
 def landmark_travel(previous, current):
     """Signed travel of the same two marked features across a short translation."""
     if previous is None or previous["step"] >= current["step"]:
-        return {"status": "unknown", "reason": "Use an earlier numbered measurement of the same pair"}
+        return {"status": "unknown",
+                "reason": "Use an earlier numbered measurement of the same pair"}
     if "tip_xyz" not in previous or "tip_xyz" not in current:
         return {"status": "unknown", "reason": "Both endpoints need two triangulated landmarks"}
     axis = current["direction"]

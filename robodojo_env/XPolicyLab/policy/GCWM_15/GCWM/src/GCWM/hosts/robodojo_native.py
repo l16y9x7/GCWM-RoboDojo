@@ -343,6 +343,7 @@ class NativeToolkit:
             "preview_routes": partial(tools.preview_routes, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
             "hold": partial(tools.hold, self._primitives),
+            "pause_open": partial(tools.pause_open, self._primitives),
             "wait": partial(tools.wait, self._primitives),
             "insert": partial(tools.insert, self._primitives),
             "preview_insert": partial(tools.insert, self._primitives, preview=True),

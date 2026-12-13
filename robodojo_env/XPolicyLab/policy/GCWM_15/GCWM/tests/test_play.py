@@ -143,6 +143,53 @@ def test_fixed_prompt_is_shared_across_tasks_and_layouts():
     assert "including its uncertainty, falls outside the allowed range" in placement
 
 
+def test_core_api_notes_follow_the_live_signatures():
+    from GCWM.play import build_prompt_parts
+    from GCWM.prompt import api_reference
+
+    system, task = build_prompt_parts(SimpleNamespace(render=lambda: "Task only."))
+    assert "### robo." not in system and task == "Task only."
+    signatures = {line.split("(", 1)[0]: line for line in api_reference(compact=True).splitlines()
+                  if line.startswith("robo.") and "(" in line}
+    blocks = {}
+    for method in (
+        "segment", "locate", "back_project", "intersect_plane", "project",
+        "check_projection", "triangulate", "approach_gap", "move_to", "move_both",
+        "set_gripper", "contact_view", "contact_check", "protect", "payload",
+        "preview_focus", "preview_history", "preview_both", "preview_routes",
+        "grasp_check", "transfer", "held_tip", "insert", "home",
+    ):
+        signature = signatures["robo." + method]
+        assert " -> " in signature and system.splitlines().count(signature) == 1
+        block = system.split(signature + "\n", 1)[1].split("\n\n", 1)[0]
+        assert block.startswith("  Args  ") and block.count("\n  Returns  ") == 1, method
+        blocks[method] = block
+
+    assert "nonempty text labels" in blocks["preview_focus"]
+    assert "current_state" in blocks["preview_history"] and "last_reason" in blocks["preview_history"]
+    assert 'result["feasible"] and result["predicted_reached"]' in blocks["preview_both"]
+    assert 'result["routes"][i]' in blocks["preview_routes"] and "zero-based" in blocks["preview_routes"]
+    assert "result.reason or result.ik_error" in blocks["move_to"]
+    assert "also_frame=[far_edge_xyz]" in blocks["contact_view"]
+    assert all(key in blocks["contact_view"] for key in (
+        "free arm", "also_frame", "reference", 'v["feasible"]', 'robo.move_both(**v["move_both"])', 'v["camera"]'))
+    assert all(key in blocks["contact_check"] for key in (
+        "working arm", 'purpose="release"', 'purpose="insert"', "step=s", "opposite wrist",
+        "edges={name: (row, col)}", "distinct", 'result["status"] == "ready"', "Any motion invalidates"))
+    assert "`.holding` is None" in blocks["transfer"] and "confirmed=True" in blocks["transfer"]
+    assert "required_pairs" in blocks["held_tip"] and "correction_reached" in blocks["insert"]
+    assert all(key in blocks["contact_view"] for key in (
+        "precision_ok", "predicted_lateral_error_m", "predicted_axial_error_m", "cameras"))
+    assert all(key in blocks["approach_gap"] for key in ("refine=True", "alignment", "next_action"))
+    assert "position_error_m < tolerance" not in blocks["insert"]
+    assert all(rule in blocks["insert"] for rule in (
+        "error_m < gap_m + depth",
+        "lateral_offset_m + lateral_error_m <= tolerance", "error_m < depth",
+        "plane_point=[x, y, z]", "paired_views={name: {cam: [", "for name in required_pairs}",
+    ))
+    assert 'result["plan_status"] == "completed"' in system and 'result["ok"]' in system
+
+
 def test_demo_availability_changes_only_the_task_card():
     from GCWM.play import build_prompt_parts
     from GCWM.prompt import TaskCard
@@ -251,7 +298,10 @@ def test_carry_guides_shared_load_moves_and_seating_checks():
 
 
 def test_the_contract_includes_planning_motion_and_image_context_rules():
-    contract = arm_contract(budget_s=60, max_env_steps=100, images="on-primitive")
+    from GCWM.play import build_prompt_parts
+
+    system, _ = build_prompt_parts(SimpleNamespace(render=lambda: "Task only."), images="on-primitive")
+    contract = system.split("# Execution guidelines\n", 1)[1].split("# Class definitions", 1)[0]
     flat = " ".join(contract.split())
     headings = [line for line in contract.splitlines() if line.startswith("## ")]
     start = headings.index("## Plan and act")
@@ -277,7 +327,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "partial credit" in flat and "highest attainable tier" in flat
     assert "all-or-nothing" in flat and "full goal" in flat
     assert "independent observations for one decision in a single call" in flat
-    assert "robo.inspect_views" in flat and "stable measurements" in flat
+    assert "robo.inspect_views" in system and "stable measurements" in flat
     assert "compare matches and fit geometry in the same cell" in flat
     assert "request a view that distinguishes them" in flat
     assert "plan.recheck(ids, reason=...)" in flat and "robo.wait" in flat
@@ -286,26 +336,22 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "rank up to four routes" in flat
     preview = flat.split("### Preview API", 1)[1].split("## Motion rules", 1)[0]
     assert "reachability and collision risk without moving" in preview
-    assert all(f"`preview_{name}`" in preview for name in ("focus", "history", "both", "routes"))
-    assert 'result["routes"][i]["feasible"]' in preview
+    assert all(f"robo.preview_{name}(" in preview for name in ("focus", "history", "both", "routes"))
+    assert "`feasible` and `predicted_reached`" in preview
     motion = flat.split("## Motion calls", 1)[1].split("## Arm coordination", 1)[0]
     assert motion.index("robo.move_to(") < motion.index("robo.move_both(") < motion.index("robo.set_gripper(")
-    assert motion.index("robo.set_gripper(") < motion.index("`pitch`, `yaw` and `roll` in degrees")
-    assert "Optionally set `pitch`" in motion
-    assert "on `move_to` or inside each moving side's `move_both` dictionary" in motion
-    assert "Omit them for translation to keep the current wrist orientation" in motion
+    assert "Omit `pitch`, `yaw` and `roll` (degrees) for translation at the current orientation" in motion
+    assert "`move_to` dict without `arm` or `contact`" in motion
     assert "preview=True" not in motion
     assert "visible together in `cam_head` throughout the motion" in flat
-    assert "including any preceding turn" in flat and "first feasible route in that ranked order" in flat
+    assert "including any preceding turn" in flat and 'first `result["routes"][i]` in input order' in preview
     assert "also_frame" in flat and "robo.approach_gap(views, direction, step=s, previous=before)" in flat
     assert 'robo.move_both(**v["move_both"])' in flat
-    assert 'plans without moving' in flat and 'v["feasible"]' in flat and 'v["camera"]' in flat
+    assert 'plans without moving' in flat.lower() and 'v["feasible"]' in flat and 'v["camera"]' in flat
     assert "For precision work, the opposite wrist must show" in flat
-    assert "latest action step and opposite wrist camera" in flat
-    assert "one original (row, col) per named contact edge" in flat
+    assert "opposite wrist camera" in flat and "distinct original pixels" in flat
     assert 'robo.contact_check(arm, "release")' not in flat
-    assert 'robo.contact_check(arm, purpose, step=s, camera=opposite, edges=edge_pixels)' in flat
-    assert 'status="ready"' in flat and "Any motion invalidates the check" in flat
+    assert 'robo.contact_check(arm, purpose,' in flat and "Any motion invalidates the check" in flat
     assert "check each independent contact" in flat
     assert "dict(hold=True)" in motion and "dict(gripper=gripper)" in motion
     assert "Grip commands apply at motion start" in motion
@@ -357,12 +403,12 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "end the call" in flat and "Retry a failed approach only after a material change" in flat
     assert "first sign of trouble by step and frame" in flat
     assert "If the view is unclear, inspect another angle" in flat
-    assert "'close' keeps the giver gripping" in flat
+    assert "before 'close'" in flat and "giver stays closed" in flat
     assert "robo.demo(" not in flat
     assert "measurement error and tracking deviation" in flat
     assert "`confirmed=True` only after visual confirmation" in flat
     assert "Zero opening can still hold" not in flat
-    assert "'release' with evidence of secure contact" in flat
+    assert "'release' with nonempty `evidence` of receiver support" in flat
     assert "Test that the object follows the receiver" in flat
     assert "## Additional Robot-specific Guidance" not in contract
     assert "Keep actions that require inspecting a result" not in contract
@@ -374,7 +420,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "keeps the entrance in the working wrist's view while preserving the insertion axis" in flat
     assert "match each leading feature to its own entrance in two current views" in flat
     assert "only when all pairs are visible and aligned within clearance, including measurement uncertainty" in flat
-    assert "total target depth in metres from the entrance" in flat
+    assert "total depth from the entrance (m)" in flat
     assert "measured progress at every pair" in flat
     assert flat.index("Preview each stroke") < flat.index('`robo.contact_check` with `"insert"`')
     assert "max_context_images" not in contract

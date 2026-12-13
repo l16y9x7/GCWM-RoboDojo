@@ -412,6 +412,42 @@ def test_preview_print_omits_joint_vectors_without_changing_data(world, tmp_path
     assert scene.step_count == 0
 
 
+@pytest.mark.parametrize("load", ["held_tip", "wide_grasp"])
+def test_half_turn_hint_requires_a_free_hand(world, tmp_path, monkeypatch, load):
+    scene, sam, _ = world
+    scene.grip["right"] = .94
+    host = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(host))
+    target = dict(xyz=[.25, 0, .95], pitch=45, yaw=0, roll=175, angle_tol_deg=.2)
+    if load == "wide_grasp":
+        target.update(gripper=robot.OPEN, opening=.94)
+    segment = dict(left=dict(hold=True), right=target)
+    assert "half-turn" in robot.preview_both(**segment)["reason"]
+
+    if load == "held_tip":
+        tip = np.array(robot.state().right.tcp_pos) - [0, 0, .01]
+        marks = {cam: robot.project(tip, cam) for cam in ("cam_head", "cam_right_wrist")}
+        host.state.on_delivery([dict(step=0, images=dict.fromkeys(marks))])()
+        assert robot.held_tip("right", marks, step=0)["status"] == "measured"
+    else:
+        # A wide object stops closure at the same gap as the next opening command.
+        native_step = scene.step
+
+        def grasped_object(action):
+            return native_step({**action, "right_ee_joint_state": [.94]})
+
+        monkeypatch.setattr(scene, "step", grasped_object)
+        assert robot.set_gripper("right", robot.CLOSE).holding is True
+
+    before = scene.step_count
+    pair = robot.preview_both(**segment)
+    route = robot.preview_routes([[segment]])["routes"][0]
+    for result in (pair, route):
+        assert result["feasible"] and not result["predicted_reached"]
+        assert "angle" in result["reason"] and "half-turn" not in result["reason"]
+    assert scene.step_count == before
+
+
 @pytest.mark.parametrize("paired", [False, True])
 def test_predicted_miss_pauses_the_cell_before_either_arm_moves(world, tmp_path, paired):
     scene, sam, _ = world
@@ -518,10 +554,13 @@ def test_insert_sam_plane_multiview_and_refusals(world, tmp_path):
         robot.insert("the cube", [0, 0, 0], .01)
     missing = robot.insert("absent", **args)
     assert not missing["feasible"] and not missing["detections"]
+    unavailable = robot.insert("absent", preview=True, **args)
+    assert unavailable["feasible"] is False and unavailable["predicted_reached"] is False
     plane = robot.insert("the cube", plane_point=[0, 0, .8], preview=True, **args)
     assert list(plane["detections"]) == ["cam_head"]
     assert plane["entry_xyz"][2] == pytest.approx(.8)
     assert not plane["reached"] and "Align" in plane["reason"]
+    assert plane["feasible"] is False and plane["predicted_reached"] is False
     multi = robot.insert("the cube", preview=True, **args)
     assert len(multi["detections"]) >= 2
     assert "entry_xyz" in multi or "disagree" in multi["reason"]
@@ -551,7 +590,8 @@ def test_insert_from_two_sam_views_checks_tip_without_claiming_seating(world, tm
     sam.segment = aperture
     args = dict(direction=[0, 0, -1], depth=.015, tip_offset=[0, 0, -.04])
     plan = robot.insert("opening", preview=True, **args)
-    assert plan["feasible"] and len(plan["detections"]) >= 2, plan
+    assert plan["feasible"] is True and plan["predicted_reached"] is True, plan
+    assert len(plan["detections"]) >= 2
     assert plan["entry_xyz"] == pytest.approx(entry, abs=.003)
     _witness_insert(robot, {"edge": entry})
     result = robot.insert(plan["entry_xyz"], **args)
@@ -825,6 +865,7 @@ def test_contact_check_needs_current_opposite_view_and_all_edges(world, tmp_path
         robot.contact_check("right", "release", **args)
     toolkit.state.on_delivery([dict(step=0, images={camera: None})])()
     for invalid in (dict(edges={"near": (180, 280)}), dict(edges={**edge_marks, "far": (480, 0)}),
+                    dict(edges={**edge_marks, "far": (10, 10)}),
                     dict(edges={**edge_marks, "far": edge_marks["near"]}), dict(camera="cam_right_wrist"),
                     dict(camera="cam_head"), dict(step=True)):
         assert robot.contact_check("right", "release", **args)["status"] == "ready"
@@ -874,10 +915,14 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
     robo.payload("left", size=[.02, .02, .05])
     assert not robo.contact_view("left", tip, entry)["feasible"]
     robo.clear_payload("left")
+    missing_tip = robo.insert(entry, arm="left", direction=[0, 0, -1], depth=.01,
+                              use_held_tip=True, preview=True)
+    assert missing_tip["feasible"] is False and missing_tip["predicted_reached"] is False
     assert robo.held_tip("left", {cam: rc[0] for cam, rc in pair.items()}, step=0)["status"] == "measured"
     args = dict(arm="left", direction=[0, 0, -1], depth=.01, views=pair,
                 step=0, pixel_error_px=.1, preview=True)
-    assert not robo.insert(entry, **args)["feasible"]  # No delivered views at this endpoint yet.
+    unseen = robo.insert(entry, **args)  # No delivered views at this endpoint yet.
+    assert unseen["feasible"] is False and unseen["predicted_reached"] is False
     robo._backend.toolkit.state.on_delivery([dict(step=0, images=dict.fromkeys(pair))])()
     assert robo.insert(entry, **args)["phase"] == "advance"
     # A measured advance must send the same narrow exception as a plain insert.
@@ -902,6 +947,33 @@ def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypat
     assert scene.step_count == 0
 
 
+def test_rejected_insert_correction_preserves_retry_at_same_endpoint(world, tmp_path):
+    scene, sam, _ = world
+    toolkit = native.NativeToolkit(scene, sam, tmp_path)
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
+    tip = np.array([-.18, 0., .85])
+    entry = tip + [0., .010, -.035]
+    views = {cam: robot.project([tip, entry], cam) for cam in ("cam_head", "cam_left_wrist")}
+    toolkit.state.on_delivery([dict(step=0, images=dict.fromkeys(views))])()
+    marks = {cam: pair[0] for cam, pair in views.items()}
+    assert robot.held_tip("left", marks, step=0)["status"] == "measured"
+    args = dict(arm="left", direction=[0, 0, -1], depth=.01, tolerance=.003,
+                views=views, step=0, pixel_error_px=.1)
+
+    robot._ledger.set_context(cell=1)
+    rejected = robot.insert(entry, **args)
+    assert rejected["phase"] == "align" and not rejected["predicted_reached"]
+    assert rejected["left"]["position_error_mm"] > 3
+    assert rejected["steps_used"] == scene.step_count == 0
+    assert "left" not in robot._alignment
+
+    robot._ledger.set_context(cell=2)
+    retry = robot.insert(entry, preview=True, **args)
+    assert retry["feasible"] is True and retry["predicted_reached"] is False
+    assert retry["reason"] == rejected["reason"]
+    assert scene.step_count == 0
+
+
 def _insertion_views(robot, tips, entries):
     return {
         name: {cam: robot.project([tip, entries[name]], cam) for cam in ("cam_head", "cam_right_wrist")}
@@ -909,7 +981,7 @@ def _insertion_views(robot, tips, entries):
     }
 
 
-def _measured_insert_case(world, tmp_path, *, paired):
+def _measured_insert_case(world, tmp_path, *, paired, initial_noise=None, register=True):
     scene, sam, _ = world
     toolkit = native.NativeToolkit(scene, sam, tmp_path)
     robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
@@ -923,9 +995,14 @@ def _measured_insert_case(world, tmp_path, *, paired):
     views = _insertion_views(robot, tips, entries)
     toolkit.state.on_delivery([dict(step=state.step, images=dict.fromkeys(views["first"]))])()
     marks = {cam: pair[0] for cam, pair in views["first"].items()}
+    if initial_noise is not None:
+        marks = {c: marks[c] + d for c, d in zip(marks, initial_noise, strict=True)}
     labels = list(tips) if paired else None
-    assert robot.held_tip("right", marks, required_pairs=labels, step=state.step)["status"] == "measured"
-    args = dict(target=entries["first"], direction=[0, 0, -1], depth=.01, pixel_error_px=.1, step=state.step)
+    if register:
+        tip = robot.held_tip("right", marks, required_pairs=labels, step=state.step)
+        assert tip["status"] == "measured"
+    args = dict(target=entries["first"], direction=[0, 0, -1], depth=.01,
+                pixel_error_px=.1, step=state.step)
     return robot, toolkit, scene, tips, entries, args
 
 
@@ -940,6 +1017,794 @@ def _insert_marks(robot, tips, entries):
 
 
 @pytest.mark.parametrize("paired", [False, True])
+def test_insert_uses_the_same_lateral_budget_for_one_or_more_pairs(world, tmp_path, paired):
+    robot, _, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=paired)
+    marks = _insert_marks(robot, tips, entries)
+    args.pop("pixel_error_px")
+    start = scene.step_count
+    for pixels in (None, 1., .5, .1):
+        override = {} if pixels is None else dict(pixel_error_px=pixels)
+        result = robot.insert(**args, **marks, **override, preview=True)
+        m = result["measurement"]
+        if pixels is None:
+            assert m["pixel_error_px"] == 2. and m["lateral_error_m"] > .003
+            assert not result["feasible"] and result["alignment"] == "uncertain"
+            assert "view" in result["next_action"] or "observer" in result["next_action"]
+        else:
+            assert m["lateral_error_m"] < .003 and m["error_m"] < args["depth"]
+            assert result["feasible"] and result["predicted_reached"]
+            assert result["alignment"] == "aligned" and result["phase"] == "advance"
+            if pixels == 1.:
+                assert m["position_error_m"] > .003
+        assert scene.step_count == start
+
+
+def _observe_insert_pairs(paired_insert):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    args.pop("pixel_error_px")
+    start = scene.step_count
+    before = robot.state().right.tcp_pos
+    plan = robot.contact_view("left", tips["first"], entries["first"],
+                              also_frame=[p for k in tips if k != "first" for p in (tips[k], entries[k])],
+                              direction=args["direction"],
+                              tolerance=.003, axial_tolerance=args["depth"])
+    assert plan["feasible"] and plan["precision_ok"] and scene.step_count == start
+    assert plan["move_both"]["right"] == {"hold": True}
+    assert robot.move_both(**plan["move_both"]).reached
+    np.testing.assert_allclose(robot.state().right.tcp_pos, before, atol=1e-8)
+    step = args["step"] = robot.state().step
+    toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+    views = {name: {c: robot.project([tip, entries[name]], c) for c in robot.CAMERAS}
+             for name, tip in tips.items()}
+    return views, plan
+
+
+def test_precision_reobservation_holds_working_hand_and_checks_all_views(paired_insert):
+    robot, _, scene, _, _, args = paired_insert
+    views, plan = _observe_insert_pairs(paired_insert)
+    after = scene.step_count
+    result = robot.insert(**args, paired_views=views, preview=True)
+    assert result["feasible"] and result["predicted_reached"] and result["phase"] == "advance"
+    pairs = result["pair_alignment"]["pairs"]
+    assert all(set(pair["cameras"]) == set(plan["cameras"]) for pair in pairs)
+    error = max(pair["lateral_error_m"] for pair in pairs)
+    assert error <= .003 and error == pytest.approx(plan["predicted_lateral_error_m"])
+
+    # The selected pair may agree perfectly while the other camera contradicts it.
+    views["second"]["cam_head"] += [18, 0]
+    refused = robot.insert(**args, paired_views=views)
+    assert not refused["feasible"] and refused["alignment"] == "unknown"
+    assert refused["steps_used"] == 0 and scene.step_count == after
+
+
+def test_edits_to_one_frame_cannot_walk_a_registered_tip(world, tmp_path):
+    case = _measured_insert_case(world, tmp_path, paired=False)
+    robot, _, scene, tips, _, args = case
+    _observe_insert_pairs(case)
+    start = scene.step_count
+    for mm in (0, 2, 4, 6, 8, 0):
+        marks = {c: robot.project(tips["first"] + [0, 0, mm / 1000], c) for c in robot.CAMERAS}
+        tip = robot.held_tip("right", marks, step=args["step"])
+        preview = robot.insert(**args, use_held_tip=True, preview=True)
+        if mm <= 2:
+            assert tip["xyz"] == pytest.approx(tips["first"])
+            assert preview["feasible"] and preview["predicted_reached"]
+        else:
+            assert tip["status"] == "unknown" and not preview["feasible"]
+            assert robot.insert(**args, use_held_tip=True)["steps_used"] == 0
+    assert scene.step_count == start
+
+
+def test_reobserving_the_same_grasp_cannot_accumulate_small_edits(world, tmp_path):
+    case = _measured_insert_case(world, tmp_path, paired=False)
+    robot, toolkit, scene, tips, _, args = case
+    _observe_insert_pairs(case)
+    for mm in (0, 2, 4, 6, 0):
+        left = np.asarray(robot.state().left.tcp_pos)
+        assert robot.move_to(left - [0, .001, 0], arm="left").reached
+        step = args["step"] = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        start = scene.step_count
+        marks = {c: robot.project(tips["first"] + [0, 0, mm / 1000], c) for c in robot.CAMERAS}
+        read = robot.held_tip("right", marks, step=step)
+        preview = robot.insert(**args, use_held_tip=True, preview=True)
+        assert read["status"] == ("measured" if mm <= 2 else "unknown")
+        assert preview["feasible"] == (mm <= 2) and scene.step_count == start
+
+
+@pytest.mark.parametrize(("turn", "fresh_alignment"), [(20, "offset"), (15, "uncertain")])
+def test_revised_target_still_tracks_turn_of_second_tip(paired_insert, turn, fresh_alignment):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    initial = dict(args, target=args["target"] + [.0031, 0, 0])
+    assert robot.insert(**initial, paired_views=views, preview=True)["feasible"]
+    before = robot.state().right
+    assert robot.move_to(before.tcp_pos, arm="right", yaw=before.yaw - turn).reached
+    step = args["step"] = robot.state().step
+    toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+    start = scene.step_count
+    after = robot.state().right
+    rotation = kin.rot_from_quat(after.eef_quat) @ kin.rot_from_quat(before.eef_quat).T
+    for k, tip in tips.items():
+        actual = after.tcp_pos + rotation @ (tip - before.tcp_pos)
+        if k == "second":
+            assert np.linalg.norm((actual - entries[k])[:2]) > .005
+        views[k] = {c: robot.project([actual, entries[k]], c) for c in robot.CAMERAS}
+    stale = {c: robot.project([tips["second"], entries["second"]], c) for c in robot.CAMERAS}
+    rejected = robot.insert(**args, paired_views=dict(views, second=stale), preview=True)
+    assert "Pair 2: tip" in rejected["reason"] and not rejected["feasible"]
+    assert robot.insert(**args, paired_views=views, preview=True)["alignment"] == fresh_alignment
+    assert scene.step_count == start
+
+
+@pytest.mark.parametrize("extend", [False, True])
+def test_known_pairs_survive_view_direction_and_label_changes(paired_insert, extend):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    if extend:
+        tips["third"] = tips["first"] - [.02, 0., 0.]
+        entries["third"] = entries["first"] - [.02, 0., 0.]
+        pixels = {c: robot.project(tips["first"], c) for c in robot.CAMERAS}
+        assert robot.held_tip("right", pixels, step=args["step"],
+                              required_pairs=["first", "third", "second"])["status"] == "measured"
+    else:
+        assert robot.move_to(np.array(robot.state().left.tcp_pos) + [0, -.006, 0], arm="left").reached
+        args.update(step=robot.state().step, direction=[.001, 0., -1.])
+        toolkit.state.on_delivery([dict(step=args["step"], images=dict.fromkeys(robot.CAMERAS))])()
+    start = scene.step_count
+    views = {k: {c: robot.project([point, entries[k]], c) for c in robot.CAMERAS}
+             for k, point in tips.items()}
+    moved = np.array([tips["second"], entries["second"]]) + [.0065, 0., 0.]
+    wrong = dict(views, second={c: robot.project(moved, c) for c in robot.CAMERAS})
+    refusal = robot.insert(**args, paired_views=wrong, preview=True)
+    assert not refusal["feasible"] and "Pair 2" in refusal["reason"]
+    assert robot.insert(**args, paired_views=wrong)["steps_used"] == 0
+    assert scene.step_count == start
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    cam = "cam_left_wrist"
+    robot.contact_check("right", "insert", step=args["step"], camera=cam,
+                        edges={name: marks[cam][1] for name, marks in views.items()})
+    assert robot.insert(**args, paired_views=views)["reached"]
+
+
+def _noisy_tip(robot, tip, sign=1):
+    noise = np.random.default_rng(110).uniform(-2., 2., (2, 2))
+    return {cam: robot.project(tip, cam) + sign * d for cam, d in
+            zip(("cam_head", "cam_right_wrist"), noise, strict=True)}
+
+
+@pytest.mark.parametrize("register_again", [False, True, "noisy"])
+def test_uncertain_insert_reobserves_from_new_bearings_then_stops(paired_insert, register_again):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    _observe_insert_pairs(paired_insert)
+    working = robot.state().right.tcp_pos
+    visited = []
+    for attempt in range(3):
+        state = robot.state()
+        visited.append(state.left.tcp_pos)
+        step = args["step"] = state.step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        rng = np.random.default_rng(110)
+        marks = {k: {cam: robot.project([tip, entries[k]], cam) + rng.uniform(-2., 2., (2, 2))
+                     for cam in robot.CAMERAS} for k, tip in tips.items()}
+        start = scene.step_count
+        result = robot.insert(**args, paired_views=marks, preview=True)
+        assert result["alignment"] == "uncertain" and not result["feasible"]
+        if register_again == "noisy":
+            pixels = _noisy_tip(robot, tips["first"], (-1) ** attempt)
+            renewed = robot.held_tip("right", pixels, step=step)
+            assert renewed["status"] == "unknown" and renewed["delta_m"] > .003
+        elif register_again:
+            pixels = {cam: robot.project(tips["first"], cam) for cam in robot.CAMERAS}
+            renewed = robot.held_tip("right", pixels, step=step)
+            assert renewed["status"] == "measured"
+        view = robot.contact_view("left", tips["first"], entries["first"],
+                                  also_frame=[tips["second"], entries["second"]],
+                                  direction=args["direction"], tolerance=.003,
+                                  axial_tolerance=args["depth"])
+        assert scene.step_count == start and view["failed_views"] == attempt + 1
+        if not view["feasible"]:
+            assert attempt > 0 and "No new reachable viewpoint" in view["reason"]
+            return
+        assert view["precision_ok"] and view["move_both"]["right"] == {"hold": True}
+        assert robot.move_both(**view["move_both"]).reached
+        end = robot.state()
+        np.testing.assert_allclose(end.right.tcp_pos, working, atol=1e-8)
+        assert min(np.linalg.norm(np.subtract(end.left.tcp_pos, v)) for v in visited) > .01
+    pytest.fail("The fixture should exhaust its three precise observer positions")
+
+
+@pytest.mark.parametrize(("shift", "clear", "expected"), [
+    (.0005, False, 1), (.012, False, 0), (0., True, 0),
+])
+def test_tip_remeasurement_retains_failures_only_for_the_same_grasp(
+    paired_insert, shift, clear, expected
+):
+    robot, _, scene, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    start = scene.step_count
+    # Force a cross-camera disagreement at this observer pose.
+    views["second"]["cam_head"] += [18., 0.]
+    assert robot.insert(**args, paired_views=views, preview=True)["alignment"] == "unknown"
+    if clear:
+        robot.held_tip("right", clear=True)
+    pixels = {c: robot.project(tips["first"] + [0., 0., shift], c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", pixels, step=args["step"])["status"] == "measured"
+    plan = robot.contact_view("left", tips["first"], entries["first"],
+                              direction=args["direction"], tolerance=.003)
+    assert plan.get("failed_views", 0) == expected and scene.step_count == start
+
+
+@pytest.mark.parametrize("register_again", [False, True, "noisy", "noisy_extra", "axis"])
+def test_same_step_second_pair_cannot_drift_even_with_matching_bad_witness(
+    paired_insert, register_again
+):
+    robot, _, scene, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    start = scene.step_count
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    if register_again in ("noisy", "noisy_extra"):
+        noisy = _noisy_tip(robot, tips["first"])
+        labels = [*tips, "extra"] if register_again == "noisy_extra" else None
+        update = robot.held_tip("right", noisy, step=args["step"], required_pairs=labels)
+        assert update["status"] == "unknown" and update["delta_m"] > .003
+        assert robot.held_tip("right")["status"] == "unknown"
+    elif register_again == "axis":
+        args["direction"] = [.001, 0., -1.]
+    elif register_again:
+        pixels = {c: robot.project(tips["first"], c) for c in robot.CAMERAS}
+        robot.held_tip("right", pixels, step=args["step"], required_pairs=list(tips))
+
+    def shifted(mm):
+        delta = [mm / 1000, 0., 0.]
+        pair = [tips["second"] + delta, entries["second"] + delta]
+        return dict(views, second={c: robot.project(pair, c) for c in robot.CAMERAS})
+
+    # Small reannotations may pass but must never replace the first accepted observation.
+    if register_again in (False, True):
+        assert robot.insert(**args, paired_views=shifted(2), preview=True)["feasible"]
+    wrong = shifted(6.5)
+    refusal = robot.insert(**args, paired_views=wrong, preview=True)
+    assert not refusal["feasible"] and not refusal["predicted_reached"]
+    assert refusal["pair_alignment"]["pair_index"] == 1 and "Pair 2" in refusal["reason"]
+    cam = "cam_left_wrist"
+    with pytest.raises(ContactEvidenceRequired):
+        robot.contact_check("right", "insert", step=args["step"], camera=cam,
+                            edges={name: pair[cam][1] for name, pair in wrong.items()})
+    assert robot.insert(**args, paired_views=wrong)["steps_used"] == 0
+    assert start == scene.step_count
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    assert robot.held_tip("right")["status"] == "predicted"
+
+
+def _check_insert_contacts(case, purpose):
+    robot, toolkit, _, _, entries, _ = case
+    step, camera = robot.state().step, "cam_left_wrist"
+    toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+    edges = {k: robot.project(point, camera) for k, point in entries.items()}
+    return robot.contact_check("right", purpose, camera=camera, step=step, edges=edges)["status"]
+
+
+def _seat_for_release(case, mode="measured", depth=.01):
+    robot, _, _, tips, _, args = case
+    views, _ = _observe_insert_pairs(case)
+    if mode == "measured":
+        route = dict(paired_views=views) if len(tips) > 1 else dict(views=views["first"])
+    elif mode == "registered":
+        route = dict(use_held_tip=True)
+    elif mode == "manual":
+        route = dict(tip_offset=tips["first"] - robot.state().right.tcp_pos)
+    else:
+        route = dict(tip_offset=robot.held_tip("right")["tip_offset"])
+    stroke = dict(args, depth=depth, **route)
+    before = robot.state().right
+    plan = robot.insert(**stroke, preview=True)
+    assert plan["feasible"] and plan["predicted_reached"]
+    assert _check_insert_contacts(case, "insert") == "ready"
+    assert robot.insert(**stroke)["reached"]
+    assert _check_insert_contacts(case, "release") == "ready"
+    # Carry the known tip with the hand, independent of the policy's estimated offset.
+    after = robot.state().right
+    rotation = kin.rot_from_quat(after.eef_quat) @ kin.rot_from_quat(before.eef_quat).T
+    return after.tcp_pos + rotation @ (tips["first"] - before.tcp_pos)
+
+
+@pytest.mark.parametrize(("sample", "slip"), [(0, 0.), (1, 0.), (1, .00295), (1, .0045)])
+def test_release_rechecks_use_the_measured_stroke_despite_initial_noise(
+    world, tmp_path, sample, slip
+):
+    noise = np.random.default_rng(110).uniform(-2., 2., (2, 2, 2))[sample]
+    case = _measured_insert_case(world, tmp_path, paired=True, initial_noise=noise)
+    robot, _, scene, tips, entries, _ = case
+    first_error = np.linalg.norm(robot.held_tip("right")["xyz"] - tips["first"])
+    assert first_error == pytest.approx((.003107, .002526)[sample], abs=1e-6)
+    tip = _seat_for_release(case, depth=.003 if sample else .01) + [0, 0, slip]
+    assert bool(tip[2] > entries["first"][2]) == bool(slip)
+    marks = {c: robot.project(tip, c) for c in ("cam_left_wrist", "cam_right_wrist")}
+    step = robot.state().step
+    start = scene.step_count
+    check = robot.held_tip("right", marks, step=step)
+    if slip:
+        with pytest.raises(ContactEvidenceRequired):
+            _check_insert_contacts(case, "release")
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == start
+    else:
+        assert check["status"] == "measured"
+        assert _check_insert_contacts(case, "release") == "ready"
+        robot.held_tip("right", clear=True)
+        assert robot.held_tip("right", marks, step=step)["xyz"] == pytest.approx(tip)
+        assert _check_insert_contacts(case, "release") == "ready"
+        assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+def test_release_recheck_needs_resolved_depth_after_noisy_tip_shift(paired_insert):
+    robot, _, scene, _, entries, _ = paired_insert
+    tip = _seat_for_release(paired_insert, depth=.003)
+    shifted = tip + [0., 0., .0045]
+    assert shifted[2] > entries["first"][2]
+    step, start = robot.state().step, scene.step_count
+    cameras = ("cam_head", "cam_right_wrist")
+    noise = np.random.default_rng(110).uniform(-2., 2., (2, 2))
+    marks = {cam: robot.project(shifted, cam) + err
+             for cam, err in zip(cameras, noise, strict=True)}
+    measured = robot.held_tip("right", marks, step=step)
+    # The fitted tip looks seated but its depth interval crosses the entrance.
+    assert measured["status"] == "measured" and measured["xyz"][2] < entries["first"][2]
+    with pytest.raises(ContactEvidenceRequired, match="uncertainty"):
+        _check_insert_contacts(paired_insert, "release")
+    with pytest.raises(ContactEvidenceRequired):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start
+
+    # A clear, slightly displaced recheck still permits release at this shallow depth.
+    wrists = ("cam_left_wrist", "cam_right_wrist")
+    clear = {cam: robot.project(tip + [0., 0., .0003], cam) for cam in wrists}
+    assert robot.held_tip("right", clear, step=step)["status"] == "measured"
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+@pytest.mark.parametrize("mode", ["measured", "registered", "offset", "manual"])
+def test_single_tip_release_keeps_hand_still_and_checks_slip(world, tmp_path, mode):
+    case = _measured_insert_case(world, tmp_path, paired=False, register=mode != "manual")
+    robot, _, scene, _, _, _ = case
+    tip = _seat_for_release(case, mode=mode)
+    away = np.add(robot.state().right.tcp_pos, [0, 0, .05])
+    start = scene.step_count
+    with pytest.raises(ValueError, match="still during release"):
+        robot.move_to(away, arm="right", gripper=robot.OPEN)
+    assert scene.step_count == start
+    if mode == "manual":
+        assert _check_insert_contacts(case, "release") == "ready"
+        assert robot.set_gripper("right", robot.OPEN).opening == 1.
+        assert robot.move_to(away, arm="right").reached
+        return
+    step = robot.state().step
+    slipped = {c: robot.project(tip + [0., 0., .025], c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", slipped, step=step)["status"] == "measured"
+    with pytest.raises(ContactEvidenceRequired):
+        _check_insert_contacts(case, "release")
+    with pytest.raises(ContactEvidenceRequired):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start
+
+    robot.held_tip("right", clear=True)
+    fresh = {c: robot.project(tip, c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", fresh, step=step)["status"] == "measured"
+    assert _check_insert_contacts(case, "release") == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+    assert robot.move_to(away, arm="right").reached
+
+
+def _assert_release_paused(robot, scene, start, followup, tcp):
+    # Waiting must be safe even if there is no second rejected open command.
+    if followup == "observer":
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start
+    if followup == "wait":
+        robot.wait(4)
+    else:
+        target = np.add(robot.state().left.tcp_pos, [0., -.018, 0.])
+        assert robot.move_to(target, arm="left", speed=.2).reached
+    assert scene.step_count > start
+    assert robot.state().right.gripper == pytest.approx(.3)
+    assert robot.state().right.tcp_pos == pytest.approx(tcp)
+
+
+@pytest.mark.parametrize(("followup", "goal"), [
+    ("wait", None), ("observer", None), ("remeasure", None),
+    # Only .02 travel remains, inside the usual .03 completion tolerance.
+    ("wait", .32), ("observer", .32),
+])
+def test_unfinished_release_stops_until_new_tip_and_support_confirmed(
+    paired_insert, followup, goal
+):
+    robot, _, scene, _, _, _ = paired_insert
+    tip = _seat_for_release(paired_insert)
+    tcp = robot.state().right.tcp_pos
+    assert robot.move_to(tcp, arm="right", gripper=robot.OPEN, opening=goal).reached
+    opening = robot.state().right.gripper
+    assert opening == pytest.approx(.3)
+    start = scene.step_count
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    slipped = {c: robot.project(tip + [0., 0., .025], c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", slipped, step=robot.state().step)["status"] == "measured"
+    with pytest.raises(ContactEvidenceRequired):
+        _check_insert_contacts(paired_insert, "release")
+    if followup == "remeasure":
+        # Reconfirming the tip alone cannot revive a cancelled full-open setpoint.
+        robot.held_tip("right", clear=True)
+        fresh = {c: robot.project(tip, c) for c in robot.CAMERAS}
+        assert robot.held_tip("right", fresh, step=robot.state().step)["status"] == "measured"
+        robot.wait(4)
+        assert robot.state().right.gripper == pytest.approx(opening)
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert _check_insert_contacts(paired_insert, "release") == "ready"
+        assert robot.set_gripper("right", robot.OPEN).opening == 1.
+        return
+    _assert_release_paused(robot, scene, start, followup, tcp)
+
+    with pytest.raises(ContactEvidenceRequired):
+        _check_insert_contacts(paired_insert, "release")
+    robot.held_tip("right", clear=True)
+    fresh = {c: robot.project(tip, c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", fresh, step=robot.state().step)["status"] == "measured"
+    with pytest.raises(ContactEvidenceRequired):
+        robot.set_gripper("right", robot.OPEN)
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+@pytest.mark.parametrize("followup", ["wait", "observer"])
+def test_rejected_support_stops_unfinished_release(paired_insert, followup):
+    robot, _, scene, _, entries, _ = paired_insert
+    _seat_for_release(paired_insert)
+    tcp = robot.state().right.tcp_pos
+    assert robot.move_to(tcp, arm="right", gripper=robot.OPEN).reached
+    assert robot.state().right.gripper == pytest.approx(.3)
+    start = scene.step_count
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    camera = "cam_left_wrist"
+    edges = {"first": robot.project(entries["first"], camera), "second": (10, 10)}
+    with pytest.raises(ContactEvidenceRequired, match="second"):
+        robot.contact_check("right", "release", step=robot.state().step, camera=camera, edges=edges)
+    _assert_release_paused(robot, scene, start, followup, tcp)
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+def test_valid_partial_opening_finishes_inside_grip_tolerance(paired_insert):
+    robot = paired_insert[0]
+    _seat_for_release(paired_insert)
+    tcp = robot.state().right.tcp_pos
+    assert robot.move_to(tcp, arm="right", gripper=robot.OPEN, opening=.32).reached
+    assert robot.state().right.gripper == pytest.approx(.3)
+    robot.wait(4)
+    assert robot.state().right.gripper == pytest.approx(.32)
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+@pytest.mark.parametrize("stage", ["direct", "partial", "noisy"])
+def test_release_after_advance_verifies_each_named_support_before_opening(paired_insert, stage):
+    robot, toolkit, scene, _, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    cam = "cam_left_wrist"
+    edges = {name: robot.project(point, cam) for name, point in entries.items()}
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    robot.contact_check("right", "insert", step=args["step"], camera=cam, edges=edges)
+    assert robot.insert(**args, paired_views=views)["reached"]
+    step = robot.state().step
+    toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+    before = scene.step_count
+    edges = {name: robot.project(point, cam) for name, point in entries.items()}
+
+    def release(marks):
+        return robot.contact_check("right", "release", step=step, camera=cam, edges=marks)
+
+    if stage == "partial":
+        assert release(edges)["status"] == "ready"
+        assert robot.set_gripper("right", robot.OPEN, opening=.25).opening == pytest.approx(.25)
+        step = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        before = scene.step_count
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+    elif stage == "noisy":
+        tip = robot.held_tip("right")["xyz"]
+        measured = _noisy_tip(robot, tip)
+        update = robot.held_tip("right", measured, step=step)
+        assert update["status"] == "unknown" and update["delta_m"] > .003
+        with pytest.raises(ContactEvidenceRequired, match="Remeasure"):
+            release(edges)
+        clear_views = {c: robot.project(tip, c) for c in robot.CAMERAS}
+        assert robot.held_tip("right", clear_views, step=step)["status"] == "measured"
+    other_side = robot.project(entries["first"] - [.02, 0., 0.], cam)
+    for wrong in (dict(edges, second=(10, 10)), dict(edges, second=other_side),
+                  dict(first=edges["second"], second=edges["first"])):
+        assert release(edges)["status"] == "ready"
+        with pytest.raises(ContactEvidenceRequired):
+            release(wrong)
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == before
+    assert release(edges)["status"] == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+    assert "right" not in robot._release_supports
+
+
+@pytest.mark.parametrize("mode", ["uncertain", "clear", "repeat"])
+def test_release_needs_fresh_tip_after_disputed_or_lost_registration(paired_insert, mode):
+    robot, toolkit, scene, _, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    if mode == "uncertain":
+        args["depth"] = .003
+    camera = "cam_left_wrist"
+
+    def check(purpose):
+        step = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        edges = {k: robot.project(xyz, camera) for k, xyz in entries.items()}
+        return robot.contact_check("right", purpose, camera=camera, step=step, edges=edges)
+
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    check("insert")
+    assert robot.insert(**args, paired_views=views)["reached"]
+    tip = np.array(robot.held_tip("right")["xyz"])
+    if mode != "uncertain":
+        check("release")
+        robot.set_gripper("right", robot.OPEN, opening=.25)
+    check("release")
+    delta = .006 if mode == "uncertain" else .025
+    pixels = {c: robot.project(tip + [0., 0., delta], c) for c in robot.CAMERAS}
+    status = robot.held_tip("right", pixels, step=robot.state().step)["status"]
+    assert status == ("unknown" if mode == "uncertain" else "measured")
+    if mode == "clear":
+        robot.held_tip("right", clear=True)
+    elif mode == "repeat":
+        robot.set_gripper("right", robot.OPEN, opening=.25)
+    start = scene.step_count
+    with pytest.raises(ContactEvidenceRequired):
+        check("release")
+    with pytest.raises(ContactEvidenceRequired):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start
+    fresh = {c: robot.project(tip, c) for c in robot.CAMERAS}
+    assert robot.held_tip("right", fresh, step=robot.state().step)["status"] == "measured"
+    assert check("release")["status"] == "ready"
+    assert robot.set_gripper("right", robot.OPEN).opening == 1.
+
+
+@pytest.mark.parametrize("followup", ["wait", "observer", "partial"])
+def test_release_finishes_on_measured_full_travel_only(paired_insert, followup):
+    robot, toolkit, _, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    cam = "cam_left_wrist"
+
+    def confirm(purpose):
+        step = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        edges = {name: robot.project(point, cam) for name, point in entries.items()}
+        robot.contact_check("right", purpose, step=step, camera=cam, edges=edges)
+
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    confirm("insert")
+    assert robot.insert(**args, paired_views=views)["reached"]
+    confirm("release")
+    wrist = robot.state().right
+    away = np.add(wrist.tcp_pos, [0, 0, .05])
+    before = robot.state().step
+    with pytest.raises(ValueError, match="still during release"):
+        robot.move_to(away, arm="right", gripper=robot.OPEN)
+    with pytest.raises(ValueError, match="still during release"):
+        robot.move_both(left={"hold": True}, right=dict(xyz=wrist.tcp_pos,
+                        yaw=wrist.yaw - 20, gripper=robot.OPEN))
+    assert robot.state().step == before
+    assert robot.move_to(robot.state().right.tcp_pos, arm="right", gripper=robot.OPEN).reached
+    assert robot.state().right.gripper < .97 and "right" in robot._release_supports
+    with pytest.raises(ValueError, match="still during release"):
+        robot.move_to(away, arm="right")
+    with pytest.raises(ValueError, match="still during release"):
+        robot.home()
+    if followup == "partial":
+        confirm("release")
+        robot.set_gripper("right", robot.OPEN, opening=.98)
+        robot.wait(4)
+        assert robot.state().right.gripper == pytest.approx(.98)
+        assert "right" in robot._release_supports
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        return
+    if followup == "observer":
+        robot.move_to(np.array(robot.state().left.tcp_pos) + [0, -.03, 0], arm="left", speed=.2)
+    else:
+        robot.wait(4)
+    assert robot.state().right.gripper == pytest.approx(1.)
+    assert "right" not in robot._release_supports and "right" not in robot._insert_pairs
+    assert "right" not in robot._precision_release_arms
+    assert robot.move_to(away, arm="right").reached
+    robot.set_gripper("right", robot.CLOSE)
+    step = robot.state().step
+    toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+    points = {cam: robot.project(tips["first"], cam) for cam in robot.CAMERAS}
+    assert robot.held_tip("right", points, step=step, required_pairs=["A", "B"])["status"] == "measured"
+
+
+@pytest.mark.parametrize("mode", ["fresh", "registered", "implicit"])
+def test_direct_insert_uses_latest_tip_even_after_a_cached_preview(world, tmp_path, mode):
+    case = _measured_insert_case(world, tmp_path, paired=False)
+    robot, _, scene, tips, entries, args = case
+    _observe_insert_pairs(case)
+    args["depth"] = .003
+    old = robot.held_tip("right")["tip_offset"]
+    assert robot.insert(**args, tip_offset=old, preview=True)["feasible"]
+    current = tips["first"] - [0., 0., .012]
+    marks = {cam: robot.project(current, cam) for cam in robot.CAMERAS}
+    fresh = robot.held_tip("right", marks, step=args["step"])
+    assert fresh["status"] == "measured"
+    start = scene.step_count
+    for preview in (True, False):
+        stopped = robot.insert(**args, tip_offset=old, preview=preview)
+        assert not stopped["feasible"] and not stopped["predicted_reached"]
+        assert "tip_offset" in stopped["reason"] and scene.step_count == start
+
+    if mode == "fresh":
+        args["tip_offset"] = fresh["tip_offset"]
+    elif mode == "registered":
+        args["use_held_tip"] = True
+    assert robot.insert(**args, preview=True)["feasible"]
+    assert _check_insert_contacts(case, "insert") == "ready"
+    before = robot.state().right
+    assert robot.insert(**args)["reached"]
+    after = robot.state().right
+    rotation = kin.rot_from_quat(after.eef_quat) @ kin.rot_from_quat(before.eef_quat).T
+    tip = after.tcp_pos + rotation @ (current - before.tcp_pos)
+    assert entries["first"][2] - tip[2] == pytest.approx(args["depth"], abs=.0003)
+    assert _check_insert_contacts(case, "release") == "ready"
+
+
+def test_unresolved_tip_retains_reference_but_blocks_direct_strokes(world, tmp_path):
+    robot, _, scene, tips, _, args = _measured_insert_case(world, tmp_path, paired=False)
+    before = scene.step_count
+    step = args["step"]
+    actual = tips["first"]
+    cameras = ("cam_head", "cam_right_wrist")
+    reference = {cam: robot.project(actual, cam) for cam in cameras}
+    for pixels in (_noisy_tip(robot, actual), {"cam_head": (12, 22)}, _noisy_tip(robot, actual, -1)):
+        assert robot.held_tip("right", pixels, step=step)["status"] == "unknown"
+        for opts in ({"use_held_tip": True}, {"tip_offset": [0., 0., -.04]}):
+            plan = robot.insert(**args, **opts, preview=True)
+            assert not plan["feasible"] and plan["steps_used"] == 0
+    assert robot.held_tip("right", reference, step=step)["xyz"] == pytest.approx(actual)
+    assert robot.insert(**args, use_held_tip=True, preview=True)["feasible"]
+    assert scene.step_count == before
+
+
+def test_false_contact_or_joint_mark_translation_cannot_start_a_stroke(paired_insert):
+    robot, _, scene, tips, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    start = scene.step_count
+    copied = {k: {c: rc[[0, 0]] for c, rc in marks.items()} for k, marks in views.items()}
+    shift = [.0065, 0., 0.]
+    moved = {k: {c: robot.project([tip + shift, entries[k] + shift], c) for c in robot.CAMERAS}
+             for k, tip in tips.items()}
+    for marks, params, index in (
+        (copied, dict(args, target=tips["first"] + [.005, 0., 0.]), 0),
+        (moved, args, 0),
+        (dict(views, second=copied["second"]), args, 1),
+    ):
+        result = robot.insert(**params, paired_views=marks, preview=True)
+        assert not result["feasible"] and not result["predicted_reached"]
+        assert result["alignment"] in ("uncertain", "unknown") and result["next_action"]
+        assert not result["pair_alignment"]["pairs"][index]["aligned"]
+    result = robot.insert(**args, paired_views=marks)
+    assert not result["feasible"] and result["steps_used"] == 0 and scene.step_count == start
+
+
+def test_registered_contact_can_resolve_true_coincidence_but_pixels_alone_cannot(world, tmp_path):
+    robot, _, scene, tips, _, args = _measured_insert_case(world, tmp_path, paired=False)
+    args.update(target=tips["first"], **_insert_marks(robot, tips, tips))
+    start = scene.step_count
+    gap = robot.approach_gap(args["views"], args["direction"], step=args["step"],
+                             pixel_error_px=args["pixel_error_px"], tolerance=.003)
+    assert not gap["precision_ok"] and gap["alignment"] == "uncertain"
+    plan = robot.insert(**args, preview=True)
+    assert plan["measurement"]["identity_verified"] and plan["phase"] == "advance"
+    assert plan["feasible"] and scene.step_count == start
+
+
+def test_named_contact_pixels_must_match_each_entrance_even_before_preview(paired_insert):
+    robot, _, scene, _, entries, args = paired_insert
+    views, _ = _observe_insert_pairs(paired_insert)
+    start = scene.step_count
+    camera = "cam_left_wrist"
+
+    def witness(edges):
+        return robot.contact_check("right", "insert", step=args["step"], camera=camera, edges=edges)
+
+    with pytest.raises(ContactEvidenceRequired):
+        witness({"first": (10, 10), "second": (10, 11)})
+    with pytest.raises(ContactEvidenceRequired):
+        witness({"first": (10, 10), "second": (40, 60)})
+    correct = {k: robot.project(p, camera) for k, p in entries.items()}
+    swapped = dict(first=correct["second"], second=correct["first"])
+    # Without a planned target only the grasp region is known. Verify again at dispatch.
+    witness(swapped)
+    with pytest.raises(ContactEvidenceRequired):
+        robot.insert(**args, paired_views=views)
+    with pytest.raises(ContactEvidenceRequired):
+        witness(swapped)
+    assert scene.step_count == start
+    assert witness(correct)["status"] == "ready"
+    assert robot.insert(**args, paired_views=views)["reached"]
+
+
+def _corner_image(points):
+    row, col = np.indices((480, 640))
+
+    def edge(x):
+        return np.clip(x + .5, 0, 1) * np.clip(16.5 - x, 0, 1)
+
+    sign = np.where(points[0] < points[1], -1., 1.)
+    mask = np.maximum.reduce([edge((row - r) * dr) * edge((col - c) * dc)
+                              for (r, c), (dr, dc) in zip(points, (sign, -sign), strict=True)])
+    return (30 + mask[..., None] * [180, 180, 130]).astype(np.uint8)
+
+
+def test_refined_wrist_pairs_still_check_the_unresolved_wide_view(paired_insert, monkeypatch):
+    robot, _, scene, tips, entries, args = paired_insert
+    _observe_insert_pairs(paired_insert)
+    start = scene.step_count
+    rng = np.random.default_rng(110)
+    for shift in (0., .005):
+        truth = {k: {c: robot.project([t, entries[k] + [shift, 0, 0]], c) for c in robot.CAMERAS}
+                 for k, t in tips.items()}
+        images = {c: np.maximum.reduce([_corner_image(m[c]) for m in truth.values()])
+                  for c in robot.CAMERAS}
+        monkeypatch.setattr(robot, "image", lambda name, *, step, images=images: images[name])
+        marks = {k: {c: rc + rng.uniform(-2., 2., rc.shape) for c, rc in group.items()}
+                 for k, group in truth.items()}
+        opts = dict(args, target=entries["first"] + [shift, 0, 0], paired_views=marks, preview=True)
+        result = robot.insert(**opts, refine=True)
+        assert result["alignment"] == ("aligned" if shift == 0 else "offset")
+        assert result["feasible"] == (shift == 0)
+        assert all(p["refined"] and p["pixel_error_px"] >= .5
+                   for p in result["pair_alignment"]["pairs"])
+        marks["second"]["cam_head"] += [18, 0]
+        refused = robot.insert(**opts, refine=True)
+        assert not refused["feasible"] and refused["alignment"] == "unknown"
+    assert scene.step_count == start
+
+
+def test_corners_refine_only_with_agreement_in_original_images(world, tmp_path, monkeypatch):
+    robot, _, scene, tips, _, args = _measured_insert_case(world, tmp_path, paired=False)
+    start = scene.step_count
+    step, axis = args["step"], args["direction"]
+    tip = tips["first"]
+    truth = {c: robot.project([tip, tip - [0, 0, .05]], c) for c in ("cam_head", "cam_right_wrist")}
+    marks = {c: np.rint(rc) for c, rc in truth.items()}
+
+    images = {c: _corner_image(rc) for c, rc in truth.items()}
+    monkeypatch.setattr(robot, "image", lambda name, *, step: images[name])
+    raw = robot.approach_gap(marks, axis, step=step, tolerance=.003)
+    refined = robot.approach_gap(marks, axis, step=step, tolerance=.003, refine=True)
+    assert raw["alignment"] == "uncertain" and refined["alignment"] == "aligned"
+    assert refined["refined"] and .5 <= refined["pixel_error_px"] < raw["pixel_error_px"]
+    assert abs(refined["gap_m"] - .05) < .0003
+    for image in (_corner_image(truth["cam_head"] + [0., 1.4]), np.zeros_like(images["cam_head"])):
+        images["cam_head"] = image
+        fallback = robot.approach_gap(marks, axis, step=step, tolerance=.003, refine=True)
+        assert not fallback["refined"] and fallback["refinement_reason"]
+        assert fallback["pixel_error_px"] == 2. and fallback["gap_m"] == raw["gap_m"]
+    assert scene.step_count == start
+
+
+@pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize("preview", [False, True])
 def test_insert_visual_refinement_preserves_current_witness(world, tmp_path, paired, preview):
     robot, _, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=paired)
@@ -949,7 +1814,9 @@ def test_insert_visual_refinement_preserves_current_witness(world, tmp_path, pai
     args.update(_insert_marks(robot, {name: p + shift for name, p in tips.items()}, observed))
     before = scene.step_count
     if preview:
-        assert robot.insert(**args, preview=True)["feasible"]
+        plan = robot.insert(**args, preview=True)
+        assert plan["phase"] == "advance"
+        assert plan["feasible"] is True and plan["predicted_reached"] is True
     _witness_insert(robot, observed)
     assert robot.insert(**args)["reached"]
     assert scene.step_count > before
@@ -1072,7 +1939,8 @@ def test_paired_insert_requires_each_declared_feature(paired_insert):
     assert scene.step_count == steps_before
 
     # Lateral errors of opposite signs cancel if a controller uses the midpoint.
-    opposed = {name: entry + [0, dy, 0] for (name, entry), dy in zip(entries.items(), [.006, -.006])}
+    opposed = {name: entry + [0, dy, 0]
+               for (name, entry), dy in zip(entries.items(), [.006, -.006], strict=True)}
     rejected = robot.insert(**{**args, "target": opposed["first"]},
                             paired_views=_insertion_views(robot, tips, opposed))
     assert not rejected["feasible"] and scene.step_count == steps_before
@@ -2809,3 +3677,48 @@ def test_the_card_carries_the_detail_description_unchanged():
     text = card.render()
     assert text.endswith(f"## Task\n\n{DETAIL}")  # preserve the benchmark's wording and line breaks
     assert "\\n" not in text  # no repr-escaped line breaks
+
+
+@pytest.mark.parametrize("change", ["lift", "single_lift", "partial_lift", "slip", "turn", "observe"])
+def test_measured_release_checks_current_grasp_at_each_entrance(world, tmp_path, change):
+    case = _measured_insert_case(world, tmp_path, paired=change != "single_lift")
+    robot, toolkit, scene, tips, entries, args = case
+    _witness_insert(robot, entries)
+    assert robot.insert(**args, **_insert_marks(robot, tips, entries))["reached"]
+
+    def check():
+        camera, step = "cam_left_wrist", robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
+        with patch.object(robot, "_view", return_value=sight.head_view()):
+            marks = {name: robot.project(point, camera) for name, point in entries.items()}
+            return robot.contact_check("right", "release", step=step, camera=camera, edges=marks)
+
+    assert check()["status"] == "ready"
+    tcp = robot.state().right.tcp_pos
+    if change == "partial_lift":
+        assert robot.set_gripper("right", robot.OPEN, opening=.25).opening == pytest.approx(.25)
+        check()
+    if change.endswith("lift"):
+        assert robot.move_to(np.add(tcp, [0, 0, .05]), arm="right").reached
+    elif change == "slip":
+        tip = np.add(robot.held_tip("right")["xyz"], [0, 0, .025])
+        marks = {c: robot.project(tip, c) for c in ("cam_head", "cam_right_wrist")}
+        assert robot.held_tip("right", marks, step=robot.state().step)["status"] == "measured"
+    elif change == "turn":
+        # Turn about the first tip. Only the second tip leaves its entrance.
+        target = np.add(tcp, [0, 0, .001])
+        assert robot.move_to(target, arm="right", pitch=90, yaw=20).reached
+        assert np.linalg.norm(np.subtract(tcp, robot.state().right.tcp_pos)) < .003
+    elif change == "observe":
+        target = np.add(robot.state().left.tcp_pos, [0, -.006, 0])
+        assert robot.move_to(target, arm="left").reached
+        assert check()["status"] == "ready"
+        assert robot.set_gripper("right", robot.OPEN).opening == 1.
+        return
+
+    before = scene.step_count
+    with pytest.raises(ContactEvidenceRequired, match="second" if change == "turn" else None):
+        check()
+    with pytest.raises(ContactEvidenceRequired):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == before
