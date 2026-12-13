@@ -317,17 +317,23 @@ def _table_violations(fr, offset):
 
 # X5A dimensions in the link6 frame (metres). The rail, camera and the
 # tapered fingers move very differently. Enclose each section separately.
-# Keep the conservative union for collision checks. A span can include both
-# raw observations and commands, and an official close can report less than
-# the actual joint separation. These outer bounds are not clearance estimates.
 _HAND_MARGIN = 0.0015
+_HAND_SECTIONS = ("wrist", "palm", "mount", "camera") + (
+    "finger_base", "finger_middle", "finger_middle", "finger_tip", "finger_tip", "finger_tip",
+) * 2
 
 
-def _hand_boxes(span):
-    """Bound the jaw stroke using both the joint scale and fitted contact width."""
-    low, high = sorted(np.clip(span, 0., 1.))
+def _hand_boxes(span, *, joint_feedback=False):
+    """Bound the entire observed-to-commanded stroke, including a stalled close."""
+    low, high = sorted(span)
+    if not 0. <= low <= high <= 1.:
+        low, high = 0., 1.
     inside = joint_gap_mm(low) / 2000
-    outside = min(MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM + OFFICIAL_CLOSED_SCALE_MM * high) / 2000
+    # Measured articulation and target both use the joint scale. A rate-limited
+    # command can underreport a blocked jaw, so retain the fitted outer bound
+    # unless the observation explicitly identifies joint feedback.
+    outside = (joint_gap_mm(high) if joint_feedback else
+               min(MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM + OFFICIAL_CLOSED_SCALE_MM * high)) / 2000
     boxes = [
         ((-.002, -.032, -.032), (.060, .032, .032)),  # wrist
         ((.058, -.088, -.032), (.085, .088, .032)),   # palm and rail
@@ -503,9 +509,10 @@ class _SceneSweep:
             for j, name in enumerate(self.names):
                 if arms[j] <= 0:
                     return a, "arm", name, arms[j]
-                gap = (hands[:4, j] if allowed(a, "gripper", name) else hands[:, j]).min()
+                gaps = hands[:4, j] if allowed(a, "gripper", name) else hands[:, j]
+                gap = gaps.min()
                 if gap <= 0:
-                    return a, "gripper", name, gap
+                    return a, "gripper", name, gap, int(gaps.argmin())
 
         for a, boxes in self.loads.items():
             b = "right" if a == "left" else "left"
@@ -545,12 +552,26 @@ class _SceneSweep:
         if hit is None:
             return None
         if max(travel.values()) <= .0005:
-            arm, body, name, gap = hit
+            arm, body, name, gap = hit[:4]
             reason = SceneConflict(f"{arm} {body} may intersect {name!r} "
                                    f"(padded clearance_mm={gap * 1000:.2f}, path_progress={t0:.4f})")
             reason.details = dict(arm=arm, body=body, obstacle=name,
                                   clearance_mm=round(float(gap * 1000), 3),
                                   path_progress=round(float(t0), 5))
+            if body == "gripper":
+                index = hit[4]
+                pose = chain[arm][-1]
+                centers, half = self.hands[arm]
+                # Full local span across this section, with fixed padding. The
+                # extra bound for motion within this interval is per side.
+                width = 2 * (abs(centers[index, 1]) + half[index, 1])
+                reason.details.update(
+                    hand_section=_HAND_SECTIONS[index],
+                    hand_section_width_mm=round(float(width * 1000), 3),
+                    sweep_margin_mm=round(travel[arm] * 1000, 3),
+                    tcp_xyz=tcp(pose).round(6).tolist(),
+                    approach_axis=pose[:3, 0].round(6).tolist(),
+                )
             return reason
         half = {a: step[a] / 2 for a in ARMS}
         tm = (t0 + t1) / 2
@@ -564,13 +585,14 @@ class _SceneSweep:
 
 
 def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
-                    contact=None, progress=(0., 1.)) -> str | None:
+                    contact=None, progress=(0., 1.), joint_feedback=False) -> str | None:
     """Check both arms along a joint segment, including the swept jaw openings."""
     protected = None
     if avoid:
         lo, hi = np.asarray(avoid, dtype=float).transpose(1, 0, 2)
         protected = ((lo + hi) / 2, (hi - lo) / 2)
-    boxes = {a: _hand_boxes(spans[a] if spans is not None else (0., 1.)) for a in ARMS}
+    boxes = {a: _hand_boxes(spans[a] if spans is not None else (0., 1.),
+                            joint_feedback=joint_feedback) for a in ARMS}
     contact = validate_contact(scene, contact)
     t0, t1 = progress
     if not 0 <= t0 <= t1 <= 1:

@@ -643,10 +643,7 @@ class ArmToolkit:
         if needs_evidence_view and capture is not None and pause["step"] == capture.index(-1):
             step = pause["step"]
             available = capture.delivered_endpoint_cameras(step) | pending_endpoint_cameras
-            required = set(views.CAMERAS)
-            if pause["kind"] == "contact_evidence_required":
-                required = {"cam_right_wrist" if pause["arm"] == "left" else "cam_left_wrist"}
-            if required - available and (not available or pause.get("issue") != "argument_format"):
+            if set(views.CAMERAS) - available and (not available or pause.get("issue") != "argument_format"):
                 try:
                     current = capture.snapshot(step)
                     if current.keys() - available:
@@ -805,8 +802,8 @@ clearance or a required pose. Match preview and execution tolerances.
 ## Arm coordination
 
 Before each motion, check ready milestones for work each hand can do.
-Before taking a second load, plan both releases and their camera views.
-If one needs a free wrist, stagger independent pickups. Once aligned or
+Before taking a second load, plan both releases. If a precision step needs
+an observer, stagger independent pickups. Once aligned or
 in contact, keep that hand on its task through local correction and release
 unless blocked or unsafe. Secure the load before switching tasks.
 Pair independent moves in `robo.move_both`, including a retreat with the next
@@ -823,17 +820,16 @@ using `dict(hold=True)`. For single-arm calls without a mapping, set
 
 ## Contact views
 
-Among clear paths, prefer one that keeps the working feature and target visible
-together in `cam_head` throughout the motion. For precision work, the opposite
-wrist must show the working fingers or tip and all contact edges. Reuse a
-clear view or move a free wrist. Never turn a loaded hand for a camera view.
-If a previous plan searched for a view using a loaded hand, drop that search.
-Preserve the object's pose during observation.
+Prefer paths that avoid blocking the target or working feature in `cam_head`
+throughout the motion. Check the head and working wrist first.
+Move the other wrist for a better view only during precision work, when a
+critical detail remains hidden. That hand must be empty and unassigned.
+Never turn a loaded hand for a camera view.
 
 For precise Pick, Place, Transfer or Insert, use `robo.approach_gap` with the
 working direction and clearance. If `alignment` is `uncertain` or `unknown`,
-hold the working pose and improve the view with `robo.contact_view`. For
-`offset`, realign in free space. `aligned` alone does not prove contact.
+hold the working pose and remeasure. For `offset`, realign in free space.
+`aligned` alone does not prove contact.
 
 ## Path checks
 
@@ -845,7 +841,8 @@ For tight fits, check the full entry including any preceding turn.
 Stop searching once a route passes preview and fits the intended contact.
 After drift or a route change, recheck the object's required face, orientation,
 contact and support. Reject reachable routes that lose these conditions.
-For repeated blockers, reconsider the setup, entry or grip.
+If the hand hits before stable contact, change the approach, grip or setup.
+Keep obstacles protected. Stop small variations of the same blocked entry.
 
 ### Preview API
 
@@ -881,7 +878,7 @@ check the trigger before waiting again.
   arm it with `robo.grasp_check(arm)` before a tight, obscured or previously
   missed grasp. Stop after entry. If the target shifted against a fixed reference,
   back out with the jaws open and realign to its new pose.
-- Inspect the latest wrist view. If a face is hidden or only the tips reach,
+- Inspect the latest wrist view. If a face is hidden or overlap is uncertain,
   change view or realign. Close in a separate command once both pads straddle
   the target at grasp depth and the check passes.
 
@@ -906,13 +903,14 @@ If the view is unclear, inspect another angle.
    move directly above the destination. Otherwise lift higher or reroute.
 2. After turns or contact, compare the load with the pads. Lower to support
    height plus the pad-to-bottom offset. Check wrist, finger and retreat clearance.
-3. Confirm support. For a precision fit, check each independent contact before
-   release, including the far edge. If hidden, keep the grip and confirm seating
+3. Confirm support at the destination. For a precision fit, check each independent
+   contact before release, including the far edge. If hidden, keep the grip and confirm seating
    from a view that exposes it. If needed, measure the axial gap.
 4. Before opening, run `robo.contact_check` with `"release"` for precision fits
    and after insertion. A `holding=True` grasp made with `gap_mm`, `opening` or
-   `grasp_check` also requires it, even on an open surface. Use the flat
-   support option only for a clearly supported ordinary placement.
+   `grasp_check` also requires it, even on an open surface. For ordinary flat
+   placement, use `flat_support=True` when visible edges confirm support.
+   A top face alone cannot confirm support. No side view is needed just to see the underside.
    Open in place to the required final gap when clear. Recheck before widening
    a staged release. Read back the opening before retreat. Pose arrival alone
    does not prove the jaws arrived.

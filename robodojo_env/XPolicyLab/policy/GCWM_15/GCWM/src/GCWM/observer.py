@@ -71,7 +71,7 @@ class ViewPrecision:
         return min((self.evaluate(group) for group in options), key=lambda item: item[0])
 
 
-def shortlist(candidates, arm, state):
+def shortlist(candidates, arm, state, *, joint_feedback=False):
     """Cheap probes near departure and at the endpoint, before full swept-path checks."""
     wrist = state.arm(arm)
     joints = {name: state.arm(name).joints for name in kin.ARMS}
@@ -96,7 +96,7 @@ def shortlist(candidates, arm, state):
             q = step.q
         else:
             endpoint = {**joints, arm: q}
-            if kin.pair_path_issue(endpoint, endpoint, spans):
+            if kin.pair_path_issue(endpoint, endpoint, spans, joint_feedback=joint_feedback):
                 continue
             yield candidate
             found += 1

@@ -1,10 +1,18 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-13 · v114（v10.14） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-14 · v115（v10.15） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v115 · 2026-12-13 · 夹爪包络、浅抓、入位诊断与放置取景
+
+公开调用签名保持不变。通用执行层按反馈类型选择夹爪外包络，沿用原分段尺寸和安全边距。影响单臂、双臂、等待、回零、交接、插入、观察腕初筛与布局预检。详见 [移动](#robo-move_to)、[浅抓](#robo-grasp_check)、[单段诊断](#robo-preview_both) 和 [对中复检](#robo-preview_routes)。
+
+相同开度下，命令反馈及未知来源仍用保守包络。实测反馈覆盖整个开合行程，不能穿越更靠近的障碍。
+
+放置时优先使用头图和工作腕图。仅精细操作缺少关键视野时才建议移动另一只手，且该手必须空载、未分配任务。见 [接触核验](#robo-contact_check) 和 [观察规划](#robo-contact_view)。
 
 ## v114 Bug 修复记录 · 2026-12-13
 
@@ -90,6 +98,7 @@
 - **v114 追加修复 · 2026-12-13** 改为在执行入口核对显式测量，取代上条依赖 0 步回包的处理。同位深度超限与收窄提议同时发生时，不再保留旧授权。重复目标回退判断按单精度表示误差分别比较坐标、角度，仍须停在原端点。精确求解、到位与指垫容差均不变。[`test_grasp_measurement_precedes_narrowing_refusal`](GCWM/tests/test_robodojo_colour.py)、[`test_tracking_error_distinguishes_repeated_target_from_nearby_candidate`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 回包检查 · 2026-12-13** 首次带测量的请求尚无缓存腕姿时先读取状态。读取失败不得下发动作。如果动作已经发生但回包丢失，仍须阻止未复核的闭爪。分别验证两种故障，避免只测到前者。[`test_first_grasp_needs_live_state_before_dispatch`](GCWM/tests/test_robodojo_colour.py)、[`test_precision_pick_partial_open_after_delivery_failure_still_arms`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 复核 · 2026-12-13** 取代按三个角度逐个比对的做法。按下发前的腕姿解析省略的角度，保存目标旋转矩阵。即使存在正常跟踪偏差，等价的角度写法也须核对新的接触几何。仍检查原坐标和实际端点，不改变任何运动学容差。[`test_tracking_error_distinguishes_repeated_target_from_nearby_candidate`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 受保护路径以前把闭爪经验估宽也用于实测关节。现在有明确关节反馈时，按读数与目标覆盖的整个行程计算指段外边界。无法确认反馈约定时保留保守范围。指垫可按实测平面复核，单点深度规则保留。[`test_measured_joints_resolve_clearance_but_unmarked_or_unknown_sources_do_not`](GCWM/tests/test_hand_envelope.py)、[`test_first_collision_identifies_local_hand_section_and_world_pose`](GCWM/tests/test_hand_envelope.py)。
 - **回归约束** 预接近至闭爪不擅自翻腕，预检通过后仍须满足实测容差。[`test_bottle_pick_preserves_roll_from_pregrasp_to_closure`](GCWM/tests/test_robodojo_motion.py)、[`test_measured_arrival_respects_strict_angle_after_passing_preflight`](GCWM/tests/test_robodojo_motion.py)。 [`test_missing_entry_geometry_stops_both_arms_before_motion`](GCWM/tests/test_robodojo_colour.py)、[`test_small_grasp_and_checked_free_waypoint_work_without_relaxing_final_entry`](GCWM/tests/test_robodojo_colour.py)。
 
 <a id="robo-move_both"></a>
@@ -105,6 +114,7 @@
 - **v114 授权修复 · 2026-12-13** 同步检查所有被拒的显式抓取测量，逐手撤销矛盾证据。两手都错时各自复测，单侧出错不撤销另一手的有效授权。[`test_rejected_pair_revokes_only_conflicting_grasps`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 追加修复 · 2026-12-13** 双臂请求完成参数规范化后，先核对两侧显式测量，再检查释放、收窄、可达性与碰撞。对侧错误不再掩盖本手矛盾。两手均矛盾时均须补测，另一手有效时仍可用。[`test_grasp_measurement_precedes_other_hand_failure`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 复核 · 2026-12-13** 双手各用自己的起始腕姿解析目标旋转，与单臂共用同一姿态判断。动作结果未知时同时作废两手的旧状态快照。[`test_tracking_error_distinguishes_repeated_target_from_nearby_candidate`](GCWM/tests/test_robodojo_colour.py)、[`test_grip_uses_current_opening_after_lost_reply_or_history`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 两手分别复核计划和实测开度，新的平面接触证据也在执行及闭爪前复核。任一手不合格仍在首步前拒绝。 [`test_measured_shallow_preview_execution_and_recheck`](GCWM/tests/test_grasp_surface.py)。
 - **回归约束** 单侧收紧容差仍能拦截整段，途中一臂受阻要暂停另一臂。[`test_tighter_right_tolerance_blocks_both_arms_and_single_move`](GCWM/tests/test_robodojo_motion.py)、[`test_move_both_pauses_partner_when_one_arm_stalls`](GCWM/tests/test_robodojo_motion.py)。 [`test_late_open_never_squeezes_before_geometry`](GCWM/tests/test_robodojo_colour.py)、[`test_failed_flat_check_freezes_all_followup_frames`](GCWM/tests/test_flat_release.py)。
 
 <a id="robo-set_gripper"></a>
@@ -121,6 +131,7 @@
 - **v114 授权修复 · 2026-12-13** 同位冲突后，在新的 Python 调用里也不能直接闭爪或借 `OPEN` 收窄。复测通过后允许原位闭爪。[`test_zero_step_refusal_invalidates_grasp_across_python_calls`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 追加修复 · 2026-12-13** 未下发的夹距提议不代表实际夹持条件。原抓取仍成立时，被拒的收窄提议不会取消原授权。若同一请求同时提交矛盾测量，则下次闭爪必须先补测。[`test_grasp_measurement_precedes_narrowing_refusal`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 复核 · 2026-12-13** 动作结果未知时禁止用旧反馈判定开度变化方向。刷新后仍按实际开度与已有目标区分继续张开和收窄。[`test_grip_uses_current_opening_after_lost_reply_or_history`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 运动中夹爪暂未到位时仍覆盖当前到目标的整段行程，碰撞边界不能仅按目标值收缩。 [`test_unsettled_jaw_preserves_both_ends_and_interior_of_stroke`](GCWM/tests/test_hand_envelope.py)。
 - **回归约束** 保留正常开度续行，多点松爪不得只验证第一点。[`test_short_paired_move_keeps_opening_during_next_approach`](GCWM/tests/test_robodojo_motion.py)、[`test_release_after_advance_verifies_each_named_support_before_opening`](GCWM/tests/test_robodojo_colour.py)。 [`test_positive_setpoint_uses_requested_gap_even_after_visual_approval`](GCWM/tests/test_robodojo_colour.py)、[`test_paused_setpoint_needs_new_evidence_even_for_an_immediate_retry`](GCWM/tests/test_flat_release.py)。
 
 <a id="robo-grasp_check"></a>
@@ -135,6 +146,7 @@
 - **v114 修复 · 2026-12-13** 先移动再登记不能丢失入位状态。取消计划会撤销证据，已执行的部分夹距仍有效。未通过的几何不能作为纠偏参照。文字确认不补足缺失的几何。
 - **v114 授权修复 · 2026-12-13** 显式测量与当前姿态冲突时，已有授权和旧接触点同时失效。首次遇到矛盾的普通手也须补测。只重填文字、等待、原地取消都不能解除冲突。可用有效几何与当前画面恢复，放弃后离开原抓取位不会把局部限制带到无关操作。[`test_cancel_cannot_erase_unresolved_grasp_at_same_pose`](GCWM/tests/test_robodojo_colour.py)、[`test_abandoning_disputed_grasp_allows_unrelated_free_motion`](GCWM/tests/test_robodojo_colour.py)。
 - **v114 追加修复 · 2026-12-13** 即使动作最终提示的是夹距或对侧错误，已确认的同位矛盾仍须用有效几何及当前画面重新核对。只有文字确认不能恢复授权。[`test_grasp_measurement_precedes_narrowing_refusal`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 可选 `grasp.surface_mm=dict(along=[dx,dy,dz], height=h)` 表示两侧实测平面的共同范围。`contacts` 取两侧近沿中点（世界米），`along` 是从近到远的世界向量，`height` 为完整横向高度（均为毫米）。按当前手姿重投影后检查共同重叠、夹距和误差。缺少面数据仍用原点对规则。 [`test_shallow_contact_uses_common_support_in_measured_world_frame`](GCWM/tests/test_grasp_surface.py)。 [`test_shallow_patch_rejects_unstable_face_or_depth`](GCWM/tests/test_grasp_surface.py)。
 - **回归约束** 路径无碰撞仍可能深度或夹距不足，双臂闭爪前任一手实测不符均应暂停。[`test_rack_front_edge_and_narrow_entry_fail_for_distinct_reasons`](GCWM/tests/test_grasp_geometry.py)、[`test_grasp_rechecked_at_actual_pose_before_any_hand_closes`](GCWM/tests/test_robodojo_colour.py)。 [`test_late_open_never_squeezes_before_geometry`](GCWM/tests/test_robodojo_colour.py)、[`test_missing_entry_geometry_stops_both_arms_before_motion`](GCWM/tests/test_robodojo_colour.py)。
 
 <a id="robo-contact_check"></a>
@@ -148,6 +160,8 @@
 - **v113** 保存成功推进时的入口直到完全释放。离位、滑移待查、支撑证据不符时撤销松爪授权，部分张爪后也要复核。
 - **v114** 仅无遮挡的普通平面放置可显式用 `flat_support=True` 和 `cam_head` 原位松爪。当步标出至少两处独立支撑边并包含远缘，下发时复核。精细配合和交接不能借此放行，标记几何不能证明承力。
 - **v114 修复 · 2026-12-13** 普通与精细释放都在复核失败或等待新证据时暂停。即使没有装配入口记录，也撤销剩余目标和旧授权。
+- **v115 · 2026-12-13** 取代对侧腕优先和普通平放只认头图的规定。`camera` 可为单个相机名，或与 `edges` 同键的逐点相机映射。只用已送达的同一步画面，按每个点的相机投影核对。普通平放显式传 `flat_support=True`，至少标两处可见支撑边，包含远侧。同一接触换视角不能重复计数。载荷用随手旋转的包围盒约束，排除只擦过夹持点上方的视线。保留原单对侧腕调用。精细配合仍逐一核验已登记的入口，交接、滑移及分段松爪仍有单独检查。几何检查不判定是否实际承力。
+- **取景回归** [`test_flat_release_uses_working_views_without_moving_observer`](GCWM/tests/test_flat_release.py)、[`test_split_support_rejects_bad_evidence_without_preserving_open`](GCWM/tests/test_flat_release.py)、[`test_wrist_mark_above_support_cannot_use_oversized_load_sphere`](GCWM/tests/test_flat_release.py)、[`test_contact_sources_preserve_each_insertion_and_release_pair`](GCWM/tests/test_robodojo_colour.py)。
 - **回归约束** 第二个支撑点也必须正确，普通支撑不能替代配合检查。[`test_release_after_advance_verifies_each_named_support_before_opening`](GCWM/tests/test_robodojo_colour.py)、[`test_flat_release_cannot_replace_fit_checks_even_without_motion`](GCWM/tests/test_flat_release.py)。 [`test_failed_flat_check_freezes_all_followup_frames`](GCWM/tests/test_flat_release.py)、[`test_paused_setpoint_needs_new_evidence_even_for_an_immediate_retry`](GCWM/tests/test_flat_release.py)。
 
 <a id="robo-wait"></a>
@@ -160,6 +174,7 @@
 - **v113** 插入后检测到滑移、尖端存疑或支撑复核失败时撤销剩余张爪行程。等待或移动观察腕均保持暂停时的实测开度，复核后须显式续开。
 - **v114 修复 · 2026-12-13** 普通放置复核失败后保持实测开度，夹爪容差内未走完的部分行程也必须停止。复核成功后显式重发才可恢复。
 - **v114 复核 · 2026-12-13** 未知动作之后，即使只等待或操作另一手，也要在继续执行前取得最新状态。读取失败不推进，恢复后可重试。[`test_unknown_motion_requires_successful_refresh_before_wait`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 等待时也根据反馈类型检查未完成的夹爪行程。实测读数缺失不能产生额外通行空间。 [`test_unavailable_joint_measurement_never_creates_clearance`](GCWM/tests/test_hand_envelope.py)。
 - **回归约束** 正常等待可继续张爪，暂停后不得因等待恢复。[`test_speed_opening_and_wait_via_policy`](GCWM/tests/test_robodojo_colour.py)、[`test_rejected_support_stops_unfinished_release`](GCWM/tests/test_robodojo_colour.py)。 [`test_failed_flat_check_freezes_all_followup_frames`](GCWM/tests/test_flat_release.py)、[`test_uninterrupted_ordinary_open_can_repeat_its_setpoint`](GCWM/tests/test_flat_release.py)。
 
 <a id="robo-hold"></a>
@@ -205,6 +220,7 @@
 - **v109** 分开返回 `feasible`、`predicted_reached`、`approximate` 及各臂 `position_error_mm`、`angle_error_deg`。关节向量按需读 `final_joints`。
 - **v114 修复 · 2026-12-13** 新增与执行一致的定宽入位和收窄检查。预检不能替代当前视图的双指垫确认。
 - **v114 授权修复 · 2026-12-13** 只读候选不改变当前闭爪授权。相同位置换腕姿时，候选失败与当前抓取冲突分开判断。[`test_rejected_alternative_keeps_verified_grasp`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 夹爪与登记障碍相交时，`collision.hand_section` 区分指根、指中段、指尖、掌部、腕部、支架和相机。沿指向近似直进并有有效接触几何时，`collision.entry` 从本段起点估计 `blocked_at_mm`、`min_advance_mm`、`max_pad_advance_mm`、`required_gap_mm`。第一处可能受阻的位置不授权运动。 [`test_no_axial_limit_for_incompatible_path`](GCWM/tests/test_entry_clearance.py)。 [`test_no_shorter_entry_when_already_colliding`](GCWM/tests/test_entry_clearance.py)。
 - **回归约束** 翻腕建议不得改目标。路径可行但预计超差时不得推荐执行。[`test_preview_reports_half_turn_as_an_alternative_only`](GCWM/tests/test_robodojo_motion.py)、[`test_search_counts_but_never_recommends_predicted_misses`](GCWM/tests/test_preview_search.py)。 [`test_positive_setpoint_uses_requested_gap_even_after_visual_approval`](GCWM/tests/test_robodojo_colour.py)。
 
 <a id="robo-preview_routes"></a>
@@ -218,6 +234,7 @@
 - **v113** 规划提示要求按优先级批量比较，找到满足到位和接触条件的方案后停止枚举。
 - **v114 修复 · 2026-12-13** 按臂投影夹距和是否已移动。通过的两段路线仅为完全匹配的预接近指令提供抓取参照。已移动、已取消或已更新场景时重新预检。第一段不授权闭爪。
 - **v114 授权修复 · 2026-12-13** 只读路线的候选几何失败保留当前证据。预检通过不能单独恢复已撤销的闭爪许可。[`test_rejected_alternative_keeps_verified_grasp`](GCWM/tests/test_robodojo_colour.py)。
+- **v115 · 2026-12-13** 双臂预检和分段路线共用同一诊断。若指段受阻且存在相对边界，最多增加一次侧向对中的本段预检。只在维持原夹距、接触点和其他约束后通过的情况下返回 `collision.entry.centered_xyz`（世界米）。原候选仍为失败，须重验修改后的完整路线。 [`test_centering_suggestion_passes_recheck_without_changing_contacts`](GCWM/tests/test_entry_clearance.py)。 [`test_no_centering_suggestion_when_other_checks_fail`](GCWM/tests/test_entry_clearance.py)。
 - **回归约束** 一个候选提前失败不影响其他候选，张爪扫掠须从上一段预测开度继续。[`test_route_stops_at_first_precision_miss_and_checks_other_candidates`](GCWM/tests/test_scene_motion.py)、[`test_route_preview_chains_pose_and_jaw_sweep_from_one_observation`](GCWM/tests/test_scene_motion.py)。 [`test_unusable_or_stale_route_cannot_authorize_preshape`](GCWM/tests/test_robodojo_colour.py)、[`test_small_grasp_and_checked_free_waypoint_work_without_relaxing_final_entry`](GCWM/tests/test_robodojo_colour.py)。
 
 <a id="robo-preview_layouts"></a>
@@ -247,6 +264,7 @@
 
 - **v107–v108** 跨轮查询本局预测通过的端点、受阻段及障碍。主控和审核均可读取。运动或场景更新后旧结果仅供参考，预测不能作为实际接触或验收证据。
 - **v109** 记录止于首个预计超差段，不推断后续段。
+- **v115 · 2026-12-13** 对带有入位诊断的失败记录，`last_reason` 最多保留 360 个字符，供下一轮查看受阻深度、所需行程及经预检的横向修正。普通原因仍上限 180。
 - **回归约束** 起点或场景变化后不沿用旧可行路线。[`test_start_or_scene_change_invalidates_cached_feasible_route`](GCWM/tests/test_preview_search.py)、[`test_predicted_miss_ends_history_at_the_failed_segment`](GCWM/tests/test_preview_history.py)。
 
 <a id="robo-preview_home"></a>
@@ -279,6 +297,9 @@
 - **v102、v106** 由空闲腕选取同时看见操作点和目标的视角，`also_frame` 可要求更多接触点入画。持物腕不可充当观察腕。
 - **v110** 按实际预检终点重新计算每一对的可分辨性与误差，分别报告路径可达和测量精度。
 - **v111、v112** 仅实测失败才记住不良视角。同一抓持重复登记不清除记录，排除原地动作，用完可达新视角后停止。
+- **v115 · 2026-12-13** 候选腕姿初筛与完整路径使用相同的夹爪开度约定。未知来源保留原有外包络，最终仍检查完整路径。
+- **v115 · 取景精度** 曾有调用只判断路径可达就执行未满足测量精度的动作。指定容差时若 `feasible=True` 但 `precision_ok=False`，保留误差、原因与路径诊断，不返回 `move_both`，也不登记为取景尝试。精度达标或未指定容差的可行观察动作仍可执行。
+- **v115 · 2026-12-14** 此前只要缺证据就可能建议移腕。现在主提示和复核提示仅在精细操作看不清关键细节时建议用空载、未分配任务的手补视角。普通平放优先复用已有图，无可行观察位时保留工作手姿态。是否已分配任务由模型判断，接口仍按原规则检查载荷和路径。[`test_the_contract_includes_planning_motion_and_image_context_rules`](GCWM/tests/test_play.py)、[`test_review_guidance_preserves_contact_and_checks_the_requested_gripper`](GCWM/tests/test_review_owner.py)。
 - **回归约束** 路径可达不代表精度足够，复测不能循环。[`test_unreachable_precision_is_not_an_unreachable_route`](GCWM/tests/test_observer_precision.py)、[`test_uncertain_insert_reobserves_from_new_bearings_then_stops`](GCWM/tests/test_robodojo_colour.py)。
 
 <a id="robo-approach_gap"></a>

@@ -151,7 +151,8 @@ def observer_pose(robot, arm, points, reference, *, direction=None, tolerance=No
     if precision and not candidates and not excluded:
         return dict(base, reason="Insufficient reference framing or parallax for all landmarks")
     candidates.sort(key=lambda item: item[0])
-    choices = shortlist(candidates, arm, state) if precision else candidates[:6]
+    choices = (shortlist(candidates, arm, state, joint_feedback=getattr(robot, "_joint_feedback", False))
+               if precision else candidates[:6])
     best = None
     for _, nominal_ok, spec in choices:
         # Once a reachable fallback exists, only preview candidates expected to meet the target.
@@ -181,12 +182,17 @@ def observer_pose(robot, arm, points, reference, *, direction=None, tolerance=No
             best = score, result, actual
     if best:
         _, result, actual = best
+        if precision and not result["precision_ok"]:
+            # Preserve the path diagnosis without offering a move that misses
+            # its measurement goal or recording it as an observation attempt.
+            result.pop("move_both")
+            return result
         if history is not None:
             history.remember(current, actual)
         return result
     if excluded or failed:
         return dict(base, reason="No new reachable viewpoint after excluding current and failed "
-                    "poses. Change the reference or reposition the working hand.")
+                    "poses. Keep the working pose. Use current views or change the reference camera.")
     return dict(base, reason="No feasible view among the shortlisted wrist paths")
 
 
@@ -271,7 +277,7 @@ def alignment_diagnosis(measurement, tolerance, *, depth=None) -> dict:
         return dict(alignment="offset", reason="Lateral offset exceeds tolerance",
                     next_action="Realign in free space and remeasure.")
     return dict(alignment="uncertain", reason="Lateral uncertainty overlaps the tolerance",
-                next_action="Hold the working pose. Reposition the observer and remeasure.")
+                next_action="Hold the working pose. Remeasure from current views.")
 
 
 SLIPPED_TIP = ("Tip moved relative to the gripper. Stabilize the grasp and remeasure "

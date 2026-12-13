@@ -78,13 +78,13 @@ across views. Use original `rc=(row, col)` pixels.
   Returns  Check `.opening` and estimated `.width_m`. If `.holding` is None, verify visually.
 
 ### robo.contact_view
-  Args  The free arm's wrist and stationary `reference` must frame all points. Give work `direction` and lateral `tolerance` (m) for precision planning. Optional `axial_tolerance` limits depth uncertainty. In `also_frame`, list extra feature pairs in order. A trailing point only needs framing, e.g. `also_frame=[far_edge_xyz]`.
-  Returns  Plans without moving. Require `v["feasible"]` for the path and, with `tolerance`, `v["precision_ok"]`. Check `predicted_lateral_error_m`, `predicted_axial_error_m` and `cameras`. `robo.move_both(**v["move_both"])` moves only the observer. Inspect `v["camera"]` for occlusion and remeasure.
+  Args  Choose an empty, unassigned hand. Its wrist and stationary `reference` must frame all points. Give work `direction` and lateral `tolerance` (m) for precision planning. Optional `axial_tolerance` limits depth uncertainty. In `also_frame`, list extra feature pairs in order. A trailing point only needs framing, e.g. `also_frame=[far_edge_xyz]`.
+  Returns  Plans without moving. Require `v["feasible"]` and, with `tolerance`, `v["precision_ok"]`. Insufficient precision returns diagnostics only (`predicted_lateral_error_m`, `predicted_axial_error_m`, `cameras`). `robo.move_both(**v["move_both"])` moves only the observer. Check `v["camera"]` for occlusion and remeasure.
 
 ### robo.contact_check
-  Args  Use the working arm, `step=s` and the opposite wrist camera. In `edges={name: (row, col)}` mark distinct original pixels for each named entrance (`purpose="insert"`) or support edge (`purpose="release"`).
-    Only for a stationary release on a clear flat surface, `camera="cam_head", flat_support=True` accepts two or more visible support edges including the far edge. Keep opposite-wrist checks for fits, insertion, handoff, uncertainty or occlusion.
-  Returns  Require `result["status"] == "ready"` and visual confirmation. If hidden, change view. Any motion invalidates the check.
+  Args  Use the working arm and current `step=s`. Mark each entrance (`purpose="insert"`) or support edge (`purpose="release"`) in distinct original pixels with `edges={name: (row, col)}`. Set `camera` to one camera name or `{name: camera}` matching every edge. Combine head and wrist views as needed.
+    For ordinary flat release in place only, use `flat_support=True` with at least two visible support edges including the far edge. For fits and handoffs verify every required contact.
+  Returns  Require `result["status"] == "ready"` and visual confirmation. Any motion invalidates the check.
 
 ## Path checks
 
@@ -119,6 +119,7 @@ across views. Use original `rc=(row, col)` pixels.
 ### robo.preview_routes
   Args  Each route is a list of 1–4 segments (`left`, `right`, optional `contact`) or `dict(name=label, segments=steps)`. End at a support change.
   Returns  Choose the first `result["routes"][i]` in input order preserving the required object pose and contact with both `feasible` and `predicted_reached`. Errors are per-arm maxima over checked segments. On failure read `reason` and zero-based `failed_segment`.
+    Both previews can report `collision.hand_section` and `collision.entry`. Compare estimated advance to first obstruction with minimum stable advance from that segment's start (mm). Recheck any shorter entry before moving.
 
 ### robo.preview_layouts
   Args  Pass a protected support name and one original `preview_routes` route. First omit `shifts_xy` for nearer and centred options. Later try 1–3 nonzero (dx,dy) shifts in metres. Only the last segment follows the support unless you set `last_n`. Select `arm` if both move.
@@ -135,6 +136,7 @@ Raw opening depends on the controller.
 ### robo.grasp_check
   Args  At `step=s` give `pads=(first_pad_text, second_pad_text)` with distinct descriptions, `depth` as overlap text and one camera or two in pad order. Set `aligned=True` only when both contacts are clear. Use `cancel=True` alone to abandon.
     Put `grasp=dict(contacts=[p,q], width_mm=w, error_mm=e)` on each candidate's final entry pose and execute with it. Use opposing load-bearing points in world metres, maximum entry width across the jaws and position uncertainty in mm. Sized or guarded approaches require these measurements before closing. Supply them here if missing or remeasured.
+    For a shallow grip on two measured flat faces, use their near-edge midpoints as p,q and add `surface_mm=dict(along=[dx,dy,dz], height=h)` inside `grasp`. Give the common near-to-far world vector and full usable height across each pad in mm. Never infer flat strips from curved faces or unseen edges.
   Returns  `result["status"] == "ready"` permits one stationary close. `aligned=False` sets status to `"needs_view"`.
 
 ### robo.transfer

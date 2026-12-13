@@ -131,6 +131,9 @@ def test_legacy_single_arm_review_requires_stable_plan():
 
 
 def test_review_guidance_preserves_contact_and_checks_the_requested_gripper():
+    for prompt in (REVIEW_PROMPT, MILESTONE_PROMPT):
+        assert "Check existing views first" in prompt
+        assert "only for a hidden precision contact" in prompt and "empty and unassigned" in prompt
     assert "aligned or in contact" in REVIEW_PROMPT
     assert "loaded wrist" in REVIEW_PROMPT
     assert "left_gripper" in MILESTONE_PROMPT and "right_gripper" in MILESTONE_PROMPT

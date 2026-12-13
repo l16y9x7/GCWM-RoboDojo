@@ -892,7 +892,7 @@ def test_measured_insert_phases_and_stops():
     assert phase(clear, predicted=close)[0] == "stop"
 
 
-def test_contact_check_needs_current_opposite_view_and_all_edges(world, tmp_path, monkeypatch):
+def test_contact_check_needs_current_delivered_view_and_all_edges(world, tmp_path, monkeypatch):
     scene, sam, _ = world
     toolkit = native.NativeToolkit(scene, sam, tmp_path)
     robot = RobodojoOfficialColourRobot(native.NativeBackend(toolkit))
@@ -906,7 +906,7 @@ def test_contact_check_needs_current_opposite_view_and_all_edges(world, tmp_path
     robot._insert_pairs["right"] = tuple(edge_marks)
 
     assert robot.contact_check("right", "release")["status"] == "awaiting_evidence"
-    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot._require_contact_check("right", "release")
     with pytest.raises(ValueError, match="unavailable"):
         robot.contact_check("right", "release", **args)
@@ -918,18 +918,18 @@ def test_contact_check_needs_current_opposite_view_and_all_edges(world, tmp_path
         assert robot.contact_check("right", "release", **args)["status"] == "ready"
         with pytest.raises(ValueError):
             robot.contact_check("right", "release", **{**args, **invalid})
-        with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+        with pytest.raises(ValueError, match="Current contact evidence required"):
             robot._require_contact_check("right", "release")
     robot.contact_check("right", "release", **args)
     robot._require_contact_check("right", "release")
-    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot._require_contact_check("right", "insert")
     pose[0, 3] += 2  # The working hand is completely outside this camera's frame.
     with pytest.raises(ValueError, match="outside the observer image"):
         robot.contact_check("right", "insert", **args)
     assert scene.step_count == 0
     robot.wait(1)
-    with pytest.raises(ValueError, match="Current opposite-wrist evidence required"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot._require_contact_check("right", "release")
     with pytest.raises(ValueError, match="current numbered"):
         robot.contact_check("right", "release", **args)
@@ -946,7 +946,7 @@ def test_contact_check_pauses_cell_and_delivers_observer_view(world, tmp_path):
     assert result.images and not native_tools.state.delivered_endpoint_cameras(0)
     for grant in result.on_sent.values():
         grant()
-    assert "cam_right_wrist" in native_tools.state.delivered_endpoint_cameras(0)
+    assert set(CAMERAS) <= native_tools.state.delivered_endpoint_cameras(0)
 
 
 def test_contact_observer_and_measured_insert_preview(world, tmp_path, monkeypatch):
@@ -1331,6 +1331,34 @@ def _check_insert_contacts(case, purpose):
     toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(robot.CAMERAS))])()
     edges = {k: robot.project(point, camera) for k, point in entries.items()}
     return robot.contact_check("right", purpose, camera=camera, step=step, edges=edges)["status"]
+
+
+@pytest.mark.parametrize("mode", ["head", "working", "split"])
+def test_contact_sources_preserve_each_insertion_and_release_pair(paired_insert, mode):
+    robot, toolkit, scene, tips, entries, args = paired_insert
+    cameras = {"first": "cam_head" if mode != "working" else "cam_right_wrist",
+               "second": "cam_head" if mode == "head" else "cam_right_wrist"}
+    sources = cameras if mode == "split" else cameras["first"]
+    views = _insertion_views(robot, tips, entries)
+    assert robot.insert(**args, paired_views=views, preview=True)["feasible"]
+    for purpose in ("insert", "release"):
+        step = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images=dict.fromkeys(cameras.values()))])()
+        before = scene.step_count
+        edges = {k: robot.project(point, cameras[k]) for k, point in entries.items()}
+        options = dict(step=step, camera=sources)
+        with pytest.raises(ContactEvidenceRequired, match="Missing registered"):
+            robot.contact_check("right", purpose, edges={"first": edges["first"]},
+                                camera=cameras["first"], step=step)
+        with pytest.raises(ContactEvidenceRequired, match="second"):
+            robot.contact_check("right", purpose, edges=dict(edges, second=(10, 10)), **options)
+        assert scene.step_count == before
+        result = robot.contact_check("right", purpose, edges=edges, **options)
+        assert result["status"] == "ready" and scene.step_count == before
+        if purpose == "insert":
+            assert robot.insert(**args, paired_views=views)["reached"]
+        else:
+            assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 def _seat_for_release(case, mode="measured", depth=.01):
@@ -3375,11 +3403,11 @@ def test_precision_release_blocks_open_before_either_arm_moves(precision_pick):
     robot.payload("right", [.04, .04, .02])
     before, left = scene.step_count, list(scene.joints["left"])
     target = dict(xyz=[-.25, -.15, .9], pitch=90)
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.move_both(target, dict(gripper=robot.OPEN))
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.set_gripper("right", robot.OPEN, gap_mm=17)
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.move_to([.25, -.15, .9], "right", robot.OPEN)
     assert scene.step_count == before and scene.joints["left"] == left
     assert robot.set_gripper("left", robot.OPEN).commanded == "open"
@@ -3397,12 +3425,12 @@ def test_confirmed_precision_close_requires_release_evidence(precision_pick, mon
     robot.grasp_check("right", **evidence("right"))
     assert robot.set_gripper("right", robot.CLOSE).holding is True
     before = scene.step_count
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.set_gripper("right", robot.OPEN)
     assert scene.step_count == before
     # An unchanged setpoint has no widening stroke.
     assert robot.set_gripper("right", robot.OPEN, opening=.35).commanded == "open"
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.set_gripper("right", robot.OPEN, opening=.6)
 
     pose = np.eye(4)
@@ -3417,7 +3445,7 @@ def test_confirmed_precision_close_requires_release_evidence(precision_pick, mon
 
     check_release()
     assert robot.set_gripper("right", robot.OPEN, opening=.6).opening == pytest.approx(.6)
-    with pytest.raises(ValueError, match="opposite-wrist"):
+    with pytest.raises(ValueError, match="Current contact evidence required"):
         robot.set_gripper("right", robot.OPEN)
     check_release()
     assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1)

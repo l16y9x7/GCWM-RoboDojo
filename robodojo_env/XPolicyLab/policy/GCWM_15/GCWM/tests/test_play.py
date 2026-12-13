@@ -133,6 +133,8 @@ def test_fixed_prompt_is_shared_across_tasks_and_layouts():
     assert '`robo.contact_check` with `"release"`' in placement
     assert all(word in placement for word in ("holding=True", "gap_mm", "opening", "grasp_check"))
     assert "even on an open surface" in placement and "Recheck before widening" in placement
+    assert "flat_support=True" in placement and "No side view is needed just to see the underside" in placement
+    assert "A top face alone cannot confirm support" in placement
     insertion = " ".join(fixed.split("### Insert\n", 1)[1].split("### Home\n", 1)[0].split())
     assert "required_pairs" in insertion and "paired_views" in insertion
     assert insertion.index("Preview each stroke") < insertion.index('`robo.contact_check` with `"insert"`')
@@ -175,9 +177,10 @@ def test_core_api_notes_follow_the_live_signatures():
     assert "result.reason or result.ik_error" in blocks["move_to"]
     assert "also_frame=[far_edge_xyz]" in blocks["contact_view"]
     assert all(key in blocks["contact_view"] for key in (
-        "free arm", "also_frame", "reference", 'v["feasible"]', 'robo.move_both(**v["move_both"])', 'v["camera"]'))
+        "empty, unassigned hand", "also_frame", "reference", 'v["feasible"]', 'robo.move_both(**v["move_both"])', 'v["camera"]'))
     assert all(key in blocks["contact_check"] for key in (
-        "working arm", 'purpose="release"', 'purpose="insert"', "step=s", "opposite wrist",
+        "working arm", 'purpose="release"', 'purpose="insert"', "step=s", "{name: camera}",
+        "matching every edge", "flat_support=True", "two visible support edges including the far edge",
         "edges={name: (row, col)}", "distinct", 'result["status"] == "ready"', "Any motion invalidates"))
     assert "`.holding` is None" in blocks["transfer"] and "confirmed=True" in blocks["transfer"]
     assert "required_pairs" in blocks["held_tip"] and "correction_reached" in blocks["insert"]
@@ -363,13 +366,18 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Omit `pitch`, `yaw` and `roll` (degrees) for translation at the current orientation" in motion
     assert "`move_to` dict without `arm` or `contact`" in motion
     assert "preview=True" not in motion
-    assert "visible together in `cam_head` throughout the motion" in flat
+    assert "avoid blocking the target or working feature in `cam_head` throughout the motion" in flat
     assert "including any preceding turn" in flat and 'first `result["routes"][i]` in input order' in preview
     assert "also_frame" in flat and "robo.approach_gap(views, direction, step=s, previous=before)" in flat
     assert 'robo.move_both(**v["move_both"])' in flat
     assert 'plans without moving' in flat.lower() and 'v["feasible"]' in flat and 'v["camera"]' in flat
-    assert "For precision work, the opposite wrist must show" in flat
-    assert "opposite wrist camera" in flat and "distinct original pixels" in flat
+    views = flat.split("## Contact views", 1)[1].split("## Path checks", 1)[0]
+    assert "opposite wrist" not in views and "distinct original pixels" in views
+    assert (views.index("head and working wrist first") < views.index("Move the other wrist for a better view")
+            < views.index("only during precision work, when a critical detail remains hidden"))
+    assert "That hand must be empty and unassigned" in views
+    assert "Confirm support at the destination" in flat
+    assert "every required contact" in views and "Insufficient precision returns diagnostics only" in views
     assert 'robo.contact_check(arm, "release")' not in flat
     assert 'robo.contact_check(arm, purpose,' in flat and "Any motion invalidates the check" in flat
     assert "check each independent contact" in flat

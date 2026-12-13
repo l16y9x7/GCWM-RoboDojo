@@ -11,6 +11,10 @@ _PAD_X_MM = (-10.0, 5.0)
 _FINGERTIP_X_MM = 10.0  # Physical end, 155 mm from link6, TCP at 145 mm.
 _PAD_HALF_Z_MM = 8.0
 _EPS_MM = 1e-8  # Roundoff at an inclusive boundary after rotating world coordinates.
+# For measured flat faces only, trade some of the existing tip reserve for
+# transverse support. Require at least the area of a reserve-sized square and
+# never trade away more than half the reserve in either dimension.
+_RESERVE_MM = _FINGERTIP_X_MM - _PAD_X_MM[1]
 
 
 def _number(value, name):
@@ -26,11 +30,12 @@ def _number(value, name):
 
 
 def normalize_grasp(grasp):
-    """Copy the two world points (m), maximum entry width and error budget (mm)."""
+    """Copy world marks (m), width, error and optional measured flat strips (mm)."""
     import numpy as np
 
-    if not isinstance(grasp, dict) or set(grasp) != {"contacts", "width_mm", "error_mm"}:
-        raise ValueError("grasp requires exactly contacts, width_mm and error_mm")
+    keys = {"contacts", "width_mm", "error_mm"}
+    if not isinstance(grasp, dict) or set(grasp) not in (keys, keys | {"surface_mm"}):
+        raise ValueError("grasp requires contacts, width_mm and error_mm, optionally surface_mm")
     # Preserve booleans in mixed numeric lists until each coordinate has been checked.
     points = np.asarray(grasp["contacts"], dtype=object)
     if points.shape != (2, 3):
@@ -40,50 +45,147 @@ def normalize_grasp(grasp):
     error = _number(grasp["error_mm"], "error_mm")
     if width <= 0 or error < 0:
         raise ValueError("grasp requires width_mm > 0 and error_mm >= 0")
-    return dict(contacts=contacts, width_mm=width, error_mm=error)
+    data = dict(contacts=contacts, width_mm=width, error_mm=error)
+    if "surface_mm" in grasp:
+        face = grasp["surface_mm"]
+        if not isinstance(face, dict) or set(face) != {"along", "height"}:
+            raise ValueError("surface_mm requires along (world XYZ vector) and height in mm")
+        vector = np.asarray(face["along"], dtype=object)
+        if vector.shape != (3,):
+            raise ValueError("surface_mm.along must be a world XYZ vector in mm")
+        along = [_number(v, "surface_mm.along") for v in vector]
+        height = _number(face["height"], "surface_mm.height")
+        length = math.hypot(*along)
+        if height <= _EPS_MM or not _EPS_MM < length < math.inf:
+            raise ValueError("surface_mm requires nonzero along and positive height")
+        data["surface_mm"] = dict(along=along, height=height)
+    return data
 
 
-def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
-    """Return the first reason an entry would miss the pads, or None if it fits."""
+def _strip_axes(face, local, rotation):
+    """Return the near-to-far vector and absolute transverse half-extents."""
+    import numpy as np
+
+    along = np.asarray(face["along"]) @ rotation
+    across = np.cross(along, local[1] - local[0])
+    norm = math.hypot(*across)
+    if not math.isfinite(norm) or norm <= _EPS_MM:
+        return None
+    return along, np.abs(across / norm) * (face["height"] / 2)
+
+
+def _strip_advance(x, z, error, along, half):
+    """Least advance giving common supported area on both physical pads."""
+    from .hosts.robodojo_kinematics import IK_ROT_TOL_DEG
+
+    # Both rectangle axes must lie in the pad plane to within the orientation
+    # tolerance. Increasing the measurement error cannot excuse a tilted face.
+    skew = math.hypot(along[1] / math.hypot(*along), half[1] / math.hypot(*half))
+    if along[0] <= 0 or skew > math.sin(math.radians(IK_ROT_TOL_DEG)) + 1e-12:
+        return None, "Align both pads with the measured flat faces and point along near to far."
+
+    # Inscribe, rather than circumscribe, each projected rectangle. A tilted
+    # near edge costs depth, and an inclined strip costs transverse support.
+    near = max(x) + half[0] + error
+    far = min(x) + along[0] - half[0] - error
+    bottom = max(-_PAD_HALF_Z_MM, max(z) + max(0., along[2]) - half[2] + error)
+    top = min(_PAD_HALF_Z_MM, min(z) + min(0., along[2]) + half[2] - error)
+    height = top - bottom
+    floor = max(_RESERVE_MM / 2, 2 * error)
+    if height + _EPS_MM < floor:
+        return None, "Insufficient common transverse support. Recenter or change grasp."
+    needed = max(floor, _RESERVE_MM ** 2 / height)
+    if far - near + _EPS_MM < needed:
+        return None, "Insufficient measured face depth for both pads. Choose another grasp."
+    return near + needed - _FINGERTIP_X_MM, None
+
+
+def _fit(grasp, tcp, rotation, gap_mm, phase):
+    """One fit calculation for entry, live closure and axial clearance diagnostics."""
     import numpy as np
 
     # Each row is a world displacement. The columns of rotation are the local
     # pointing, closing and transverse axes expressed in world coordinates.
     local = (np.asarray(grasp["contacts"]) - tcp) @ rotation * 1000
     if not np.isfinite(local).all():
-        return "Invalid grasp geometry. Remeasure both contacts and the hand pose."
+        return math.inf, None, "Invalid grasp geometry. Remeasure contacts and hand pose."
     x, y, z = local.T
     error = grasp["error_mm"]
+    strip = None
+    nearest = min(x)
+    center = (y[0] + y[1]) / 2
+    bias = abs(center)
+    if "surface_mm" in grasp:
+        strip = _strip_axes(grasp["surface_mm"], local, rotation)
+        if strip is None:
+            return math.inf, None, "Mark opposing flat faces and their near-to-far direction."
+        along, half = strip
+        nearest += min(0., along[0]) - half[0]
+        bias = max(bias, abs(center + along[1])) + half[1]
+    span = abs(y[1] - y[0])
+    required = max(grasp["width_mm"], span) + 2 * (bias + error)
     # On a checked two-stage path the free waypoint can be off-centre while
     # both contacts are still beyond the physical tips. The next segment checks
     # the true entry pose and gap. Never grant this exception to a correction.
-    if phase == "waypoint" and min(x) - error > _FINGERTIP_X_MM:
-        return None
-    span = abs(y[1] - y[0])
-    bias = abs((y[0] + y[1]) / 2)
-    required = max(grasp["width_mm"], span) + 2 * (bias + error)
+    if phase == "waypoint" and nearest - error > _FINGERTIP_X_MM:
+        return required, None, None
     if not math.isfinite(gap_mm) or gap_mm < 0:
-        return "Missing a valid jaw gap. Check the opening before entry."
+        return required, None, "Missing a valid jaw gap. Check the opening before entry."
     available = min(gap_mm, MAX_GAP_MM)
     if required > available + _EPS_MM:
-        return (f"Jaw gap {available:.2f} mm needs at least {required:.2f} mm "
-                f"(offset {bias:.2f} mm, error {error:.2f} mm per side). "
-                "Recenter, widen or choose another grasp. Never narrow to pass collision checks.")
+        return required, None, (
+            f"Jaw gap {available:.2f} mm needs at least {required:.2f} mm "
+            f"(offset {bias:.2f} mm, error {error:.2f} mm per side). "
+            "Recenter, widen or choose another grasp. Never narrow to pass collision checks.")
     lo, hi = _PAD_X_MM
+    depth_issue = None
     for i in range(2):
-        # A waypoint or withdrawal may leave the contacts ahead of the fingertips.
-        # It must still straddle the same faces and cannot overshoot the pad zone.
-        if x[i] - error < lo - _EPS_MM or (phase == "entry" and x[i] + error > hi + _EPS_MM):
-            return (f"Contact {i + 1} depth {x[i]:.2f} ± {error:.2f} mm from TCP "
-                    f"exceeds the stable pad zone [{lo:g}, {hi:g}] mm. "
-                    "Recheck entry depth and clearance before closing.")
+        # Preserve the point-check contract (depth before transverse offset
+        # for each pad). Still validate both axes before offering a range.
+        shallow_point = strip is None and phase == "entry" and x[i] + error > hi + _EPS_MM
+        if depth_issue is None and (x[i] - error < lo - _EPS_MM or shallow_point):
+            depth_issue = (
+                f"Contact {i + 1} depth {x[i]:.2f} ± {error:.2f} mm from TCP "
+                f"exceeds the stable pad zone [{lo:g}, {hi:g}] mm. "
+                "Recheck entry depth and clearance before closing.")
         if abs(z[i]) + error > _PAD_HALF_Z_MM + _EPS_MM:
-            return (f"Contact {i + 1} transverse offset {z[i]:.2f} ± {error:.2f} mm "
-                    f"exceeds ±{_PAD_HALF_Z_MM:g} mm. Recenter on both pads.")
+            return required, None, depth_issue or (
+                f"Contact {i + 1} transverse offset {z[i]:.2f} ± {error:.2f} mm "
+                f"exceeds ±{_PAD_HALF_Z_MM:g} mm. Recenter on both pads.")
     # The two marks must be distinguishable on opposite sides of the jaw
     # centreline. An axial or transverse pair cannot establish an opposing grasp.
     if (min(y) >= -error - _EPS_MM or max(y) <= error + _EPS_MM
             or span + _EPS_MM < math.hypot(x[1] - x[0], z[1] - z[0])):
-        return (f"Contacts span {span:.2f} mm along the closing axis with {bias:.2f} mm "
-                f"offset and {error:.2f} mm uncertainty. Mark opposing faces and align the jaws.")
-    return None
+        return required, None, depth_issue or (
+            f"Contacts span {span:.2f} mm along the closing axis with {bias:.2f} mm "
+            f"offset and {error:.2f} mm uncertainty. Mark opposing faces and align the jaws.")
+
+    minimum = max(x) + error - hi
+    maximum = min(x) - error - lo
+    if strip is not None and phase == "entry":
+        minimum, issue = _strip_advance(x, z, error, *strip)
+        if issue:
+            return required, None, depth_issue or issue
+        if minimum > _EPS_MM and depth_issue is None:
+            depth_issue = ("Insufficient depth for common pad overlap after measurement error. "
+                           "Recheck clearance or choose another grasp.")
+    window = (float(minimum), float(maximum)) if minimum <= maximum + _EPS_MM else None
+    return required, window, depth_issue
+
+
+def grasp_advance_mm(grasp, tcp, rotation):
+    """Signed TCP translations along the fingers that satisfy contact geometry.
+
+    Return None if no axial correction can work. Gap and path still need preflight.
+    """
+    return _fit(grasp, tcp, rotation, MAX_GAP_MM, "entry")[1]
+
+
+def grasp_required_gap_mm(grasp, tcp, rotation):
+    """Minimum opening for the declared width, measured faces, bias and error."""
+    return float(_fit(grasp, tcp, rotation, MAX_GAP_MM, "entry")[0])
+
+
+def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
+    """Return the first reason an entry would miss the pads, or None if it fits."""
+    return _fit(grasp, tcp, rotation, gap_mm, phase)[2]

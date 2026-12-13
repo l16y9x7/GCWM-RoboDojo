@@ -69,6 +69,7 @@ def test_unreachable_precision_is_not_an_unreachable_route():
     robot = _Robot()
     plan = contact.observer_pose(robot, "left", PAIR, "cam_head", tolerance=.001)
     assert plan["feasible"] and not plan["precision_ok"] and "lateral" in plan["reason"]
+    assert "move_both" not in plan
     assert plan["predicted_lateral_error_m"] > .001 and robot.calls == 1
     points = np.vstack([PAIR, [10., 10., 10.]])
     no_view = contact.observer_pose(robot, "left", points, "cam_head", tolerance=.001)

@@ -167,11 +167,12 @@ class PreviewHistory:
                     _include_pose(data.setdefault("passed_prefix_endpoint_bounds", {}), route[failed_segment - 1])
             else:
                 data.pop("last_failed_segment", None)
+            collision = outcome.get("collision")
             if outcome.get("reason"):
-                data["last_reason"] = str(outcome["reason"])[:180]
+                has_entry = isinstance(collision, dict) and collision.get("entry")
+                data["last_reason"] = str(outcome["reason"])[:360 if has_entry else 180]
             else:
                 data.pop("last_reason", None)
-            collision = outcome.get("collision")
             if not isinstance(collision, dict):
                 continue
             blocker = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))

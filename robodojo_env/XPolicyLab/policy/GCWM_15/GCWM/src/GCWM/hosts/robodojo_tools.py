@@ -30,8 +30,8 @@ from typing import Any
 
 import numpy as np
 
-from ..grasp_geometry import grasp_issue
-from ..gripper import closure_width_m, joint_gap_mm, measured_joints
+from ..grasp_geometry import grasp_advance_mm, grasp_issue, grasp_required_gap_mm
+from ..gripper import MAX_GAP_MM, closure_width_m, joint_gap_mm, measured_joints
 from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
     _grip_args, _move_tolerances, _speed, _wait_steps,
@@ -151,7 +151,7 @@ def _joints(state: dict[str, Any], arm: str) -> list[float]:
     return [float(v) for v in state[f"{arm}_arm_joint_state"]]
 
 
-def _opening(state: dict[str, Any], arm: str) -> float:
+def _opening(state: dict[str, Any], arm: str, *, default=0.0) -> float:
     value = state.get(f"{arm}_ee_joint_state")
     for _ in range(4):
         if value is None or isinstance(value, (int, float)):
@@ -163,7 +163,7 @@ def _opening(state: dict[str, Any], arm: str) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
-        return 0.0
+        return default
 
 
 def _command(gripper: Any) -> float | None:
@@ -500,15 +500,28 @@ def _segment(index, count):
     return index / count, (index + 1) / count
 
 
-def _observed_issue(state, target, grips, scene, contact=None, progress=(0., 1.),
+def _path_issue(primitives, start, target, spans, **checks):
+    """Use the observation's feedback contract for every path and live recheck."""
+    obs = primitives._last_obs
+    measured = measured_joints(obs)
+    if measured:
+        # A missing joint reading is not a closed hand. Even projected commands
+        # cannot establish actual clearance without a valid initial measurement.
+        for arm in ARMS:
+            if not 0. <= _opening(obs["state"], arm, default=math.nan) <= 1.:
+                spans = {**spans, arm: (0., 1.)}
+    return kin.pair_path_issue(start, target, spans, joint_feedback=measured, **checks)
+
+
+def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.),
                     previous=None):
     """Check the commanded segment, including retained support and jaw targets."""
     if not _has_scene(scene) and contact is None:
         return None
     actual = previous or {a: _joints(state, a) for a in ARMS}
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-    return kin.pair_path_issue(actual, target, spans, scene=scene, contact=contact,
-                               progress=progress)
+    return _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
+                       progress=progress)
 
 
 def wait(primitives, steps=1, *, scene=None):
@@ -520,7 +533,7 @@ def wait(primitives, steps=1, *, scene=None):
     used = 0
     while used < steps and not _spent(status):
         primitives._check_cancelled()
-        issue = _observed_issue(state, joints, grips, scene)
+        issue = _observed_issue(primitives, state, joints, grips, scene)
         if issue:
             return dict(error=str(issue), reason=str(issue), blocked=True, steps_used=used,
                         **_collision(issue))
@@ -581,8 +594,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     for i, q in enumerate(path):
         primitives._check_cancelled()
         target = {**start, arm: q}
-        issue = kin.pair_path_issue(previous, target, spans, scene=scene, contact=contact,
-                                    progress=_segment(i, len(path)))
+        issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
+                            progress=_segment(i, len(path)))
         if issue:
             return stop(issue)
         tip, progress, lateral = measure(q)
@@ -607,8 +620,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                 return stop("episode ended")
             actual = {a: _joints(state, a) for a in ARMS}
             spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-            issue = kin.pair_path_issue(actual, target, spans, scene=scene, contact=contact,
-                                        progress=_segment(index - 1, len(plan)))
+            issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
+                                progress=_segment(index - 1, len(plan)))
             if issue:
                 return stop(issue)
             state, status = _act(primitives, state, target, grips, acting=(arm,))
@@ -664,6 +677,80 @@ def _entry_issue(source, state, arm, final_q, command, grasp, approach=None):
     gap = min(_opening(state, arm), _keep(source, state, arm) if command is None else command)
     phase, reference = ("entry", grasp) if grasp is not None else approach
     return grasp_issue(reference, kin.tcp(pose), pose[:3, :3], joint_gap_mm(gap), phase=phase)
+
+
+def _explain_entry(result, specs, start, end, details, spans):
+    """Compare the first blocked interval with pad fit on this segment only.
+
+    The sweep bounds *possible* collision, not a safe waypoint. Project the
+    actual FK poses along the final pointing axis, never a fraction of the
+    action count (dual-arm segments may have different durations).
+    """
+    collision = result.get("collision") or {}
+    arm = collision.get("arm")
+    section = collision.get("hand_section")
+    for side, command in specs.items():
+        if refusal := command.get("_entry_refusal"):
+            result["reason"] += f" Also blocked for {side}: " + refusal.split(". ")[0] + "."
+    if not section or arm not in details:
+        return
+    spec = specs[arm]
+    grasp = spec.get("grasp")
+    if not grasp:
+        return
+    result["reason"] += f" [{section}]"
+    if details[arm]["path"] != "line":
+        return
+    initial, final = kin.fk(arm, start[arm]), kin.fk(arm, end[arm])
+    rotation = final[:3, :3]
+    axis = rotation[:, 0]
+    origin, target = kin.tcp(initial), kin.tcp(final)
+    if (kin.rotation_error(initial[:3, :3], rotation) > kin.IK_ROT_TOL_DEG
+            or axis @ collision["approach_axis"] < math.cos(math.radians(kin.IK_ROT_TOL_DEG))):
+        return
+    delta = np.array([target, collision["tcp_xyz"]]) - origin
+    travel = delta @ axis
+    if (travel[0] <= 0 or travel[1] < -1e-6 or travel[1] > travel[0] + 1e-6
+            or np.linalg.norm(delta - np.outer(travel, axis), axis=1).max() > kin.IK_POS_TOL_M):
+        return
+    window = grasp_advance_mm(grasp, target, rotation)
+    required = grasp_required_gap_mm(grasp, target, rotation)
+    if math.isfinite(required) and required > MAX_GAP_MM + 1e-8:
+        result["reason"] += (f" Requires {required:.2f} mm gap (max {MAX_GAP_MM:g} mm). "
+                             "Recenter or change grip.")
+        return
+    if window is None or not math.isfinite(required):
+        return
+    planned, limit = travel * 1000
+    minimum, maximum = (planned + d for d in window)
+    available = joint_gap_mm(min(spans[arm]))
+    if maximum < 0 or minimum > maximum:
+        return
+    minimum = max(0., minimum)
+    limit = max(0., limit) if collision["path_progress"] > 0 else 0.
+    note = f" Advance from segment start: blocked ~{limit:.1f} mm, pads need >={minimum:.1f} mm."
+    if limit == 0.:
+        status = "blocked_at_start"
+        note += " Check starting clearance."
+    elif required > available + 1e-8:
+        status = "insufficient_gap"
+        note += f" Need {required:.2f} mm gap. Recenter or change grip."
+    elif limit <= minimum:
+        status = "blocked_before_contact"
+        note += " Change approach or grip."
+    elif limit - minimum <= collision["sweep_margin_mm"] + .001:
+        status = "insufficient_margin"
+        note += " No reliable depth margin. Change approach or grip."
+    elif any(r.get("_entry_refusal") for r in specs.values()):
+        status = "entry_refused"
+    else:
+        status = "check_shorter_entry"
+        note += " Preview a shorter entry with margin."
+    collision["entry"] = dict(status=status, blocked_at_mm=round(float(limit), 3),
+                              min_advance_mm=round(float(minimum), 3),
+                              max_pad_advance_mm=round(float(maximum), 3),
+                              required_gap_mm=round(float(required), 3))
+    result["reason"] += note
 
 
 def move_pose(
@@ -736,7 +823,7 @@ def move_pose(
         joints[arm] = way
         grips = {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
                  for a in ARMS}
-        issue = _observed_issue(state, joints, grips, scene, contact,
+        issue = _observed_issue(primitives, state, joints, grips, scene, contact,
                                 _segment(i, len(ways)), previous)
         return joints, issue
 
@@ -894,7 +981,7 @@ def grip(
         primitives._check_cancelled()
         if _has_scene(scene) or contact is not None:
             targets = {a: command if a == arm else _keep(primitives, state, a) for a in ARMS}
-            issue = _observed_issue(state, joints, targets, scene, contact)
+            issue = _observed_issue(primitives, state, joints, targets, scene, contact)
             if issue:
                 return dict(arm=arm, opening=last, blocked=True, reason=str(issue),
                             error=str(issue), steps_used=steps, **_collision(issue))
@@ -976,6 +1063,47 @@ class _RouteProjection:
                     self._holds[arm] = target[arm], previous if command is None else command
 
 
+def _centered_entry(collision, obstacles, spec, rotation):
+    """One lateral correction between opposing bounds, never a clearance test.
+
+    Use the *predicted* lateral bias where the sweep first hits. Project
+    protected boxes onto the closing axis, pairing only overlapping axial
+    and transverse spans. The full path and contact checks decide the result.
+    """
+    origin = np.asarray(collision["tcp_xyz"])
+
+    def bounds(box):
+        center = (np.asarray(box["center"]) - origin) @ rotation
+        radius = (np.asarray(box["size"]) / 2 + box["margin"]) @ np.abs(rotation)
+        return center - radius, center + radius
+
+    first = obstacles.get(collision["obstacle"])
+    if first is None:
+        return None
+    lo, hi = bounds(first)
+    if lo[1] <= 0 <= hi[1]:
+        return None
+    opposite = []
+    for box in obstacles.values():
+        low, high = bounds(box)
+        if any(low[k] >= hi[k] or high[k] <= lo[k] for k in (0, 2)):
+            continue
+        if lo[1] > 0 and high[1] < 0:
+            opposite.append(high[1])
+        elif hi[1] < 0 and low[1] > 0:
+            opposite.append(low[1])
+    if not opposite:
+        return None
+    left, right = (max(opposite), lo[1]) if lo[1] > 0 else (hi[1], min(opposite))
+    if (right - left) * 1000 <= collision["hand_section_width_mm"]:
+        return None
+    offset = (left + right) / 2
+    xyz = (np.asarray(spec["xyz"]) + offset * rotation[:, 1]).round(6)
+    if np.linalg.norm(xyz - spec["xyz"]) < 1e-6:
+        return None
+    return xyz.tolist()
+
+
 def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None,
                   contact=None, projection=None, loaded_arms=()):
     checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact, loaded_arms=loaded_arms)
@@ -988,6 +1116,34 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     source = projection if projection is not None else primitives
     state = projection.state if projection is not None else primitives._last_obs["state"]
     specs = {"left": left, "right": right}
+    collision = result.get("collision") or {}
+    entry = collision.get("entry") or {}
+    side = collision.get("arm")
+    if (entry.get("status") in ("blocked_before_contact", "insufficient_margin")
+            and collision["hand_section"].startswith("finger_") and not handoff
+            and not any(s.get("_entry_refusal") for s in specs.values())
+            and side not in loaded_arms and side not in getattr(source, "_holds", {})
+            and side not in getattr(source, "_uncertain_grips", {})
+            and side not in (scene or {}).get("payloads", {})):
+        spec = specs[side]
+        rotation, _ = kin.requested_orientation(
+            kin.fk(side, _joints(state, side))[:3, :3], spec.get("pitch"), spec.get("yaw"), spec.get("roll"))
+        xyz = _centered_entry(collision, scene["obstacles"], spec, rotation)
+        if xyz is not None:
+            command = spec.get("opening", _command(spec.get("gripper", 0)))
+            if command is None:
+                command = _keep(source, state, side)
+            gap = joint_gap_mm(min(_opening(state, side), command))
+            if not grasp_issue(spec["grasp"], xyz, rotation, gap):
+                proposed = {**specs, side: {**spec, "xyz": xyz}}
+                trial = _pair(primitives, start_joints, **proposed,
+                              projection=_RouteProjection(source, state), **checks)
+                if trial["feasible"] and trial["predicted_reached"]:
+                    entry["centered_xyz"] = xyz
+                    result["reason"] = result["reason"].removesuffix(" Change approach or grip.") + (
+                        f" Centering {side} xyz={xyz} passes this segment. Keep gap and contacts. "
+                        "Preview the revised route.")
+                    return result
     alternative_rolls = {}
     for arm, spec in specs.items():
         if ("xyz" not in spec or arm in loaded_arms or arm in getattr(source, "_holds", {})
@@ -1044,7 +1200,7 @@ def _pickup_exit(primitives, state, start_joints, pose, pickup, loaded_arms):
     return target[:3, :3], joints, report
 
 
-def _start_transport(projection, scene, pickup, exit_pose):
+def _start_transport(primitives, projection, scene, pickup, exit_pose):
     """Check the exit posture with its load, then continue through ordinary route checks."""
     from .layout_geometry import attach_pickup
 
@@ -1056,7 +1212,7 @@ def _start_transport(projection, scene, pickup, exit_pose):
     grips = {a: pickup["opening"] if a == arm else None for a in ARMS}
     projection.advance(joints, grips, (arm,))
     spans = {a: (_opening(projection.state, a), _keep(projection, projection.state, a)) for a in ARMS}
-    issue = kin.pair_path_issue(joints, joints, spans, scene=scene)
+    issue = _path_issue(primitives, joints, joints, spans, scene=scene)
     if issue:
         return dict(feasible=False, predicted_reached=False, reason=f"Pickup exit: {issue}", **_collision(issue))
     return report
@@ -1095,7 +1251,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
             if pickup and index == 0:
-                result = _start_transport(projected, local_scene, pickup, exit_pose)
+                result = _start_transport(primitives, projected, local_scene, pickup, exit_pose)
             else:
                 result = _preview_pair(primitives, start_joints, **segment, scene=local_scene,
                                        projection=projected, loaded_arms=loaded_arms)
@@ -1174,10 +1330,13 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     planned_spans = spans(state)
     for i, target in enumerate(targets, 1):
         primitives._check_cancelled()
-        issue = kin.pair_path_issue(previous, target, planned_spans, scene=scene, contact=contact,
-                                    progress=_segment(i - 1, len(targets)))
+        issue = _path_issue(primitives, previous, target, planned_spans, scene=scene, contact=contact,
+                            progress=_segment(i - 1, len(targets)))
         if issue:
-            return refused(issue, f"planned step {i}: ")
+            result = refused(issue, f"planned step {i}: ")
+            if preview:
+                _explain_entry(result, specs, start, targets[-1], details, planned_spans)
+            return result
         previous = target
 
     if close_at_target is not None:
@@ -1188,8 +1347,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         if np.linalg.norm(planned_tcp - specs[arm]["xyz"]) > .002:
             return refused("receiver IK misses the requested handoff position by more than 2 mm")
         stroke = {**planned_spans, arm: (0., max(planned_spans[arm]))}
-        issue = kin.pair_path_issue(targets[-1], targets[-1], stroke, scene=scene,
-                                    contact=contact, progress=(1., 1.))
+        issue = _path_issue(primitives, targets[-1], targets[-1], stroke, scene=scene,
+                            contact=contact, progress=(1., 1.))
         if issue:
             return refused(issue, "receiver closure at target: ")
 
@@ -1234,8 +1393,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         target = targets[index]
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
-        issue = kin.pair_path_issue(actual, target, spans(state), scene=scene, contact=contact,
-                                    progress=_segment(index, len(targets)))
+        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
+                            progress=_segment(index, len(targets)))
         if issue:
             reason = issue
             break
@@ -1376,8 +1535,8 @@ def home(
 
     def check(previous, target, i):
         spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-        return kin.pair_path_issue(previous, target, spans, avoid=avoid, scene=scene,
-                                    progress=_segment(i - 1, len(path)))
+        return _path_issue(primitives, previous, target, spans, avoid=avoid, scene=scene,
+                           progress=_segment(i - 1, len(path)))
 
     previous = {a: _joints(state, a) for a in ARMS}
     collision = {}

@@ -1,4 +1,4 @@
-"""Exercise head-view evidence through the same motion dispatch as a wrist check."""
+"""Check support from delivered views through the actual motion dispatch."""
 
 import numpy as np
 import pytest
@@ -54,6 +54,71 @@ def test_flat_release_requires_explicit_current_delivered_head_edges(placement):
     assert scene.step_count == 0
     with pytest.raises(ContactEvidenceRequired):
         robot.contact_check("right", "insert", **args)
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("split", [False, True])
+def test_flat_release_uses_working_views_without_moving_observer(placement, arm, split):
+    robot, scene, _ = placement
+    scene.grip[arm] = .3
+    state = robot.state()
+    wrist = f"cam_{arm}_wrist"
+    cameras = {"near": "cam_head" if split else wrist, "far": wrist}
+    host = robot._backend.toolkit.state
+    host.on_delivery([dict(step=state.step, images=dict.fromkeys(cameras.values()))])()
+    tcp = np.array(state.arm(arm).tcp_pos)
+    edges = {"near": robot.project(tcp - [0, .015, 0], cameras["near"]),
+             "far": robot.project(tcp + [.015, 0, 0], wrist)}
+    before = dict(scene.joints)
+    result = robot.contact_check(arm, "release", step=state.step, camera=cameras if split else wrist,
+                                 edges=edges, flat_support=True)
+    assert result["status"] == "ready" and scene.step_count == 0
+    if split:
+        cameras.clear()
+        assert robot._ledger.records[-1].kwargs["camera"] == {"near": "cam_head", "far": wrist}
+    assert robot.set_gripper(arm, robot.OPEN).opening == pytest.approx(1.)
+    assert scene.joints == before
+
+
+@pytest.mark.parametrize("error", ["undelivered", "unknown", "missing", "extra", "duplicate", "wrong"])
+def test_split_support_rejects_bad_evidence_without_preserving_open(placement, error):
+    robot, scene, marks = placement
+    args = marks()
+    robot.contact_check("right", "release", **args)
+    cam = "cam_right_wrist"
+    if error != "undelivered":
+        robot._backend.toolkit.state.on_delivery([dict(step=0, images={cam: None})])()
+    cameras = {"near": "cam_head", "far": cam}
+    far = np.array(robot.state().right.tcp_pos) + [0, -.015 if error == "duplicate" else .015, 0]
+    args["edges"]["far"] = robot.project(far, cam)
+    if error == "unknown":
+        cameras["far"] = "unavailable"
+    elif error == "missing":
+        del cameras["far"]
+    elif error == "extra":
+        cameras["other"] = "cam_head"
+    elif error == "wrong":
+        args["edges"]["far"] = [10, 10]
+    with pytest.raises(ContactEvidenceRequired):
+        robot.contact_check("right", "release", **{**args, "camera": cameras})
+    with pytest.raises(ContactEvidenceRequired, match="cam_head and cam_right_wrist first") as error_info:
+        robot.set_gripper("right", robot.OPEN)
+    assert "using current views" in str(error_info.value) and "observer" not in str(error_info.value)
+    assert scene.step_count == 0
+
+
+def test_wrist_mark_above_support_cannot_use_oversized_load_sphere(placement):
+    robot, scene, marks = placement
+    args = marks()
+    cam = "cam_right_wrist"
+    robot._backend.toolkit.state.on_delivery([dict(step=0, images={cam: None})])()
+    robot.payload("right", [.18, .036, .136], [.02, 0., .015], margin=.001)
+    args["camera"] = {"near": "cam_head", "far": cam}
+    for rc in [(10, 10), (10, 630), (470, 10), (470, 630)]:
+        args["edges"]["far"] = rc
+        with pytest.raises(ContactEvidenceRequired, match="support for far"):
+            robot.contact_check("right", "release", **args)
+    assert scene.step_count == 0
 
 
 def test_flat_release_checks_each_widening_after_a_precision_pick(placement):
@@ -255,6 +320,6 @@ def test_flat_release_cannot_authorize_moving_open_or_handoff(placement):
     with pytest.raises(ContactEvidenceRequired, match="handoff") as exc:
         robot.contact_check("right", "release", **marks())
     assert "flat_support=True" not in str(exc.value)
-    with pytest.raises(ContactEvidenceRequired, match="opposite-wrist"):
+    with pytest.raises(ContactEvidenceRequired, match="Current contact evidence required"):
         robot.transfer("right", "release", evidence="receiver spans both faces", confirmed=True)
     assert scene.step_count == before

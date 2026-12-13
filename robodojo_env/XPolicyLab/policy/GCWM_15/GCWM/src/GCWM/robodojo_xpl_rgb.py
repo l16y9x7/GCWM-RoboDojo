@@ -410,6 +410,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         error_mm=e) here or on the final entry pose. p,q are opposing stable
         contact points in world metres. w is the widest upper span along closure.
         e covers position and centring uncertainty. Re-measure after a shift.
+        For measured flat strips, p,q can instead mark both near-edge centres.
+        Add surface_mm=dict(along=[dx,dy,dz], height=h) to grasp with the common
+        near-to-far world vector and full usable transverse extent in mm.
         Use aligned=False when visibility or alignment is uncertain, and
         cancel=True when abandoning the grasp.
         """
@@ -980,7 +983,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return result
 
     def _flat_support_allowed(self, arm, step):
-        """Keep precision fits and both participants in a handoff on wrist evidence."""
+        """A fit or a handoff cannot use the flat placement shortcut."""
         fits = (
             self._fit_grasps, self._held_points, self._insert_pairs, self._insert_corridors,
             self._alignment, self._pair_references, self._release_supports, self._slipped_grasps,
@@ -993,14 +996,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     @motion_command
     def contact_check(self, arm, purpose, *, step=None, camera=None, edges=None,
                       flat_support=False) -> dict:
-        """Arm a 'release' or 'insert'. Before acting, mark each needed
-        contact edge in the delivered opposite wrist image at this numbered step.
-        edges maps distinct feature names to original (row, col) pixels. Include
-        all registered mating pairs. Submit only if you see the required relation.
-        For an unobstructed flat placement only, use 'release', camera='cam_head'
-        and flat_support=True. Mark at least two separate visible support edges,
-        including the far edge, then open in place. Fits and handoffs need the wrist.
-        If an edge is hidden, keep the grip and reposition a free wrist first.
+        """Verify visible contacts for 'release' or 'insert' at the current step.
+        Use the head and working wrist first. camera is one delivered camera name
+        or a mapping from each edge name to its camera. edges maps the same names
+        to original (row, col) pixels. Include every registered mating pair.
+        On a clear flat support, use flat_support=True and mark at least two
+        separate support edges including the far edge, then open in place.
+        Move an empty, unassigned wrist only for a hidden precision contact.
         """
         import numpy as np
 
@@ -1024,27 +1026,28 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if type(flat_support) is not bool:
             refuse("flat_support must be True or False", argument_error=True)
         if flat_support and not flat_allowed:
-            refuse("Flat support cannot verify a precision fit or handoff. Use the opposite wrist")
+            refuse("Flat support cannot verify a precision fit or handoff. Mark all required contacts")
         if purpose == "insert":
             self._fit_grasps.add(arm)
         if step is None and camera is None and edges is None and not flat_support:
             if purpose == "release":
                 self._pause_open(arm)
             return dict(status="awaiting_evidence", arm=arm, purpose=purpose, step=state.step)
-        opposite = "cam_right_wrist" if arm == "left" else "cam_left_wrist"
         if type(step) is not int or step != state.step:
             refuse("Use the current numbered action step")
-        expected = "cam_head" if flat_support else opposite
-        if camera != expected:
-            refuse(f"The observing camera for this arm is {expected}")
-        try:
-            image = self.image(expected, step=step)  # Available only after delivery to the model.
-        except (ValueError, OSError) as exc:
-            refuse(str(exc))
         if (not isinstance(edges, dict) or not edges
                 or any(not isinstance(k, str) or not k.strip() for k in edges)):
             refuse("Mark each visible contact edge by name and original (row, col)",
                    argument_error=True)
+        sources = dict(camera) if isinstance(camera, dict) else dict.fromkeys(edges, camera)
+        if (sources.keys() != edges.keys()
+                or any(not isinstance(cam, str) or cam not in self.CAMERAS for cam in sources.values())):
+            refuse("Use a camera name or map every edge name to its camera", argument_error=True)
+        # Retain the original single observing-wrist check. A new flat support
+        # judged from the head or carrying wrist needs the full footprint check.
+        if flat_allowed and not flat_support and any(
+                cam in ("cam_head", f"cam_{arm}_wrist") for cam in sources.values()):
+            refuse("For an ordinary placement mark the support edges with flat_support=True")
         if flat_support:
             names = {" ".join(k.split()).casefold() for k in edges}
             if len(names) < 2 or len(names) != len(edges):
@@ -1052,33 +1055,40 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         required = self._insert_pairs.get(arm, ())
         if missing := set(required).difference(edges):
             refuse(f"Missing registered contacts: {', '.join(sorted(missing))}")
+        anchors = [state.arm(arm).tcp_pos]
+        if arm in self._held_points:
+            tip = self.held_tip(arm)
+            if "xyz" in tip:
+                anchors.append(tip["xyz"])
+        views, shapes = {}, {}
+        for cam in dict.fromkeys(sources.values()):
+            try:
+                # Only pixels delivered for this endpoint may authorize contact.
+                height, width = shapes[cam] = self.image(cam, step=step).shape[:2]
+            except (ValueError, OSError) as exc:
+                refuse(str(exc))
+            view = views[cam] = self._view(cam, step)
+            rows, cols, depths = view.project(np.asarray(anchors))
+            if not np.any((depths > 0) & (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)):
+                refuse(f"The working gripper and its registered tip are outside the observer image ({cam})")
         marks = {}
         for label, rc in edges.items():
+            cam = sources[label]
             try:
                 point = np.asarray(rc)
             except (TypeError, ValueError):
                 refuse("Use finite (row, col) pixels within the original image",
                        argument_error=True)
             if (point.shape != (2,) or point.dtype.kind not in "iuf" or not np.isfinite(point).all()
-                    or np.any(point < 0) or np.any(point >= image.shape[:2])):
+                    or np.any(point < 0) or np.any(point >= shapes[cam])):
                 refuse("Use finite (row, col) pixels within the original image",
                        argument_error=True)
+            if any(sources[other] == cam and np.max(np.abs(point - pixel)) <= 4.
+                   for other, pixel in marks.items()):
+                refuse("Mark the distinct contacts separately")
             marks[label] = tuple(float(v) for v in point)
-        pixels = np.asarray(list(marks.values()))
-        if any(np.any(np.max(np.abs(pixels[:i] - rc), axis=1) <= 4.)
-               for i, rc in enumerate(pixels) if i):
-            refuse("Mark the distinct contacts separately")
-        anchors = [state.arm(arm).tcp_pos]
-        if arm in self._held_points:
-            tip = self.held_tip(arm)
-            if "xyz" in tip:
-                anchors.append(tip["xyz"])
-        view = self._view(expected, step)
-        rows, cols, depths = view.project(np.asarray(anchors))
-        height, width = image.shape[:2]
-        if not np.any((depths > 0) & (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)):
-            refuse("The working gripper and its registered tip are outside the observer image")
-        witness = ContactWitness(step, self._grasp_epoch(), view, marks, flat_support=flat_support)
+        by_label = {label: views[cam] for label, cam in sources.items()}
+        witness = ContactWitness(step, self._grasp_epoch(), by_label, marks, flat_support=flat_support)
         corridor = self._insert_corridors.get(arm)
         seated = self._release_supports.get(arm) if purpose == "release" else None
         supports = required if purpose == "release" else ()
@@ -1092,7 +1102,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if issue:
             refuse(issue)
         self._contact_evidence[arm, purpose] = witness
-        args = dict(arm=arm, purpose=purpose, step=step, camera=camera, edges=marks)
+        args = dict(arm=arm, purpose=purpose, step=step,
+                    camera=sources if isinstance(camera, dict) else camera, edges=marks)
         if flat_support:
             args["flat_support"] = True
         record = self._ledger.open("contact_check", args, stateful=False)
@@ -1110,15 +1121,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         issue = None
         if (not evidence or (evidence.step, evidence.epoch) != (step, self._grasp_epoch())
                 or not set(labels).issubset(evidence.marks)):
-            issue = "Current opposite-wrist evidence required"
-            if flat_allowed:
-                issue += " by default"
+            issue = "Current contact evidence required"
         elif evidence.flat_support:
             # Even without motion a new insertion preview or payload edit can
-            # change what these head-camera marks would authorize.
+            # change what these marks would authorize.
             if not flat_allowed:
-                issue = ("Flat support only permits opening in place. "
-                         "Use the opposite wrist for a precision fit or handoff")
+                issue = "Flat support only permits opening in place, outside a precision fit or handoff"
             else:
                 wrist = state.arm(arm)
                 payload = self.scene()["payloads"].get(arm)
@@ -1140,8 +1148,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                      direction=None, tolerance=None, axial_tolerance=None,
                      pixel_error_px=2.) -> dict:
         """Plan a free-wrist view of the contact and any additional world landmarks.
-        Both cameras must frame all points. Inspect actual visibility after a feasible
-        move_both(**result["move_both"]). Projection alone cannot resolve occlusion.
+        Use an empty, unassigned hand only for a hidden precision contact.
+        Both cameras must frame all points. A feasible
+        path with insufficient precision returns diagnostics without move_both.
+        Check actual visibility after moving. Projection cannot resolve occlusion.
         Give the work direction and lateral tolerance in metres for precision planning.
         Adjacent extra points form additional feature pairs. A final odd point only
         needs to be in frame. The optional axial tolerance is also in metres.
@@ -1159,8 +1169,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 raise ValueError("Pass a nonzero direction together with tolerance")
         if arm in self._loaded_arms() or arm in self.scene()["payloads"]:
             return dict(feasible=False, precision_ok=False,
-                        reason="Observer hand is supporting a load. Keep its pose. Use the current "
-                               "view, a free wrist or secure one load before taking another view.")
+                        reason="Observer hand is supporting a load. Keep its pose and use current views.")
         if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
             raise ValueError("Use a distinct stationary reference camera")
         landmarks = (tip_xyz, surface_xyz, *also_frame)

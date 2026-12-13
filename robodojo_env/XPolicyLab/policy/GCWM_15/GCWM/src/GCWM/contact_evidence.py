@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
 
@@ -14,30 +15,69 @@ from .hosts import robodojo_kinematics as kin
 class ContactWitness:
     step: int
     epoch: tuple
-    view: object
+    views: dict  # Each label keeps the camera geometry that supplied its pixel.
     marks: dict
     flat_support: bool = False
 
-    def _matches(self, mark, xyz, radius):
+    def _matches(self, label, xyz, radius):
         """Distance from this sight line to an expected world point, allowing pixel rounding."""
-        row, col, depth = self.view.project(np.asarray(xyz))
+        view = self.views[label]
+        row, col, depth = view.project(np.asarray(xyz))
         if depth <= 0:
             return False
-        if not (0 <= row < self.view.shape[0] and 0 <= col < self.view.shape[1]):
+        if not (0 <= row < view.shape[0] and 0 <= col < view.shape[1]):
             return False
         # A 2 px marking allowance per coordinate, plus the point's spatial uncertainty.
-        ray = self.view.rays(*mark)
-        delta = np.subtract(xyz, self.view.pos)
+        ray = view.rays(*self.marks[label])
+        delta = np.subtract(xyz, view.pos)
         separation = np.linalg.norm(np.cross(delta, ray)) / np.linalg.norm(ray)
-        return separation <= radius + 2 * depth * np.hypot(1 / self.view.fx, 1 / self.view.fy)
+        return separation <= radius + 2 * depth * np.hypot(1 / view.fx, 1 / view.fy)
+
+    def _hits_payload(self, label, centre, rotation, payload, grip_z):
+        """For flat support, intersect the load box at or below the grip."""
+        view = self.views[label]
+        _, _, depth = view.project(centre)
+        if depth <= 0:
+            return False
+        padding = payload["margin"] + 2 * depth * np.hypot(1 / view.fx, 1 / view.fy)
+        half = np.asarray(payload["size"]) / 2 + padding
+        start = (view.pos - centre) @ rotation
+        direction = view.rays(*self.marks[label])
+        ray = direction @ rotation
+        active = np.abs(ray) > 1e-12
+        if np.any(np.abs(start[~active]) > half[~active]):
+            return False
+        low = (-half[active] - start[active]) / ray[active]
+        high = (half[active] - start[active]) / ray[active]
+        enter = np.minimum(low, high).max(initial=0.)
+        leave = np.maximum(low, high).min()
+        # A conservative load box can enclose its own camera. Rays that only
+        # clip the box above the fingers say nothing about support below it.
+        lowest = view.pos[2] + min(direction[2] * enter, direction[2] * leave)
+        return enter <= leave and lowest <= grip_z + padding
+
+    def _same_support(self, a, b, regions):
+        """Do two different views plausibly mark the very same point on this load?"""
+        va, vb = self.views[a], self.views[b]
+        if va is vb:
+            return False  # Already checked in image coordinates.
+        ra, rb = va.rays(*self.marks[a]), vb.rays(*self.marks[b])
+        depths, _, rank, _ = np.linalg.lstsq(np.column_stack([ra, -rb]), vb.pos - va.pos, rcond=None)
+        if rank < 2:
+            return self._matches(a, vb.pos + rb, 0.)
+        if min(depths) <= 0:
+            return False
+        point = (va.pos + depths[0] * ra + vb.pos + depths[1] * rb) / 2
+        return (any(np.linalg.norm(point - centre) <= radius for centre, radius in regions)
+                and self._matches(a, point, 0.) and self._matches(b, point, 0.))
 
     def check_named(self, labels, entries):
-        """Match every required mark to its own fixed entrance in this wrist view."""
+        """Match every required mark to its own fixed entrance in its submitted view."""
         if len(labels) != len(entries):
             return "Remeasure all registered entrances before checking contact"
         for label, (point, radius) in zip(labels, entries, strict=True):
-            if not self._matches(self.marks[label], point, radius):
-                return f"Mark the visible entrance for {label} in the opposite wrist image"
+            if not self._matches(label, point, radius):
+                return f"Mark the visible entrance for {label} in its selected image"
         return None
 
     def check_entries(self, corridor, labels, reference=None):
@@ -57,29 +97,37 @@ class ContactWitness:
                 labels = labels[:1]  # Only the reference is known before measurement.
         if labels:
             return self.check_named(labels, entries)
-        if not any(self._matches(mark, *entries[0]) for mark in self.marks.values()):
-            return "Mark the intended entrance in the opposite wrist image"
+        if not any(self._matches(label, *entries[0]) for label in self.marks):
+            return "Mark the intended entrance in a clear current image"
         return None
 
     def check_region(self, wrist, anchors, payload, *, required=()):
         """Before a target exists, check proximity only. Recheck the entry before dispatch."""
         if self.flat_support:
             # A clear support needs multiple visible edges. A single plausible mark
-            # cannot vouch for the rest of the footprint in the head image.
+            # cannot vouch for the rest of the footprint.
             required = self.marks
         # Each finger is at most half a full span from the grip centre.
         regions = [(point, MAX_GAP_MM / 2000) for point in anchors]
         if payload:
-            centre = wrist.tcp_pos + kin.rot_from_quat(wrist.eef_quat) @ payload["offset"]
+            rotation = kin.rot_from_quat(wrist.eef_quat)
+            centre = wrist.tcp_pos + rotation @ payload["offset"]
             regions.append((centre, np.linalg.norm(payload["size"]) / 2 + payload["margin"]))
 
-        def near(mark):
-            return any(self._matches(mark, *region) for region in regions)
+        def near(label):
+            # The bounding sphere of a long load can fill the entire wrist image.
+            if self.flat_support and payload:
+                return (any(self._matches(label, *region) for region in regions[:-1])
+                        or self._hits_payload(label, centre, rotation, payload, wrist.tcp_pos[2]))
+            return any(self._matches(label, *region) for region in regions)
 
         for label in required:
-            if not near(self.marks[label]):
+            if not near(label):
                 return f"Mark the support for {label} near the working hand, tip or payload"
-        if not required and not any(near(mark) for mark in self.marks.values()):
+        if self.flat_support and any(self._same_support(a, b, regions)
+                                     for a, b in combinations(self.marks, 2)):
+            return "Mark separate support edges. Two views of one contact count only once"
+        if not required and not any(near(label) for label in self.marks):
             return "No marked contact near the working hand, registered tip or payload"
         return None
 
@@ -123,8 +171,8 @@ class SeatedContacts:
             issue = witness.check_named(labels, self.entries)
             if issue:
                 return issue
-        elif not any(witness._matches(mark, *self.entries[0]) for mark in witness.marks.values()):
-            return "Mark the visible entrance in the opposite wrist image"
+        elif not any(witness._matches(label, *self.entries[0]) for label in witness.marks):
+            return "Mark the visible entrance in a clear current image"
 
         issue = self.pose_issue(wrist, registration)
         if not issue:

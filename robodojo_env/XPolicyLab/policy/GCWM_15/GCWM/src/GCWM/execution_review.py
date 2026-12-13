@@ -12,6 +12,11 @@ from .arms import ArmResult
 from .milestone_status import review_reason
 
 
+_VIEW_RULE = (
+    "Check existing views first. Recommend moving the other wrist only for a hidden "
+    "precision contact and only if that hand is empty and unassigned. "
+)
+
 REVIEW_PROMPT = (
     "Check the actor's assumption against the montage and measurements. Cite the frame if legible. "
     "If the outcome holds, advise continuing. Otherwise name the discrepancy, one alternative "
@@ -19,8 +24,8 @@ REVIEW_PROMPT = (
     "If the plan no longer fits, propose a revision or prerequisite for the affected ID and "
     "preserve the requested outcome. Compare the affected hand and load over the same stroke. "
     "If their travel differs, check rotation, slip or obstruction. When aligned or in contact, "
-    "preserve the load's pose unless evidence requires adjustment. Name any hidden contact "
-    "and a view that keeps the loaded wrist still. "
+    "preserve the load's pose unless evidence requires adjustment. Keep the loaded wrist still "
+    f"for observation. {_VIEW_RULE}"
     'Use at most 75 words. Return {"advice":"...","failure":null}. For an observed failure, '
     'set failure to {"approach":"method and conditions","evidence":"observed outcome",'
     '"retry_if":"material change","repeat_of":null}. For a repeat under the same conditions, '
@@ -33,7 +38,7 @@ MILESTONE_PROMPT = (
     "If jaw opening matters, compare the specified hand's measured opening (state.left_gripper "
     "or state.right_gripper) with the task requirement. Release alone cannot prove full opening. "
     "For a multi-contact fit, check each contact and, where relevant, depth and tilt at both "
-    "ends. For a hidden edge, request a view that exposes it. Use approach_gap "
+    f"ends. {_VIEW_RULE}For a hidden edge, request a view that exposes it. Use approach_gap "
     "on visible matching landmarks. Never assume the height being measured. "
     "Decide when clear. If needed, use read-only tools for up to two rounds, at most four calls "
     "per round. Batch independent checks. Measure on original pixels from the same step. "

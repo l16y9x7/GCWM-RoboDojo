@@ -103,14 +103,16 @@ class ContactEvidenceRequired(VisualEvidenceRequired):
 
     def __init__(self, arm: str, purpose: str, step: int, reason: str, *,
                  argument_error: bool = False, flat_allowed: bool = False):
-        wrist = "cam_right_wrist" if arm == "left" else "cam_left_wrist"
-        hint = ("Keep the grip. Use the current view or reposition a free wrist. "
-                "Never turn a load for a camera view. "
+        flat = flat_allowed and purpose == "release"
+        option = ", flat_support=True" if flat else ""
+        hint = (f"Keep the grip. Check cam_head and cam_{arm}_wrist first. "
                 f"Call robo.contact_check('{arm}', '{purpose}', step={step}, "
-                f"camera='{wrist}', edges=...) with visible contact pixels.")
-        if flat_allowed and purpose == "release":
-            hint += (" For clear, ordinary flat support only, camera='cam_head', flat_support=True "
-                     "with two visible support edges is also valid.")
+                f"camera=cam, edges=marks{option}). Use one camera or map each mark to its camera. ")
+        if flat:
+            hint += "For flat placement, mark two support edges including the far edge using current views."
+        else:
+            hint += ("Only for a hidden precision contact, use an empty, unassigned hand "
+                     "as an observer. Never turn a load for a camera view.")
         super().__init__(arm, step, f"{reason}. {hint}", argument_error=argument_error)
 
 
