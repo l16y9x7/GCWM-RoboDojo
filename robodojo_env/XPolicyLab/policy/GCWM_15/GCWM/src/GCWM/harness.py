@@ -515,6 +515,9 @@ in Python. Combine independent outcomes only when the same evidence confirms bot
 - `id` is assigned by the plan and stays the same across revisions.
 - `target` states what must be true.
 - `evidence` describes what you would observe to confirm the target.
+- Keep each required distance and its units in its own outcome. After release
+  and withdrawal, check for shifts. For bounded gaps, measure the actual edges
+  with `approach_gap` at the current step. The reviewer can reuse that result.
 - `status` is `pending`, `active` or `completed`.
 
 Report the initial list once, then only changed milestones by ID and status.

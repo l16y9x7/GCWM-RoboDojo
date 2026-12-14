@@ -2,6 +2,8 @@
 
 import numpy as np
 
+UNRESOLVED_SIGN = "Gap is within the estimated pixel error"
+
 
 def _points(value, size):
     a = np.asarray(value, dtype=float)
@@ -159,7 +161,7 @@ def approach_gap(observations, direction, pixel_error_px):
                   lateral_offset_m=float(np.linalg.norm(lateral)),
                   lateral_delta_xyz=lateral.tolist())
     if abs(gap) <= error:
-        return {**result, "status": "unknown", "reason": "Gap is within the estimated pixel error"}
+        return {**result, "status": "unknown", "reason": UNRESOLVED_SIGN}
     return {**result, "status": "measured"}
 
 

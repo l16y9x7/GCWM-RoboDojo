@@ -48,7 +48,7 @@ across views. Use original `rc=(row, col)` pixels.
 
 ### robo.approach_gap
   Args  Mark the same two features in 2+ originals at `step=s` with `views[camera]=[tip_rc, surface_rc]`. Give the world approach vector. Set lateral `tolerance` and optional `axial_tolerance` in metres. Use `refine=True` only for distinct matching corners. Keep `pixel_error_px` at 2 unless calibrated. Pass `previous` with `measurement_id` for the same features and direction.
-  Returns  `cameras` are selected by uncertainty. Read `gap_m` only if `result["status"] == "measured"`. Positive means ahead. Check axial `error_m` and `lateral_error_m`. With `tolerance`, `precision_ok` checks uncertainty, `alignment` checks lateral fit. Follow `next_action` if present. Use `travel` only when measured.
+  Returns  `cameras` are selected by uncertainty. Read `gap_m` only if `result["status"] == "measured"`. Positive means ahead. Check axial `error_m` and `lateral_error_m`. With `tolerance`, `precision_ok` checks uncertainty, `alignment` checks lateral fit. For a precise measured offset, `lateral_delta_xyz` points sideways from tip to target in world metres. Only correct in free space, then remeasure. Follow `next_action` if present. Use `travel` only when measured.
 
 ## Motion calls
 
@@ -160,7 +160,7 @@ within the tightest clearance. After slip or regrasp, clear and register the tip
     One pair uses `views[camera]=[tip_rc, entrance_rc]`. `refine` follows `approach_gap`.
     For multiple pairs replace `views` with `paired_views={name: {cam: [tips[name][cam], entries[name][cam]] for cam in cameras} for name in required_pairs}`. Match `contact_check` names and target the reference entrance.
     Require `lateral_offset_m + lateral_error_m <= tolerance` for every pair. The reference also needs `error_m < depth` and `error_m < gap_m + depth`.
-  Returns  On refusal read `reason` and any `next_action`. For `align` or `retreat` check `correction_reached`. For `advance` or a direct stroke check `reached`.
+  Returns  On refusal read `reason` and any `next_action`. With `views`, let `insert` handle one correction at a time. For `align` or `retreat` check `correction_reached` and remeasure all pairs before continuing. For `advance` or a direct stroke check `reached`.
 
 ### robo.home
   Args  Select one arm or `"both"`. `avoid=[(min_xyz, max_xyz), ...]` adds boxes for this call only.

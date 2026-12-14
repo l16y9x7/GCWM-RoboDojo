@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import distance_review
 from ._backend import CallRecord
 from .arms import ArmResult
 from .milestone_status import review_reason
@@ -26,6 +28,9 @@ REVIEW_PROMPT = (
     "If their travel differs, check rotation, slip or obstruction. When aligned or in contact, "
     "preserve the load's pose unless evidence requires adjustment. Keep the loaded wrist still "
     f"for observation. {_VIEW_RULE}"
+    "For a measured, precise offset, match the marked pair to the task before citing "
+    "lateral_delta_xyz (world metres toward the target) and its uncertainty. "
+    "Suggest lateral correction only in free space, then remeasure. "
     'Use at most 75 words. Return {"advice":"...","failure":null}. For an observed failure, '
     'set failure to {"approach":"method and conditions","evidence":"observed outcome",'
     '"retry_if":"material change","repeat_of":null}. For a repeat under the same conditions, '
@@ -35,6 +40,8 @@ REVIEW_PROMPT = (
 MILESTONE_PROMPT = (
     "Verify the named outcome against the observations and requested tolerances. Use before/after "
     "frames for transitions. After a route change, recheck object orientation and support. "
+    "Judge placement on the live settled view after release. Check for shift during opening "
+    "and withdrawal. Earlier views and commands cannot establish the final position. "
     "If jaw opening matters, compare the specified hand's measured opening (state.left_gripper "
     "or state.right_gripper) with the task requirement. Release alone cannot prove full opening. "
     "For a multi-contact fit, check each contact and, where relevant, depth and tilt at both "
@@ -74,7 +81,7 @@ def parse_give_up(content: str) -> tuple[str, bool | None]:
     return reason.strip()[:800], decision["approved"]
 
 
-def parse_milestone(content: str) -> tuple[str, dict | None]:
+def parse_milestone(content: str, *, distances=None, pending_release=()) -> tuple[str, dict | None]:
     try:
         decision = json.loads(content)
     except ValueError:
@@ -91,7 +98,23 @@ def parse_milestone(content: str) -> tuple[str, dict | None]:
     detail = {"verdict": verdict}
     if verdict != "approved":
         detail["next_check"] = check.strip()[:400]
-    elif "maintain" in decision:
+        return reason.strip()[:600], detail
+    # Never register a maintained condition for an unsupported approval.
+    if pending_release:
+        return "Release is incomplete for " + ", ".join(pending_release) + ".", {
+            "verdict": "insufficient_evidence",
+            "next_check": "Verify release and support at the settled endpoint.",
+        }
+    if distances is not None:
+        problem, checks = distances.validate(decision.get("distance_refs"))
+        if problem:
+            return problem, {
+                "verdict": "insufficient_evidence",
+                "next_check": "Remeasure the specified edges at the current endpoint with "
+                              "approach_gap from clear views. Keep the placement still until confirmed.",
+            }
+        detail["distance_checks"] = checks
+    if "maintain" in decision:
         fields = decision["maintain"]
         if not isinstance(fields, list) or any(
             f not in ("left_open", "right_open", "left_home", "right_home") for f in fields
@@ -305,24 +328,53 @@ def visual_request(prompt: str, context: dict, image: dict | None) -> list[dict]
     ]
 
 
-def current_measurements(records: list[CallRecord]) -> list[dict]:
-    """Use public RGB measurements taken since the most recent motion."""
+def current_measurements(records: list[CallRecord], *, step: int | None = None) -> list[dict]:
+    """Share recent actor evidence at this endpoint, including unresolved measurements."""
     found = []
+    locations = 0
     for record in reversed(records):
         if record.stateful:
             break
         if not record.ok:
             continue
-        if record.tool == "approach_gap" and record.summary.get("travel"):
-            found.append({"tool": "approach_gap", "step": record.summary["step"],
-                          "direction": record.summary.get("direction"), "travel": record.summary["travel"]})
-        elif record.tool == "locate":
+        if record.tool == "approach_gap":
+            m = record.summary
+            if record.kwargs.get("source") == "insert" or (step is not None and m.get("step") != step):
+                continue
+            # Read the ledger copy. The actor may have edited the returned dictionary.
+            fields = ("step", "status", "cameras", "direction", "gap_m", "error_m",
+                      "lateral_offset_m", "lateral_error_m", "lateral_delta_xyz",
+                      "pixel_error_px", "max_reprojection_error_px", "min_ray_angle_deg",
+                      "distinct", "distinct_views", "precision_ok", "alignment", "alignment_reason",
+                      "reason", "next_action", "travel")
+            values = {k: m[k] for k in fields if k in m}
+            for key in ("marks_rc", "requested_pixel_error_px", "direction"):
+                if key in record.kwargs:
+                    values[key] = record.kwargs[key]
+            values["refined"] = m.get("refined", False)
+            found.append({"tool": record.tool, "measurement_id": record.index, **values})
+        elif record.tool == "locate" and locations < 3:
             values = {k: record.summary[k] for k in ("found", "views", "score", "bbox", "centroid_rc",
                       "center_xyz", "top_z", "width_m", "grasp_yaw") if k in record.summary}
             found.append({"object": record.kwargs.get("text_prompt"), "camera": record.kwargs.get("camera"), **values})
-        if len(found) == 3:
-            break
-    return list(reversed(found))
+            locations += 1
+    # Resolve contradictions in chronological order on an isolated copy before
+    # compressing the evidence for the model. The ledger retains the raw fit.
+    found = deepcopy(found)
+    gaps = [m for m in reversed(found) if m.get("tool") == "approach_gap"]
+    distance_review.reconcile_measurements(gaps)
+    recent = []
+    seen = []
+    for m in found:
+        if m.get("tool") == "approach_gap":
+            if len(seen) == 3:
+                continue
+            evidence = {k: v for k, v in m.items() if k != "measurement_id"}
+            if evidence in seen:
+                continue
+            seen.append(evidence)
+        recent.append(m)
+    return list(reversed(recent))
 
 
 def review_messages(result: ArmResult, step: int, label: str | None, image: dict | None, intent: str,
@@ -349,9 +401,19 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
         "actor_intent": intent[-700:], "recent_actions": recent_actions(records, step),
         "checks": checks[-2:], "motion_evidence": evidence[:1000], "preview_history": preview_history,
     }
-    measurements = [m for m in current_measurements(records) if m.get("travel") and m.get("step") == step]
-    if measurements:
-        current["actor_marked_travel"] = measurements
+    for m in current_measurements(records, step=step):
+        if m.get("tool") != "approach_gap":
+            continue
+        if m.get("invalidated_reason"):
+            # A superseded fit can still contain obsolete alignment instructions.
+            keys = ("tool", "measurement_id", "step", "status", "direction", "invalidated_reason")
+            m = {k: m[k] for k in keys if k in m}
+        elif (m.get("status") != "measured" or m.get("alignment") != "offset"
+              or m.get("gap_m", 0) <= m.get("error_m", 0)
+              or not m.get("precision_ok") or m.get("requested_pixel_error_px", 0) < 2):
+            m.pop("lateral_delta_xyz", None)
+        key = "actor_marked_travel" if m.get("travel") else "current_rgb_measurements"
+        current.setdefault(key, []).append(m)
     if pause := result.result.get("motion_pause"):
         current["stopped_action"] = pause
         if image is None:

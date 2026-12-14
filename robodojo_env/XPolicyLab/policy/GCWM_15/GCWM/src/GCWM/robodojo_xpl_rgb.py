@@ -1358,7 +1358,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """
         result = self._measure_gap(views, direction, step=step, pixel_error_px=pixel_error_px,
                                    previous=previous, tolerance=tolerance,
-                                   axial_tolerance=axial_tolerance, refine=refine)
+                                   axial_tolerance=axial_tolerance, refine=refine, for_review=True)
         if "precision_ok" in result and (
                 not result["precision_ok"] or result["alignment"] in ("unknown", "uncertain")):
             for observer in self.ARMS:
@@ -1367,7 +1367,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return result
 
     def _measure_gap(self, views, direction, *, step, pixel_error_px, tolerance, axial_tolerance,
-                     refine, previous=None):
+                     refine, previous=None, for_review=False):
+        import numpy as np
+
         from . import geometry
         from .measurements import measure_gap
 
@@ -1393,7 +1395,27 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             prior = records[index] if type(index) is int and 0 <= index < len(records) else None
             baseline = prior.summary if prior and prior.ok and prior.tool == "approach_gap" else None
             result["travel"] = geometry.landmark_travel(baseline, result)
-        record = self._ledger.open("approach_gap", {"step": step}, stateful=False)
+        # An insert probe is captured before pair identity and slip checks. Only
+        # standalone measurements may be reused for independent verification.
+        evidence = {"step": step}
+        if for_review:
+            evidence["requested_pixel_error_px"] = float(pixel_error_px)
+            if "direction" not in result:
+                axis = np.asarray(direction, dtype=float)
+                evidence["direction"] = (axis / np.linalg.norm(axis)).tolist()
+            # A new camera may contradict the original pair before a joint fit
+            # exists. Preserve every valid input mark, even on unknown results.
+            evidence["marks_rc"] = {}
+            for name, (view, marks) in observations.items():
+                try:
+                    rc = np.asarray(marks, dtype=float)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if rc.shape == (2, 2) and np.all((rc >= 0) & (rc < getattr(view, "shape", np.inf))):
+                    evidence["marks_rc"][name] = rc.tolist()
+        else:
+            evidence["source"] = "insert"
+        record = self._ledger.open("approach_gap", evidence, stateful=False)
         record.summary = deepcopy(result)
         record.ok = True
         record.elapsed_s = time.perf_counter() - started

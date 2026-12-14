@@ -35,7 +35,8 @@ _TOOLS = {
                      "gives residual = gap − expected. Bounds reflect pixel error only. "
                      "Status describes the raw gap relative to zero.",
                      _object(dict(views=_object(dict.fromkeys(CAMERAS, _vector(2, _RC))),
-                                  direction=_XYZ, pixel_error_px=_N, expected_gap_m=_N), ["views", "direction"])),
+                                  direction=_XYZ, pixel_error_px=_N, expected_gap_m=_N,
+                                  limit_index=dict(type="integer")), ["views", "direction"])),
     "project": ("World xyz (m) to current original [row,col]. Default head.",
                 _object(dict(xyz=_XYZ, camera=_CAM), ["xyz"])),
     "intersect_plane": ("Current original [row,col] to world xyz assuming a known horizontal "

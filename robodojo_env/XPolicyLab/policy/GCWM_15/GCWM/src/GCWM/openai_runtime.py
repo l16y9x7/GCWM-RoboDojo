@@ -53,12 +53,14 @@ from typing import Any
 
 from ._backend import EVIDENCE_PAUSES
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
+from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_feedback_output
 from .execution_review import (
     GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
 )
 from .milestone_status import milestone_status, milestone_summary, review_reason
+from .release_review import release_review
 from .views import frame_label
 
 #: Retries of one chat request on transport / 5xx / 429 errors (env override).
@@ -678,7 +680,7 @@ def _parse_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
 _REVIEW_TOOL_ROUNDS = 2
 
 
-def _review_followup(robo, step, reply, tools, record, remaining):
+def _review_followup(robo, step, reply, tools, record, remaining, distances=None):
     """Keep tool results and original images in the verifier's private conversation."""
     from . import review_math, review_vision
 
@@ -718,6 +720,9 @@ def _review_followup(robo, step, reply, tools, record, remaining):
         except Exception as exc:
             result, images = {"error": _FILE_PATH.sub("<path>", str(exc))[:300]}, []
             text = json.dumps(result)
+        if distances is not None and name == "approach_gap":
+            distances.observe(args or {}, result)
+            text = json.dumps(result, ensure_ascii=False, allow_nan=False)
         record(tool=name, review_tool_call_id=key, arguments=args, result=result,
                ok="error" not in result, images=len(images))
         messages.append(dict(role="tool", tool_call_id=key, content=text))
@@ -984,14 +989,14 @@ def run_openai_agent(
                 warnings.append(f"Could not index request ID: {type(exc).__name__}")
 
     def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
-                   milestone_id: int | None = None):
+                   milestone_id: int | None = None, distances=None, pending_release=()):
         nonlocal review_requests, give_up_requests, milestone_requests
         timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
         if timeout <= 0 or over():
             return "", None
         if milestone_id is not None:
             role, start_event = "milestone_verifier", "milestone_review_start"
-            parse = parse_milestone
+            parse = partial(parse_milestone, distances=distances, pending_release=pending_release)
             milestone_requests += 1
         elif give_up:
             role, start_event = "give_up_reviewer", "give_up_review_start"
@@ -1080,6 +1085,7 @@ def run_openai_agent(
                     partial(event, "milestone_review_tool", step=step, milestone_id=milestone_id,
                             call_id=call_id, review_round=index + 1),
                     lambda: 0. if over() else min(remaining(), deadline - time.perf_counter()),
+                    distances,
                 )
             except Exception as exc:
                 event("milestone_review_tool_error", milestone_id=milestone_id, step=step,
@@ -1107,7 +1113,15 @@ def run_openai_agent(
                        "recent_actions": recent_actions(robo._ledger.records, step)}
             if item.get("recheck"):
                 context["disturbance_to_recheck"] = item["recheck"]
-            measurements = current_measurements(robo._ledger.records)
+            release = release_review(robo, item, step)
+            if release:
+                context["release_evidence"] = release
+            measurements = current_measurements(robo._ledger.records, step=step)
+            limits = distance_limits(item, context["task"])
+            distances = None
+            if limits:
+                context["distance_limits"] = limits
+                distances = DistanceReview(step, limits, measurements)
             if measurements:
                 context["current_rgb_measurements"] = measurements
             panels = payload.get("panels")
@@ -1119,6 +1133,8 @@ def run_openai_agent(
                 context["additional_panels"] = panels
             live = overview(cameras, step=step)
             prompt = MILESTONE_PROMPT
+            if distances is not None:
+                prompt += DISTANCE_PROMPT
             if item.get("recheck"):
                 prompt += " Reassess the affected outcome using evidence from after the disturbance."
             messages = visual_request(prompt, context, image_part(live))
@@ -1127,7 +1143,13 @@ def run_openai_agent(
             # Remember declined evidence for this episode, including earlier submissions.
             # A reordered dictionary is not new evidence. The key still includes the
             # target, claim, physical state, measurements and actual image bytes.
-            digest = hashlib.sha256(json.dumps(context, ensure_ascii=False, sort_keys=True,
+            evidence = dict(context)
+            if measurements:
+                evidence["current_rgb_measurements"] = [
+                    {k: v for k, v in m.items() if k not in ("measurement_id", "ref")}
+                    for m in measurements
+                ]
+            digest = hashlib.sha256(json.dumps(evidence, ensure_ascii=False, sort_keys=True,
                                                default=str).encode())
             digest.update(live)
             if extra is not None:
@@ -1139,7 +1161,8 @@ def run_openai_agent(
                 event("milestone_review_reused", call_id=call_id, milestone_id=item["id"], step=step)
             else:
                 reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
-                                            milestone_id=item["id"])
+                                            milestone_id=item["id"], distances=distances,
+                                            pending_release=release.get("pending", ()))
                 if detail and not over() and remaining() > 0:
                     decision = {"milestone_id": item["id"], "step": step,
                                 "reason": reason, **detail}

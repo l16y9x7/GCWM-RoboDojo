@@ -1,10 +1,14 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-14 · v116（v10.16） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-14 · v117（v10.17） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v117 · 2026-12-14 · 距离验收、释放后复核与测量复用
+
+公开方法签名不变。对明确的间距要求，审核器引用当前端点实测，主机核对误差和边界。普通放置保留图像验收。策略不访问评分数据。
 
 ## v116 · 2026-12-14 · 撤手、连续预检与终态复核
 
@@ -81,6 +85,10 @@
 - **回归约束** 不跨目标召回，也不在闭爪来源缺失时写入。[`test_slip_is_saved_and_recalled_only_for_the_acting_arm`](GCWM/tests/test_review_owner.py)、[`test_passive_slip_with_unreliable_closure_is_unassigned`](GCWM/tests/test_review_owner.py)。
 
 #### `run_openai_agent`
+
+- **2026-12-14 · v117 Bug 修复** 间距验收与执行纠偏现在先按相同端点、投影轴和可见标点检查矛盾，再压缩证据。补充视角推翻旧结果时，不能用旧编号批准，也不继续建议其横移向量。其他轴和不同物体的测量仍可用。[`test_unknown_does_not_discard_an_unrelated_measurement`](GCWM/tests/test_measurement_reuse.py)。
+
+- **2026-12-14 · v117** 过去测量失败后仍可凭口头估计批准。现在主模型间距用 `a<measurement_id>`，审核工具按本次间距调用顺序编号 `r1`、`r2`。多项距离用 `limit_index` 指定下标。批准时按 `distance_limits` 顺序提交 `distance_refs`。主机按真实回包生成 `distance_checks`，在记录裁决前拦截无依据的批准，拒绝时不登记 `maintain`。单改编号不算新证据。[`test_distance_review_controls_milestone_completion`](GCWM/tests/test_distance_runtime.py)。
 
 - **2026-12-14 · v116** 原先仅动作出错才复核。同一里程碑和预检目标连续三个 Python 回合只有受阻预检、无动作且无优先异常时，启用的执行复核器仅在第三轮给出替代方案。通过、动作、间隔或换目标都会中断计数。禁止当作已执行失败写入。[`test_stalled_previews_request_one_review_before_any_motion`](GCWM/tests/test_preview_stall.py)。
 
@@ -332,6 +340,10 @@
 
 `robo.approach_gap(views, direction, *, step: int, pixel_error_px: float = 2.0, previous=None, tolerance=None, axial_tolerance=None, refine=False) -> dict`
 
+- **2026-12-14 · v117 Bug 修复** 以前部分失败路径没有重投影误差，漏记了标点。现在记录所有合法输入标点，并保留实际求解视角。冲突判断使用记录副本，原始几何结果不改写。[`test_new_view_disagreement_revokes_both_approval_and_correction`](GCWM/tests/test_measurement_reuse.py)、[`test_reconcile_uses_unabridged_endpoint_before_display_limit`](GCWM/tests/test_measurement_reuse.py)。
+
+- **2026-12-14 · v117** 过去只传带 `travel` 的测量。现在审核可复用同端点最近三组不同的显式测量，包含相机、对应点、误差和失败状态。动作后失效，审核读取独立副本。仅当前方间距超过误差、精度足够且有横向偏移时向纠错模型提供世界坐标修正向量。[`test_gap_reuse_preserves_marks_and_metric_bounds_without_sharing_mutable_results`](GCWM/tests/test_measurement_reuse.py)、[`test_measurement_ends_at_motion_including_release`](GCWM/tests/test_measurement_reuse.py)、[`test_review_only_exposes_a_precise_offset_for_free_space_realignment`](GCWM/tests/test_measurement_reuse.py)。
+
 - **v101、v106** 用同一动作端点的至少两张原始 RGB 图测有符号轴向距离、横向偏差与误差。`previous` 比较同方向、同特征前后的指垫与负载位移，差值区间跨零时无法据此确认滑移。
 - **v110** 横向偏差上界在容差内才判对齐，下界超差才建议纠偏，其余先复测。默认保留 2 px，`refine=True` 仅用于清晰对应角点，至少两路可靠且所有标记视角一致才采纳。
 - **v111** 细化未提升空间精度时保留原始测量，观测矛盾时要求复测。
@@ -353,6 +365,8 @@
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-14 · v117** 提示明确使用 `views` 逐步纠偏，动作后复测所有配合点。内部探测发生在配对和滑移校验前，不能作为独立验收测量。运动、容差和接触判定保持不变。[`test_insert_probe_is_not_independent_milestone_evidence`](GCWM/tests/test_measurement_reuse.py)。
 
 - **v102、v108** 每次只推进一个阶段。最后调姿后，按同一步至少两个视角逐对核对尖端与对应入口，不能用整体中心代替。
 - **v109** 分段目标为距入口的累计深度。每段用新图确认各点进展，已登记的向内运动也须有当前接触证据。
@@ -639,6 +653,10 @@
 
 `plan.mark(name, status, *, note='')`
 
+- **2026-12-14 · v117 Bug 修复** 完成关键项仍与 `verify.check` 共用裁决。当前手在搬运中更换里程碑时，连续 KEEP 动作可追溯到上一项的抓持。另一手执行独立任务时不影响当前项。[`test_release_review_follows_continuous_carry_across_milestones`](GCWM/tests/test_release_review.py)、[`test_release_review_ignores_other_tasks_hand_during_carry`](GCWM/tests/test_release_review.py)。
+
+- **2026-12-14 · v117** 与 `verify.check` 共用当前测量及释放校验。以备注申请完成不能跳过关键项的距离验收。辅助项沿用原语义。[`test_distance_review_controls_milestone_completion`](GCWM/tests/test_distance_runtime.py)。
+
 - **2026-12-14 · v116** 完成时与 `verify.check` 同用独立验收。通过后可跟踪必须持续保持的手部终态。历史步骤不受影响。[`test_last_accepted_outcome_can_reopen_without_active_owner`](GCWM/tests/test_maintained_outcomes.py)。
 
 - **v0.9** 兼容旧脚本的状态变更入口。关键项标记完成同样需要审核批准，非关键辅助项可直接完成。已批准结果不重复审核，修改验收条件后须重新申请。
@@ -650,6 +668,12 @@
 ### `verify.check`
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='')`
+
+- **2026-12-14 · v117 Bug 修复** 释放前取证不再取消最终释放要求。明确要求全开的手按实测开度核对，沿用 0.97 阈值，无须审核器主动填写 `maintain`。只要求脱离的普通放置仍允许部分张开后撤离。[`test_release_review_keeps_target_separate_from_before_release_evidence`](GCWM/tests/test_release_review.py)、[`test_release_review_checks_live_full_open_without_maintain`](GCWM/tests/test_release_review.py)。
+- **距离与偏移** 完整读取否定比较和双边不等式，明确并列的多个距离分别要求来源。反转两点和测量轴仍属同一证据。若成功拟合且唯一未决项是符号，只能据完整误差区间确认绝对偏移容差，不能用来建议方向。[`test_distance_comparisons_keep_the_intended_bounds`](GCWM/tests/test_distance_review.py)、[`test_parallel_outcomes_need_independent_edges_even_when_axis_is_reversed`](GCWM/tests/test_distance_review.py)、[`test_uncertain_sign_only_supports_a_confirmed_absolute_offset`](GCWM/tests/test_distance_review.py)。
+
+- **2026-12-14 · v117** 只有当前端点的测量误差区间严格落在识别出的距离限制内才允许批准。缺引用、触界或同项测量矛盾均需补测。独立轴的未知结果不覆盖有效间距，普通放置保留当前图像验收。[`test_unsupported_approval_is_held_for_fresh_measurement`](GCWM/tests/test_distance_review.py)、[`test_one_inconclusive_axis_does_not_discard_an_independent_valid_gap`](GCWM/tests/test_distance_review.py)。
+- **释放复核** 按动作归属检查仍持物或未完成张开的证据。另一只手持有其他物体、已局部松开并撤离的情况不会仅因未全开被拒。[`test_release_review_uses_measured_endpoint_after_delayed_open`](GCWM/tests/test_release_review.py)、[`test_release_review_accepts_partial_open_after_withdrawal`](GCWM/tests/test_release_review.py)。
 
 - **2026-12-14 · v116** 审核可用 `maintain` 标记必须保持的单手或双手全开、归位条件。实测矛盾不能通过，后续失效重开对应 ID。未标注的物品变化仍需 `plan.recheck`。[`test_approval_cannot_override_contradictory_measured_opening`](GCWM/tests/test_maintained_outcomes.py)。
 
