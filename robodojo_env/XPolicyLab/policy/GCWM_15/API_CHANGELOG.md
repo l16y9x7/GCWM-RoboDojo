@@ -1,10 +1,16 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-14 · v117（v10.17） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-14 · v118（v10.18） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v118 · 2026-12-14 · 减少观察往返，复用撤离证据
+
+公开接口签名不变。允许在最后一个动作后用现有 `robo.show` 选择随总览一起送达的原图。复用已核验的撤离记录，区分空爪推送和持物插入。预检不自动下发动作，验收继续使用原有精度与接触要求。
+
+**v118 Bug 修复**　修正分段直退和显式保持腕姿的误拦。单段、整条路线预检与实动共用撤离方向和姿态判断。只有实际反馈能结束支撑保护。固定 Prompt、接口签名和几何容差不变。
 
 ## v117 · 2026-12-14 · 距离验收、释放后复核与测量复用
 
@@ -86,6 +92,8 @@
 
 #### `run_openai_agent`
 
+- **2026-12-14 · v118** 输出回包过去会反复携带 Python 容器分隔符后的空格。现在只精简新发给主模型的 `stdout`、`value`，保留字符串、数字、顺序及原始事件。已发送的消息不重写，异常和标点残缺的输出保留原样。[`test_compact_display_only_changes_new_model_feedback`](GCWM/tests/test_openai_runtime.py)。
+
 - **2026-12-14 · v117 Bug 修复** 间距验收与执行纠偏现在先按相同端点、投影轴和可见标点检查矛盾，再压缩证据。补充视角推翻旧结果时，不能用旧编号批准，也不继续建议其横移向量。其他轴和不同物体的测量仍可用。[`test_unknown_does_not_discard_an_unrelated_measurement`](GCWM/tests/test_measurement_reuse.py)。
 
 - **2026-12-14 · v117** 过去测量失败后仍可凭口头估计批准。现在主模型间距用 `a<measurement_id>`，审核工具按本次间距调用顺序编号 `r1`、`r2`。多项距离用 `limit_index` 指定下标。批准时按 `distance_limits` 顺序提交 `distance_refs`。主机按真实回包生成 `distance_checks`，在记录裁决前拦截无依据的批准，拒绝时不登记 `maintain`。单改编号不算新证据。[`test_distance_review_controls_milestone_completion`](GCWM/tests/test_distance_runtime.py)。
@@ -106,6 +114,10 @@
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-14 · v118 Bug 修复** 以前显式传腕角会中断撤离。现在用本段起始腕姿补齐省略项，目标和实测旋转都相对最初姿态检查。等价写法可通过，分段转动累计超过 1° 不再计为原姿态撤离。[`test_push_exit_keeps_original_reference_and_accepts_current_pitch`](GCWM/tests/test_withdrawal.py)、[`test_oblique_exit_does_not_accumulate_small_turns`](GCWM/tests/test_withdrawal.py)。
+
+- **2026-12-14 · v118** 复核通过、部分松爪后，直线撤离使用最新的已验证插入结果判断。旧滑移记录仍阻止过期偏移，但不再否定之后的新实测。新增矛盾时保持原保护。[`test_remeasured_grasp_can_exit_but_new_slip_stops_it`](GCWM/tests/test_withdrawal.py)。
+
 - **2026-12-14 · v116** 已核验的局部释放允许以 KEEP、直线、原腕姿退出，执行后以实测位移判断是否离开已卸载物体。请求终点不能代替实际反馈。[`test_measured_exit_short_of_payload_keeps_support`](GCWM/tests/test_withdrawal.py)。
 
 - **v108** 省略全部姿态角时沿用实测旋转矩阵，显式 `roll` 不再自动替换为翻转 180° 的解。必要调姿在接触前完成，等价路线优先保留头部视野。
@@ -125,6 +137,10 @@
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-14 · v118 Bug 修复** 原先首段退距不足就丢失参照。连续直退按各手的原始指向和实际端点单独判断，允许另一手移动。即使到位标志为真，实际净退距不足也不能继续张爪。[`test_split_exit_uses_measured_progress_even_when_target_reached`](GCWM/tests/test_withdrawal.py)、[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
+
+- **2026-12-14 · v118** 单个明确的开阔自由空间动作可直接提交，沿用执行前的双臂碰撞与到位检查。精细或狭窄入口仍预检全程。两种移动入口共用撤离判断。[`test_checked_partial_release_can_open_after_measured_withdrawal`](GCWM/tests/test_withdrawal.py)。
+
 - **2026-12-14 · v116** 支持直接展开预检的 `next_move`。仍要为独立目标提供 `milestones`，逐手检查碰撞和接触。不会自动连跑整条路线。[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
 
 - **v0.9、v105** 独立目标可并行，共同搬运按同一物体位姿规划两处接触。短路径先到后保持，双臂不保证刚性同步。
@@ -142,6 +158,10 @@
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+- **2026-12-14 · v118 Bug 修复** 撤离途中提前张爪仍是零步拒绝。有有效短退实测时，暂停回包显示原轴实退量与净空要求，避免重复请求接触复核。出现新疑点仍走接触复核。[`test_short_exit_pause_reports_only_current_measured_clearance`](GCWM/tests/test_withdrawal.py)。
+
+- **2026-12-14 · v118** 部分释放后有充分实测撤离依据时可在新位置完成张开。尚未脱离、刚清除标记或有新的滑移疑点时仍需复核。不自动张爪。[`test_remeasured_grasp_can_exit_but_new_slip_stops_it`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v116** 局部释放后，即使清过载荷，也要在实测退出后才能解除旧支撑复核。仍在原位继续张开、测量存疑时仍需新证据。[`test_partial_release_requires_real_separation`](GCWM/tests/test_withdrawal.py)。
 
@@ -211,6 +231,8 @@
 
 `robo.hold(arm: str, *, active: bool = True) -> dict`
 
+- **2026-12-14 · v118** 显式承托时不按空爪推送清除负载。历史闭爪曾夹到物体，随后实测退离的情形可单独处理。[`test_only_measured_empty_pad_push_can_open_after_retreat`](GCWM/tests/test_withdrawal.py)。
+
 - **v105** 明确单手承托配合另一手操作，双手共同承重按 Carry 规划。登记或取消承托不推进仿真，承托手可通过 `move_both` 配合 `KEEP` 搬运。
 - **v106** 排除已承托或登记负载的观察腕候选，避免为取景移动承托手。
 - **v114 修复 · 2026-12-13** 松爪暂停时，保持指令中缓存的开度也跟随实测值，避免观察臂动作恢复旧目标。
@@ -243,6 +265,8 @@
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-14 · v118 Bug 修复** 短退后下一段曾被误判为新抓取。现从最近的实测端点判断是否继续原方向直退，允许显式保持腕姿，回插、侧移或明显转腕不能沿用撤离条件。[`test_staged_exit_matches_multileg_preview_and_never_authorizes_a_pick`](GCWM/tests/test_withdrawal.py)、[`test_exit_preview_checks_each_leg_without_consuming_the_exit`](GCWM/tests/test_withdrawal.py)。
+
 - **2026-12-14 · v116** 与实际运动共用已卸载后的撤离判断，纯预检不消费退出许可。连续无解按 Python 回合统计。[`test_cancelled_pick_preserves_only_the_verified_exit`](GCWM/tests/test_withdrawal.py)。
 
 - **v107** 与路线、技能预检共用每次 Python 调用的预算。下一批会超过 32 条、已用 45 秒或同一手同一部位对同一障碍累计 12 次碰撞预警时，交还控制权。已开始的批次完整返回。
@@ -258,6 +282,8 @@
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-14 · v118 Bug 修复** 撤离检查从首段扩展到每条候选的连续撤离段，独立推演两手的位置与姿态。保持不动的手可稍后开始。预计已退清或中途改向后，后续入位恢复抓取检查。预检不改变实际授权。[`test_exit_preview_checks_each_leg_without_consuming_the_exit`](GCWM/tests/test_withdrawal.py)、[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v116** 原有 `routes` 保留。新增 `selected_index` 和 `next_move`，按输入顺序选首条各段均可行且预期到位的路线，仅复制首段的公开参数。无通过路线或缺精度标志时两项均为 `None`。仅适用于当前场景下满足相同任务约束的候选。[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
 
@@ -314,6 +340,8 @@
 
 `robo.home(arm: str = 'both', *, avoid=None, preview: bool = False) -> Home | dict`
 
+- **2026-12-14 · v118 Bug 修复** 归位动作没有 xyz，以前可能留存工作手的旧撤离参照。实际归位终止对应手的撤离，预检或另一手单独归位不会消耗该参照。[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
+
 - **v104** 回初始关节时保留夹爪指令，低位手可先抬升再摆回。预检与执行检查桌面、双臂、登记障碍、负载及临时 `avoid` 盒。
 - **v107** `home(preview=True)` 共用预检预算，返回预计步数和采样轨迹。兼容入口 `preview_home` 转调同一预检。
 - **回归约束** 终点可达也须检查摆动途中碰撞，回零遇到本局步数上限应报告中断。[`test_home_preview_and_execution_protect_a_box_on_the_swing`](GCWM/tests/test_robodojo_colour.py)、[`test_home_stops_at_episode_limit_and_reports_interruption`](GCWM/tests/test_robodojo_motion.py)。
@@ -365,6 +393,10 @@
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-14 · v118 Bug 修复** 原先闭爪推送仅支持一次退清。现在单点、多点推送均支持分段撤离，沿用指端净空、推进轴分离和实测闭合要求。新推进不会接续旧撤离。[`test_push_exit_keeps_original_reference_and_accepts_current_pitch`](GCWM/tests/test_withdrawal.py)。
+
+- **2026-12-14 · v118** 先前空爪推送退开后仍需回到插入位置才能完成张开。现在仅在实测夹距在推进前后和退出时均达到机械闭合位置、所有实测接触点都在指端范围、没有登记载荷或显式承托，且已保持腕姿直线退出并实测离开时，才解除旧支撑检查。仅有闭爪指令、薄物、侧移或复测存疑均不放行。[`test_only_measured_empty_pad_push_can_open_after_retreat`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v117** 提示明确使用 `views` 逐步纠偏，动作后复测所有配合点。内部探测发生在配对和滑移校验前，不能作为独立验收测量。运动、容差和接触判定保持不变。[`test_insert_probe_is_not_independent_milestone_evidence`](GCWM/tests/test_measurement_reuse.py)。
 
@@ -421,6 +453,8 @@
 
 `robo.clear_payload(arm: str) -> dict`
 
+- **2026-12-14 · v118 Bug 修复** 卸载时记录的近侧边界在连续短退间保持不变。部分张爪后可分段退清，重新登记载荷再清除或出现滑移疑点均不能续用旧参照。[`test_staged_exit_loses_authority_on_new_evidence`](GCWM/tests/test_withdrawal.py)、[`test_split_exit_uses_measured_progress_even_when_target_reached`](GCWM/tests/test_withdrawal.py)。
+
 - **2026-12-14 · v116** 之前局部释放撤离后仍绑定旧支撑。现在先保存该载荷的近侧边界，待实测手指退出并留有余量，才清理旧支撑和旧抓取授权。单独调用不会授权开合。[`test_checked_partial_release_can_open_after_measured_withdrawal`](GCWM/tests/test_withdrawal.py)。
 
 - **v104** 确认释放后显式清除该手的随动盒，按实测落点登记静态保护后再撤离。
@@ -462,6 +496,8 @@
 
 `robo.image(camera: str = 'cam_head', *, resolution: str = 'high', step: int = -1) -> Any`
 
+- **2026-12-14 · v118** `show` 同轮预约原图不会改变读取时机。须等对应图像成功送达后才可读取，过滤掉的视角不能据此获得权限。[`test_show_after_motion_never_requests_an_unseen_intermediate_frame`](GCWM/tests/test_views.py)。
+
 - **v10 基线** 按相机与动作端点读取已送达的原始 RGB 数组。最新端点图仍在等待送达时不能回退为旧图。
 - **回归约束** 未送达图像不可读。[`test_the_colour_robot_reads_the_same_api_without_depth`](GCWM/tests/test_robodojo_colour.py)。
 
@@ -470,6 +506,8 @@
 ### `robo.show`
 
 `robo.show(camera: str = 'cam_head', *, step: int = -1, sim_step: int | None = None) -> None`
+
+- **2026-12-14 · v118** 过去必须等动作总览返回后再另起一轮索取原图。现在可在同一 Python 调用的最后一次动作后按相机请求原图，随该端点的自动总览返回，重复相机只附一次。再次运动会取消前一个端点的请求。此操作不提前授权读图，也不增加历史帧或中间帧权限。[`test_show_with_motion_delivers_original_once_without_early_access`](GCWM/tests/test_views.py)。
 
 - **v10 基线** 重新展示已送达的端点或指定仿真帧，不能借此扩大可见历史范围。
 - **回归约束** 审核者看过的画面不会自动授权主控读取。[`test_show_current_does_not_grant_actor_access_or_expose_filtered_history`](GCWM/tests/test_review_vision.py)。

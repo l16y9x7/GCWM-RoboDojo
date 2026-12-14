@@ -773,15 +773,21 @@ class RobodojoRobot(RobotBase):
         return dict(cameras.get(camera) or {})
 
     def show(self, camera: str = "cam_head", *, step: int = -1, sim_step: int | None = None) -> None:
-        """Reattach a previously shown camera view at full 640x480 resolution.
+        """Attach an original camera view at full 640x480 resolution.
 
         Choose cam_head, cam_left_wrist or cam_right_wrist. Default is the latest
         step. Step 0 is the opening view. Omit sim_step for a shown endpoint or
         use the original one-based frame number printed on a preview. Only cameras
-        shown for that exact frame are available. A new action must return to the
-        model before its views can be queried. Example: robo.show("cam_head", step=3, sim_step=2).
-        You can request several views in one cell. For arrays use robo.image().
+        shown for that exact frame are available. With automatic feedback, call
+        show(camera) after the last move to receive its original with the overview.
+        This queues output only. Read arrays with robo.image() after delivery.
         """
+        endpoint = self._ledger.cell_endpoint
+        if (endpoint is not None and sim_step is None and step in (-1, endpoint)
+                and camera in self.CAMERAS and getattr(self._backend, "_capture", None) is not None):
+            if camera not in self._ledger.endpoint_views:
+                self._ledger.endpoint_views.append(camera)
+            return
         super().show(camera, step=step, sim_step=sim_step)
 
     def demo(

@@ -417,6 +417,18 @@ def test_compact_tool_feedback_preserves_errors_values_and_full_log():
     assert json.loads(result.text) == original
 
 
+def test_compact_display_only_changes_new_model_feedback():
+    reason = "unreachable: check [1, 2]"
+    pause = {"action": "insert", "reason": reason, "step": 4}
+    original = {"stdout": "pose [1, 2, 3]\n", "value": repr({"id": 4, "reason": reason}),
+                "motion_pause": pause, "stderr": "warning [1, 2]", "exception": reason}
+    result = ArmResult(dict(original))
+    feedback = json.loads(_tool_result_text(result))
+    assert feedback == {**original, "stdout": "pose [1,2,3]\n",
+                        "value": "{'id':4,'reason':'unreachable: check [1, 2]'}"}
+    assert json.loads(result.text) == original
+
+
 def test_on_primitive_attaches_each_stateful_record_frame():
     class Robot:
         def _take_show_requests(self):

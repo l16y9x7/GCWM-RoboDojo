@@ -477,6 +477,73 @@ def test_caught_invalid_motion_still_stops_the_cell(robot, tmp_path):
     assert not [r for r in robot._ledger.records if r.stateful]
 
 
+def test_show_with_motion_delivers_original_once_without_early_access(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    result = tools.execute_tool("python", {"code": """
+robo.wait(10)
+robo.show('cam_head')
+robo.show('cam_head', step=1)
+robo.show('cam_left_wrist')
+try:
+    robo.image()
+except ValueError:
+    print("pending")
+"""})
+    assert result.ok and result.result["stdout"].strip() == "pending"
+    assert result.result["images"] == [
+        "step_0001_sim_008_overview.jpg", "original_step_0001_sim_008_cam_head.png",
+        "original_step_0001_sim_008_cam_left_wrist.png"]
+    assert result.image_cameras == [None, "cam_head", "cam_left_wrist"]
+    capture = robot._backend._capture
+    assert result.images[1] == capture.candidates(1, last_only=True)[0]["images"]["cam_head"]
+    assert not capture.delivered_endpoint_cameras(1)
+    transcript = _Transcript(tmp_path, history_milestones_only=True)
+    transcript.add({"role": "user"}, list(zip(result.result["images"], result.images)),
+                   image_cameras=result.image_cameras, on_sent=result.on_sent)
+    transcript.enforce_image_limit(1)
+    transcript.publish()
+    assert capture.delivered_endpoint_cameras(1) == {"cam_left_wrist"}
+    assert robot.image("cam_left_wrist").shape == (480, 640, 3)
+    with pytest.raises(ValueError, match="unavailable"):
+        robot.show("cam_head")
+
+
+def test_later_action_replaces_pending_endpoint_view(robot, tmp_path, monkeypatch):
+    capture = robot._backend._capture
+    images = {c: np.zeros((480, 640, 3), dtype=np.uint8) for c in CAMERAS}
+    capture.record({"state": {}, "vision": {k: {"color": a} for k, a in images.items()}}, {})
+    capture.record_sim_frame(2, {"seq": 0, "images": images}, tool="wait")
+    steps = iter([1, 2])
+
+    def simulate(name, args):
+        assert name == "wait"
+        return {"step": next(steps), "state": {}, "log": {"result": {"steps_used": 1}}}
+
+    monkeypatch.setattr(robot._backend, "execute_tool", simulate)
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    result = tools.execute_tool("python", {"code": """
+robo.wait(1)
+robo.show("cam_head")
+robo.wait(1)
+robo.show("cam_right_wrist")
+"""})
+    assert result.ok
+    assert result.result["images"] == [
+        "step_0002_sim_001_overview.jpg", "original_step_0002_sim_001_cam_right_wrist.png"]
+    assert not capture.delivered_endpoint_cameras(1)
+
+
+def test_show_after_motion_never_requests_an_unseen_intermediate_frame(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    result = tools.execute_tool("python", {"code": "robo.wait(10); robo.show(sim_step=1)"})
+    assert not result.ok and "unavailable" in result.result["exception"]
+    assert not any(name.startswith("original_") for name in result.result["images"])
+    result = tools.execute_tool("python", {"code": "robo.wait(10); robo.show()", "image_return": "none"})
+    assert not result.images and "cam_head" in result.result["image_warnings"][0]
+    assert not robot._backend._capture.delivered_endpoint_cameras(1)
+    assert not tools.execute_tool("python", {"code": "robo.show()"}).ok
+
+
 def test_lookup_and_failure_review(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path, images="on-sim-step")
     record = SimpleNamespace(stateful=True, tool="move_pose", summary={"step": 1, "reached": False})

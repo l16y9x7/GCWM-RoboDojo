@@ -54,7 +54,7 @@ from typing import Any
 from ._backend import EVIDENCE_PAUSES
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
-from .feedback import compact_feedback_output
+from .feedback import compact_display, compact_feedback_output
 from .execution_review import (
     GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
     parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
@@ -629,6 +629,9 @@ def _tool_result_text(result: ArmResult) -> str:
             payload[key] = _compact_python_error(payload[key])
     if result.images:
         payload.pop("images", None)
+    for key in ("stdout", "value"):
+        if isinstance(payload.get(key), str):
+            payload[key] = compact_display(payload[key])
     text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
     return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n[truncated]"
 

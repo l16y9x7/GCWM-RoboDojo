@@ -24,13 +24,13 @@ from __future__ import annotations
 import math
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired
 from ._robot import motion_command
 from .grasp_geometry import grasp_issue, normalize_grasp
-from .gripper import joint_gap_mm
+from .gripper import OVERTRAVEL_MM, STROKE_MM, joint_gap_mm
 from .preview_search import preview_passed
 from .robodojo import (
     MOVE_TOL_MM,
@@ -146,35 +146,66 @@ class _PrecisionGrasp:
 
 @dataclass
 class _Withdrawal:
-    """An observed widening at a verified support. Only an actual exit can retire it."""
+    """Only measured separation can end a verified release or closed-pad push."""
     origin: ArmState
-    near_face: float | None = None  # Set only when the actor unregisters the load.
+    near_face: float | None = None  # Set by unregistering the box, or zero for empty pads.
+    push_axis: np.ndarray | None = None
+    # Previous endpoint for direction and omitted angles only. Never shift the origin.
+    previous: tuple[tuple[float, ...], np.ndarray] | None = None
 
-    def _backoff(self, xyz):
+    @staticmethod
+    def at_stop(wrist):
+        # Only meaningful with measured joints. Never infer an empty grasp from
+        # a CLOSE command, an inconclusive width estimate or a missing readout.
+        return math.isclose(wrist.gripper, OVERTRAVEL_MM / STROKE_MM, abs_tol=1e-6)
+
+    def _backoff(self, xyz, start=None):
         from .hosts import robodojo_kinematics as kin
 
         axes = kin.rot_from_quat(self.origin.eef_quat)
-        dx, dy, dz = axes.T @ xyz - axes.T @ self.origin.tcp_pos
+        dx, dy, dz = axes.T @ xyz - axes.T @ (self.origin.tcp_pos if start is None else start)
         return -dx if -dx > math.hypot(dy, dz) else 0.
 
-    def permits(self, spec):
-        return (spec.get("path") == "line" and spec.get("gripper") == 0
-                and not any(k in spec for k in ("pitch", "yaw", "roll", "grasp"))
-                and self._backoff(spec["xyz"]) > 0)
-
-    def cleared(self, wrist, spec):
+    def advance(self, spec, wrist=None):
+        """Project one contiguous exit leg, checking its actual endpoint when provided."""
         from .hosts import robodojo_kinematics as kin
 
-        if (self.near_face is None or not self.permits(spec)
-                or abs(wrist.gripper - self.origin.gripper) > .03):
+        if (self.near_face is None or spec.get("path") != "line" or spec.get("gripper") != 0
+                or "grasp" in spec or "xyz" not in spec):
+            return None
+        origin = kin.rot_from_quat(self.origin.eef_quat)
+        start, current = self.previous or (self.origin.tcp_pos, origin)
+
+        def retreating(xyz, rotation):
+            return (self._backoff(xyz, start) > 0
+                    and kin.rotation_error(origin, rotation) <= kin.IK_ROT_TOL_DEG
+                    and (self.push_axis is None or self.push_axis @ xyz < self.push_axis @ start))
+
+        xyz = spec["xyz"]
+        rotation, _ = kin.requested_orientation(current, spec.get("pitch"), spec.get("yaw"), spec.get("roll"))
+        if not retreating(xyz, rotation):
+            return None
+        if wrist is not None:
+            xyz, rotation = wrist.tcp_pos, kin.rot_from_quat(wrist.eef_quat)
+            if (not retreating(xyz, rotation) or abs(wrist.gripper - self.origin.gripper) > .03
+                    or (self.push_axis is not None and not self.at_stop(wrist))):
+                return None
+        return replace(self, previous=(tuple(xyz), rotation))
+
+    def clearance(self):
+        from .hosts import robodojo_kinematics as kin
+
+        return kin.TIP_OFFSET - kin.TCP_OFFSET + kin.IK_POS_TOL_M - min(0., self.near_face)
+
+    def cleared(self):
+        from .hosts import robodojo_kinematics as kin
+
+        if self.previous is None:
             return False
-        rotation = kin.rot_from_quat(self.origin.eef_quat)
-        if kin.rotation_error(rotation, kin.rot_from_quat(wrist.eef_quat)) > kin.IK_ROT_TOL_DEG:
-            return False
-        # Project actual feedback, not the requested endpoint, onto the original
-        # finger axis. Keep a tracking margin behind the near face of the box.
-        clearance = kin.TIP_OFFSET - kin.TCP_OFFSET + kin.IK_POS_TOL_M - min(0., self.near_face)
-        return self._backoff(wrist.tcp_pos) > clearance
+        xyz, _ = self.previous
+        return (self._backoff(xyz) > self.clearance()
+                and (self.push_axis is None or
+                     self.push_axis @ self.origin.tcp_pos - self.push_axis @ xyz > kin.IK_POS_TOL_M))
 
 
 class RobodojoOfficialColourRobot(RobodojoRobot):
@@ -558,6 +589,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             target = check.opening_target if check else None
             positioned = arm in self._positioned
             measured = None
+            # Only the contiguous exit prefix is exempt. Each candidate projects
+            # its own endpoints without changing the live seat or opening rights.
+            exit_check = self._withdrawals.get(arm)
+            unloading = exit_check is not None and exit_check.near_face is not None
             for index, segment in enumerate(checked):
                 spec = segment.get(arm, {})
                 if not spec or spec.get("hold"):
@@ -579,11 +614,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 elif spec.get("gripper") == self.CLOSE:
                     target = measured = 0.
                 releasing = check and check.releasing and opening is None
-                exit_check = self._withdrawals.get(arm)
-                if moving and exit_check and exit_check.near_face is not None:
-                    # A confirmed unload permits backing out even after cancelling
-                    # a Pick. It never exempts another approach from a fit check.
-                    releasing = index == 0 and exit_check.permits(spec)
+                if unloading:
+                    exit_check = exit_check.advance(spec) if exit_check else None
+                    releasing = exit_check is not None
+                    if releasing and exit_check.cleared():
+                        exit_check = None
                 if moving and opening is not None and arm in self._precision_release_arms:
                     wrist = self._latest_state().arm(arm)
                     releasing = opening > wrist.gripper and not self._pose_changes(spec, wrist)
@@ -659,10 +694,35 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._forget_contact_evidence(arm)
         self._forget_observations(arm)
 
-    def _track_withdrawal(self, arm, spec, payload, approved, handoff):
+    def _explicit_hold(self, arm):
+        """Separate a requested support from a historical positive closure."""
+        for record in reversed(self._ledger.records):
+            if not record.ok:
+                continue
+            args = record.kwargs
+            if record.tool == "hold" and args["arm"] == arm:
+                return args["active"]
+            if record.env_steps:
+                side = args.get(arm, {}) if record.tool == "move_both" else (
+                    args if args.get("arm") == arm else {})
+                if side.get("gripper") == self.OPEN:
+                    break
+        return False
+
+    def _track_withdrawal(self, arm, spec, payload, approved, interrupted):
         """A partial release alone never authorizes more opening or a fresh grasp."""
+        # A past slip still prohibits stale tip offsets. A newly verified seat
+        # may nevertheless be released. A subsequent dispute cancels the exit
+        # in _require_tip_recheck before another motion can run.
+        seat = self._release_supports.get(arm)
+        exit_check = self._withdrawals.get(arm)
+        pushing = exit_check is not None and exit_check.push_axis is not None
+        if (exit_check and exit_check.near_face is not None and (interrupted or "xyz" in spec)
+                and arm in self._grasp_checks):
+            self._grasp_checks[arm].releasing = False
         if (payload.get("blocked") or payload.get("truncated") or payload.get("ik_error")
-                or handoff or arm in self._slipped_grasps or arm in self._supporting):
+                or interrupted or (arm in self._supporting and not pushing)
+                or (arm in self._slipped_grasps and (not seat or seat.needs_tip))):
             self._withdrawals.pop(arm, None)
             return
         if spec.get("gripper") in (self.OPEN, self.CLOSE):
@@ -672,19 +732,25 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if wrist.gripper >= spec["opening"] - .03 and wrist.gripper > approved[arm] + .03:
                     self._withdrawals[arm] = _Withdrawal(wrist)
             return
-        if arm not in self._withdrawals or "xyz" not in spec:
+        if exit_check is None or "xyz" not in spec:
             return
-        exit_check = self._withdrawals.pop(arm)
-        if exit_check.near_face is not None and arm in self._grasp_checks:
-            self._grasp_checks[arm].releasing = False
+        self._withdrawals.pop(arm)
+        if not payload.get("reached") or arm in self._pending_open or (pushing and not self._joint_feedback):
+            return
         measured = self._latest_state().arm(arm)
-        if (payload.get("reached") and arm not in self._pending_open
-                and exit_check.cleared(measured, spec)):
+        progress = exit_check.advance(spec, measured)
+        if progress is None:
+            return
+        if not progress.cleared():
+            self._withdrawals[arm] = progress
+        else:
+            self._supporting.discard(arm)
             self._finish_release(arm)
             # Do not carry a release exception or a former Pick authorization
             # into a new sized approach. Opening in place is now ordinary.
             self._grasp_checks[arm] = _PrecisionGrasp(
-                opening_target=measured.gripper, at_approach=True, geometry_required=True)
+                opening_target=None if pushing else measured.gripper,
+                at_approach=True, geometry_required=True)
 
     def _pause_open(self, arm):
         """Cancel the controller's target, including residual travel inside the grip tolerance."""
@@ -860,7 +926,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     elif measured >= target:
                         self._pending_open.pop(arm)
                 if payload.get("steps_used") and (arm in self._withdrawals or arm in approved):
-                    self._track_withdrawal(arm, spec, payload, approved, kwargs.get("handoff"))
+                    # Home and insert can move this wrist without an xyz field.
+                    repositioned = tool in ("home", "insert") and (arm in specs or "both" in specs)
+                    self._track_withdrawal(arm, spec, payload, approved, repositioned or "handoff" in kwargs)
             result = build(payload)
             if payload.get("steps_used", 0) and payload.get("reached", True):
                 for arm in guarded:
@@ -1200,9 +1268,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         labels = self._insert_pairs.get(arm, ())
         flat_allowed = purpose == "release" and plain_open and self._flat_support_allowed(arm, step)
         issue = None
+        withdrawal_mm = None
         if (not evidence or (evidence.step, evidence.epoch) != (step, self._grasp_epoch())
                 or not set(labels).issubset(evidence.marks)):
             issue = "Current contact evidence required"
+            # A fresh contact_check would abandon an ongoing verified exit.
+            exit_check = self._withdrawals.get(arm) if purpose == "release" and plain_open else None
+            if exit_check and exit_check.previous is not None and arm not in self._pending_open:
+                measured = exit_check._backoff(state.arm(arm).tcp_pos)
+                minimum = exit_check.clearance()
+                if 0 < measured <= minimum:
+                    withdrawal_mm = measured * 1000, minimum * 1000
         elif evidence.flat_support:
             # Even without motion a new insertion preview or payload edit can
             # change what these marks would authorize.
@@ -1223,7 +1299,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._pause_open(arm)
             else:
                 self._forget_contact_evidence(arm)
-            raise ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed)
+            raise ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed,
+                                          withdrawal_mm=withdrawal_mm)
 
     def contact_view(self, arm, tip_xyz, surface_xyz, *, also_frame=(), reference="cam_head",
                      direction=None, tolerance=None, axial_tolerance=None,
@@ -1671,6 +1748,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         arm = args["arm"]
         self._require_contact_check(arm, "insert")
         before = self._latest_state().arm(arm)
+        closed = self._joint_feedback and _Withdrawal.at_stop(before)
         corridor = self._insert_corridors[arm]
         path = corridor.measured if measurements is not None else corridor.request
         result = self._stateful("insert", args, dict)
@@ -1688,6 +1766,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._held_points[arm] = _HeldTip(
                     tip, tip.copy(), before.gripper, first["position_errors_m"][0], first["step"])
             self._release_supports[arm] = seat
+            after = self._latest_state().arm(arm)
+            if (closed and self._joint_feedback and _Withdrawal.at_stop(after)
+                    and measurements and seat.at_fingertips()
+                    and arm not in self.scene()["payloads"]
+                    and (arm not in self._supporting or not self._explicit_hold(arm))):
+                # A previous grasp can outlive a dropped load in bookkeeping.
+                # Keep the seat guarded until the closed fingers actually back out.
+                self._withdrawals[arm] = _Withdrawal(after, near_face=0., push_axis=seat.axis)
         return result
 
     def _insert_stop(self, reason, preview):

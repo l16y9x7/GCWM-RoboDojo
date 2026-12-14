@@ -3,7 +3,25 @@
 import ast
 import json
 
-from GCWM.feedback import compact_feedback_output
+from GCWM.feedback import compact_display, compact_feedback_output
+
+
+def test_compact_display_preserves_literal_values_order_and_precision():
+    data = {"step": 11, "measurement_id": "g11: A, B", "error": 0.0030000000000000005,
+            "pairs": [(-0.0, 1e-13), (2, None)], "reason": "can't fit: [1, 2], try \"b, c\""}
+    compact = compact_display(repr(data))
+    assert len(compact) < len(repr(data))
+    assert repr(ast.literal_eval(compact)) == repr(data)
+    assert "0.0030000000000000005" in compact
+    assert compact_display(compact) == compact
+    assert json.loads(compact_display(json.dumps(data))) == json.loads(json.dumps(data))
+
+
+def test_compact_display_keeps_prose_comments_and_incomplete_output():
+    text = "blocked: first, second\n左腕 [1, 2, 3] # keep label: a, b\n"
+    assert compact_display(text) == text.replace("[1, 2, 3]", "[1,2,3]")
+    for extra in ("\n[1, 2", "\n[1, 2)", "\n'broken string, end", "\n  '''unfinished"):
+        assert compact_display(text + extra) == text + extra
 
 
 def test_printed_verification_keeps_claim_and_checkpoint_but_references_same_acceptance():

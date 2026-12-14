@@ -102,7 +102,17 @@ class ContactEvidenceRequired(VisualEvidenceRequired):
     kind = "contact_evidence_required"
 
     def __init__(self, arm: str, purpose: str, step: int, reason: str, *,
-                 argument_error: bool = False, flat_allowed: bool = False):
+                 argument_error: bool = False, flat_allowed: bool = False,
+                 withdrawal_mm: tuple[float, float] | None = None):
+        if withdrawal_mm is not None:
+            measured, minimum = withdrawal_mm
+            super().__init__(arm, step, (
+                f"{arm} retreat at step {step} measured {measured:.2f} mm along the original finger axis. "
+                f"Clearance requires >{minimum:.2f} mm. Only if unloaded and the route is clear, "
+                "continue straight back with path='line', gripper=robo.KEEP and unchanged wrist orientation. "
+                "Verify separation before opening."
+            ))
+            return
         flat = flat_allowed and purpose == "release"
         option = ", flat_support=True" if flat else ""
         hint = (f"Keep the grip. Check cam_head and cam_{arm}_wrist first. "
@@ -227,6 +237,8 @@ class Ledger:
         self._records: list[CallRecord] = []
         self._live_hook = live_hook
         self._context: dict[str, Any] = {}
+        self.cell_endpoint: int | None = None
+        self.endpoint_views: list[str] = []
         self.motion_pause: dict[str, Any] | None = None
         self.preview_search: PreviewSearch | None = None
         self.preview_history = PreviewHistory()
@@ -249,6 +261,8 @@ class Ledger:
     ) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
+        self.cell_endpoint = None
+        self.endpoint_views.clear()
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
         self._preview_notice = None
         self.motion_pause = None
@@ -407,6 +421,9 @@ class Ledger:
             if self.preview_search:
                 self.preview_search.geometry_changed()
         if record.stateful and self.current_cell is not None:
+            # An original requested after a move belongs only to that endpoint.
+            self.cell_endpoint = record.summary.get("step")
+            self.endpoint_views.clear()
             reason = motion_failure(record)
             # A command failure and a change in the opposite jaw can coincide.
             # Preserve the original pause and retain both causes for attribution.

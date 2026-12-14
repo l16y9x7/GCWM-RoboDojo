@@ -1,4 +1,4 @@
-"""Compact literal echoes of feedback already included in a tool reply."""
+"""Compact tool feedback while keeping reported values intact."""
 
 from __future__ import annotations
 
@@ -7,6 +7,35 @@ import io
 import json
 import tokenize
 from typing import Any
+
+
+def compact_display(text: str) -> str:
+    """Drop Python's separator padding inside printed collections, never inside strings."""
+    if ", " not in text and ": " not in text:
+        return text
+    starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+    chars = list(text)
+    brackets = []
+    closing = {"(": ")", "[": "]", "{": "}"}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.ERRORTOKEN:
+                return text
+            if token.type != tokenize.OP:
+                continue
+            if token.string in closing:
+                brackets.append(closing[token.string])
+            elif token.string in (")", "]", "}"):
+                if not brackets or brackets.pop() != token.string:
+                    return text
+            elif brackets and token.string in (",", ":"):
+                row, col = token.end
+                if (col + 1 < len(token.line) and token.line[col] == " "
+                        and not token.line[col + 1].isspace()):
+                    chars[starts[row - 1] + col] = ""
+    except (tokenize.TokenError, SyntaxError, RecursionError):
+        return text
+    return text if brackets else "".join(chars)
 
 
 def _key(value: Any) -> str | None:

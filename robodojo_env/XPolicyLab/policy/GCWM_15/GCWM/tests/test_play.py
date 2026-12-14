@@ -121,6 +121,8 @@ def test_fixed_prompt_is_shared_across_tasks_and_layouts():
         assert fixed.split("## Fixed camera intrinsics", 1)[0].count(f"robo.{name}(") == 1
     assert fixed.count("robo.inspect_views(panels)") == 1
     assert "full-resolution view" in views and "endpoint RGB array" in views
+    assert "for each needed camera in the same cell after the last motion" in views
+    assert "only delivered views are accessible" in views
     assert fixed.count("display(image)") == 1 and "NumPy is loaded as `np`" in fixed
     assert "Each placement" not in fixed and "Both can advance together." not in fixed
     assert "pour" not in fixed.lower()
@@ -135,6 +137,8 @@ def test_fixed_prompt_is_shared_across_tasks_and_layouts():
     assert "even on an open surface" in placement and "Recheck before widening" in placement
     assert "flat_support=True" in placement and "No side view is needed just to see the underside" in placement
     assert "A top face alone cannot confirm support" in placement
+    assert placement.index("confirm detachment") < placement.index("robo.clear_payload(arm)")
+    assert "fixed orientation and gap" in placement and "finish opening in place" in placement
     insertion = " ".join(fixed.split("### Insert\n", 1)[1].split("### Home\n", 1)[0].split())
     assert "required_pairs" in insertion and "paired_views" in insertion
     assert insertion.index("Preview each stroke") < insertion.index('`robo.contact_check` with `"insert"`')
@@ -355,6 +359,8 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "what must stay fixed" in flat and "Establish support first" in flat
     assert "Log drift and a revised brace" in flat and "Verify stability before continuing" in flat
     paths = flat.split("## Path checks", 1)[1].split("### Preview API", 1)[0]
+    assert "single clear free-space segment" in paths and "prechecks internally" in paths
+    assert "For tight or precise approaches preview the full entry" in paths
     assert "up to four distinct routes in one `robo.preview_routes` call, best first" in paths
     assert "Stop searching once a route passes preview and fits the intended contact" in paths
     preview = flat.split("### Preview API", 1)[1].split("## Motion rules", 1)[0]
@@ -385,6 +391,7 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "Grip commands apply at motion start" in motion
     assert "before the first tool call" not in contract
     plan = flat.split("## Plan and act", 1)[1].split("## Skills", 1)[0]
+    assert "Reuse a valid preview while state, route and constraints are unchanged" in plan
     assert "same call only if the start and target are unchanged and all required evidence is available" in plan
     assert "Stop for a new view" in plan and "precision approach or test lift" in plan
     assert "`milestone` (ID), `skill`, `phase`, `args` and `check`" in flat

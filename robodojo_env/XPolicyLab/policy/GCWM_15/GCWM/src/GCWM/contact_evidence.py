@@ -150,6 +150,12 @@ class SeatedContacts:
     def reference_tip(self):
         return self.local_tips[0]
 
+    def at_fingertips(self):
+        """All measured contacts must fit the closed pad ends, not a projecting load."""
+        reach = kin.TIP_OFFSET - kin.TCP_OFFSET
+        distances = np.linalg.norm(self.local_tips - [reach, 0., 0.], axis=1)
+        return bool(np.all(distances <= min(reach, self.tolerance + kin.IK_POS_TOL_M)))
+
     @classmethod
     def capture(cls, labels, path, before, after, measurements, *, registered):
         if measurements is None:
