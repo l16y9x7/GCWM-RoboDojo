@@ -240,6 +240,7 @@ class Ledger:
         self.cell_endpoint: int | None = None
         self.endpoint_views: list[str] = []
         self.motion_pause: dict[str, Any] | None = None
+        self.contact_guide: tuple | None = None
         self.preview_search: PreviewSearch | None = None
         self.preview_history = PreviewHistory()
         self.preview_plan: Callable[[], dict] = dict
@@ -266,6 +267,7 @@ class Ledger:
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
         self._preview_notice = None
         self.motion_pause = None
+        self.contact_guide = None
         self._check_motion = check_motion
         self.bind_action = bind_action if self.current_cell is not None else None
 

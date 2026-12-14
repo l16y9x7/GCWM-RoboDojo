@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import textwrap
 from functools import lru_cache
 
@@ -51,6 +52,99 @@ def _panel(canvas, x, y, width, height, title, data):
 def _jpeg(canvas):
     out = io.BytesIO()
     canvas.save(out, "JPEG", quality=92, subsampling=0)
+    return out.getvalue()
+
+
+def contact_regions(robo, step, cameras, targets, anchors):
+    """Prefer visible boundaries over widely separated projections onto a blank surface."""
+    import numpy as np
+
+    best, score = None, (0, 0., 0.)
+    for camera in CAMERAS:
+        if camera not in cameras:
+            continue
+        view = robo._view(camera, step)
+        height, width = view.shape
+
+        def pixel(point):
+            y, x, depth = view.project(point)
+            if math.isfinite(depth) and depth > 0 and 0 <= x < width and 0 <= y < height:
+                return int(x), int(y)
+            return None
+
+        if not any(pixel(point) for point in anchors):
+            continue
+        marks = {}
+        if entry := pixel(targets["entry"]):
+            marks["E"] = entry
+        spread = 0
+        if "front" in targets:
+            front, support = pixel(targets["front"]), pixel(targets["support"])
+            if front and support:
+                distance = max(abs(a - b) for a, b in zip(front, support))
+                if distance > 4:  # Only offer a distinct pair in a single image.
+                    marks.update(F=front, S=support)
+                    spread = distance
+        if not marks:
+            continue
+        try:
+            rgb = robo.image(camera, step=step)
+        except (ValueError, OSError):
+            continue
+        if rgb.shape[:2] != (height, width):
+            continue
+        # Contrast is only a view-ranking hint, never evidence of contact.
+        contrast = min(np.ptp(rgb[max(0, y-6):y+7, max(0, x-6):x+7], axis=(0, 1)).max()
+                       for x, y in marks.values())
+        if (len(marks), contrast, spread) > score:
+            score = len(marks), contrast, spread
+            bins = tuple((key, x // 8 * 8 + 4, y // 8 * 8 + 4) for key, (x, y) in marks.items())
+            best = camera, bins, rgb
+    return best
+
+
+def contact_guide(data, bins):
+    """Bracket search regions on a copy. Keep predicted points and nearby edges clear."""
+    canvas = _rgb(data)
+    draw = ImageDraw.Draw(canvas)
+    colors = {"E": (0, 235, 255), "F": (255, 210, 57), "S": (129, 255, 148)}
+    # Join nearby features. Place their keys outside, in the same spatial order.
+    groups = []
+    for item in bins:
+        group = [item]
+        for other in groups.copy():
+            if any(max(abs(x - item[1]), abs(y - item[2])) < 48 for _, x, y in other):
+                group.extend(other)
+                groups.remove(other)
+        groups.append(group)
+    for group in groups:
+        xs, ys = [p[1] for p in group], [p[2] for p in group]
+        left, right = max(1, min(xs) - 14), min(canvas.width - 2, max(xs) + 14)
+        top, bottom = max(1, min(ys) - 14), min(canvas.height - 2, max(ys) + 14)
+        color = colors[group[0][0]] if len(group) == 1 else (245, 245, 245)
+        for x, dx in ((left, 7), (right, -7)):
+            for y, dy in ((top, 7), (bottom, -7)):
+                corner = [(x + dx, y), (x, y), (x, y + dy)]
+                draw.line(corner, BG, width=4)
+                draw.line(corner, color, width=2)
+        vertical = max(ys) - min(ys) >= max(xs) - min(xs)
+        group.sort(key=lambda p: p[2 if vertical else 1])
+        for i, (key, _, _) in enumerate(group):
+            offset = 22 * i - 11 * (len(group) - 1)
+            if vertical:
+                outside = left + right >= canvas.width and right + 27 < canvas.width
+                x = right + 16 if outside or left < 27 else left - 16
+                y = (top + bottom) // 2 + offset
+            else:
+                x = (left + right) // 2 + offset
+                outside = top + bottom >= canvas.height and bottom + 27 < canvas.height
+                y = bottom + 16 if outside or top < 27 else top - 16
+            x = min(canvas.width - 11, max(11, x))
+            y = min(canvas.height - 11, max(11, y))
+            draw.rounded_rectangle((x - 10, y - 10, x + 10, y + 10), radius=4, fill=BG)
+            draw.text((x, y), key, anchor="mm", font=_font(), fill=colors[key])
+    out = io.BytesIO()
+    canvas.save(out, "PNG")
     return out.getvalue()
 
 

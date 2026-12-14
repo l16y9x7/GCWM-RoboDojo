@@ -12,6 +12,10 @@
 
 **v118 Bug 修复**　修正分段直退和显式保持腕姿的误拦。单段、整条路线预检与实动共用撤离方向和姿态判断。只有实际反馈能结束支撑保护。固定 Prompt、接口签名和几何容差不变。
 
+**v118 Bug 修复 · 追加**　长撤离失败时搜索短直退备选，提前检查释放证据，允许满足连续性要求的长行程配合在当前工作位置复核。原始请求不会被替换。详见下列受影响的接口和对应回归用例。
+
+**v118 Bug 修复 · 撤离推荐与接触提示图**　将本轮仍有效的短退建议放到 Python 回包中。接触标记与已知入口不符时，可附当前帧的预测区域图。两者都需要模型自行核对，保留原有预检结果、执行保护和固定 Prompt。
+
 ## v117 · 2026-12-14 · 距离验收、释放后复核与测量复用
 
 公开方法签名不变。对明确的间距要求，审核器引用当前端点实测，主机核对误差和边界。普通放置保留图像验收。策略不访问评分数据。
@@ -114,6 +118,8 @@
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-14 · v118 Bug 修复** 部分松爪后的撤离若误用 auto，以前会被提示补抓取几何。对方向正确但被入位检查拒绝的撤离，现明确建议保持夹距与腕姿直退。新抓取和主动转腕仍不继承退出依据。[`test_short_exit_can_be_executed_after_partial_open`](GCWM/tests/test_exit_search.py)、[`test_exit_search_ignores_unrelated_or_unverified_routes`](GCWM/tests/test_exit_search.py)。
+
 - **2026-12-14 · v118 Bug 修复** 以前显式传腕角会中断撤离。现在用本段起始腕姿补齐省略项，目标和实测旋转都相对最初姿态检查。等价写法可通过，分段转动累计超过 1° 不再计为原姿态撤离。[`test_push_exit_keeps_original_reference_and_accepts_current_pitch`](GCWM/tests/test_withdrawal.py)、[`test_oblique_exit_does_not_accumulate_small_turns`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v118** 复核通过、部分松爪后，直线撤离使用最新的已验证插入结果判断。旧滑移记录仍阻止过期偏移，但不再否定之后的新实测。新增矛盾时保持原保护。[`test_remeasured_grasp_can_exit_but_new_slip_stops_it`](GCWM/tests/test_withdrawal.py)。
@@ -137,6 +143,8 @@
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-14 · v118 Bug 修复** 受保护手张开时，执行与双臂预检共用同一开度、未完成行程和证据判断。两手分别核对，当前授权有效的另一手不受影响。撤离建议需要调用方单独提交，执行仍重新检查。[`test_two_arm_preview_checks_both_releases_without_spending_the_other_mark`](GCWM/tests/test_release_preview.py)、[`test_short_exit_is_a_separate_checked_option`](GCWM/tests/test_exit_search.py)。
+
 - **2026-12-14 · v118 Bug 修复** 原先首段退距不足就丢失参照。连续直退按各手的原始指向和实际端点单独判断，允许另一手移动。即使到位标志为真，实际净退距不足也不能继续张爪。[`test_split_exit_uses_measured_progress_even_when_target_reached`](GCWM/tests/test_withdrawal.py)、[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v118** 单个明确的开阔自由空间动作可直接提交，沿用执行前的双臂碰撞与到位检查。精细或狭窄入口仍预检全程。两种移动入口共用撤离判断。[`test_checked_partial_release_can_open_after_measured_withdrawal`](GCWM/tests/test_withdrawal.py)。
@@ -158,6 +166,8 @@
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+- **2026-12-14 · v118 Bug 修复** 经确认的长行程配合可用新的局部双点证据复核释放。当前开度、未完成的合法行程和支撑复核继续有效。离位后不允许用旧标记继续张开。[`test_verified_travel_accepts_local_support_for_same_fit`](GCWM/tests/test_travel_contact.py)、[`test_preview_preserves_unfinished_approved_stroke`](GCWM/tests/test_release_preview.py)、[`test_missing_seat_after_departure_blocks_open_in_both_previews`](GCWM/tests/test_release_preview.py)。
 
 - **2026-12-14 · v118 Bug 修复** 撤离途中提前张爪仍是零步拒绝。有有效短退实测时，暂停回包显示原轴实退量与净空要求，避免重复请求接触复核。出现新疑点仍走接触复核。[`test_short_exit_pause_reports_only_current_measured_clearance`](GCWM/tests/test_withdrawal.py)。
 
@@ -198,6 +208,10 @@
 ### `robo.contact_check`
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
+
+- **2026-12-14 · v118 Bug 修复** 过去只提示重新标点。现在按实际失败的配合点提示原入口 E。只有已验证的连续单点推进才可附前端 F 和握持处支撑 S，两者需在同一图上独立标注。离位或滑移导致支撑失效时，优先反馈阻塞原因。原图、容差和通过条件不变。[`test_named_guide_refers_only_to_the_failed_pair`](GCWM/tests/test_contact_guide.py)、[`test_guide_never_changes_the_contact_decision`](GCWM/tests/test_contact_guide.py)。
+
+- **2026-12-14 · v118 Bug 修复** 此前长行程末端始终要求再次标出最初入口。对已成功直接推进、同一配合且抓持和腕姿连续的单点操作，允许在同一张已送达的当前图上分别标出前端和握持处沿轴支撑。两点必须能独立匹配。原入口仍可用，单一后挡、重复点、浅插、多对或滑移均不能走这条替代路径。[`test_verified_travel_accepts_local_support_for_same_fit`](GCWM/tests/test_travel_contact.py)、[`test_local_support_requires_two_independent_current_points`](GCWM/tests/test_travel_contact.py)、[`test_local_travel_support_cannot_survive_leaving_and_returning`](GCWM/tests/test_travel_contact.py)。
 
 - **2026-12-14 · v116** 新接触检查会覆盖之前的退出依据。失败的复核不会解除精细释放保护。[`test_partial_release_requires_real_separation`](GCWM/tests/test_withdrawal.py)。
 
@@ -265,6 +279,10 @@
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-14 · v118 Bug 修复** 原先调用方没有打印预检结果时，模型可能看不到有效的短退备选。现在本轮可另获 `withdrawal_recommendation`，原动作仍报告失败。改变几何、执行动作或撤销撤离依据后取消推荐。[`test_unprinted_preview_recommends_only_the_checked_exit`](GCWM/tests/test_exit_search.py)、[`test_exit_recommendation_expires_in_same_cell`](GCWM/tests/test_exit_search.py)。
+
+- **2026-12-14 · v118 Bug 修复** 原先路径通过但缺释放依据时，执行才拒绝。现在几何通过且释放未获准时，返回 geometry_feasible=True、release_ready=False，feasible 和 predicted_reached 均为 False。只读检查不消耗授权。另对无法直退的已卸载手，若有已检查的较短替代动作，在返回值中单列 withdrawal_option。[`test_release_preview_rejects_missing_evidence_without_pausing`](GCWM/tests/test_release_preview.py)、[`test_flat_release_preview_keeps_valid_mark_and_other_hand_free`](GCWM/tests/test_release_preview.py)、[`test_short_exit_is_a_separate_checked_option`](GCWM/tests/test_exit_search.py)。
+
 - **2026-12-14 · v118 Bug 修复** 短退后下一段曾被误判为新抓取。现从最近的实测端点判断是否继续原方向直退，允许显式保持腕姿，回插、侧移或明显转腕不能沿用撤离条件。[`test_staged_exit_matches_multileg_preview_and_never_authorizes_a_pick`](GCWM/tests/test_withdrawal.py)、[`test_exit_preview_checks_each_leg_without_consuming_the_exit`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-14 · v116** 与实际运动共用已卸载后的撤离判断，纯预检不消费退出许可。连续无解按 Python 回合统计。[`test_cancelled_pick_preserves_only_the_verified_exit`](GCWM/tests/test_withdrawal.py)。
@@ -282,6 +300,10 @@
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-14 · v118 Bug 修复** 仅在没有已通过的用户路线或技能时推荐另行预检通过的短退。保留原 `next_move`、`selected_index` 和搜索额度。后来找到可行方案时不再推荐旧备选。[`test_explicit_success_supersedes_short_exit_in_same_cell`](GCWM/tests/test_exit_search.py)、[`test_search_stop_never_relabels_an_exit_as_a_submitted_route`](GCWM/tests/test_exit_search.py)。
+
+- **2026-12-14 · v118 Bug 修复** 受保护的松爪逐手、逐段检查，不把当前证据当作移动后的授权。所有提交路线均失败时，对符合条件的首段撤离可在对应失败行返回 withdrawal_option。最多增加一次轴向和四次小幅偏移检查，计入同一预算。原 routes 顺序、selected_index 与 next_move 不变，已有可用候选时不另搜。[`test_preview_projects_valid_exit_without_granting_live_release`](GCWM/tests/test_release_preview.py)、[`test_exit_search_shares_limits_and_reports_in_python`](GCWM/tests/test_exit_search.py)、[`test_exit_search_preserves_successful_choices_and_later_failures`](GCWM/tests/test_exit_search.py)。
 
 - **2026-12-14 · v118 Bug 修复** 撤离检查从首段扩展到每条候选的连续撤离段，独立推演两手的位置与姿态。保持不动的手可稍后开始。预计已退清或中途改向后，后续入位恢复抓取检查。预检不改变实际授权。[`test_exit_preview_checks_each_leg_without_consuming_the_exit`](GCWM/tests/test_withdrawal.py)、[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
 
@@ -393,6 +415,8 @@
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-14 · v118 Bug 修复** 记录最近一次确认的直接推进位置和姿态。新证据仅适用于同一入口、方向、尖端偏移与容差。连续性中断后回到原位置也不能恢复局部授权。原始入口和多点配合复核继续使用原有几何。[`test_verified_travel_accepts_local_support_for_same_fit`](GCWM/tests/test_travel_contact.py)、[`test_changed_fit_cannot_reuse_local_travel_witness`](GCWM/tests/test_travel_contact.py)、[`test_local_travel_support_cannot_survive_leaving_and_returning`](GCWM/tests/test_travel_contact.py)。
 
 - **2026-12-14 · v118 Bug 修复** 原先闭爪推送仅支持一次退清。现在单点、多点推送均支持分段撤离，沿用指端净空、推进轴分离和实测闭合要求。新推进不会接续旧撤离。[`test_push_exit_keeps_original_reference_and_accepts_current_pitch`](GCWM/tests/test_withdrawal.py)。
 
@@ -750,6 +774,8 @@
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+- **2026-12-14 · v118 Bug 修复** 动态回包可包含 `withdrawal_recommendation` 的建议、调用和执行后检查，或 `contact_guide` 的说明与独立提示图。只使用已送达的当前端点相机，按投影范围、局部对比度与间距选一张。提示图不授予原图访问权，不作为接触证据。同帧同手同区域仅在实际送达后去重。[`test_printed_recommendation_uses_only_live_unmodified_bindings`](GCWM/tests/test_exit_search.py)、[`test_unprinted_recommendation_runs_only_when_explicitly_called`](GCWM/tests/test_exit_search.py)、[`test_wrong_mark_gets_one_delivered_guide_without_authorizing_contact`](GCWM/tests/test_contact_guide.py)、[`test_guide_requires_delivered_in_frame_distinct_features`](GCWM/tests/test_contact_guide.py)、[`test_guide_prefers_edges_over_blank_magnified_projection`](GCWM/tests/test_contact_guide.py)。
 
 - **v0.9–v103** 同局复用 Python 状态，一次收集独立观察。仅依赖数值且条件不变时可连续动作。需要解释新图、动作受阻或异常时暂停。
 - **v107** 合并同帧计算。一次调用内路径预检共用路线数、耗时与重复碰撞额度，触发停止后同一回复中的后续工具等待新决策。

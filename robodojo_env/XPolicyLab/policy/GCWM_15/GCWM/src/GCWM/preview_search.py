@@ -2,11 +2,35 @@
 
 from collections import Counter
 from copy import deepcopy
+from keyword import iskeyword
 
 
 def preview_passed(result):
     """Older backends only report whether a path is feasible."""
     return result.get("feasible") is True and result.get("predicted_reached", True) is True
+
+
+def withdrawal_call(option, row, output, namespace):
+    """Reuse an already displayed option only through a live Python binding."""
+    literal = repr(option)
+    if literal in output["stdout"] or literal in output.get("value", ""):
+        current = row.get("withdrawal_option")
+        if type(current) is dict and repr(current) == literal:
+            for name, value in namespace.items():
+                if type(name) is not str or not name.isidentifier() or iskeyword(name):
+                    continue
+                if value is current:
+                    return f"robo.move_both(**{name})"
+                if value is row:
+                    return f"robo.move_both(**{name}['withdrawal_option'])"
+                rows = value.get("routes") if type(value) is dict else value
+                if type(rows) is list and len(rows) <= 4:
+                    for index, item in enumerate(rows):
+                        if item is row:
+                            source = name if rows is value else f"{name}['routes']"
+                            return f"robo.move_both(**{source}[{index}]['withdrawal_option'])"
+    # The policy can discard, overwrite or mutate the preview before returning.
+    return f"robo.move_both(**{literal})"
 
 
 class PreviewSearchStopped(BaseException):
@@ -29,6 +53,8 @@ class PreviewSearch:
         self.last_failure = None
         self.feasible_route = None
         self.feasible_skill = None
+        self.withdrawals_checked = set()
+        self.withdrawal = None
 
     def note_scope(self, scope, results):
         """Only a single identifiable goal with no usable route counts as stalled."""
@@ -45,6 +71,15 @@ class PreviewSearch:
         self.last_failure = None
         self.feasible_route = None
         self.feasible_skill = None
+        self.withdrawals_checked.clear()
+        self.withdrawal = None
+
+    def remaining(self):
+        """Optional alternatives must not take the caller through a search stop."""
+        if (self.stopped or self.seconds >= self.MAX_SECONDS
+                or max(self.blockers.values(), default=0) >= self.MAX_SAME_BLOCKER):
+            return 0
+        return self.MAX_CANDIDATES - self.checked
 
     def before(self, count, *, layout=False):
         if self.stopped:
@@ -101,6 +136,10 @@ class PreviewSearch:
         self.count_collisions(results)
         for index, result in enumerate(results):
             if preview_passed(result):
+                if skill == "withdrawal":
+                    # An optional exit has separate, revocable evidence. Never echo
+                    # it as a submitted route (or a public skill) on a budget stop.
+                    continue
                 if skill:
                     self.feasible_skill = skill
                 elif self.feasible_route is None:

@@ -18,6 +18,8 @@ class ContactWitness:
     views: dict  # Each label keeps the camera geometry that supplied its pixel.
     marks: dict
     flat_support: bool = False
+    # Opt in only while checking fresh marks. Never store predictions as evidence.
+    guide: dict | None = None
 
     def _matches(self, label, xyz, radius):
         """Distance from this sight line to an expected world point, allowing pixel rounding."""
@@ -77,10 +79,12 @@ class ContactWitness:
             return "Remeasure all registered entrances before checking contact"
         for label, (point, radius) in zip(labels, entries, strict=True):
             if not self._matches(label, point, radius):
+                if self.guide is not None:
+                    self.guide.update(entry=point, label=label)
                 return f"Mark the visible entrance for {label} in its selected image"
         return None
 
-    def check_entries(self, corridor, labels, reference=None):
+    def check_entries(self, corridor, labels, reference=None, *, seat=None, wrist=None):
         """Bind named marks individually. A direct stroke has a single entry."""
         entries = corridor.entrances if corridor.step == self.step else None
         if labels and reference is not None and (not entries or len(entries) < len(labels)):
@@ -98,7 +102,11 @@ class ContactWitness:
         if labels:
             return self.check_named(labels, entries)
         if not any(self._matches(label, *entries[0]) for label in self.marks):
-            return "Mark the intended entrance in a clear current image"
+            if self.guide is not None:
+                self.guide["entry"] = entries[0][0]
+            if seat and corridor.measured is None and seat.same_guide(corridor.request, wrist):
+                return seat.local_issue(self, wrist)
+            return "Mark the original entrance of the requested stroke. A distant stop alone cannot verify it"
         return None
 
     def check_region(self, wrist, anchors, payload, *, required=()):
@@ -145,6 +153,7 @@ class SeatedContacts:
     local_tips: np.ndarray
     registered: bool
     needs_tip: bool = False
+    guide_rotation: np.ndarray | None = None
 
     @property
     def reference_tip(self):
@@ -167,8 +176,65 @@ class SeatedContacts:
                             for m in measurements)
             tips = np.array([m["tip_xyz"] for m in measurements])
             local = (tips - before.tcp_pos) @ kin.rot_from_quat(before.eef_quat)
-        return cls(labels, entries, path.axis.copy(), path.tolerance, np.array(after.tcp_pos),
+        seat = cls(labels, entries, path.axis.copy(), path.tolerance, np.array(after.tcp_pos),
                    after.gripper, local, registered)
+        if measurements is None and not labels and not registered:
+            # A directly specified tip may travel beyond the entrance. Only use
+            # local support once the entire grasp-to-tip span has passed it.
+            rotation = kin.rot_from_quat(after.eef_quat)
+            travel = (seat.tcp - path.entry) @ seat.axis
+            lead = (rotation @ seat.reference_tip) @ seat.axis
+            margin = 2 * path.tolerance
+            if lead > margin and travel > max(lead, kin.TIP_OFFSET - kin.TCP_OFFSET) + margin:
+                seat.guide_rotation = kin.rot_from_quat(before.eef_quat)
+                if not seat.at_guide(after):
+                    seat.guide_rotation = None
+        return seat
+
+    def same_guide(self, path, wrist):
+        # A later stroke may increase the target depth, not redefine the fit.
+        if (self.guide_rotation is None or self.tolerance != path.tolerance
+                or not np.allclose(self.entries[0][0], path.entry, rtol=0, atol=1e-6)
+                or not np.allclose(self.axis, path.axis, rtol=0, atol=1e-6)):
+            return False
+        if np.allclose(self.reference_tip, path.local_tip, rtol=0, atol=1e-6):
+            return True
+        # Repeating the identical world offset after small wrist tracking error
+        # can change its local representation. Never accept a new offset by proximity.
+        current = kin.rot_from_quat(wrist.eef_quat)
+        return (np.linalg.norm(path.local_tip - self.reference_tip) <= self.tolerance
+                and np.allclose(current @ path.local_tip, self.guide_rotation @ self.reference_tip,
+                                rtol=0, atol=1e-6))
+
+    def at_guide(self, wrist):
+        return (self.guide_rotation is not None and not self.needs_tip
+                and abs(self.opening - wrist.gripper) <= .03
+                and kin.rotation_error(self.guide_rotation, kin.rot_from_quat(wrist.eef_quat))
+                <= kin.IK_ROT_TOL_DEG and not self.pose_issue(wrist, None))
+
+    def local_issue(self, witness, wrist):
+        """Two separate visible contacts on the verified section of the same guide."""
+        if not self.at_guide(wrist):
+            return "Mark the original entrance. The last confirmed contact is no longer valid here"
+        entry = np.asarray(self.entries[0][0])
+        tip = wrist.tcp_pos + kin.rot_from_quat(wrist.eef_quat) @ self.reference_tip
+        front = entry + self.axis * ((tip - entry) @ self.axis)
+        support = entry + self.axis * ((wrist.tcp_pos - entry) @ self.axis)
+        # Require unambiguous, independently marked contacts in ONE image.
+        # Two cameras showing a single point cannot certify a second support.
+        for a, b in combinations(witness.marks, 2):
+            if witness.views[a] is not witness.views[b] or a.strip().casefold() == b.strip().casefold():
+                continue
+            if np.max(np.abs(np.subtract(witness.marks[a], witness.marks[b]))) <= 4:
+                continue
+            ends = [(witness._matches(key, front, self.tolerance),
+                     witness._matches(key, support, self.tolerance)) for key in (a, b)]
+            if set(ends) == {(True, False), (False, True)}:
+                return None
+        if witness.guide is not None:
+            witness.guide.update(front=front, support=support)
+        return ("Mark the original entrance, or in one current image mark both the leading contact "
+                "and a separate support along the same axis at the grip. A stop alone is insufficient")
 
     def check(self, witness, labels, wrist, registration):
         if labels != self.labels:
@@ -178,7 +244,13 @@ class SeatedContacts:
             if issue:
                 return issue
         elif not any(witness._matches(label, *self.entries[0]) for label in witness.marks):
-            return "Mark the visible entrance in a clear current image"
+            if witness.guide is not None:
+                witness.guide["entry"] = self.entries[0][0]
+            if registration is not None or self.guide_rotation is None:
+                return "Mark the original entrance for the seated tip. A stop alone cannot verify it"
+            issue = self.local_issue(witness, wrist)
+            if issue:
+                return issue
 
         issue = self.pose_issue(wrist, registration)
         if not issue:

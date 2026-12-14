@@ -229,6 +229,7 @@ class ArmToolkit:
         self.images = images
         self._image_return_override: str | None = None
         self._reviewed_steps: set[int] = set()
+        self._sent_contact_guides: set[tuple] = set()
         self._reviewed_grasps: dict[tuple[str, int], tuple[int, str | None]] = {}
         self.finish: dict[str, Any] | None = None
         self.review_give_up: Callable[[str, list | None], dict] | None = None
@@ -569,6 +570,34 @@ class ArmToolkit:
             result.setdefault("image_warnings", []).append(f"Review step {step}: {exc}")
         return None
 
+    def _attach_contact_guide(self, guide, capture, attach, on_sent, result):
+        from . import views
+
+        step, arm, targets, anchors = guide
+        regions = views.contact_regions(
+            self.robo, step, capture.delivered_endpoint_cameras(step), targets, anchors)
+        if not regions:
+            return
+        camera, bins, rgb = regions
+        key = (step, arm, camera, bins, targets.get("label"))
+        if key in self._sent_contact_guides:
+            result["contact_guide"] = (f"Recheck the earlier step {step} {camera} guide. "
+                                       "If obscured or inconsistent, change view or remeasure.")
+            return
+        label = f"contact_guide_step_{step:04d}_{arm}_{camera}.png"
+        attach(label, views.contact_guide(rgb, bins), camera)
+        # No observation rights are granted by a prediction, even after delivery.
+        on_sent[label] = lambda: self._sent_contact_guides.add(key)
+        names = {name for name, *_ in bins}
+        options = []
+        if "E" in names:
+            options.append("E = original entrance")
+        if "F" in names:
+            options.append("both F = leading contact and S = support at grip")
+        result["contact_guide"] = (
+            f"Predicted areas in {camera}. Check " + " OR ".join(options)
+            + ". Mark only visible edges in original RGB. If hidden or inconsistent, change view or remeasure.")
+
     def _attach_images(
         self,
         result: dict[str, Any],
@@ -667,6 +696,14 @@ class ArmToolkit:
                         overview_sources[step, views.frame_digest(current)] = label
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("image_warnings", []).append(f"Contact view step {step}: {exc}")
+            guide = getattr(ledger, "contact_guide", None)
+            if (guide and policy not in ("none", "on-demand")
+                    and pause["action"] == "contact_check" and pause.get("issue") == "visual_evidence"
+                    and guide[:2] == (step, pause.get("arm"))):
+                try:
+                    self._attach_contact_guide(guide, capture, attach, on_sent, result)
+                except Exception as exc:  # An optional illustration must preserve the actual pause.
+                    result.setdefault("image_warnings", []).append(f"Contact guide step {step}: {exc}")
         # Share the overview's exact endpoint. An original can survive image
         # filtering alone, so its delivery callback grants just that camera.
         for camera in getattr(ledger, "endpoint_views", ()):
@@ -764,6 +801,14 @@ class ArmToolkit:
         if history:
             extra["preview_history"] = history
         extra["stdout"] = _trim(stdout.getvalue())
+        if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
+                and not self.robo._ledger.motion_pause
+                and "episode_finished" not in extra):
+            recommendation = self.robo._withdrawal_recommendation(search, extra, self._globals)
+            if recommendation:
+                if search.stopped:
+                    search.stopped["next"] = "For withdrawal, see withdrawal_recommendation."
+                extra = {"withdrawal_recommendation": recommendation, **extra}
         extra["stderr"] = _trim(stderr.getvalue())
         extra["elapsed_s"] = round(time.perf_counter() - started, 2)
         return self._feedback(before, extra)

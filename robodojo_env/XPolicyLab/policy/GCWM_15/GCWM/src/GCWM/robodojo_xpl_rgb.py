@@ -197,6 +197,34 @@ class _Withdrawal:
 
         return kin.TIP_OFFSET - kin.TCP_OFFSET + kin.IK_POS_TOL_M - min(0., self.near_face)
 
+    def shorter_exits(self, spec, wrist, corridor):
+        """Prefer a short axial exit, then small offsets in the original wrist frame."""
+        from .hosts import robodojo_kinematics as kin
+
+        if spec.get("path") not in ("line", "auto") or self.near_face is None:
+            return []
+        # An auto request can be offered a separate straight path. It never
+        # becomes a verified withdrawal just because the endpoint looks suitable.
+        line = {**spec, "path": "line"}
+        if self.advance(line) is None:
+            return []
+        distance = self.clearance() - self._backoff(wrist.tcp_pos) + 3 * kin.IK_POS_TOL_M
+        if distance <= 0 or self._backoff(spec["xyz"], wrist.tcp_pos) <= distance:
+            return []
+        axes = kin.rot_from_quat(self.origin.eef_quat)
+        centre = wrist.tcp_pos - distance * axes[:, 0]
+        side = min(distance / 4, 3 * kin.IK_POS_TOL_M)
+        # Tighten loose endpoint limits for the suggested path only.
+        line["position_tol_mm"] = min(line.get("position_tol_mm", math.inf), kin.IK_POS_TOL_M * 1000)
+        line["angle_tol_deg"] = min(line.get("angle_tol_deg", math.inf), kin.IK_ROT_TOL_DEG)
+        options = []
+        for offset in (0, axes[:, 2], -axes[:, 2], axes[:, 1], -axes[:, 1]):
+            candidate = dict(line, xyz=(centre + side * offset).tolist())
+            projected = self.advance(candidate)
+            if projected and projected.cleared() and not (corridor and corridor.advances(wrist, candidate)):
+                options.append(candidate)
+        return options
+
     def cleared(self):
         from .hosts import robodojo_kinematics as kin
 
@@ -313,7 +341,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         result = super()._readonly(tool, kwargs, **options)
         if tool in ("hold", "pause_open") or (tool == "scene" and kwargs.get("op") != "scene"):
             self._preapproaches.clear()
-        if tool in ("preview_both", "preview_routes") and self._pending_open:
+        if tool in ("preview_both", "preview_routes") and (self._pending_open or self._precision_release_arms):
             routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
             results = result["routes"] if tool == "preview_routes" else [result]
             for route, preview in zip(routes, results, strict=True):
@@ -321,11 +349,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     if index > preview.get("failed_segment", index):
                         break
                     issue = self._check_release_motion("move_both", segment, preview=True)
+                    # Geometry comes from the host. A safe path alone cannot
+                    # authorize widening, especially after a partial release.
+                    if not issue and preview_passed(preview) and "layout" not in kwargs:
+                        issue = self._preview_release_issue(route, index)
                     if issue:
-                        preview.clear()
+                        if preview_passed(preview):
+                            preview["geometry_feasible"] = True
+                        preview["release_ready"] = False
                         preview.update(feasible=False, predicted_reached=False, approximate=False, reason=issue)
                         if tool == "preview_routes":
-                            preview.update(failed_segment=index, paired_targets=0)
+                            preview.update(failed_segment=index)
                         break
         if staged:
             for (first, references), outcome in zip(staged, result["routes"], strict=True):
@@ -348,6 +382,81 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             withdrawal = self._withdrawals[kwargs["arm"]]
             withdrawal.near_face = removed["offset"][0] - removed["size"][0] / 2 - removed["margin"]
         return result
+
+    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
+        report = super()._preview_paths(tool, kwargs, submitted, skill=skill, search_candidates=search_candidates)
+        if (not self._withdrawals or skill or not search_candidates or "layout" in kwargs
+                or tool not in ("preview_both", "preview_routes")):
+            return report
+        rows = report["routes"] if tool == "preview_routes" else [report]
+        if any(preview_passed(row) for row in rows):
+            return report
+        routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
+        search = self._ledger.preview_search
+        for route, row in zip(routes, rows, strict=True):
+            if row.get("failed_segment", 0) != 0:
+                continue
+            first = route[0]
+            contact = first.get("contact")
+            # A later contact fraction belongs to the requested destination.
+            # Only a contact already present can follow a shortened retreat.
+            if contact is not None and contact.get("start") != 0:
+                continue
+            for arm, exit_check in self._withdrawals.items():
+                other = "right" if arm == "left" else "left"
+                if (not first[other].get("hold") or (contact and contact.get("arm") != arm)
+                        or (search and arm in search.withdrawals_checked)):
+                    continue
+                wrist = self._latest_state().arm(arm)
+                corridor = self._insert_corridors.get(arm)
+                choices = exit_check.shorter_exits(first[arm], wrist, corridor)
+                if not choices:
+                    continue
+                if search:
+                    search.withdrawals_checked.add(arm)
+                option = self._preview_short_exit(first, arm, choices, search)
+                if option:
+                    # Keep the failed request and its next_move unchanged.
+                    row["withdrawal_option"] = option
+                    if search:
+                        search.withdrawal = (arm, exit_check, corridor, len(self._ledger), row, deepcopy(option))
+                    row["reason"] = (row.get("reason") or "Exit missed its target") + (
+                        ". Short straight withdrawal passed. Auto or a new grasp ends the exit.")
+                    if not search:
+                        row["reason"] += (" Use robo.move_both(**row['withdrawal_option'])"
+                                          " and verify separation before opening.")
+                return report
+        return report
+
+    def _withdrawal_recommendation(self, search, output, namespace):
+        from .preview_search import withdrawal_call
+
+        # New tip/contact evidence can revoke a withdrawal without moving the robot.
+        arm, exit_check, corridor, start, row, option = search.withdrawal
+        if (self._withdrawals.get(arm) is not exit_check
+                or self._insert_corridors.get(arm) is not corridor
+                or any(record.stateful for record in self._ledger.records[start:])):
+            return None
+        return {
+            "next": f"For {arm} withdrawal, prefer this checked short exit over another search.",
+            "call": withdrawal_call(option, row, output, namespace),
+            "after": "Confirm actual separation, then recheck opening permission separately.",
+        }
+
+    def _preview_short_exit(self, first, arm, choices, search):
+        # Prefer the original finger axis. Charge each extra candidate through
+        # the normal geometry, release, history and per-cell budget checks.
+        for group in (choices[:1], choices[1:]):
+            if search:
+                group = group[:search.remaining()]
+            if not group:
+                break
+            routes = [[{**first, arm: side}] for side in group]
+            checks = super()._preview_paths("preview_routes", {"candidates": routes}, routes, skill="withdrawal")
+            for candidate, check in zip(routes, checks["routes"], strict=True):
+                if check.get("feasible") is True and check.get("predicted_reached") is True:
+                    return deepcopy(candidate[0])
+        return None
 
     def _grasp_epoch(self):
         # A rejected path can record a new endpoint without advancing physics.
@@ -635,6 +744,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         segment[arm] = {**spec, "_approach_grasp": ("waypoint", reference)}
                     elif index == 0 and check and check.grasp and opening is None:
                         segment[arm] = {**spec, "_approach_grasp": ("adjust", check.grasp)}
+                    elif (unloading and index == 0 and spec.get("path") == "auto"
+                          and self._withdrawals[arm].advance({**spec, "path": "line"})):
+                        reason = (f"For the verified {arm} withdrawal use path='line', KEEP and unchanged "
+                                  "orientation. Auto or a new grasp ends this withdrawal.")
                     else:
                         reason = (f"Supply grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) for "
                                   f"the {arm} sized entry. For a free waypoint preview it together "
@@ -803,6 +916,57 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     return message
                 raise ValueError(message)
 
+    def _release_requests(self, tool, specs, kwargs):
+        """Use the same actual opening and stroke exemptions in preview and dispatch."""
+        widening, checks = set(), {}
+        for arm in sorted(self._precision_release_arms):
+            spec = specs.get(arm, {})
+            if spec.get("gripper") != self.OPEN:
+                continue
+            # A receiver can back out of a fresh handoff while the giver still holds.
+            handoff = getattr(self, "_handoff_contact", None)
+            if (tool == "grip" and handoff and arm != handoff[0]
+                    and handoff[1] == self._latest_state().step and arm not in self._release_supports):
+                continue
+            opening = spec.get("opening", 1.)
+            if opening <= self._latest_state().arm(arm).gripper:
+                continue
+            widening.add(arm)
+            check = self._grasp_checks.get(arm)
+            if (check and check.opening_target == opening and arm not in self._release_supports
+                    and self._pending_open.get(arm) == opening):
+                continue  # Only an uninterrupted stroke may reuse its previous authorization.
+            contact = kwargs.get("contact")
+            cross_arm = isinstance(contact, dict) and contact.get("obstacle") in (
+                "left_payload", "right_payload")
+            checks[arm] = "xyz" not in spec and "handoff" not in kwargs and not cross_arm
+        return widening, checks
+
+    def _preview_release_issue(self, route, index):
+        """A future support check cannot borrow evidence from the current endpoint."""
+        segment = route[index]
+        _, checks = self._release_requests("move_both", segment, segment)
+        for arm, plain_open in checks.items():
+            if index:
+                # A verified exit can end protection before the final opening.
+                # Only execution may retire the live seat from measured progress.
+                progress = self._withdrawals.get(arm)
+                for prior in route[:index]:
+                    if not progress or progress.cleared():
+                        break
+                    if not prior[arm].get("hold"):
+                        progress = progress.advance(prior[arm])
+                if progress and progress.cleared():
+                    continue
+                if progress and progress.previous is not None:
+                    return (f"The {arm} hand would still be inside the release clearance. "
+                            "Continue the verified straight retreat before opening.")
+                return (f"Stop before opening the {arm} hand. Recheck support with "
+                        "robo.contact_check at the new endpoint, then preview the opening.")
+            issue = self._require_contact_check(arm, "release", plain_open=plain_open, preview=True)
+            if issue:
+                return issue
+
     def _stateful(self, tool, kwargs, build, *, milestones=None):
         if self._refresh_after_motion:
             # Even wait or an action on the other hand can replay a setpoint.
@@ -827,31 +991,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if "contact" in side:
                     pair["contact"] = side.pop("contact")
                 kwargs = {**kwargs, **self._guard_entry_route([pair])[0][arm]}
-        widening = set()
+        widening, checks = self._release_requests(tool, specs, kwargs)
         approved = {}
-        for arm in self._precision_release_arms:
-            spec = specs.get(arm, {})
-            if spec.get("gripper") != self.OPEN:
-                continue
-            # A receiver can back out of a fresh handoff while the giver still holds.
-            handoff = getattr(self, "_handoff_contact", None)
-            if (tool == "grip" and handoff and arm != handoff[0]
-                    and handoff[1] == self._latest_state().step and arm not in self._release_supports):
-                continue
-            opening = spec.get("opening", 1.)
-            if opening > self._latest_state().arm(arm).gripper:
-                widening.add(arm)
-            check = self._grasp_checks.get(arm)
-            if (check and check.opening_target == opening and arm not in self._release_supports
-                    and self._pending_open.get(arm) == opening):
-                continue  # Only an uninterrupted stroke may reuse its previous authorization.
-            if arm in widening:
-                contact = kwargs.get("contact")
-                cross_arm = isinstance(contact, dict) and contact.get("obstacle") in (
-                    "left_payload", "right_payload")
-                plain_open = "xyz" not in spec and "handoff" not in kwargs and not cross_arm
-                self._require_contact_check(arm, "release", plain_open=plain_open)
-                approved[arm] = self._latest_state().arm(arm).gripper
+        for arm, plain_open in checks.items():
+            self._require_contact_check(arm, "release", plain_open=plain_open)
+            approved[arm] = self._latest_state().arm(arm).gripper
 
         def update(payload):
             if payload.get("steps_used") == 0:
@@ -865,6 +1009,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if "xyz" in spec or (tool == "home" and (arm in specs or "both" in specs)):
                     outcome = payload.get(arm) if tool == "move_both" else payload
                     self._record_grasp_position(arm, targets.get(arm), outcome and outcome.get("reached"))
+                seat = self._release_supports.get(arm)
+                if seat and seat.guide_rotation is not None:
+                    # Do not restore local evidence by returning to an old pose.
+                    # The original entrance and all regular checks remain available.
+                    if (spec.get("gripper") in (self.OPEN, self.CLOSE)
+                            or (tool in ("home", "insert") and (arm in specs or "both" in specs))
+                            or ("xyz" in spec and (spec.get("path") != "line" or "grasp" in spec
+                                or not seat.at_guide(self._latest_state().arm(arm))))):
+                        seat.guide_rotation = None
                 if spec.get("gripper") in (self.OPEN, self.CLOSE):
                     # A new setpoint supersedes an unfinished opening. KEEP does not.
                     self._pending_open.pop(arm, None)
@@ -961,6 +1114,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._withdrawals.clear()
             # A failed backend reply may follow partial motion with no new endpoint.
             if len(self._ledger) > call_index and self._ledger.records[call_index].env_steps != 0:
+                for seat in self._release_supports.values():
+                    seat.guide_rotation = None
                 self._last_state = None
                 self._refresh_after_motion = True
                 self._preapproaches.clear()
@@ -1006,6 +1161,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         # The release may span several gripper commands. It outlives the registration.
         if arm in self._release_supports:
             self._release_supports[arm].needs_tip = True
+            self._release_supports[arm].guide_rotation = None
 
     def _invalidate_tip(self, arm):
         self._require_tip_recheck(arm)
@@ -1141,6 +1297,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return not any(marker and marker[1] == step for marker in (
             getattr(self, "_handoff_contact", None), getattr(self, "_handoff_release", None)))
 
+    def _check_entry_evidence(self, arm, evidence, state):
+        corridor = self._insert_corridors[arm]
+        labels = self._insert_pairs.get(arm, ())
+        seat = self._release_supports.get(arm) if arm not in self._held_points else None
+        return evidence.check_entries(corridor, labels, self._pair_references.get(arm),
+                                      seat=seat, wrist=state.arm(arm))
+
     @motion_command
     def contact_check(self, arm, purpose, *, step=None, camera=None, edges=None,
                       flat_support=False) -> dict:
@@ -1237,19 +1400,26 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 refuse("Mark the distinct contacts separately")
             marks[label] = tuple(float(v) for v in point)
         by_label = {label: views[cam] for label, cam in sources.items()}
-        witness = ContactWitness(step, self._grasp_epoch(), by_label, marks, flat_support=flat_support)
+        witness = ContactWitness(step, self._grasp_epoch(), by_label, marks, flat_support=flat_support,
+                                 guide={} if self._ledger.current_cell is not None else None)
         corridor = self._insert_corridors.get(arm)
         seated = self._release_supports.get(arm) if purpose == "release" else None
         supports = required if purpose == "release" else ()
         if purpose == "insert" and corridor is not None:
-            issue = witness.check_entries(corridor, required, self._pair_references.get(arm))
+            issue = self._check_entry_evidence(arm, witness, state)
         elif seated:
             issue = seated.check(witness, supports, state.arm(arm), self._held_points.get(arm))
         else:
             payload = self.scene()["payloads"].get(arm)
             issue = witness.check_region(state.arm(arm), anchors, payload, required=supports)
         if issue:
+            if witness.guide:
+                # New marks cannot repair an invalid seat. Show the blocking cause instead.
+                if seated and (reason := seated.pose_issue(state.arm(arm), self._held_points.get(arm))):
+                    refuse(reason)
+                self._ledger.contact_guide = (step, arm, witness.guide, anchors)
             refuse(issue)
+        witness.guide = None
         self._contact_evidence[arm, purpose] = witness
         args = dict(arm=arm, purpose=purpose, step=step,
                     camera=sources if isinstance(camera, dict) else camera, edges=marks)
@@ -1261,8 +1431,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._ledger.commit(record)
         return dict(record.summary)
 
-    def _require_contact_check(self, arm, purpose, *, plain_open=True):
-        state = self.state()
+    def _require_contact_check(self, arm, purpose, *, plain_open=True, preview=False):
+        state = self._latest_state() if preview else self.state()
         step = state.step
         evidence = self._contact_evidence.get((arm, purpose))
         labels = self._insert_pairs.get(arm, ())
@@ -1289,18 +1459,27 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 payload = self.scene()["payloads"].get(arm)
                 issue = evidence.check_region(wrist, [wrist.tcp_pos], payload)
         elif purpose == "insert" and arm in self._insert_corridors:
-            issue = evidence.check_entries(self._insert_corridors[arm], labels,
-                                           self._pair_references.get(arm))
+            issue = self._check_entry_evidence(arm, evidence, state)
         elif purpose == "release" and arm in self._release_supports:
-            issue = self._release_supports[arm].check(
-                evidence, labels, state.arm(arm), self._held_points.get(arm))
+            seat = self._release_supports[arm]
+            if preview:
+                seat = replace(seat)  # A successful check clears needs_tip on its receiver.
+            issue = seat.check(evidence, labels, state.arm(arm), self._held_points.get(arm))
         if issue:
+            error = ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed,
+                                            withdrawal_mm=withdrawal_mm)
+            if preview:
+                seat = self._release_supports.get(arm)
+                if seat and withdrawal_mm is None:
+                    pose_issue = seat.pose_issue(state.arm(arm), self._held_points.get(arm))
+                    if pose_issue:
+                        return f"{arm} release blocked. {pose_issue}."
+                return str(error)
             if purpose == "release":
                 self._pause_open(arm)
             else:
                 self._forget_contact_evidence(arm)
-            raise ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed,
-                                          withdrawal_mm=withdrawal_mm)
+            raise error
 
     def contact_view(self, arm, tip_xyz, surface_xyz, *, also_frame=(), reference="cam_head",
                      direction=None, tolerance=None, axial_tolerance=None,
