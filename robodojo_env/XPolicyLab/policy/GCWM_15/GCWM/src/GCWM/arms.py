@@ -37,6 +37,7 @@ from ._robot import RobotBase
 from .milestone_status import review_reason
 from .preview_search import PreviewSearchStopped
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
+from .scene_catalog import SceneInputError
 
 #: When camera images are attached to a tool result: after a turn that moved,
 #: after each state-changing primitive, only when ``robo.show()`` is called,
@@ -349,6 +350,9 @@ class ArmToolkit:
                     result = self._python(str(input_dict.get("code", "")))
                 else:
                     result = ArmResult({"error": f"unknown tool: {name}"})
+            except MotionPaused as exc:
+                # Final hold or reviewed home can be stopped by the same guards as Python.
+                result = self._feedback((calls_before, steps_before), {"error": str(exc) or "Motion paused."})
             except Exception as exc:  # noqa: BLE001 - never crash the server
                 result = ArmResult({"error": f"{type(exc).__name__}: {exc}"})
                 if self.robo._ledger.motion_pause:
@@ -797,6 +801,11 @@ class ArmToolkit:
         except SystemExit as exc:
             extra["exception"] = f"SystemExit: {exc}"
             self.robo._ledger.pause_motion("python", extra["exception"])
+        except SceneInputError as exc:
+            # Stop this cell and any sibling tools. Pure input errors need no physical diagnosis.
+            extra["exception"] = f"ValueError: {exc}"
+            if any(r.stateful for r in self.robo._ledger.records[before[0]:]):
+                self.robo._ledger.pause_motion("python", extra["exception"])
         except Exception as exc:  # noqa: BLE001 - reported to the agent
             self.robo._ledger.pause_motion("python", f"{type(exc).__name__}: {exc}")
             extra["exception"] = _trim(traceback.format_exc(), 4000)

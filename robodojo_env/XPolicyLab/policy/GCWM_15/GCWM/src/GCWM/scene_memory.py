@@ -10,7 +10,7 @@ from copy import deepcopy
 from math import dist, isfinite
 from time import time
 
-from .scene_catalog import SceneCatalog
+from .scene_catalog import SceneCatalog, SceneInputError
 
 
 def _vec(values):
@@ -132,6 +132,11 @@ class SceneMemory:
             if name not in old:
                 changes["node/" + oid] = dict(entity=oid, name=name, status="declared")
                 self._catalog_delta.setdefault("objects", {})[name] = oid
+        if not old and result:
+            self._catalog_delta["usage"] = (
+                "Use registered IDs for locate/protect. Bind a new search label first via "
+                "robo.objects(aliases={label: oid}). observe evidence must name one delivered camera."
+            )
         for alias, oid in self.catalog.aliases.items():
             if alias not in known:
                 changes["alias/" + alias] = dict(entity=oid, status="declared")
@@ -149,9 +154,16 @@ class SceneMemory:
         if self.catalog is not None:
             oid = self.lookup(name, part=part)
             if not oid:
-                raise ValueError(
-                    f"Unknown object {name!r}. Check robo.objects(). Use an existing object, "
-                    "bind a label with robo.objects(aliases={label: obj}), or declare a new object."
+                if not self.entities:
+                    raise SceneInputError(
+                        f"Unknown object {name!r}. Inventory empty. Call robo.objects([name, ...]) "
+                        "with visible objects, then retry in the same cell using the returned ID."
+                    )
+                names = ", ".join(f"{key}={label[:45]!r}" for label, key in list(self.entities.items())[:6])
+                more = " More at robo.objects()." if len(self.entities) > 6 else ""
+                raise SceneInputError(
+                    f"Unknown object {name!r}. Registered: {names}.{more} Use its ID, bind a visual "
+                    "label first with robo.objects(aliases={label: oid}), or declare a distinct new object."
                 )
             return oid
         if name not in self.entities:

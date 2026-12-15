@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from numbers import Real
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 from ._robot import RobotBase, motion_command
@@ -1201,17 +1202,39 @@ class RobodojoRobot(RobotBase):
         return {**report, "selected_index": selected,
                 "next_move": deepcopy(submitted[selected][0]) if selected is not None else None}
 
+    def _audit_preview(self, tool, result, start=None):
+        if self._ledger.audit:
+            # RGB guards may read another endpoint after the geometry call. A
+            # local refusal has no host call and must never inherit its neighbour.
+            record = None if start is None else next(
+                (r for r in self._ledger.records[start:] if r.tool == tool), None)
+            self._ledger.audit.preview(
+                self._ledger, record or SimpleNamespace(tool=tool, index=None), result)
+        return result
+
+    def _checked_preview(self, tool, kwargs):
+        # The host's geometric result can still be vetoed by the RGB layer.
+        if not self._ledger.audit:
+            return self._readonly(tool, kwargs)
+        start = len(self._ledger)
+        try:
+            result = self._readonly(tool, kwargs)
+        except Exception as exc:
+            self._audit_preview(tool, dict(feasible=False, predicted_reached=False, reason=str(exc)), start)
+            raise
+        return self._audit_preview(tool, result, start)
+
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         search = self._ledger.preview_search if search_candidates else None
         layout = "layout" in kwargs
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
         if search is None:
-            result = self._readonly(tool, kwargs)
+            result = self._checked_preview(tool, kwargs)
         else:
             search.before(len(routes), layout=layout)
             started = time.monotonic()
             try:
-                result = self._readonly(tool, kwargs)
+                result = self._checked_preview(tool, kwargs)
             finally:
                 search.seconds += time.monotonic() - started
         if layout:
@@ -1366,7 +1389,7 @@ class RobodojoRobot(RobotBase):
                     search.record([result], routes, None, "transfer")
                 self._ledger.record_previews([result], routes, starts=self._ledger.preview_starts,
                                              skill="transfer")
-                return result
+                return self._audit_preview("preview_transfer", result)
             result = self._preview_paths("preview_both", specs, skill="transfer")
             if prerequisite:
                 result["prerequisite"] = prerequisite

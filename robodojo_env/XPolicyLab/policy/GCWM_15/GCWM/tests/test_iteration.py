@@ -1,8 +1,86 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
+from GCWM.arms import ArmToolkit
+from GCWM._backend import MotionPaused
 from GCWM.iteration import IterationAudit
 from .test_scene_graph import graph
+from .test_scene_memory import robot
+
+
+def _audit_robot(robot, tmp_path, current=1):
+    ledger = robot._ledger
+    ledger.audit = IterationAudit(tmp_path)
+    ledger.memory.declare(["block", "support"])
+    ledger.memory.sync_plan(dict(next_id=current, milestones=[
+        dict(id=i, status="active", target="move", refs=[name])
+        for i, name in enumerate(["block", "support"], 1)
+    ]))
+    return ledger
+
+
+def test_unassigned_stale_goal_never_closes_or_advances_the_graph(robot, tmp_path, monkeypatch):
+    ledger = _audit_robot(robot, tmp_path)
+    ledger.preview_plan = lambda: dict(milestone_id=2)
+    monkeypatch.setattr(robot._backend, "env_steps", lambda: None)
+    with pytest.raises(MotionPaused, match="disagree"):
+        robot.set_gripper("right", robot.CLOSE)
+    assert ledger.records[-1].env_steps == 0
+    assert ledger.memory.physical_epoch == 0
+    assert json.loads(ledger.audit.path.read_text())["kind"] == "rejected"
+
+
+def test_only_approved_cleanup_can_home_without_unfinished_goal_selection(robot, tmp_path):
+    ledger = _audit_robot(robot, tmp_path, current=None)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    result = tools.execute_tool("python", {"code": "robo.home()"})
+    assert "motion_pause" in result.result
+    tools.review_give_up = lambda *args: dict(approved=False)
+    assert not tools.execute_tool("give_up", {"reason": "blocked"}).result["give_up_review"]["approved"]
+    tools.review_give_up = lambda *args: dict(approved=True)
+    r = tools.execute_tool("give_up", {"reason": "blocked"})
+    assert "home" in r.result
+    rows = [json.loads(z) for z in ledger.audit.path.read_text().splitlines()]
+    assert [z["kind"] for z in rows] == ["rejected", "check"]
+    assert rows[-1]["approved_home"]
+
+
+def test_paused_final_hold_stays_a_tool_error(robot, tmp_path):
+    _audit_robot(robot, tmp_path, current=None)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    r = tools.execute_tool("finish", {"status": "success"})
+    assert not r.ok and "unfinished" in r.result["error"]
+    assert not tools.finish
+
+
+def test_identity_and_camera_input_errors_stop_without_motion_diagnosis(robot, tmp_path):
+    ledger = robot._ledger
+    ledger.memory.enable_graph()
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    for code, hint in [
+        ("robo.locate('block')", "Inventory empty"),
+        ("robo.objects(['block']); robo.observe('block', evidence='initial view')", "camera"),
+        ("robo.locate('yellow block')", "O1='block'"),
+        ("robo.protect('yellow', [0,0,0], [1,1,1])", "aliases="),
+    ]:
+        result = tools.execute_tool("python", {"code": code + "; robo.wait(1)"})
+        assert not result.ok and hint in result.result["exception"]
+        assert not result.result.get("motion_pause") and not result.review_images
+        if "robo.objects(" in code:
+            assert "locate/protect" in result.result["scene_memory"]["usage"]
+    assert not any(r.stateful for r in ledger.records)
+    assert ledger.memory.entities == {"block": "O1"}
+    assert ledger.memory.lookup("yellow") is None
+
+
+def test_bad_identity_after_motion_keeps_the_review(robot, tmp_path):
+    _audit_robot(robot, tmp_path)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    result = tools.execute_tool("python", {"code": "robo.wait(1); robo.locate('unknown')"})
+    assert not result.ok and result.result["motion_pause"]["action"] == "python"
+    assert "Unknown object" in result.result["exception"]
 
 
 def test_graph_gate_matches_frozen_decision_and_explicit_goals(graph, tmp_path):

@@ -24,6 +24,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.objects(names=(), *, aliases=None) -> dict`
 
+- **2026-12-16 · v122 迭代 2**　首次登记时随编号返回一次用法，明确 `locate`、`protect` 使用已登记的身份，搜索新描述需先绑定别名。空清单和未知名称以前都要求查表，现在分别提示登记和返回最多六个已知编号。相似描述仍不自动合并。见 [`test_identity_and_camera_input_errors_stop_without_motion_diagnosis`](GCWM/tests/test_iteration.py)。
+
 - **2026-12-16 · v121 反馈修复**　首次登记的名称和编号通过当轮工具回复的 `scene_memory.objects` 进入主模型历史。以后只追加新名称和 `scene_memory.aliases` 中的新别名。仅赋值也能收到，查询和重复登记不触发自动回传。显式查询仍可查看完整主名称表。动态提醒另计。见 [`test_catalog_feedback_accumulates_new_names_without_consuming_alerts`](GCWM/tests/test_scene_graph.py)、[`test_inventory_echo_preserves_plan_and_other_output`](GCWM/tests/test_feedback.py)、[`test_play_episode_requires_scene_refs_and_resets_between_runs`](GCWM/tests/test_scene_play.py)。
 - **v121**　传单个名称或名称列表登记物体，返回本局全部主名称到稳定编号的字典副本。省略参数可查询，后续追加不重排。匹配时忽略大小写、空白、下划线和连字符。同类物体需各用可区分的名称。编号由框架分配。
 - `aliases={别名: 主名称或编号}` 可绑定同批新登记的物体。别名不另分配编号。拒绝空名、保留编号作新名称、包含 `@` 或斜线的名称以及跨物体的别名冲突。仅在保护盒名称中用 `物体/部件` 表示独立几何。邻近、名称相似或重叠均不能自行合并物体。
@@ -34,6 +36,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.observe`
 
 `robo.observe(name: str, *, evidence: str, orientation=None, relation=None, visibility=None, changed=False, uncertain=False, step=None) -> dict`
+
+- **2026-12-16 · v122 迭代 2**　错误的相机名直接返回可选相机。要求本步已送达，拒绝自由文本。仅当本轮没有动作、复核图或其他暂停原因时省去物理纠错。见 [`test_bad_identity_after_motion_keeps_the_review`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v121 Bug 修复**　模型用里程碑里的手臂标识报告抓持关系时曾被当成未知物体。关系的另一端现在也接受 `@left`、`@right`。主体仍须是已登记实物。视觉报告不改变实测抓持、接触权限或释放保护。对应手移动、改变夹距或出现抓持异常后，原关系待复核。见 [`test_observe_arm_relation_is_visual_only`](GCWM/tests/test_visual_reports.py) 和 [`test_arm_relation_expires_only_with_affected_endpoint`](GCWM/tests/test_visual_reports.py)。
 - **v121**　两帧回放中，模型把变化留在工作区，图谱只记录计划。现在可用已有 ID、主名称或别名登记视觉变化。`evidence` 取当前步已送达的相机名。`step` 默认当前步。主要空间关系用 `(关系, 对方编号)`，可见性为 `visible`、`partial` 或 `hidden`。只填有变化的项，存疑时标 `uncertain=True`。
@@ -183,6 +187,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **回归约束** 不跨目标召回，也不在闭爪来源缺失时写入。[`test_slip_is_saved_and_recalled_only_for_the_acting_arm`](GCWM/tests/test_review_owner.py)、[`test_passive_slip_with_unreliable_closure_is_unassigned`](GCWM/tests/test_review_owner.py)。
 
 #### `run_openai_agent`
+
+- **2026-12-16 · v122 迭代 2**　审计由底层几何返回移到 RGB 复核之后。隐式目标必须匹配图谱，显式双臂分配继续按各自目标检查。派发前拒绝记零步，获批放弃的自动归位仍须经过运动检查，收尾暂停返回给模型。见 [`test_unassigned_stale_goal_never_closes_or_advances_the_graph`](GCWM/tests/test_iteration.py)、[`test_only_approved_cleanup_can_home_without_unfinished_goal_selection`](GCWM/tests/test_iteration.py)、[`test_paused_final_hold_stays_a_tool_error`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122 迭代 1**　可选记录本轮模型调用编号、代码摘要、技能预检、异常和图谱增量。工作手真实指令逐次关联派发和反馈，拒绝不完整的引用、非法关节数据或失配的回包。开关随策略实例设置，观测与验收结论不会由日志自动构造。见 [`test_iteration_journal_keeps_graph_snapshots_outside_prompt`](GCWM/tests/test_scene_play.py)、[`test_graph_gate_matches_frozen_decision_and_explicit_goals`](GCWM/tests/test_iteration.py)、[`test_invalid_action_never_enters_queue`](GCWM/tests/test_dispatch_audit.py)、[`test_broken_reply_stops_before_another_queued_action`](GCWM/tests/test_dispatch_audit.py)。
 
@@ -446,6 +452,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 2**　日志使用末端接触、释放、插入检查后的结果。保留候选顺序，纯本地拒绝不借用上次后端调用编号。见 [`test_release_refusal_overrides_passed_geometry_before_journaling`](GCWM/tests/test_iteration_previews.py)、[`test_insert_candidate_order_and_following_dispatch`](GCWM/tests/test_iteration_previews.py)、[`test_local_skill_refusals_do_not_borrow_previous_host_call`](GCWM/tests/test_iteration_previews.py)。
 
 - **2026-12-16 · v122 迭代 1**　原来只在最后一段识别抓取。含中间抓取和后续同手移动的普通路径也应指出空载假设，并按入位段提示切分 `approach` 和 `carry`。仍不自动假设闭爪或修改碰撞配置。见 [`test_pickup_midroute_does_not_count_as_a_loaded_preview`](GCWM/tests/test_iteration.py)。
 
@@ -802,6 +810,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.locate`
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
+
+- **2026-12-16 · v122 迭代 2**　未知名称曾触发无图动作诊断。现在只在纯输入错误时直接提示已登记编号或别名写法。已绑定的搜索词仍原样传给分割器，空结果不计作定位成功。见 [`test_identity_and_camera_input_errors_stop_without_motion_diagnosis`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122**　可靠多视角定位含完整尺寸时可更新碰撞争议范围。单视角、缺失尺寸和其他物体的测量无法解除。见 [`test_uncontested_or_corrected_geometry_is_usable`](GCWM/tests/test_proxy_guard.py)。
 

@@ -7,6 +7,10 @@ _ID = re.compile(r"o[0-9]+")
 _ANCHORS = {"@left", "@right"}
 
 
+class SceneInputError(ValueError):
+    """A catalog or camera argument failed before any physical operation."""
+
+
 def _key(name):
     return re.sub(r"[\s_-]+", "", name).casefold()
 

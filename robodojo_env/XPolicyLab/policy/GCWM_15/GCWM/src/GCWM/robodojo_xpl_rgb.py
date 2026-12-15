@@ -52,6 +52,7 @@ from .robodojo import (
     _tuple3,
 )
 from .robots import RobotAdapter
+from .scene_catalog import SceneInputError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -394,6 +395,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         uncertain=True for tentative observations. Omit unchanged fields.
         This records a visual report only. It cannot certify contact or completion.
         """
+        if evidence not in self.CAMERAS:
+            raise SceneInputError(f"observe evidence must be one delivered camera name from {self.CAMERAS}.")
         camera = _camera(evidence, self.CAMERAS)
         capture = getattr(self._backend, "_capture", None)
         memory = self._ledger.memory
@@ -453,7 +456,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             search.before(1, layout=True)
         start = time.monotonic()
         try:
-            result = self._readonly("preview_transport", kwargs)
+            result = self._checked_preview("preview_transport", kwargs)
             if search:
                 search.count_collisions([result], layout=True)
                 search.note_scope(self._ledger._current_preview_scope(), [result])
@@ -2350,9 +2353,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def _insert_stop(self, reason, preview):
         if not preview:
             self._ledger.pause_motion("insert", reason)
-        return dict(primitive="insert", preview=preview, status="needs_verification",
-                    feasible=False, predicted_reached=False, reached=False,
-                    steps_used=0, reason=reason)
+        result = dict(primitive="insert", preview=preview, status="needs_verification",
+                      feasible=False, predicted_reached=False, reached=False,
+                      steps_used=0, reason=reason)
+        return self._audit_preview("preview_insert", result) if preview else result
 
     def _paired_insert(self, args, labels, views, step, pixel_error_px, held, preview, refine):
         from .contact import pair_alignment

@@ -330,8 +330,6 @@ class RobotBase:
                 raise_for_error(tool, payload)
             record.ok = True
             record.summary = self._summary(tool, payload)
-            if self._ledger.audit and tool.startswith("preview_"):
-                self._ledger.audit.preview(self._ledger, record, payload)
             if tool == "scene" and kwargs.get("op") == "protect":
                 obstacles = payload.get("obstacles")
                 box = obstacles.get(kwargs["name"]) if isinstance(obstacles, dict) else None
@@ -368,6 +366,8 @@ class RobotBase:
         started = time.perf_counter()
         try:
             if self._ledger.audit and (reason := self._ledger.audit.before_motion(self._ledger, record)):
+                # This request did not reach the backend, even without a step counter.
+                record.env_steps = 0
                 self._ledger.pause_motion(tool, reason)
                 raise MotionPaused(reason)
             payload, envelope = unwrap(self._backend.execute_tool(tool, kwargs), tool)
@@ -385,7 +385,7 @@ class RobotBase:
         finally:
             record.elapsed_s = time.perf_counter() - started
             steps_after = self._backend.env_steps()
-            if steps_before is not None and steps_after is not None:
+            if record.env_steps is None and steps_before is not None and steps_after is not None:
                 record.env_steps = max(0, steps_after - steps_before)
             self._ledger.commit(record)
         # Commit first so a failed motion keeps its original pause and measurements.

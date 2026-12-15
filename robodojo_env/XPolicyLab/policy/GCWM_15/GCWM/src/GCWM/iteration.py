@@ -25,17 +25,19 @@ class IterationAudit:
         self.written += len(changes)
 
     @staticmethod
-    def conflict(memory, decision, record):
+    def conflict(memory, decision, record, *, approved_home=False):
         if (decision.get("call_index") != record.index
                 or decision.get("snapshot_id") != memory.version):
             return "The action and graph snapshot disagree. Read the current state and plan."
         # Explicit dual-arm work may span two different unfinished goals.
         assigned = decision.get("assignments") or {}
         current = decision.get("milestone_id")
+        if not assigned and current != memory._current:
+            return "Plan selection and graph goal disagree. Check plan.show(compact=True) before moving."
         selected = set(assigned.values()) if assigned else {current}
         if not assigned and current is None:
             # Home, release and other cleanup can be required after the last goal.
-            if not any(g["status"] != "completed" for g in memory._goals.values()):
+            if approved_home or not any(g["status"] != "completed" for g in memory._goals.values()):
                 return None
             return "Select the next unfinished milestone before moving."
         refs = decision.get("milestone_refs") or {}
@@ -53,9 +55,13 @@ class IterationAudit:
     def before_motion(self, ledger, record):
         memory = ledger.memory
         decision = memory._decisions[-1] if memory._decisions else {}
-        issue = self.conflict(memory, decision, record)
+        # Only _give_up can issue home outside Python, after review approval.
+        approved_home = (ledger.current_cell is None and record.tool == "home"
+                         and ledger._context.get("tool") in ("give_up", "finish"))
+        issue = self.conflict(memory, decision, record, approved_home=approved_home)
         self.log(memory, "rejected" if issue else "check", cell=ledger.current_cell,
-                 call_index=record.index, tool=record.tool, decision=decision, issue=issue)
+                 call_index=record.index, tool=record.tool, decision=decision, issue=issue,
+                 approved_home=approved_home)
         return issue
 
     def preview(self, ledger, record, payload):
@@ -63,7 +69,7 @@ class IterationAudit:
         rows = payload.get("routes", [payload])
         checks = [{k: row[k] for k in (
             "feasible", "predicted_reached", "failed_stage", "failed_segment", "reason", "collision",
-            "status", "release_ready", "insert_ready", "scope", "release_checked",
+            "status", "release_ready", "insert_ready", "scope", "release_checked", "geometry_feasible",
         ) if k in row} for row in rows if isinstance(row, dict)]
         self.log(ledger.memory, "preview", cell=ledger.current_cell, call_index=record.index,
                  tool=record.tool, candidates=checks)
@@ -75,7 +81,7 @@ class IterationAudit:
         if result.preview_stall:
             error = error or "blocked_preview_streak"
         self.log(ledger.memory, "reply", request=request, call_id=call_id, tool=tool,
-                 cell=fields.get("cell"), issue=str(error)[:550] if error else None,
+                 cell=fields.get("cell"), issue=str(error).strip()[-550:] if error else None,
                  code_sha256=sha256(str(args.get("code", "")).encode()).hexdigest(),
                  pause=pause.get("kind"), review=fields.get("execution_review"),
                  notices=fields.get("scene_memory", {}).get("updates"))
