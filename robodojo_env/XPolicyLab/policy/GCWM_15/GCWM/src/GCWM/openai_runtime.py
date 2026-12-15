@@ -57,7 +57,8 @@ from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_display, compact_feedback_output
 from .execution_review import (
     GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
-    parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan, visual_request,
+    loss_candidate, parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan,
+    visual_request,
 )
 from .milestone_status import milestone_status, milestone_summary, review_reason
 from .release_review import release_review
@@ -1265,9 +1266,12 @@ def run_openai_agent(
                         pass  # The blocked previews still support a text-only diagnosis.
             else:
                 history = ledger.review_previews(plan)
+            loss_arm = None
+            if data and not stall and label and label.startswith("grasp_") and label.endswith(f"_{step:04d}_review.jpg"):
+                loss_arm = loss_candidate(records, step)
             messages = review_messages(review_result, step, label, image_part(data) if data else None, intent, plan,
                                        records, failures.entries(milestone_id),
-                                       preview_history=history)
+                                       preview_history=history, loss_arm=loss_arm)
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
@@ -1279,6 +1283,11 @@ def run_openai_agent(
                                                      else "Inspect the outcome before retrying."}
             return None
         feedback = {"step": step, "advice": advice}
+        if loss_arm and failure and failure.get("empty_after_loss") == loss_arm:
+            record_loss = getattr(arm_toolkit.robo, "_record_loss", None)
+            if record_loss and record_loss(loss_arm, step):
+                feedback["confirmed_empty"] = loss_arm
+                feedback["next"] = "Clear the dropped payload before reopening in place. Protect its new location."
         if stall:
             feedback["blocked_preview_cells"] = stall["blocked_cells"]
         elif failure and type(milestone_id) is int:

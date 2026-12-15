@@ -193,6 +193,98 @@ class ScoringTests(unittest.TestCase):
             case['sequence'].append({'poses':{label:sequence[stage]['poses'][label]}})
             self.assertEqual(apply_case(spec,case)[2]['score'],score)
 
+    def test_packing_equivalent_ends_preserve_partial_and_complete_scores(self):
+        for seed in range(3):
+            for layout in range(3):
+                spec = build_task(TASK_IDS[2], seed, layout)
+                full = validation_cases(spec)[1]
+                parts_only = {'sequence': [full['sequence'][0], full['sequence'][2]]}
+                for case, expected in ((parts_only, 30), (full, 100)):
+                    states, evaluator, baseline, stamp = apply_case(spec, case)
+                    self.assertEqual(baseline['score'], expected)
+                    for label in spec.metadata['parts']:
+                        with self.subTest(seed=seed, layout=layout, label=label, score=expected):
+                            body = states[label]
+                            # Local origins lie on the base. Rotate about the geometric centre.
+                            vertices = body.local_vertices
+                            z_shift = vertices[:, 2].min() + vertices[:, 2].max()
+                            inverted = replace(body, position=body.position+[0, 0, z_shift],
+                                               quaternion=np.array([0., 1., 0., 0.]))
+                            original = vertices + body.position
+                            flipped = vertices @ rotation_matrix(inverted.quaternion).T + inverted.position
+                            self.assertEqual(set(map(tuple, original.round(9))), set(map(tuple, flipped.round(9))))
+                            result = evaluator.evaluate({**states, label: inverted}, EvalContext(stamp+.2))
+                            self.assertEqual(result['score'], expected)
+                            self.assertEqual(result['complete'], baseline['complete'])
+                            metrics = result['metrics']
+                            self.assertEqual(metrics['scoring_version'], 'partition_pack_close_box.v2')
+                            self.assertEqual(metrics['parts'], baseline['metrics']['parts'])
+                            detail = metrics['items'][label]
+                            self.assertTrue(detail['equivalent_ends'])
+                            self.assertEqual(detail['quaternion_wxyz'], [0, 1, 0, 0])
+                            self.assertEqual(detail['up_dot'], -1)
+                            self.assertAlmostEqual(detail['tilt_degrees'], 0)
+                            self.assertEqual(detail['failed_criteria'], [])
+                            json.dumps(result, allow_nan=False)
+
+    def test_packing_requires_a_vertical_axis_at_either_end(self):
+        spec = build_task(TASK_IDS[2], 0, 0)
+        states, evaluator, _, stamp = apply_case(spec, validation_cases(spec)[1])
+        for label, goal in spec.metadata['parts'].items():
+            body = states[label]
+            for angle in (11.9, 12.1, 90., 167.9, 168.1):
+                with self.subTest(label=label, angle=angle):
+                    half = np.deg2rad(angle)/2
+                    q = np.array([np.cos(half), np.sin(half), 0, 0])
+                    points = body.local_vertices @ rotation_matrix(q).T
+                    pos = states['pack_box'].position + goal
+                    pos[:2] -= (points.min(0) + points.max(0))[:2]/2
+                    pos[2] -= points[:, 2].min()
+                    changed = {**states, label: replace(body, position=pos, quaternion=q)}
+                    result = evaluator.evaluate(changed, EvalContext(stamp+.2))
+                    detail = result['metrics']['items'][label]
+                    tilt = min(angle, 180-angle)
+                    self.assertAlmostEqual(detail['tilt_degrees'], tilt)
+                    self.assertEqual(detail['failed_criteria'], [] if tilt <= 12 else ['upright'])
+                    self.assertEqual(result['score'], 100 if tilt <= 12 else 40)
+
+    def test_only_explicitly_symmetric_packing_parts_accept_inversion(self):
+        for task, label in ((TASK_IDS[0], 'item_1'), (TASK_IDS[2], 'part_1')):
+            with self.subTest(task=task):
+                spec = build_task(task, 0, 0)
+                if task == TASK_IDS[2]:
+                    spec.metadata['equivalent_ends'].remove(label)
+                states, evaluator, _, stamp = apply_case(spec, validation_cases(spec)[1])
+                body = states[label]
+                states[label] = replace(body, position=body.position+[0, 0, body.local_vertices[:, 2].max()],
+                                        quaternion=np.array([0., 1., 0., 0.]))
+                result = evaluator.evaluate(states, EvalContext(stamp+.2))
+                self.assertEqual(result['metrics']['items'][label]['failed_criteria'], ['upright'])
+
+    def test_packing_records_independent_failure_reasons_for_inverted_part(self):
+        spec = build_task(TASK_IDS[2], 0, 0)
+        states, evaluator, _, stamp = apply_case(spec, validation_cases(spec)[1])
+        body = states['part_1']
+        pos = body.position + [0, 0, body.local_vertices[:, 2].max()]
+        inverted = replace(body, position=pos, quaternion=np.array([0., 1., 0., 0.]))
+        for failures, changes in [
+            (['inside_xy'], dict(position=pos+[.03, 0, 0])),
+            (['on_floor'], dict(position=pos+[0, 0, .01])),
+            (['on_floor', 'below_ceiling'], dict(position=pos+[0, 0, .03])),
+            (['released'], dict(released=False)),
+            (['support_contact'], dict(contacts=frozenset())),
+            (['quiet'], dict(angular_velocity=np.array([0, 0, .2]))),
+        ]:
+            with self.subTest(failures=failures):
+                changed = {**states, 'part_1': replace(inverted, **changes)}
+                result = evaluator.evaluate(changed, EvalContext(stamp+.2))
+                self.assertFalse(result['metrics']['parts']['part_1'])
+                detail = result['metrics']['items']['part_1']
+                self.assertEqual(detail['failed_criteria'], failures)
+                self.assertTrue(detail['criteria']['upright'])
+                self.assertAlmostEqual(detail['ceiling_m'], spec.metadata['box_height']-.006)
+                self.assertEqual(result['score'], 40)
+
     def test_packing_requires_real_support_and_fully_seated_lid(self):
         spec=build_task(TASK_IDS[2],0,0)
         case=validation_cases(spec)[1]

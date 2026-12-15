@@ -19,6 +19,7 @@ from .tableware_relations import rotation_matrix
 
 
 TASK_IDS = ("restore_compartment_positions", "remembered_order_sorting", "partition_pack_close_box")
+PACKING_SCORING_VERSION = "partition_pack_close_box.v2"
 COLORS = {
     "red": [.78, .09, .08], "blue": [.06, .29, .85], "yellow": [.95, .75, .08],
     "green": [.12, .66, .22], "orange": [.98, .35, .06], "purple": [.58, .14, .75],
@@ -194,7 +195,10 @@ def _packing(seed, layout):
         parts, _ = _token(i)
         objects[label] = _object([-.15 + .15 * i, -.24 + rng.uniform(-.015, .015), .002], parts)
         part_goals[label] = [x, 0, floor]
+    # The three unmarked tokens can stand on either end. This is a private task
+    # property, independent of the shape used for a token in other tasks.
     metadata = dict(kind="packing", box="pack_box", lid="pack_lid", dividers=divider_goals,
+                    equivalent_ends=["part_0", "part_1", "part_2"],
                     parts=part_goals, floor=floor, box_height=height, cell_half=[.045, .085],
                     scoring="10 per divider and 10 per packed item; 100 for the complete released and stable box")
     instruction = public_prompt(task)
@@ -260,7 +264,7 @@ def _placement(item, support_label, criteria, detail):
 
 
 def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceiling=None, *,
-            require_upright=True, detail=None):
+            require_upright=True, equivalent_ends=False, detail=None):
     low, high = _relative_bounds(item, support)
     center, half = np.asarray(center_xy), np.asarray(half_xy)
     lower, upper = center - half, center + half
@@ -269,15 +273,19 @@ def _inside(item, support, support_label, center_xy, half_xy, floor=.008, ceilin
     if ceiling is not None:
         criteria["below_ceiling"] = bool(high[2] <= ceiling)
     up = float(_rotation(item)[2, 2])
+    alignment = abs(up) if equivalent_ends else up
     if require_upright:
-        criteria["upright"] = up >= math.cos(math.radians(12))
+        criteria["upright"] = alignment >= math.cos(math.radians(12))
     if detail is not None:
         detail.update(tray_relative_lower_m=low.tolist(), tray_relative_upper_m=high.tolist(),
                       allowed_lower_xy_m=lower.tolist(), allowed_upper_xy_m=upper.tolist(),
                       minimum_xy_clearance_m=float(np.minimum(low[:2]-lower, upper-high[:2]).min()),
                       floor_height_error_m=float(low[2]-floor), floor_tolerance_m=.007,
-                      tilt_degrees=math.degrees(math.acos(max(-1., min(1., up)))),
+                      tilt_degrees=math.degrees(math.acos(max(-1., min(1., alignment)))),
                       max_tilt_degrees=12 if require_upright else None)
+        if ceiling is not None:
+            detail.update(floor_m=floor, ceiling_m=ceiling, equivalent_ends=equivalent_ends,
+                          up_dot=up, quaternion_wxyz=np.asarray(item.quaternion, float).tolist())
     return _placement(item, support_label, criteria, detail)
 
 
@@ -387,15 +395,19 @@ class MemoryPackingEvaluator:
         m = self.spec.metadata
         box, lid = states[m["box"]], states[m["lid"]]
         dividers = _match_dividers(states, box, m["box"], m["dividers"])
+        details = {label: {} for label in m["parts"]}
         parts = {label: _inside(states[label], box, m["box"], goal[:2], m["cell_half"],
-                               m["floor"], m["box_height"] - .006) for label, goal in m["parts"].items()}
+                               m["floor"], m["box_height"] - .006,
+                               equivalent_ends=label in m.get("equivalent_ends", ()), detail=details[label])
+                 for label, goal in m["parts"].items()}
         closed = (_near_relative(lid, box, [0,0,m["box_height"]], tolerance=.008)
                   and lid.released and _quiet(lid) and m["box"] in lid.contacts)
         checks = dict(dividers=all(dividers.values()), packed=all(parts.values()), closed=closed,
                       box_supported=_on_table(box), grippers_open=ctx.grippers_open)
         return _result(checks, [key for key, ok in checks.items() if not ok],
                        partial=10*(sum(dividers.values())+sum(parts.values())),
-                       metrics={"dividers": dividers, "parts": parts})
+                       metrics={"scoring_version": PACKING_SCORING_VERSION, "dividers": dividers,
+                                "parts": parts, "items": details})
 
 
 def make_evaluator(spec):

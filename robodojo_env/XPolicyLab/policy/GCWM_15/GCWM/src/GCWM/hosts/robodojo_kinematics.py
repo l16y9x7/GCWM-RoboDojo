@@ -691,6 +691,7 @@ def best_solution(
     *,
     offset: float = TCP_OFFSET,
     extra_seeds: Sequence[Sequence[float]] = (),
+    candidates: list[IKResult] | None = None,
     **kwargs,
 ) -> IKResult:
     """The solution nearest ``current`` that reaches the target and clears the table.
@@ -698,6 +699,8 @@ def best_solution(
     Seeds: the current joints, the same with the wrist turned half a turn either way, the extra
     seeds given (the starting joints), and a few fixed perturbations of the current joints.  When
     no seed reaches the target, the closest miss is returned (``ok`` False).
+    A motion planner can collect the already computed candidates to compare
+    distinct paths to the same requested pose, without another search.
     """
 
     cur = np.array(current, dtype=float)
@@ -714,6 +717,9 @@ def best_solution(
     for s in seeds:
         res = solve(arm, target, s, offset=offset, **kwargs)
         (good if res.ok and not res.collides else misses).append(res)
+    if candidates is not None:
+        candidates.extend(good)
+        candidates.extend(misses)
     if good:
         weights = np.array([2.0, 2.0, 1.5, 1.0, 1.0, 0.5])
         return min(good, key=lambda r: float(np.sum(weights * np.abs(np.array(r.q) - cur))))

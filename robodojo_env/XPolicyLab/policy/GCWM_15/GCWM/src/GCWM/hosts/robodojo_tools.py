@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 import zlib
 from collections.abc import Sequence
-from itertools import combinations
+from itertools import combinations, product
 from typing import Any
 
 import numpy as np
@@ -336,17 +336,8 @@ def _pose_of(arm: str, q: Sequence[float]) -> np.ndarray:
     return out
 
 
-def _plan(
-    arm: str, q: Sequence[float], target: np.ndarray, path: str, start_joints
-) -> tuple[list, str | None, str | None, str | None]:
-    """(joint waypoints, the path taken, why nothing can be done, a note) for one target pose.
-
-    The pose itself is solved first, so a refusal says whether the TARGET is out of reach or
-    only the straight line to it.  A target missed by at most NEAR_M / NEAR_DEG is replaced by
-    the closest reachable pose, and the note says so.
-    """
-
-    res = kin.best_solution(arm, target, q, extra_seeds=[start_joints[arm]])
+def _branch_path(arm, q, target, path, res, *, alternate=False):
+    """Keep the requested path type and the original table and line checks."""
     near = res.pos_err_m <= NEAR_M and res.rot_err_deg <= NEAR_DEG
     if not res.ok and not near:
         return [], None, _unreachable(res), None
@@ -356,10 +347,14 @@ def _plan(
     goal = target
     if not res.ok:
         goal = _pose_of(arm, res.q)
-        note = (
-            f"the exact pose is out of reach; the closest one is {res.pos_err_m:.3f} m "
-            f"and {res.rot_err_deg:.0f} deg from it"
-        )
+        if alternate:
+            note = ("alternate wrist path within tolerance "
+                    f"({res.pos_err_m * 1000:.2f} mm, {res.rot_err_deg:.2f} deg at IK target)")
+        else:
+            note = (
+                f"the exact pose is out of reach; the closest one is {res.pos_err_m:.3f} m "
+                f"and {res.rot_err_deg:.0f} deg from it"
+            )
     if path in ("line", "auto"):
         ways, why = kin.line_path(arm, q, goal)
         if why is None:
@@ -369,6 +364,82 @@ def _plan(
     if not _joint_path_clear(arm, q, res.q):
         return [], "joint", "the joint-space swing to this pose passes through the table", None
     return _followable(q, [res.q]), "joint", None, note
+
+
+def _path_travel(arm, q, ways):
+    """Total rotation and TCP travel, including motion between matching endpoints."""
+    prev = kin.fk(arm, q)
+    arc = distance = 0.
+    for way in ways:
+        pose = kin.fk(arm, way)
+        arc += kin.rotation_error(prev[:3, :3], pose[:3, :3])
+        distance += float(np.linalg.norm(kin.tcp(pose) - kin.tcp(prev)))
+        prev = pose
+    return arc, distance
+
+
+def _plans(arm, q, target, path, start_joints, *, limits, loaded, turn):
+    """Yield the preferred path, then other admissible loaded branches on demand.
+
+    In particular, either wrist limit can approximate a requested rotation.
+    Minimizing endpoint error alone can force a near-full turn on the way
+    there or on the very next segment. Preview and execution choose the same
+    endpoint from the current state; multi-segment preview continues from it.
+    """
+    solved = [] if loaded else None
+    first = kin.best_solution(arm, target, q, extra_seeds=[start_joints[arm]], candidates=solved)
+    primary = _branch_path(arm, q, target, path, first)
+    initial, mode, _, _ = primary
+    if solved is None or (not initial and mode is None):
+        yield primary
+        return
+    direct = bool(initial) and mode == "line" and _arrival(arm, initial[-1], target, limits)[2]
+    if direct:
+        yield primary  # No further work unless the sweep finds an obstruction.
+
+    # Treat numerical variations of one IK branch as one path. An exact
+    # straight-line waypoint solve is independent of the endpoint seed.
+    branches = [first]
+    for candidate in solved:
+        if (candidate.collides or candidate.pos_err_m * 1000 > limits[0]
+                or candidate.rot_err_deg > limits[1]):
+            continue
+        if any(max(abs(a - b) for a, b in zip(candidate.q, old.q, strict=True)) <= JOINT_STEP_RAD
+               for old in branches):
+            continue
+        branches.append(candidate)
+    ranked = []
+    refusal = primary
+    for branch in branches:
+        if branch is first:
+            if direct:
+                continue
+            route = primary
+        else:
+            if first.ok and branch.ok and path == "line":
+                continue
+            mode = "joint" if first.ok and branch.ok and path == "auto" else path
+            route = _branch_path(arm, q, target, mode, branch, alternate=True)
+        ways, _, why, _ = route
+        if why or not _arrival(arm, ways[-1], target, limits)[2]:
+            continue
+        arc, travel = _path_travel(arm, q, ways)
+        # A directly requested half turn is legitimate. Only stop a winding
+        # path that carries a load beyond a half turn AND adds a quarter turn.
+        if arc > 180. + ARRIVE_DEG and arc - turn > 90.:
+            reason = (f"loaded wrist would rotate {arc:.1f} deg for a {turn:.1f} deg change. "
+                      "Change the approach or support the load and regrasp.")
+            refusal = ([], "joint", reason, None)
+            continue
+        # Compare turns and TCP detours in line samples (8 degrees / 20 mm)
+        # and native steps. Slowing a move adds samples only after selection,
+        # so reducing speed cannot switch to a different wrist branch.
+        cost = arc / 8. + travel / .02 + len(ways)
+        ranked.append((cost, route))
+    if not ranked and not direct:
+        yield refusal
+    for _, route in sorted(ranked, key=lambda item: item[0]):
+        yield route
 
 
 def _unreachable(res: kin.IKResult) -> str:
@@ -513,15 +584,54 @@ def _path_issue(primitives, start, target, spans, **checks):
     return kin.pair_path_issue(start, target, spans, joint_feedback=measured, **checks)
 
 
-def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.),
-                    previous=None):
+def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.)):
     """Check the commanded segment, including retained support and jaw targets."""
     if not _has_scene(scene) and contact is None:
         return None
-    actual = previous or {a: _joints(state, a) for a in ARMS}
+    actual = {a: _joints(state, a) for a in ARMS}
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
     return _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
                        progress=progress)
+
+
+def _path_replacements(fallbacks):
+    """Try changing one loaded arm before replacing both synchronized paths."""
+    # The same alternatives are needed for both single-arm and paired retries.
+    fallbacks = {a: tuple(options) for a, options in fallbacks.items()}
+    for n in range(1, len(fallbacks) + 1):
+        for arms in combinations(fallbacks, n):
+            for choices in product(*(fallbacks[a] for a in arms)):
+                yield dict(zip(arms, choices, strict=True))
+
+
+def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact):
+    """Only replace paths and details after a full synchronized sweep passes."""
+    def sweep(candidate):
+        targets = [
+            {a: path[min(i, len(path) - 1)] for a, path in candidate.items()}
+            for i in range(max(map(len, candidate.values())))
+        ]
+        previous = start
+        for i, target in enumerate(targets):
+            primitives._check_cancelled()
+            issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
+                                progress=_segment(i, len(targets)))
+            if issue:
+                return targets, (issue, f"planned step {i + 1}: ")
+            previous = target
+        return targets, None
+
+    targets, block = sweep(paths)
+    if block and fallbacks:
+        for replacements in _path_replacements(fallbacks):
+            candidate = {**paths, **{a: ways for a, (ways, _) in replacements.items()}}
+            alternate, issue = sweep(candidate)
+            if not issue:
+                for a, (ways, detail) in replacements.items():
+                    paths[a], details[a] = ways, detail
+                return alternate, None
+    # Preserve the original collision and its matching diagnostic geometry.
+    return targets, block
 
 
 def wait(primitives, steps=1, *, scene=None):
@@ -664,9 +774,8 @@ def _predict(arm, final_q, goal, limits):
     return errors, f"{arm} predicted " + (", ".join(exceeded) or "pose error is non-finite")
 
 
-def _both_loaded(source, scene, loaded_arms):
-    loads = set(loaded_arms).union(getattr(source, "_holds", {}), (scene or {}).get("payloads", {}))
-    return all(arm in loads for arm in ARMS)
+def _loads(source, scene, loaded_arms):
+    return set(loaded_arms).union(getattr(source, "_holds", {}), (scene or {}).get("payloads", {}))
 
 
 def _entry_issue(source, state, arm, final_q, command, grasp, approach=None):
@@ -798,9 +907,12 @@ def move_pose(
         return {"error": "xyz must be three finite numbers"}
     limits = _move_tolerances(position_tol_mm, angle_tol_deg)
     state = _obs(primitives)["state"]
+    loads = _loads(primitives, scene, loaded_arms)
+    fallbacks = {}
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
-        opening=opening, both_loaded=_both_loaded(primitives, scene, loaded_arms),
+        opening=opening, limits=limits, loaded=arm in loads, both_loaded=loads.issuperset(ARMS),
+        fallbacks=fallbacks,
     )
     if not ways:
         return result
@@ -818,30 +930,34 @@ def move_pose(
     if miss:
         return {**refused(miss), "path": None, "ik_error": miss, "predicted_reached": False}
 
-    def check(way, i, previous=None):
+    def commands():
+        return {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
+                for a in ARMS}
+
+    def check(way, i):
         joints = _joint_targets(primitives, state, acting=(arm,))
         joints[arm] = way
-        grips = {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
-                 for a in ARMS}
-        issue = _observed_issue(primitives, state, joints, grips, scene, contact,
-                                _segment(i, len(ways)), previous)
-        return joints, issue
+        return _observed_issue(primitives, state, joints, commands(), scene, contact, _segment(i, len(ways)))
 
     guarded = _has_scene(scene) or contact is not None
     if guarded:
-        previous = None
-        for i, way in enumerate(ways):
-            primitives._check_cancelled()
-            previous, issue = check(way, i, previous)
-            if issue:
-                return refused(issue, f"planned step {i + 1}: ")
+        start = {a: _joints(state, a) for a in ARMS}
+        paths = {a: [q] for a, q in _joint_targets(primitives, state, acting=(arm,)).items()}
+        paths[arm] = ways
+        details = {arm: result}
+        spans = {a: (_opening(state, a), command) for a, command in commands().items()}
+        _, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact)
+        if block:
+            return refused(*block)
+        ways, result = paths[arm], details[arm]
+        final_q = ways[-1]
     issue = _entry_refusal or _entry_issue(primitives, state, arm, final_q, grip, grasp, _approach_grasp)
     if issue:
         return refused(issue)
     for i, way in enumerate(ways):
         primitives._check_cancelled()
         if guarded:
-            _, issue = check(way, i)
+            issue = check(way, i)
             if issue:
                 return refused(issue)
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
@@ -856,7 +972,7 @@ def move_pose(
             break
         primitives._check_cancelled()
         if guarded:
-            _, issue = check(final_q, len(ways) - 1)
+            issue = check(final_q, len(ways) - 1)
             if issue:
                 return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
@@ -866,7 +982,8 @@ def move_pose(
 
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
-    *, speed=1.0, opening=None, both_loaded=False,
+    *, speed=1.0, opening=None, both_loaded=False, loaded=False, limits=(MOVE_TOL_MM, MOVE_TOL_DEG),
+    fallbacks=None,
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
@@ -887,17 +1004,25 @@ def _prepare_move(
     }
     rotation = target[:3, :3]
     turn = kin.rotation_error(kin.fk(arm, q)[:3, :3], rotation)
+
+    def preserves_approach(path):
+        # A joint-space fallback can reach the right endpoint after rolling en route.
+        return turn > ARRIVE_DEG or all(
+            kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) <= ARRIVE_DEG for way in path)
+
     large_turn = both_loaded and turn >= DUAL_LOAD_TURN_DEG - 1e-8
     if large_turn:
         why = (f"Both hands carry loads. This would rotate the {arm} load {turn:.1f} deg. "
                "Keep its pose for observation. Use an existing view or secure one load first. "
                "Do not split a camera turn into smaller moves.")
     else:
-        ways, taken, why, note = _plan(arm, q, target, path, start_joints)
-        # A joint-space fallback can reach the right endpoint after rolling en route.
-        if ways and turn <= ARRIVE_DEG:
-            if any(kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) > ARRIVE_DEG for way in ways):
-                why = "the path would change the requested approach orientation; try a different pre-approach"
+        plans = _plans(
+            arm, q, target, path, start_joints, limits=limits, loaded=loaded or both_loaded,
+            turn=turn,
+        )
+        ways, taken, why, note = next(plans)
+        if ways and not preserves_approach(ways):
+            why = "the path would change the requested approach orientation; try a different pre-approach"
     if why is not None:
         if why.startswith("out of reach"):
             alts = _alternatives(arm, q, xyz, want, start_joints)
@@ -914,15 +1039,23 @@ def _prepare_move(
             orientation_error_deg=round(turn, 1),
             reached=False,
         )
-        if large_turn:
+        if large_turn or why.startswith("loaded wrist"):
             result.update(blocked=True, reason=why)
         else:
             result["ik_error"] = why
         return [], target, grip, result
-    result["path"] = taken
-    if note:
-        result["note"] = note
-    return _timed_path(q, ways, speed), target, grip, result
+
+    def prepared(path, mode, message):
+        detail = dict(result, path=mode)
+        if message:
+            detail["note"] = message
+        return _timed_path(q, path, speed), detail
+
+    if fallbacks is not None and loaded:
+        fallbacks[arm] = (prepared(route, mode, message) for route, mode, error, message in plans
+                          if not error and preserves_approach(route))
+    timed, detail = prepared(ways, taken, note)
+    return timed, target, grip, detail
 
 
 def _finish_move(state, result, goal, final_q, steps, limits, *, check_lag):
@@ -1218,7 +1351,8 @@ def _start_transport(primitives, projection, scene, pickup, exit_pose):
     return report
 
 
-def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=(), layout=None):
+def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=(), layout=None,
+                   _corridor_arms=()):
     state = _obs(primitives)["state"]
     results = []
     geometry = []
@@ -1242,6 +1376,10 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
         projected = _RouteProjection(primitives, state)
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         for index, segment in enumerate(route):
+            if index and _corridor_arms:
+                # The insertion guard needs the actual predicted segment start, including IK error.
+                summary.setdefault("_segment_starts", []).append(
+                    {a: list(_joints(projected.state, a)) for a in _corridor_arms})
             if index + 1 < len(route):
                 loaded = set(loaded_arms).union(projected._holds, (local_scene or {}).get("payloads", {}))
                 if any(segment[arm].get("gripper") == 1 or
@@ -1290,7 +1428,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     acting = tuple(a for a in ARMS if not specs[a].get("hold"))
     grip_state = projection if projection is not None else primitives
     held = getattr(grip_state, "_holds", {})
-    both_loaded = _both_loaded(grip_state, scene, loaded_arms)
+    loads = _loads(grip_state, scene, loaded_arms)
+    fallbacks = {}
 
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
@@ -1309,7 +1448,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             limits[a] = _move_tolerances(args.pop("position_tol_mm", MOVE_TOL_MM),
                                          args.pop("angle_tol_deg", MOVE_TOL_DEG))
             paths[a], goals[a], grips[a], details[a] = _prepare_move(
-                state, start_joints, a, both_loaded=both_loaded, **args)
+                state, start_joints, a, limits=limits[a], loaded=a in loads,
+                both_loaded=loads.issuperset(ARMS), fallbacks=fallbacks, **args)
             if not paths[a]:
                 return refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
         else:
@@ -1322,22 +1462,14 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         return {a: (_opening(obs, a), _keep(grip_state, obs, a) if grips[a] is None else grips[a])
                 for a in ARMS}
 
-    targets = [
-        {a: path[min(i, len(path) - 1)] for a, path in paths.items()}
-        for i in range(max(len(path) for path in paths.values()))
-    ]
-    previous = start
     planned_spans = spans(state)
-    for i, target in enumerate(targets, 1):
-        primitives._check_cancelled()
-        issue = _path_issue(primitives, previous, target, planned_spans, scene=scene, contact=contact,
-                            progress=_segment(i - 1, len(targets)))
-        if issue:
-            result = refused(issue, f"planned step {i}: ")
-            if preview:
-                _explain_entry(result, specs, start, targets[-1], details, planned_spans)
-            return result
-        previous = target
+    targets, block = _checked_segment(
+        primitives, start, paths, details, fallbacks, planned_spans, scene, contact)
+    if block:
+        result = refused(*block)
+        if preview:
+            _explain_entry(result, specs, start, targets[-1], details, planned_spans)
+        return result
 
     if close_at_target is not None:
         # Check that the receiver can close at the proposed contact before

@@ -122,8 +122,27 @@ def _grasp_state(records, step):
     return actions, _active_grasps(actions)
 
 
+def measured_stop_after_grasp(arm, close, motion):
+    """Only measured gaps can distinguish a mechanical stop from a thin grasp."""
+    if motion.summary.get("arms", {}).get(arm, {}).get("gap_mm") != 0:
+        return False
+    jaw = close.summary.get("arms", {}).get(arm, {})
+    grip = jaw if close.tool == "move_both" else close.summary
+    return motion.ok and close.ok and grip.get("holding") is True and jaw.get("gap_mm", 0) > 3.
+
+
+def _prior_review(reviewed, actions, arm, start, end):
+    old = reviewed.get((arm, start))
+    # A narrow gap and the subsequent stop both read "nearly closed". Only
+    # the latter can request visual loss confirmation. Review it once.
+    if (old and old[0] < end and measured_stop_after_grasp(arm, actions[start], actions[end])
+            and not measured_stop_after_grasp(arm, actions[start], actions[old[0]])):
+        return None
+    return old
+
+
 def changed_grasp(capture, records, step, reviewed):
-    """Track all newly changed jaws, including the hand held during another action."""
+    """Track narrowing jaws and visible load rotation, including during paired motion."""
     actions, starts = _grasp_state(records, step)
     if not starts or not _moved(actions[step]):
         return None
@@ -138,10 +157,23 @@ def changed_grasp(capture, records, step, reviewed):
             continue
         joint_feedback = capture.records[start].get("joint_feedback", False)
         warning = _warning(initial, current.get(arm), joint_feedback)
-        last_warning = reviewed.get((arm, start), (None, None))[1]
+        last = _prior_review(reviewed, actions, arm, start, step)
+        last_warning = last and last[1]
         if warning and warning not in (_warning(initial, initial, joint_feedback), last_warning):
             changed[arm] = start
             reasons.append(f"{arm} gripper {warning} after closure; verify object retention")
+        elif not warning and not last_warning:
+            from .lift_review import lift_warning
+
+            try:
+                issue = lift_warning(capture, actions, arm, start, step, initial, current.get(arm))
+            except (ValueError, TypeError, OSError, IndexError, AttributeError):
+                # Optional imagery must never mask the outcome of a completed command.
+                continue
+            if issue:
+                actions[step].summary.setdefault("lift_warnings", {})[arm] = issue
+                changed[arm] = start
+                reasons.append(issue)
     return GraspChange(". ".join(reasons), changed) if changed else None
 
 
@@ -159,13 +191,14 @@ def grasp_review(capture, records, step, failed, reviewed):
     joint_feedback = capture.records[end].get("joint_feedback", False)
     warnings = {arm: _warning(measured(start).get(arm), current.get(arm), joint_feedback)
                 for arm, start in starts.items()}
+    warnings.update(actions[end].summary.get("lift_warnings", {}))
     if not failed:
         starts = {arm: start for arm, start in starts.items() if warnings[arm]}
         if not starts:
             return None
     # A failed IK call can arrive after the slip. Do not replay an identical
     # interval, or keep warning about the same unchanged narrow grip.
-    if all((old := reviewed.get((arm, start))) and
+    if all((old := _prior_review(reviewed, actions, arm, start, end)) and
            (old[0] == end or (not failed and old[1] == warnings[arm]))
            for arm, start in starts.items()):
         return ()

@@ -11,6 +11,7 @@ from typing import Any
 from . import distance_review
 from ._backend import CallRecord
 from .arms import ArmResult
+from .grasp_review import measured_stop_after_grasp
 from .milestone_status import review_reason
 
 
@@ -147,7 +148,24 @@ def parse_review(content: str) -> tuple[str, dict | None]:
         if not isinstance(value, str) or not value.strip():
             return advice, None
         fields[key] = " ".join(value.split())[:180]
+    if failure.get("empty_after_loss") in ("left", "right"):
+        fields["empty_after_loss"] = failure["empty_after_loss"]
     return advice, {**fields, "repeat_of": failure.get("repeat_of")}
+
+
+def loss_candidate(records: Sequence[CallRecord], step: int) -> str | None:
+    """One confirmed closure followed by an unloaded *measured* jaw stop."""
+    motion = next((r for r in reversed(records) if r.stateful), None)
+    if not motion or not motion.ok or motion.summary.get("step") != step:
+        return None
+    changed = motion.summary.get("grasp_changes", {})
+    if len(changed) != 1:
+        return None
+    arm, start = next(iter(changed.items()))
+    if arm not in ("left", "right") or type(start) is not int or start >= step:
+        return None
+    close = next((r for r in reversed(records) if r.stateful and r.summary.get("step") == start), None)
+    return arm if close and measured_stop_after_grasp(arm, close, motion) else None
 
 
 class FailedApproaches:
@@ -379,7 +397,7 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None) 
 
 def review_messages(result: ArmResult, step: int, label: str | None, image: dict | None, intent: str,
                     plan: dict, records: list[CallRecord], prior: list[dict], *,
-                    preview_history: Sequence[dict] = ()) -> list[dict[str, Any]]:
+                    preview_history: Sequence[dict] = (), loss_arm=None) -> list[dict[str, Any]]:
     """Use the current plan, recent physical commands and one existing composite."""
     labels = result.result.get("images", [])
     contexts = dict(zip(labels, result.image_contexts))
@@ -428,4 +446,11 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
             "one materially different approach, grasp, hand role or allowed setup change and its check. "
             "Preserve completed work. Set failure to null."
         ), current, image)
-    return visual_request(REVIEW_PROMPT, current, image)
+    prompt = REVIEW_PROMPT
+    if image is not None and loss_arm in ("left", "right"):
+        prompt += (
+            f' If the images clearly show the {loss_arm} jaws now empty AND the former load '
+            f'separately visible, add "empty_after_loss":"{loss_arm}" to the failure object. '
+            'Omit this field if uncertain, occluded, still supported by either pad, or merely rotated.'
+        )
+    return visual_request(prompt, current, image)
