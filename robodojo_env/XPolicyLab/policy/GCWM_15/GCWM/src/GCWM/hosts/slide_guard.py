@@ -15,6 +15,69 @@ from .slide_pose import SlidePose, merge_pose, update_pose
 _TRIAL_LIMIT = .020 + kin.IK_POS_TOL_M
 
 
+class EdgeRequired(str):
+    """The intended trial begins clear of the registered object."""
+
+
+def _edge_gap(pose, fingers, box):
+    # Only for estimating contact. All route collision checks retain the full margins.
+    centers, half = fingers
+    raw = centers[4:], half[4:] - kin._HAND_MARGIN
+    fixed = np.asarray([box["center"]]), np.asarray([box["size"]]) / 2
+    return kin._box_gaps(pose, raw, np.eye(4), fixed).min()
+
+
+def edge_routes(primitives, scene, contact, specs, start, spans):
+    """Propose a short retreat followed by first contact and a separate trial."""
+    arm, name = contact["arm"], contact["obstacle"]
+    other = "right" if arm == "left" else "left"
+    spec = specs[arm]
+    if (name in getattr(primitives, "_slides", {}) or not specs[other].get("hold")
+            or spec.get("gripper") or spec.get("path") != "line"
+            or any(k in spec for k in ("pitch", "yaw", "roll", "_entry_refusal", "_approach_grasp"))
+            or abs(spans[arm][1] - spans[arm][0]) > .001):
+        return
+    measured = measured_joints(primitives._last_obs)
+    pose = kin.fk(arm, start[arm])
+    origin = kin.tcp(pose)
+    delta = np.subtract(spec["xyz"], origin)
+    length = np.linalg.norm(delta[:2])
+    if abs(delta[2]) > kin.IK_POS_TOL_M or not kin.IK_POS_TOL_M < length <= _TRIAL_LIMIT:
+        return
+    delta[2] = 0
+    direction = delta / length
+    box = scene["obstacles"][name]
+    fingers = kin._hand_boxes(spans[arm], joint_feedback=measured)
+
+    def leg(distance, dz, fraction):
+        xyz = (origin + direction * distance + [0., 0., dz]).tolist()
+        return {arm: dict(spec, xyz=xyz), other: dict(hold=True), "contact": dict(contact, start=fraction)}
+
+    # At most two options. A lower edge is a separate, explicit candidate.
+    for dz in (0., -kin._HAND_MARGIN):
+        for along in np.arange(.0005, length - .001, .0005):
+            trial = pose.copy()
+            trial[:3, 3] += direction * along + [0., 0., dz]
+            if _edge_gap(trial, fingers, box) <= 0:
+                yield [leg(-.012, 0., 0.), leg(along, dz, .4), leg(min(length, along + .0095), dz, 0.)]
+                break
+
+
+def checked_edge(route, projected, scene, measured, requested):
+    """Confirm the final FK poses still model an edge followed by forward travel."""
+    arm = route[1]["contact"]["arm"]
+    box = scene["obstacles"][route[1]["contact"]["obstacle"]]
+    _, (q, span), (end, _) = projected
+    pose = kin.fk(arm, q)
+    gap = _edge_gap(pose, kin._hand_boxes((span, span), joint_feedback=measured), box)
+    line = np.subtract(route[2][arm]["xyz"], route[1][arm]["xyz"])
+    direction = line / np.linalg.norm(line)
+    final = kin.tcp(kin.fk(arm, end))
+    travel = (final - kin.tcp(pose)) @ direction
+    return bool(-.0005 <= gap <= 0 and .001 <= travel <= .010
+                and (final - requested) @ direction <= 1e-8)
+
+
 def _head(obs):
     return ((obs.get("vision") or {}).get("cam_head") or {}).get("color")
 
@@ -252,7 +315,7 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     if not sweep["clear"]:
         return None, _blocked(name, sweep)
     if gap > kin.IK_POS_TOL_M:
-        return None, (f"Slide of {name!r}: fingers start {gap * 1000:.2f} mm clear of the box. "
+        return None, EdgeRequired(f"Slide of {name!r}: fingers start {gap * 1000:.2f} mm clear of the box. "
                       f"Raw finger gaps {gaps[0]*1000:.2f}/{gaps[1]*1000:.2f} mm. "
                       "If the margin blocks entry, preview a short retreat and re-approach the edge "
                       "with late contact. Confirm contact before a separate start=0 trial.")

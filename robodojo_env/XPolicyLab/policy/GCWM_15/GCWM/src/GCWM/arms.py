@@ -817,6 +817,11 @@ class ArmToolkit:
             extra["preview_history"] = history
         if notice := self.robo._ledger.memory.notice():
             extra = {"scene_memory": notice, **extra}
+        if (search and search.slide_setup and not (search.feasible_route or search.feasible_skill)
+                and not self.robo._ledger.motion_pause and "episode_finished" not in extra
+                and search.slide_goal == self.robo._ledger.memory._current):
+            memory = extra.setdefault("scene_memory", dict(snapshot_id=self.robo._ledger.memory.version))
+            memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
         extra["stdout"] = _trim(stdout.getvalue())
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause

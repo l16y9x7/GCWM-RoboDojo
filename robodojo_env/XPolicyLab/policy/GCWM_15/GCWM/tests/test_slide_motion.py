@@ -105,6 +105,35 @@ def test_slide_sweep_agrees_in_layout_preview_and_dispatch(slide_rig, height, lo
     assert (scene.step_count > before) is safe
 
 
+@pytest.mark.parametrize("arm,sign", [("right", 1), ("left", -1)])
+def test_checked_slide_setup_is_sequential_and_does_not_step(slide_rig, tmp_path, arm, sign):
+    robot, env = slide_rig
+    x, y = sign * .22, -.18
+    assert robot.move_to([x, y, .795], arm=arm, pitch=90, yaw=0, roll=0).reached
+    robot.protect("part", [x, y + sign * .042, .785], [.15, .04, .04], margin=.002)
+    before = env.step_count
+    move = dict(left=dict(hold=True), right=dict(hold=True),
+                contact=dict(arm=arm, body="gripper", obstacle="part", start=0))
+    move[arm] = dict(xyz=[x, y + sign * .017, .795], path="line")
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    code = f"v=robo.preview_both(**{move!r});print(v)"
+    out = tools.execute_tool("python", {"code": code})
+    assert out.ok and "clear of the box" in out.result["stdout"]
+    assert "_edge_routes" not in out.result["stdout"]
+    option = out.result["scene_memory"]["updates"][-1]["slide_setup"]
+    route = [option["next_move"], *option["then"]]
+    assert option["geometry_only"] and option["arm"] == arm
+    assert (route[0][arm]["xyz"][1] - y) * sign < 0
+    assert 0 < (route[2][arm]["xyz"][1] - route[1][arm]["xyz"][1]) * sign <= .010
+    assert (route[2][arm]["xyz"][1] - y) * sign <= .0171
+    assert robot.preview_routes([route])["routes"][0]["slide_segments"] == [2]
+    assert env.step_count == before
+    edit = "robo.protect('extra', [0., 0., .79], [.03]*3)"
+    after = tools.execute_tool("python", {"code": code + "\n" + edit})
+    assert after.ok and "slide_setup" not in str(after.result.get("scene_memory"))
+    assert env.step_count == before
+
+
 def test_slide_requires_an_edge_even_with_a_generous_obstacle_margin(slide_rig):
     robot, scene = slide_rig
     _setup(robot)

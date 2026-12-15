@@ -1248,6 +1248,10 @@ class RobodojoRobot(RobotBase):
                 search.count_collisions(result["routes"], layout=True)
             return result
         results = result["routes"] if tool == "preview_routes" else [result]
+        if skill == "slide_setup":
+            # Already charged and journaled. A private probe must not replace
+            # the submitted failure, reset a streak or become an actor route.
+            return result
         if search is not None:
             search.record(results, routes, submitted, skill)
         self._ledger.record_previews(results, routes, starts=self._ledger.preview_starts, skill=skill)

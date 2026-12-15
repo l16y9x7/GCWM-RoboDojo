@@ -574,6 +574,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         report = super()._preview_paths(tool, kwargs, submitted, skill=skill, search_candidates=search_candidates)
+        if tool == "preview_both" and (options := report.pop("_edge_routes", None)):
+            search = self._ledger.preview_search
+            if (search and not search.slide_checked and search_candidates and not skill
+                    and "layout" not in kwargs and not self._withdrawals and not self._pending_open
+                    and not search.feasible_route and not search.feasible_skill):
+                self._preview_edge_setup(kwargs, options, search)
         if (not self._withdrawals or skill or not search_candidates or "layout" in kwargs
                 or tool not in ("preview_both", "preview_routes")):
             return report
@@ -616,6 +622,27 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                           " and verify separation before opening.")
                 return report
         return report
+
+    def _preview_edge_setup(self, request, options, search):
+        """Offer only a checked alternative. Preserve the submitted route's refusal."""
+        search.slide_checked = True
+        arm = request["contact"]["arm"]
+        goal = request[arm]["xyz"]
+        for route in options:
+            if not search.remaining():
+                return
+            result = super()._preview_paths("preview_routes", {"candidates": [route], "_slide_goal": goal},
+                                             [route], skill="slide_setup")["routes"][0]
+            if preview_passed(result) and result.get("edge_checked"):
+                dz = round(1000 * (route[1][arm]["xyz"][2] - route[0][arm]["xyz"][2]), 2)
+                search.slide_setup = dict(
+                    arm=arm, geometry_only=True, edge_height_change_mm=dz, paired_targets=result["paired_targets"],
+                    next_move=route[0], then=route[1:],
+                    recheck="Preview as ONE route. Retreat first, then approach only after reaching it. "
+                            "Inspect actual edge contact before trial and object following afterwards.",
+                )
+                search.slide_goal = self._ledger.memory._current
+                return
 
     def _withdrawal_recommendation(self, search, output, namespace):
         from .preview_search import withdrawal_call

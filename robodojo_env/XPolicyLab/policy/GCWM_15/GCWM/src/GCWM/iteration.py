@@ -69,7 +69,8 @@ class IterationAudit:
         rows = payload.get("routes", [payload])
         checks = [{k: row[k] for k in (
             "feasible", "predicted_reached", "failed_stage", "failed_segment", "reason", "collision",
-            "status", "release_ready", "insert_ready", "scope", "release_checked", "geometry_feasible", "slide",
+            "status", "release_ready", "insert_ready", "scope", "release_checked", "geometry_feasible",
+            "slide", "slide_segments", "edge_checked",
         ) if k in row} for row in rows if isinstance(row, dict)]
         self.log(ledger.memory, "preview", cell=ledger.current_cell, call_index=record.index,
                  tool=record.tool, candidates=checks)

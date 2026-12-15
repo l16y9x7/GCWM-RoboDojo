@@ -431,6 +431,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-16 · v122 迭代 5**　主模型预检空手、定姿、水平短推拉，若目标有明确边缘但起点未接触，每轮至多为一个请求补查两个几何候选。只在三段连续预检及实际投影落点检查通过后，才在当轮动态回包中建议短退、接近、试移。保持原请求被拒的结论。备选会标明高度差，不能用作视觉接触或跟随证据。见 [`test_checked_slide_setup_is_sequential_and_does_not_step`](GCWM/tests/test_slide_motion.py)。
+
 - **2026-12-16 · v122 迭代 4**　首段精确闭爪复用实际执行的证据检查，预检不消耗授权。部分松爪后因夹距受阻时，提示核实支撑、完成释放，停留和正常撤离仍走原流程。见 [`test_current_close_preview_requires_same_evidence_as_motion`](GCWM/tests/test_iteration_previews.py)、[`test_partial_release_previews_ask_for_support_instead_of_another_grasp`](GCWM/tests/test_iteration_previews.py)。
 
 - **2026-12-16 · v122 迭代 3**　抓取深度不合格时，仅在两侧共同存在可行区间时反馈沿手指方向的有符号位移区间，包含测量误差，区间向内取整。路径仍须另行复核。见 [`test_depth_feedback_reports_only_a_jointly_feasible_interval`](GCWM/tests/test_grasp_surface.py)。
@@ -466,6 +468,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 5**　保留原生 `slide` 失效信息和预测推移段索引 `slide_segments`。内部建议沿用同一预检链和候选限额。旧几何失效时撤销建议，不代替模型提交的候选或覆盖 `next_move`。见 [`test_checked_slide_setup_is_sequential_and_does_not_step`](GCWM/tests/test_slide_motion.py)。
 
 - **2026-12-16 · v122 迭代 4**　推拉的贴边接近同时检查手指沿途是否深入原盒后继续长距离横移。非零接触起点不再跳过这一检查，保留长距离空行程后贴边、试移和正常升降。预检和执行共用。见 [`test_delayed_contact_must_not_traverse_an_obstacle`](GCWM/tests/test_slide_motion.py)、[`test_slide_requires_an_edge_even_with_a_generous_obstacle_margin`](GCWM/tests/test_slide_motion.py)、[`test_current_close_preview_requires_same_evidence_as_motion`](GCWM/tests/test_iteration_previews.py)。
 

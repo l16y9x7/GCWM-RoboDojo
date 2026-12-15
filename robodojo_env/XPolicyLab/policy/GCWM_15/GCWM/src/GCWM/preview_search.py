@@ -55,6 +55,9 @@ class PreviewSearch:
         self.feasible_skill = None
         self.withdrawals_checked = set()
         self.withdrawal = None
+        self.slide_checked = False
+        self.slide_goal = None
+        self.slide_setup = None
 
     def note_scope(self, scope, results):
         """Only a single identifiable goal with no usable route counts as stalled."""
@@ -73,6 +76,7 @@ class PreviewSearch:
         self.feasible_skill = None
         self.withdrawals_checked.clear()
         self.withdrawal = None
+        self.slide_setup = None
 
     def remaining(self):
         """Optional alternatives must not take the caller through a search stop."""

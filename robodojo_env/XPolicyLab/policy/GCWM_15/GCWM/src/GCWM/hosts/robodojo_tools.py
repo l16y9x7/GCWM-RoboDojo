@@ -1446,7 +1446,7 @@ def _start_transport(primitives, projection, scene, pickup, exit_pose):
 
 
 def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=(), layout=None,
-                   _corridor_arms=()):
+                   _corridor_arms=(), _slide_goal=None):
     state = _obs(primitives)["state"]
     results = []
     geometry = []
@@ -1474,6 +1474,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             projected.slide_layout = (scene, dict(geometry[-1], support=support)
                                       if not pickup and len(route) == 1 else None)
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
+        endpoints = []
         for index, segment in enumerate(route):
             if index and _corridor_arms:
                 # The insertion guard needs the actual predicted segment start, including IK error.
@@ -1487,6 +1488,8 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                     summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                    reason="End the route at grasp or release; observe support before continuing.")
                     break
+            obstacle = (segment.get("contact") or {}).get("obstacle")
+            previous_slide = projected._slides.get(obstacle)
             if pickup and index == 0:
                 result = _start_transport(primitives, projected, local_scene, pickup, exit_pose)
             else:
@@ -1497,7 +1500,14 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                                reason=result["reason"])
                 if "collision" in result:
                     summary["collision"] = result["collision"]
+                if "slide" in result:
+                    summary["slide"] = result["slide"]
                 break
+            if obstacle in projected._slides and projected._slides[obstacle] is not previous_slide:
+                summary.setdefault("slide_segments", []).append(index)
+            if _slide_goal is not None:
+                arm = segment["contact"]["arm"]
+                endpoints.append((_joints(projected.state, arm), _opening(projected.state, arm)))
             summary["paired_targets"] += result["paired_targets"]
             summary["approximate"] |= result["approximate"]
             for arm in ARMS:
@@ -1508,6 +1518,9 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             if not result["predicted_reached"]:
                 summary.update(predicted_reached=False, failed_segment=index, reason=result["reason"])
                 break
+        if _slide_goal is not None and summary["predicted_reached"]:
+            summary["edge_checked"] = (summary.get("slide_segments") == [2] and
+                slide_guard.checked_edge(route, endpoints, scene, measured_joints(primitives._last_obs), _slide_goal))
         results.append(summary)
     if layout is not None:
         return {"routes": results, "layout_geometry": geometry}
@@ -1567,7 +1580,11 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     stroke, issue = slide_guard.prepare(primitives, grip_state, scene, contact, specs,
                                         loads, start, targets, planned_spans)
     if issue and not block:
-        return {**refused(issue), "slide": {"status": "blocked", "object": contact["obstacle"]}}
+        slide = {"status": "blocked", "object": contact["obstacle"]}
+        result = {**refused(issue), "slide": slide}
+        if preview and isinstance(issue, slide_guard.EdgeRequired) and not handoff and projection is None:
+            result["_edge_routes"] = list(slide_guard.edge_routes(primitives, scene, contact, specs, start, planned_spans))
+        return result
     if block:
         result = refused(*block)
         if preview:
