@@ -56,6 +56,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-16 · v122 迭代 8**　原位重闭时，`body="payload"` 指向载荷接触的外部物体。旧版会把它误写成手中物体，纠错与姿态风险也跟着错位。现在以明确交接、夹爪目标、同手连续的原位重闭证据区分抓持主体。证据失效时保留未知。抓持、操作与载荷复核记录在同一快照更新，历史快照不改。见 [`test_reclose_keeps_subject_not_payload_obstacle_and_expires_old_fit`](GCWM/tests/test_scene_graph.py)、[`test_payload_contact_cannot_create_or_revive_an_unverified_subject`](GCWM/tests/test_scene_graph.py)。
+
 - **2026-12-16 · v122 迭代 7**　抓持、碰撞、滑移或观测变化使物体几何失效时，关联保护盒继续参与碰撞检查，图谱中的外形估计标记为待复核。只在连续预检失败的纠错请求中提供同一目标已声明夹爪接触的保护盒合并尺寸和最大夹距，排除持物、归属不明或过期的估计。见 [`test_stalled_pickup_geometry_uses_only_current_target_envelope`](GCWM/tests/test_strategy_memory.py)、[`test_displaced_proxy_is_not_grasp_geometry_or_automatically_removed`](GCWM/tests/test_strategy_memory.py)。
 
 - **2026-12-16 · v122 迭代 6**　预检诊断在同组候选还存在其他拒绝原因时保留 `bounds_recheck`。旧策略记录只供回看，几何更新后不再将复测要求带到当前操作。见 [`test_prior_bounds_notice_survives_a_mixed_stall_but_expires_on_edit`](GCWM/tests/test_strategy_memory.py)。
@@ -300,6 +302,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+- **2026-12-16 · v122 迭代 8**　显式重闭建立新抓持周期，`move_both` 的原位闭爪遵循同一规则。搬运时保持闭爪、零步拒绝不重建周期。只有在原夹持有停止反馈、未发现滑移或释放后移位、重闭再次有停止反馈时，才可沿用原主体作为假设。碰撞许可和闭爪授权不变。见 [`test_stationary_reclose_without_obstacle_and_carry_have_one_subject`](GCWM/tests/test_scene_graph.py)、[`test_first_close_on_payload_obstacle_has_no_known_subject`](GCWM/tests/test_scene_graph.py)。
 
 - **2026-12-16 · v122**　撤离判定与精确到位分开。撤离成功仍需下一次动作单独申请张开。短退或受阻不能解除原保护。见 [`test_uncleared_or_blocked_exit_keeps_release_guard`](GCWM/tests/test_verified_retreat.py)。
 
@@ -704,6 +708,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.payload`
 
 `robo.payload(arm: str, size, offset=(0.0, 0.0, 0.0), margin: float = 0.0) -> dict`
+
+- **2026-12-16 · v122 迭代 8**　新夹持不继承上一次的载荷尺寸、偏移或支撑声明。已有载荷记录转为待复核，重新登记后才恢复估计，后端实体碰撞盒仍保留。见 [`test_new_gripper_target_does_not_inherit_old_support_or_load_fit`](GCWM/tests/test_scene_graph.py)、[`test_handoff_receiver_prefers_giver_over_previous_grasp`](GCWM/tests/test_scene_graph.py)。
 
 **2026-12-15 · v120**　载荷尺寸及相对偏移关联到抓持周期，握持异常后标为待复核。
 

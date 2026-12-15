@@ -1244,6 +1244,22 @@ class SceneMemory:
             if "stationary_contact" in note and (oid is None or note["entity"] == oid):
                 self._notices.pop(key)
 
+    def _start_grasp(self, changes, arm, oid, mid, holding, opening):
+        """Publish one grasp cycle. Physical payload geometry is managed by the host."""
+        self._cycle += 1
+        hold = dict(entity=oid, cycle=self._cycle, mid=mid, status="assumed",
+                    start=self.step, closure_stop=holding is True)
+        self._holds[arm] = hold
+        changes["holds/" + arm] = hold.copy()
+        self._operation(changes, arm, hold, "grasp", opening=opening, holding=holding)
+        # The previous fit and support declaration applied to a different pinch.
+        if load := self._facts.get("load/" + arm):
+            changes["load/" + arm] = dict(
+                entity=oid, cycle=self._cycle, status="needs_review", previous=load["relation_id"]
+            )
+        if "support/" + arm in self._facts:
+            changes["support/" + arm] = None
+
     def _motion(self, record):
         s, k = record.summary, record.kwargs
         self.step = s.get("step") if type(s.get("step")) is int else self.step
@@ -1299,8 +1315,10 @@ class SceneMemory:
                 self._disturb(name, changes)
             if spec.get("gripper") == 1 and self._notices.get("pickup", {}).get("arm") == arm:
                 self._notices.pop("pickup")
-            new_close = arm not in self._holds or record.tool == "grip" or "xyz" not in spec
+            prior_hold = self._holds.get(arm)
             holding = out.get("holding", s.get("holding") if k.get("arm") == arm else None)
+            new_close = (not prior_hold or "xyz" not in spec or record.tool == "grip"
+                         or (prior_hold["status"] == "releasing" and holding is True))
             opening = out.get("opening", s.get("opening") if k.get("arm") == arm else None)
             full = isinstance(opening, int | float) and opening >= 0.97
             previous = self._facts.get("operation/" + arm)
@@ -1329,22 +1347,17 @@ class SceneMemory:
                 and holding is not False
                 and (not interrupted or holding is True)
             ):
-                if handoff.get("stage") == "close":
+                if handoff.get("stage") == "close" and handoff.get("receiver") == arm:
                     giver = "left" if arm == "right" else "right"
                     oid = self._holds.get(giver, {}).get("entity")
-                self._cycle += 1
-                self._holds[arm] = dict(
-                    entity=oid,
-                    cycle=self._cycle,
-                    mid=hand_mid,
-                    status="assumed",
-                    start=self.step,
-                    closure_stop=holding is True,
-                )
-                changes["holds/" + arm] = self._holds[arm].copy()
-                self._operation(
-                    changes, arm, self._holds[arm], "grasp", opening=opening, holding=holding
-                )
+                elif not name or contact.get("body") != "gripper":
+                    # A payload obstacle is the surface touched by the load. Only
+                    # an uninterrupted, stationary re-pinch can suggest the old subject.
+                    oid = None
+                    if (prior_hold and prior_hold.get("closure_stop") and not prior_hold.get("identity_uncertain")
+                            and holding is True and arm not in alerts and "xyz" not in spec and not full):
+                        oid = prior_hold["entity"]
+                self._start_grasp(changes, arm, oid, hand_mid, holding, opening)
                 if self.catalog and holding is None and ("holding" in out or (k.get("arm") == arm and "holding" in s)):
                     feedback = dict(closure="unconfirmed")
                     if "gap_mm" in out:
@@ -1369,6 +1382,7 @@ class SceneMemory:
                 risks.append((owner, cause, hold.get("entity") if hold else oid))
                 if hold:
                     hold["status"] = "needs_review"
+                    hold["identity_uncertain"] = True
                     self._operation(changes, arm, hold, "needs_review", opening=opening)
                     changes["holds/" + arm] = hold.copy()
                     changes["load/" + arm] = dict(
@@ -1399,6 +1413,9 @@ class SceneMemory:
                         opening=opening,
                         holding=holding,
                     )
+                if hold["status"] == "releasing" and ("xyz" in spec or repositioned):
+                    hold["identity_uncertain"] = True
+                    changes["holds/" + arm] = hold.copy()
                 exited = (
                     arm in (s.get("verified_exits") or ())
                     and record.ok

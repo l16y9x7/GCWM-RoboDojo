@@ -56,6 +56,117 @@ def test_catalog_feedback_accumulates_new_names_without_consuming_alerts(graph):
     assert m.notice() == {"snapshot_id": m.version, "aliases": {"bar": "O1"}}
 
 
+def _partial_release(graph, arm):
+    box(graph, "O1/edge")
+    box(graph, "O2", x=0.3)
+    close(graph, arm, mid=1, name="O1/edge")
+    call(graph, "scene", dict(op="unprotect", name="O1/edge"))
+    call(graph, "scene", dict(op="payload", arm=arm, size=[.03, .04, .1], offset=[0, 0, .02]))
+    call(graph, "grip", dict(arm=arm, gripper=-1), dict(step=2, holding=False, opening=.66), n=7)
+    return dict(arm=arm, body="payload", obstacle="O2", start=0)
+
+
+@pytest.mark.parametrize("arm,other", [("left", "right"), ("right", "left")])
+@pytest.mark.parametrize("dual", [True, False])
+def test_reclose_keeps_subject_not_payload_obstacle_and_expires_old_fit(graph, arm, other, dual):
+    m = graph.memory
+    contact = _partial_release(graph, arm)
+    call(graph, "grip", dict(arm=arm, gripper=1, contact=dict(contact, body="gripper")),
+         dict(step=3, blocked=True, steps_used=0), n=0)
+    old = m.version
+    assert m.read("O1")["facts"]["holds/" + arm]["status"] == "releasing"
+    graph.set_context(cell=2)
+    args = {arm: dict(gripper=1), other: dict(hold=True)} if dual else dict(arm=arm, gripper=1)
+    args["contact"] = contact
+    call(graph, "move_both" if dual else "grip", args,
+         dict(step=4, arms={arm: dict(holding=True, opening=.49)}), n=3)
+    facts = m.read("O1")["facts"]
+    assert all(facts[key + arm]["cycle"] == 2 for key in ("holds/", "operation/", "load/"))
+    assert m.review_context(1)["arms"][arm]["entity"] == "O1"
+    assert m.watched_arms() == {arm} and not m.release_in_progress(arm)
+    assert "holds/" + arm not in m.read("O2")["facts"]
+    assert facts["load/" + arm]["status"] == "needs_review"
+    assert "offset" not in facts["load/" + arm] and "size" not in facts["load/" + arm]
+    assert m.read("O1", old)["facts"]["load/" + arm]["offset"] == [0, 0, .02]
+    call(graph, "scene", dict(op="payload", arm=arm, size=[.04, .04, .09]))
+    new = m.read("O1")["facts"]["load/" + arm]
+    assert new["status"] == "estimated" and new["cycle"] == 2
+    call(graph, "wait", {}, dict(step=5, grasp_alerts={arm: dict(kind="visual_shift")}), n=1)
+    assert m.pose_risk(90, target="O1")["entity"] == "O1"
+    assert m.pose_risk(91, target="O2") is None
+
+
+def test_stationary_reclose_without_obstacle_and_carry_have_one_subject(graph):
+    m = graph.memory
+    contact = _partial_release(graph, "right")
+    call(graph, "grip", dict(arm="right", gripper=1), dict(step=3, holding=True), n=3)
+    call(graph, "move_both", dict(left=dict(hold=True), contact=contact,
+                                  right=dict(xyz=[.1, .2, .9], gripper=1)),
+         dict(step=4, reached=True, arms=dict(right=dict(holding=True))), n=5)
+    assert m.read("O1")["facts"]["holds/right"]["cycle"] == 2
+    assert m.read("O2")["facts"]["proxy/O2"]["status"] == "estimated"
+
+
+def test_first_close_on_payload_obstacle_has_no_known_subject(graph):
+    box(graph, "O2")
+    call(graph, "grip", dict(arm="right", gripper=1,
+                             contact=dict(arm="right", body="payload", obstacle="O2", start=0)),
+         dict(step=1, holding=True), n=3)
+    assert graph.memory.review_context(1)["arms"]["right"]["entity"] is None
+    assert "holds/right" not in graph.memory.read("O2")["facts"]
+
+
+def test_handoff_receiver_prefers_giver_over_previous_grasp(graph):
+    _partial_release(graph, "left")
+    box(graph, "O3", x=-.3)
+    close(graph, "right", name="O3")
+    call(graph, "move_both", dict(left=dict(gripper=1), right=dict(hold=True),
+                                  handoff=dict(stage="close", receiver="left")),
+         dict(step=4, arms=dict(left=dict(holding=True))), n=3)
+    facts = graph.memory.read("O3")["facts"]
+    assert facts["holds/left"]["cycle"] != facts["holds/right"]["cycle"]
+    assert "load/left" not in graph.memory.read("O1")["facts"]
+    assert facts["load/left"]["status"] == "needs_review"
+
+
+@pytest.mark.parametrize("event", ["loss", "full", "moved", "alert", "no_stop", "exit"])
+def test_payload_contact_cannot_create_or_revive_an_unverified_subject(graph, event):
+    m = graph.memory
+    contact = _partial_release(graph, "left")
+    if event == "loss":
+        m.loss("left", 2)
+    elif event == "full":
+        call(graph, "wait", {}, dict(step=3, arms=dict(left=dict(opening=.99))), n=1)
+    elif event == "moved":
+        call(graph, "move_pose", dict(arm="left", xyz=[0, 0, .9]), dict(step=3, reached=True), n=4)
+    elif event == "alert":
+        call(graph, "wait", {}, dict(step=3, grasp_alerts={"left": dict(kind="visual_shift")}), n=1)
+    elif event == "exit":
+        call(graph, "move_pose", dict(arm="left", xyz=[0, 0, .9]),
+             dict(step=3, reached=True, verified_exits=["left"]), n=4)
+    graph.set_context(cell=2)
+    call(graph, "grip", dict(arm="left", gripper=1, contact=contact),
+         dict(step=4, holding=None if event == "no_stop" else True), n=3)
+    assert m.review_context(1)["arms"]["left"]["entity"] is None
+    assert all("holds/left" not in m.read(oid)["facts"] for oid in ("O1", "O2"))
+
+
+def test_new_gripper_target_does_not_inherit_old_support_or_load_fit(graph):
+    m = graph.memory
+    contact = _partial_release(graph, "right")
+    call(graph, "hold", dict(arm="right", active=True))
+    box(graph, "O3", x=-.3)
+    close(graph, "left", name="O3")
+    other = m.read("O3")["facts"]["holds/left"]
+    call(graph, "grip", dict(arm="right", gripper=1, contact=dict(contact, body="gripper")),
+         dict(step=4, holding=True), n=3)
+    assert m.review_context(1)["arms"]["right"]["entity"] == "O2"
+    facts = m.read("O1")["facts"]
+    assert "load/right" not in facts and "support/right" not in facts
+    assert m.read("O3")["facts"]["holds/left"] == other
+    assert "size" not in m.read("O2")["facts"].get("load/right", {})
+
+
 def test_names_are_bound_before_host_dispatch(robot):
     labels = robot.objects(["long item", "stand"])
     labels.clear()
