@@ -472,11 +472,20 @@ class _SceneSweep:
         self.hands = hands
         obstacles = scene.get("obstacles", {})
         self.names = list(obstacles)
+        self.registered = len(self.names)
         self.fixed = None
         if obstacles:
-            self.fixed = (np.array([o["center"] for o in obstacles.values()]),
+            # Check both centre hypotheses against the very same joint sweep.
+            # One physical object retains one name and the same contact window.
+            boxes = list(obstacles.values())
+            for name, box in obstacles.items():
+                if "recheck_offset" in box:
+                    center = np.add(box["center"], box["recheck_offset"])
+                    boxes.append(dict(box, center=center))
+                    self.names.append(name)
+            self.fixed = (np.array([o["center"] for o in boxes]),
                           np.array([np.asarray(o["size"]) / 2 + o["margin"]
-                                    for o in obstacles.values()]))
+                                    for o in boxes]))
         self.protected = protected
         self.loads = {}
         self.reach = dict.fromkeys(ARMS, _REACH)
@@ -508,11 +517,11 @@ class _SceneSweep:
             hands = _box_gaps(poses[a], padded(a, self.hands[a]), identity, self.fixed)
             for j, name in enumerate(self.names):
                 if arms[j] <= 0:
-                    return a, "arm", name, arms[j]
+                    return a, "arm", name, arms[j], None, j >= self.registered
                 gaps = hands[:4, j] if allowed(a, "gripper", name) else hands[:, j]
                 gap = gaps.min()
                 if gap <= 0:
-                    return a, "gripper", name, gap, int(gaps.argmin())
+                    return a, "gripper", name, gap, int(gaps.argmin()), j >= self.registered
 
         for a, boxes in self.loads.items():
             b = "right" if a == "left" else "left"
@@ -523,9 +532,9 @@ class _SceneSweep:
                 return a, "payload", "table", z - TABLE_Z
             if self.fixed is not None:
                 gaps = _box_gaps(pose, load, identity, self.fixed)[0]
-                for name, gap in zip(self.names, gaps, strict=True):
+                for j, (name, gap) in enumerate(zip(self.names, gaps, strict=True)):
                     if gap <= 0 and not allowed(a, "payload", name):
-                        return a, "payload", name, gap
+                        return a, "payload", name, gap, None, j >= self.registered
             if self.protected is not None:
                 gap = _box_gaps(pose, load, identity, self.protected).min()
                 if gap <= 0:
@@ -553,11 +562,15 @@ class _SceneSweep:
             return None
         if max(travel.values()) <= .0005:
             arm, body, name, gap = hit[:4]
+            alternate = len(hit) == 6 and hit[5]
+            advice = " Recheck the measured boundary before moving." if alternate else ""
             reason = SceneConflict(f"{arm} {body} may intersect {name!r} "
-                                   f"(padded clearance_mm={gap * 1000:.2f}, path_progress={t0:.4f})")
+                                   f"(padded clearance_mm={gap * 1000:.2f}, path_progress={t0:.4f}){advice}")
             reason.details = dict(arm=arm, body=body, obstacle=name,
                                   clearance_mm=round(float(gap * 1000), 3),
                                   path_progress=round(float(t0), 5))
+            if alternate:
+                reason.details["requires_remeasurement"] = True
             if body == "gripper":
                 index = hit[4]
                 pose = chain[arm][-1]

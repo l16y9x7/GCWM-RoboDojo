@@ -82,7 +82,7 @@ def parse_give_up(content: str) -> tuple[str, bool | None]:
     return reason.strip()[:800], decision["approved"]
 
 
-def parse_milestone(content: str, *, distances=None, pending_release=()) -> tuple[str, dict | None]:
+def parse_milestone(content: str, *, distances=None, pending_release=(), pose=None) -> tuple[str, dict | None]:
     try:
         decision = json.loads(content)
     except ValueError:
@@ -115,6 +115,15 @@ def parse_milestone(content: str, *, distances=None, pending_release=()) -> tupl
                               "approach_gap from clear views. Keep the placement still until confirmed.",
             }
         detail["distance_checks"] = checks
+    if pose is not None:
+        checked = pose.validate(decision.get("face_check"), reason=reason)
+        if checked is None:
+            return "The required face is unverified after the disturbance.", {
+                "verdict": "insufficient_evidence",
+                "next_check": "Keep the object still. Check a current view that distinguishes "
+                              "the required face from its reverse.",
+            }
+        detail["face_check"] = checked
     if "maintain" in decision:
         fields = decision["maintain"]
         if not isinstance(fields, list) or any(

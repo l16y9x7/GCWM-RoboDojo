@@ -26,6 +26,7 @@ from typing import Any, Protocol
 
 from .preview_history import PreviewHistory
 from .preview_search import PreviewSearch, PreviewSearchStopped
+from .scene_memory import SceneMemory
 
 
 class Backend(Protocol):
@@ -243,6 +244,7 @@ class Ledger:
         self.contact_guide: tuple | None = None
         self.preview_search: PreviewSearch | None = None
         self.preview_history = PreviewHistory()
+        self.memory = SceneMemory()
         self.preview_plan: Callable[[], dict] = dict
         self._preview_focus: dict[tuple[int | None, str, str], tuple[str, str]] = {}
         self.preview_starts: dict = {}
@@ -262,6 +264,7 @@ class Ledger:
     ) -> None:
         """Attach runtime context (for example the current Python cell)."""
         self._context = {key: value for key, value in context.items() if value is not None}
+        self.memory.begin_cell()
         self.cell_endpoint = None
         self.endpoint_views.clear()
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
@@ -299,6 +302,7 @@ class Ledger:
         repeated = self.preview_history.record(
             results, routes, cell=self.current_cell, target=target, purpose=purpose,
             skill=skill, milestone_id=mid, starts=starts,
+            owner_ids=self.memory.owners, physical_epoch=self.memory.physical_epoch,
         )
         if repeated and (mid is not None or target):
             self._preview_notice = (mid, target, purpose)
@@ -391,7 +395,7 @@ class Ledger:
         if self.motion_pause is not None:
             raise MotionPaused()
 
-    def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool) -> CallRecord:
+    def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool, milestones=None) -> CallRecord:
         if stateful:
             self.require_motion_allowed()
             self.preview_starts = {}
@@ -409,8 +413,19 @@ class Ledger:
             stateful=stateful,
         )
         self._records.append(record)
+        if tool == "locate":
+            self.memory.begin_measurement(record)
+        if stateful or tool.startswith("preview_"):
+            self.memory.decision(record, self.current_cell, self._current_preview_scope(), milestones)
         self._emit("start", record)
         return record
+
+    def projection_changed(self):
+        self.preview_history.geometry_changed()
+        self._preview_notice = None
+        if self.preview_search:
+            self.preview_search.geometry_changed()
+        self.memory.projected_geometry(self.preview_history.geometry_version)
 
     def commit(self, record: CallRecord) -> None:
         """Publish the final state of a call to the optional live hook."""
@@ -437,6 +452,10 @@ class Ledger:
                 reason = reason or issue
             if reason:
                 self.pause_motion(record.tool, reason, record.summary.get("step"))
+        guards = self.memory.projection_key() if record.tool == "locate" else None
+        self.memory.commit(record, self.preview_history.geometry_version)
+        if guards is not None and (guards != self.memory.projection_key() or record.summary.get("slide_proxy")):
+            self.projection_changed()
         self._emit("end", record)
 
     def stateful_calls(self) -> int:

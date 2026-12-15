@@ -81,6 +81,8 @@ def validate_contact(scene, contact):
             raise ValueError("handoff requires the opposite gripper and a registered payload")
     elif name not in (scene or {}).get("obstacles", {}):
         raise ValueError(f"unknown protected object {name!r}")
+    elif scene["obstacles"][name].get("memory_guard"):
+        raise ValueError("Reconcile the measured position and protection before contact")
     start = float(contact["start"])
     if not 0 <= start <= 1:
         raise ValueError("contact start must be a fraction in [0, 1]")

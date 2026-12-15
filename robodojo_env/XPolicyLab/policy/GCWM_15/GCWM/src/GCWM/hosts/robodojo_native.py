@@ -41,6 +41,7 @@ from ..gripper import measured_joints
 from . import robodojo_tools as tools
 from . import slide_guard
 from .robodojo_scene import update_scene
+from .transport_preview import preview_transport
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 
@@ -338,12 +339,14 @@ class NativeToolkit:
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
         # One toolkit per episode. Never share visual estimates across stations.
         self._scene = {"obstacles": {}, "payloads": {}}
+        self._memory = None
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
             "scene": partial(update_scene, self._scene),
             "move_pose": partial(tools.move_pose, self._primitives, start),
             "move_both": partial(tools.move_both, self._primitives, start),
             "preview_both": partial(tools.preview_both, self._primitives, start),
             "preview_routes": partial(tools.preview_routes, self._primitives, start),
+            "preview_transport": partial(preview_transport, self._primitives, start),
             "grip": partial(tools.grip, self._primitives),
             "hold": partial(tools.hold, self._primitives),
             "pause_open": partial(tools.pause_open, self._primitives),
@@ -423,15 +426,31 @@ class NativeToolkit:
             with self._capture_lock:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None
+            supplemental = []
+            compared = []
             try:
-                if name in {"move_pose", "move_both", "preview_both", "preview_routes", "grip", "wait",
+                if name in {"move_pose", "move_both", "preview_both", "preview_routes", "preview_transport", "grip", "wait",
                             "insert", "preview_insert", "home", "preview_home"}:
                     # Preview and execution must use the same host-owned geometry.
                     kwargs["scene"] = self._scene
+                    if self._memory is not None:
+                        obstacles = self._scene["obstacles"]
+                        for source, box in self._memory.boxes.items():
+                            if "recheck_offset" in box and source in obstacles:
+                                obstacles[source]["recheck_offset"] = box["recheck_offset"]
+                                compared.append(source)
+                        for source, box in self._memory.guards.items():
+                            key = f"recheck:{source}"
+                            while key in obstacles:
+                                key = "recheck:" + key
+                            obstacles[key] = dict(box, memory_guard=True)
+                            supplemental.append(key)
                 payload = handler(**kwargs)
                 if self._primitives._slides:
                     if name == "locate":
-                        slide_guard.observe_location(self._primitives, self._scene, payload)
+                        updated = slide_guard.observe_location(self._primitives, self._scene, payload)
+                        if updated:
+                            payload["slide_proxy"] = updated
                     elif name == "scene" and kwargs.get("op") == "protect":
                         slide_guard.retain_extent(self._primitives, self._scene, kwargs["name"])
                         payload = update_scene(self._scene, "scene")
@@ -443,6 +462,10 @@ class NativeToolkit:
                     self._capture_tool = None
                 return {"error": f"{name}: {exc}"}
             finally:
+                for key in supplemental:
+                    self._scene["obstacles"].pop(key, None)
+                for key in compared:
+                    self._scene["obstacles"].get(key, {}).pop("recheck_offset", None)
                 if capture_step is not None:
                     with self._capture_lock:
                         self._capture_step = None
@@ -485,6 +508,11 @@ class NativeBackend:
 
     def __init__(self, toolkit: NativeToolkit) -> None:
         self._toolkit = toolkit
+
+    def bind_scene_memory(self, memory):
+        if isinstance(self._toolkit, NativeToolkit):
+            self._toolkit._memory = memory
+            self._toolkit._primitives._scene_memory = memory
 
     @property
     def toolkit(self) -> NativeToolkit:

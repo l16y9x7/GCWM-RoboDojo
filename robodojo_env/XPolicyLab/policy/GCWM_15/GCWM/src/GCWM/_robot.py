@@ -329,6 +329,11 @@ class RobotBase:
                 raise_for_error(tool, payload)
             record.ok = True
             record.summary = self._summary(tool, payload)
+            if tool == "scene" and kwargs.get("op") == "protect":
+                obstacles = payload.get("obstacles")
+                box = obstacles.get(kwargs["name"]) if isinstance(obstacles, dict) else None
+                if isinstance(box, dict) and "center" in box and "size" in box:
+                    record.summary["registered_box"] = box
             return payload
         except BaseException as exc:
             record.error = f"{type(exc).__name__}: {exc}"
@@ -355,7 +360,7 @@ class RobotBase:
         except ValueError as exc:
             self._ledger.pause_motion("milestone_assignment", str(exc))
             raise MotionPaused() from exc
-        record = self._ledger.open(tool, kwargs, stateful=True)
+        record = self._ledger.open(tool, kwargs, stateful=True, milestones=milestones)
         steps_before = self._backend.env_steps()
         started = time.perf_counter()
         try:

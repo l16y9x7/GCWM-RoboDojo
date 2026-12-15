@@ -61,6 +61,7 @@ from .execution_review import (
     visual_request,
 )
 from .milestone_status import milestone_status, milestone_summary, review_reason
+from .pose_review import FACE_PROMPT, pose_review
 from .release_review import release_review
 from .views import frame_label
 
@@ -993,14 +994,14 @@ def run_openai_agent(
                 warnings.append(f"Could not index request ID: {type(exc).__name__}")
 
     def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
-                   milestone_id: int | None = None, distances=None, pending_release=()):
+                   milestone_id: int | None = None, distances=None, pending_release=(), pose=None):
         nonlocal review_requests, give_up_requests, milestone_requests
         timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
         if timeout <= 0 or over():
             return "", None
         if milestone_id is not None:
             role, start_event = "milestone_verifier", "milestone_review_start"
-            parse = partial(parse_milestone, distances=distances, pending_release=pending_release)
+            parse = partial(parse_milestone, distances=distances, pending_release=pending_release, pose=pose)
             milestone_requests += 1
         elif give_up:
             role, start_event = "give_up_reviewer", "give_up_review_start"
@@ -1120,6 +1121,12 @@ def run_openai_agent(
             release = release_review(robo, item, step)
             if release:
                 context["release_evidence"] = release
+            memory = getattr(robo._ledger, "memory", None)
+            risk = (memory.pose_risk(item["id"], target=item.get("target"))
+                    if memory is not None else None)
+            pose = pose_review(item, risk, step, cameras)
+            if pose is not None:
+                context["face_review"] = pose.context()
             measurements = current_measurements(robo._ledger.records, step=step)
             limits = distance_limits(item, context["task"])
             distances = None
@@ -1139,6 +1146,8 @@ def run_openai_agent(
             prompt = MILESTONE_PROMPT
             if distances is not None:
                 prompt += DISTANCE_PROMPT
+            if pose is not None:
+                prompt += FACE_PROMPT
             if item.get("recheck"):
                 prompt += " Reassess the affected outcome using evidence from after the disturbance."
             messages = visual_request(prompt, context, image_part(live))
@@ -1166,7 +1175,7 @@ def run_openai_agent(
             else:
                 reason, detail = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
                                             milestone_id=item["id"], distances=distances,
-                                            pending_release=release.get("pending", ()))
+                                            pending_release=release.get("pending", ()), pose=pose)
                 if detail and not over() and remaining() > 0:
                     decision = {"milestone_id": item["id"], "step": step,
                                 "reason": reason, **detail}

@@ -152,6 +152,10 @@ def changed_grasp(capture, records, step, reviewed):
     for arm, start in starts.items():
         if start >= step:
             continue
+        if arm in (actions[step].summary.get("grasp_alerts") or {}):
+            changed[arm] = start
+            reasons.append(f"{arm} retention alert during motion, verify the held object")
+            continue
         initial = openings(capture.records[start].get("state") or {}).get(arm)
         if initial is None:
             continue
@@ -192,6 +196,9 @@ def grasp_review(capture, records, step, failed, reviewed):
     warnings = {arm: _warning(measured(start).get(arm), current.get(arm), joint_feedback)
                 for arm, start in starts.items()}
     warnings.update(actions[end].summary.get("lift_warnings", {}))
+    for arm in actions[end].summary.get("grasp_alerts") or {}:
+        if arm in starts:
+            warnings[arm] = warnings[arm] or "retention alert during motion"
     if not failed:
         starts = {arm: start for arm, start in starts.items() if warnings[arm]}
         if not starts:

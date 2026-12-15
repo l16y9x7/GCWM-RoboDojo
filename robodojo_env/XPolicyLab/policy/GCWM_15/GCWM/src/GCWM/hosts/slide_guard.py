@@ -141,7 +141,12 @@ def observe_location(primitives, scene, result):
     label = result.get("text_prompt", "").strip().casefold()
     candidates = [s for name, s in primitives._slides.items() if name.casefold() == label]
     if len(candidates) == 1:
-        candidates[0].remeasure(scene, result)
+        stroke = candidates[0]
+        previous = scene["obstacles"].get(stroke.name)
+        stroke.remeasure(scene, result)
+        current = scene["obstacles"].get(stroke.name)
+        if current is not None and current != previous:
+            return dict(name=stroke.name, **current)
 
 
 def retain_extent(primitives, scene, name):

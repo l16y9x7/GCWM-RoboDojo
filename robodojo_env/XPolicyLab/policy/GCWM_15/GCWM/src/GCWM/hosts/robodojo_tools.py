@@ -39,6 +39,7 @@ from ..robodojo import (
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 from . import slide_guard
+from .retention_watch import RetentionWatch
 
 ARMS = kin.ARMS
 #: Extra native actions at the end of a motion while the joints settle on the target.
@@ -212,6 +213,7 @@ def _act(
     except Exception:
         # The simulator may have acted even when its reply was lost. A changed
         # setpoint is unknown; a hand commanded to keep squeezing still owns it.
+        getattr(primitives, "_carry_references", {}).clear()
         commands = getattr(primitives, "_grip_commands", {}).copy()
         readback = getattr(primitives, "_grip_readback", {}).copy()
         uncertain = getattr(primitives, "_uncertain_grips", {}).copy()
@@ -635,13 +637,14 @@ def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene,
     return targets, block
 
 
-def wait(primitives, steps=1, *, scene=None):
+def wait(primitives, steps=1, *, scene=None, loaded_arms=()):
     steps = _wait_steps(steps)
     state = _obs(primitives)["state"]
     joints, grips = _hold_targets(primitives, state)
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
     start = status.get("step")
     used = 0
+    watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms))
     while used < steps and not _spent(status):
         primitives._check_cancelled()
         issue = _observed_issue(primitives, state, joints, grips, scene)
@@ -650,6 +653,8 @@ def wait(primitives, steps=1, *, scene=None):
                         **_collision(issue))
         state, status = _act(primitives, state, joints, grips, acting=())
         used += 1
+        if not _spent(status) and (reason := _retention_issue(watch, state, used)):
+            return dict(steps_used=used, truncated=False, blocked=True, reason=reason, grasp_alerts=watch.alerts)
     if status.get("over") and isinstance(start, int) and isinstance(status.get("step"), int):
         used = min(used, max(0, status["step"] - start))
     return dict(steps_used=used, truncated=_spent(status))
@@ -723,6 +728,12 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         return out
 
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    # A constrained insertion changes the wrist view as the tip enters the socket.
+    # Still check the squeezing hand's measured gap, even without a fitted payload.
+    loads = _loads(primitives, scene, ())
+    if grips[arm] == 0.:
+        loads.add(arm)
+    watch = _carry_watch(primitives, state, loads, gap_only={arm})
     for index, (target, expected) in enumerate(plan, 1):
         for _ in range(SETTLE_ACTIONS + 1):
             primitives._check_cancelled()
@@ -740,6 +751,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
             out.update(steps_used=out["steps_used"] + 1, estimated_depth=progress,
                        estimated_tip_xyz=tip.tolist(),
                        lateral_error=lateral, truncated=_spent(status))
+            if not out["truncated"] and (reason := _retention_issue(watch, state, out["steps_used"])):
+                return {**stop(reason), "grasp_alerts": watch.alerts}
             if lateral > tolerance or progress > depth + tolerance:
                 return stop("Estimated tip left the insertion corridor")
             if np.linalg.norm(tip - expected) <= tolerance and (
@@ -777,6 +790,28 @@ def _predict(arm, final_q, goal, limits):
 
 def _loads(source, scene, loaded_arms):
     return set(loaded_arms).union(getattr(source, "_holds", {}), (scene or {}).get("payloads", {}))
+
+
+def _carry_watch(primitives, state, loads, grips=None, *, exclude=(), gap_only=()):
+    # Require an existing load and an unchanged squeeze. Never treat initial
+    # closure, partial opening or a delayed release as evidence of slipping.
+    last = getattr(primitives, "_grip_commands", {})
+    memory = getattr(primitives, "_scene_memory", None)
+    if memory is not None:
+        loads = loads.union(memory.watched_arms())
+    carrying = []
+    for arm in ARMS:
+        if arm in exclude or arm not in loads or last.get(arm, 0.) > 0:
+            continue
+        command = (grips or {}).get(arm)
+        if command is None or command == last.get(arm) == 0.:
+            carrying.append(arm)
+    openings = {a: _opening(state, a, default=math.nan) for a in carrying}
+    return RetentionWatch(primitives, openings, gap_only=gap_only)
+
+
+def _retention_issue(watch, state, steps):
+    return watch.check({a: _opening(state, a, default=math.nan) for a in watch.refs}, steps)
 
 
 def _entry_issue(source, state, arm, final_q, command, grasp, approach=None):
@@ -967,6 +1002,7 @@ def move_pose(
     issue = _entry_refusal or _entry_issue(primitives, state, arm, final_q, grip, grasp, _approach_grasp)
     if issue:
         return refused(issue)
+    watch = _carry_watch(primitives, state, loads, {arm: grip})
     for i, way in enumerate(ways):
         primitives._check_cancelled()
         if guarded:
@@ -979,6 +1015,9 @@ def move_pose(
         steps += 1
         if _spent(status):
             break
+        if reason := _retention_issue(watch, state, steps):
+            out = {**refused(reason), "grasp_alerts": watch.alerts}
+            return stroke.finish(primitives, scene, out, snapshot) if stroke else out
     for _ in range(SETTLE_ACTIONS):
         if _spent(status):
             break
@@ -992,6 +1031,9 @@ def move_pose(
                 return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
         steps += 1
+        if not _spent(status) and (reason := _retention_issue(watch, state, steps)):
+            out = {**refused(reason), "grasp_alerts": watch.alerts}
+            return stroke.finish(primitives, scene, out, snapshot) if stroke else out
     result = _finish_move(state, result, goal, final_q, steps, limits, check_lag=not _spent(status))
     if not stroke and contact:
         actual = {a: _joints(state, a) for a in ARMS}
@@ -1102,7 +1144,7 @@ def _finish_move(state, result, goal, final_q, steps, limits, *, check_lag):
 
 def grip(
     primitives: Any, arm: str = "right", gripper: float = 1, opening: float | None = None,
-    *, scene=None, contact=None,
+    *, scene=None, contact=None, loaded_arms=(),
 ) -> dict[str, Any]:
     """Close (1) or open (-1) one gripper: repeat the command until the fingers stop.
 
@@ -1129,6 +1171,7 @@ def grip(
     steps = 0
     status: dict[str, Any] = {}
     last = before
+    watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms), exclude={arm})
     for _ in range(GRIP_MAX_ACTIONS):
         primitives._check_cancelled()
         if _has_scene(scene) or contact is not None:
@@ -1140,6 +1183,10 @@ def grip(
         state, status = _act(primitives, state, joints, {arm: command}, acting=(arm,))
         steps += 1
         now = _opening(state, arm)
+        if not _spent(status) and (reason := _retention_issue(watch, state, steps)):
+            out = _grip_result(state, arm, command, before, steps, status, measured_joints(primitives._last_obs))
+            return {**out, "holding": None, "width_m": None, "blocked": True, "reason": reason,
+                    "grasp_alerts": watch.alerts}
         if steps >= 2 and abs(now - last) < GRIP_STILL:
             break
         last = now
@@ -1261,7 +1308,8 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
                   contact=None, projection=None, loaded_arms=()):
     checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact, loaded_arms=loaded_arms)
     result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
-    if (result["feasible"] and result["predicted_reached"]) or result.get("slide"):
+    if ((result["feasible"] and result["predicted_reached"]) or result.get("slide")
+            or (result.get("collision") or {}).get("requires_remeasurement")):
         return result
 
     # Diagnose from the same route segment. A suggested pose must pass the paired
@@ -1553,6 +1601,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     stalled = set()
     # Gripper-only strokes get the same settling criterion as set_gripper.
     moving_fingers = {a for a in ARMS if a not in goals and grips[a] is not None}
+    watch = _carry_watch(primitives, state, loads, grips, exclude=moving_fingers)
     while True:
         primitives._check_cancelled()
         target = targets[index]
@@ -1572,6 +1621,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         steps += 1
         if _spent(status) or status.get("over"):
             reason = "episode ended"
+            break
+        if reason := _retention_issue(watch, state, steps):
             break
         if steps >= 2:
             moving_fingers = {
@@ -1621,6 +1672,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         elif grips[a] is not None:
             results[a] = _grip_result(state, a, grips[a], openings[a], steps, status,
                                       measured_joints(primitives._last_obs))
+            if watch.alerts and a in moving_fingers:
+                results[a].update(holding=None, width_m=None)
             # Stopped fingers can mean contact. Never report a requested opening
             # as complete solely because the fingers stopped moving.
             if not reason and grips[a] > 0 and abs(_opening(state, a) - grips[a]) > 0.03:
@@ -1635,6 +1688,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         "reason": str(reason) if reason else None,
         **_collision(reason),
     }
+    if watch.alerts:
+        result["grasp_alerts"] = watch.alerts
     if not stroke and contact and steps:
         actual = {a: _joints(state, a) for a in ARMS}
         slide_guard.clear_departed(primitives, scene, contact, actual, spans(state))
@@ -1732,6 +1787,7 @@ def home(
 
     limit = max(HOME_MAX_ACTIONS, len(path) + SETTLE_ACTIONS) if max_steps is None else max_steps
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
+    watch = _carry_watch(primitives, state, _loads(primitives, scene, ()))
     for i, target in enumerate(path, 1):
         for _ in range(SETTLE_ACTIONS + 1):
             primitives._check_cancelled()
@@ -1745,6 +1801,8 @@ def home(
                 return {**result(f"return step {i}: {issue}"), **_collision(issue)}
             state, status = _act(primitives, state, target, grips, acting=arms)
             steps += 1
+            if not _spent(status) and (reason := _retention_issue(watch, state, steps)):
+                return {**result(reason), "grasp_alerts": watch.alerts}
             lag = max(float(np.max(np.abs(np.subtract(_joints(state, a), target[a]))))
                       for a in arms)
             if lag <= (tol if i == len(path) else .05):

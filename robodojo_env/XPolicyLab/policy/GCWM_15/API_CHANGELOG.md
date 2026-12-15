@@ -1,10 +1,36 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-15 · v119（v10.19） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-15 · v120（v10.20） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v120 · 2026-12-15 · GCWM-Mem 动态场景记忆
+
+此前几何编辑会清空同一起点受阻的提示，持物复核集中在动作端点。本版将单局物体、关系、观测、快照和决策关联起来。每次预检或执行记录当时可见的关系，单局结束归档 `scene_memory.json`。新增两个可选 Python 接口。固定提示和已有方法签名不变。
+
+**2026-12-15 · v120 Bug 修复**　补充保护原先只在定位后生成，Insert 工作手未监测夹距，姿态复核接受了不能区分正反面的描述，完整搬运预检与预接近检查各自判定。以下相关接口追加了修复后的约束。保持原公开签名和固定 Prompt。
+
+### `robo.memory`
+
+`robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
+
+返回单物体的 `object_id`、`snapshot_id` 和关系副本 `facts`。旧快照只读。用 `proxies` 关联现存保护盒。自拟合的世界坐标以米为单位，同时传当前观测步、来源相机，可附毫米误差。自报测量标为候选，不能批准接触、验收、松爪或缩小保护。建议给视觉查询和整件保护盒使用稳定名称。
+
+**v120 Bug 修复**　旧范围内的中心偏差也可能影响贴边路线。两台不同相机、当前步、带误差的自拟合结果可以触发同一物体的边界对照。位移必须超过保护余量和误差，并满足尺寸及高度条件。图谱将对照记录在 `boundary/<名称>`。缺少误差、相机重复或误差覆盖差异时不改变路线判定。见 [`test_uncertain_candidates_do_not_change_collision_geometry`](GCWM/tests/test_scene_memory.py)。
+
+**回归约束**　新证据不能改写旧决策。别名只用于关系和冲突归属，历史读取与当前证据分开记录。见 [`test_snapshots_and_decisions_are_causal`](GCWM/tests/test_scene_memory.py) 和 [`test_explicit_proxy_and_custom_fit_are_advisory`](GCWM/tests/test_scene_memory.py)。
+
+### `robo.preview_transport`
+
+`robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
+
+输入单件保护盒名称、工作手、假设的夹持宽度和各阶段的 `preview_routes` 格式分段，每阶段 1–4 段。用副本投影闭爪、载荷、放置和全开，检查撤手及可选的另一手接近。读 `stages`、`failed_stage`、`failed_segment` 和 `reason`。通过时读 `predicted_box`。仍需在实际动作中确认接触、支撑和释放。
+
+**v120 Bug 修复**　先对真实接近段应用和普通路线相同的抓取几何、松爪和插入检查。整条预检通过后，只有起点与首段完全一致的预接近可以复用，避免再调用一次 `preview_routes`。后段失败、改变开度或场景后不可复用。假设抓持不能充当实际闭爪或松爪证据。见 [`test_transport_checked_approach_needs_no_duplicate_preview`](GCWM/tests/test_transport_preview.py)、[`test_transport_refuses_sized_approach_without_entry_geometry`](GCWM/tests/test_transport_preview.py)、[`test_transport_reuses_only_current_exact_waypoint_of_a_passing_chain`](GCWM/tests/test_transport_preview.py)。
+
+**回归约束**　双手镜像可用，首个阻塞点即停止，不改场景或授权。见 [`test_transport_projects_both_support_changes_without_authorizing_motion`](GCWM/tests/test_transport_preview.py) 和 [`test_transport_rechecks_next_arm_from_projected_retreat`](GCWM/tests/test_transport_preview.py)。
 
 ## v119 · 2026-12-15 · Slide 贴面平移
 
@@ -134,6 +160,8 @@
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+**2026-12-15 · v120**　保持夹持时沿途检查夹距和腕图，异常可在到达前暂停。
+
 - **2026-12-15 · v118 Bug 修复**　持物自动规划在原路径无法直达时，复用已有逆解比较累计转角、抓取点路程和步数。单次绕转超过 185° 且比目标多转超过 90° 时拦截该持物分支。空手保持原选择，必要调姿仍可执行，减速不改变分支。[`test_slowing_a_turn_cannot_switch_the_wrist_branch`](GCWM/tests/test_loaded_motion.py)、[`test_unloaded_motion_preserves_the_original_branch`](GCWM/tests/test_loaded_motion.py)、[`test_right_wrist_uses_scene_load_and_allows_a_large_required_turn`](GCWM/tests/test_loaded_motion.py)。
 
 - **2026-12-14 · v118 Bug 修复** 部分松爪后的撤离若误用 auto，以前会被提示补抓取几何。对方向正确但被入位检查拒绝的撤离，现明确建议保持夹距与腕姿直退。新抓取和主动转腕仍不继承退出依据。[`test_short_exit_can_be_executed_after_partial_open`](GCWM/tests/test_exit_search.py)、[`test_exit_search_ignores_unrelated_or_unverified_routes`](GCWM/tests/test_exit_search.py)。
@@ -165,6 +193,8 @@
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+**2026-12-15 · v120**　静止的持物手也监测。夹持异常归给对应抓持周期。出现 `grasp_alerts` 后需重新确认物体和接触点。
+
 - **2026-12-15 · v118 Bug 修复**　双臂执行和单臂执行沿用同一持物路径选择。显式到位容差、双持、碰撞和沿程检查继续生效。[`test_loaded_path_honours_explicit_tolerances_in_preview_and_dispatch`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_cannot_override_strict_miss_or_obstacle`](GCWM/tests/test_loaded_motion.py)。持物首选路径预检受阻时，从同一起点重查已有合格逆解和双臂同步轨迹。显式直线不改走关节摆动。全被挡时保留原碰撞原因，执行途中不切换路线。[`test_loaded_turn_retries_a_clear_branch_in_preview_and_dispatch`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_blocks_before_dispatch_when_post_also_hits_payload`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_never_substitutes_a_swing_for_a_required_line`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_fallback_keeps_the_other_arm_and_projects_the_next_segment`](GCWM/tests/test_loaded_motion.py)。
 
 - **2026-12-14 · v118 Bug 修复** 受保护手张开时，执行与双臂预检共用同一开度、未完成行程和证据判断。两手分别核对，当前授权有效的另一手不受影响。撤离建议需要调用方单独提交，执行仍重新检查。[`test_two_arm_preview_checks_both_releases_without_spending_the_other_mark`](GCWM/tests/test_release_preview.py)、[`test_short_exit_is_a_separate_checked_option`](GCWM/tests/test_exit_search.py)。
@@ -194,6 +224,8 @@
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+**2026-12-15 · v120**　监测对侧手。受阻中断的闭合不能推定成功。主动张爪不触发本手滑移警报。
 
 - **2026-12-15 · v118 Bug 修复**　持物后夹距降至实测止点、同一动作复核图确认物体已脱落且清除该手载荷，才可结束旧松爪保护。精配、支撑、错误手及过期复核不适用。重新闭爪仍须验证。[`test_loss_confirmation_is_bound_to_the_original_motion`](GCWM/tests/test_empty_recovery.py)、[`test_open_after_loss_requires_matching_visual_verdict_and_clear`](GCWM/tests/test_empty_recovery.py)。从接近闭合到实测止点时，先前的近闭提醒不再阻止新的掉件复核。夹距保持不变时仍去重。[`test_measured_stop_after_narrowing_gets_one_new_review`](GCWM/tests/test_empty_recovery.py)。
 
@@ -262,6 +294,8 @@
 
 `robo.wait(steps: int = 1) -> dict`
 
+**2026-12-15 · v120**　等待时逐步检查已知持物手。视觉复核跨短调用保留参照，遮挡或单帧异常不会判为掉落。
+
 - **2026-12-14 · v116** 等待期间若已验收的必要手部终态发生变化，会要求重新验收，沿用原动作归属。[`test_wait_reopens_only_final_state_and_preserves_action_owner`](GCWM/tests/test_maintained_outcomes.py)。
 
 - **v107** 等待时保持双臂关节与各自夹爪指令，正常情况下未完成的开度目标会继续执行。返回实际 `steps_used` 和 `truncated`。
@@ -277,6 +311,8 @@
 
 `robo.hold(arm: str, *, active: bool = True) -> dict`
 
+**2026-12-15 · v120**　支持关系随场景版本记录。保持支撑时监测夹持状态。
+
 - **2026-12-14 · v118** 显式承托时不按空爪推送清除负载。历史闭爪曾夹到物体，随后实测退离的情形可单独处理。[`test_only_measured_empty_pad_push_can_open_after_retreat`](GCWM/tests/test_withdrawal.py)。
 
 - **v105** 明确单手承托配合另一手操作，双手共同承重按 Carry 规划。登记或取消承托不推进仿真，承托手可通过 `move_both` 配合 `KEEP` 搬运。
@@ -289,6 +325,8 @@
 ### `robo.transfer`
 
 `robo.transfer(giver: str, stage: str, pose: dict | None = None, *, opening: float | None = None, gap_mm: float | None = None, evidence: str = '', confirmed: bool = False, preview: bool = False, contact: dict | None = None) -> DualMove | dict`
+
+**2026-12-15 · v120**　交接时两个抓持周期可指向同一实体。释放后关闭原持手关系，旧姿态需要复核。
 
 - **v10.2.1、v103** 分阶段交接，接手按目标夹距接近，核对指垫与可夹持部位。确认接手闭合和承重后交出手才能松开，部分松开时先确认指垫脱离再撤手。
 - **v107、v113** 显式预检共用搜索预算。前置动作尚未完成可预查几何并返回 `prerequisite`。已有闭合或释放记录过期时，预检与执行均拒绝继续，阶段之间只做静态观察。
@@ -310,6 +348,10 @@
 ### `robo.preview_both`
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
+
+**2026-12-15 · v120**　同一物体、同一起点的阻挡可跨几何版本提示。每次都按最新场景校验，历史诊断不授权执行。
+
+**v120 Bug 修复**　同一轨迹同时计算登记位置和有依据的偏移位置。若替代边界先阻挡，返回 `collision.requires_remeasurement`，保留原障碍名称、接触部位和允许接触的起始进度。两种边界都安全的路线照常执行。见 [`test_edge_conflict_compares_identical_path_and_stops_before_stepping`](GCWM/tests/test_scene_memory.py)。
 
 - **2026-12-15 · v118 Bug 修复**　普通移动进入已登记的插入通道时，几何可达仍需通过当前接触或动作类型检查。条件不足时保留 `geometry_feasible=True`，返回 `insert_ready=False` 和具体原因，不消耗证据。[`test_ordinary_advance_requires_current_contact_in_previews`](GCWM/tests/test_insertion_preview.py)、[`test_registered_pairs_require_insert_before_contact_retry`](GCWM/tests/test_insertion_preview.py)。
 
@@ -336,6 +378,10 @@
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+**2026-12-15 · v120**　同一物理状态下归并反复受阻的候选。编辑保护盒后不可复用旧可行路线。
+
+**v120 Bug 修复**　新增或撤销边界对照时，清除旧路线及预接近复用记录。单段、批量和执行共用边界检查，正常贴边试移保留原接触例外。见 [`test_slide_observation_syncs_the_live_box_without_a_second_guard`](GCWM/tests/test_scene_memory.py)。
 
 - **2026-12-15 · v118 Bug 修复**　后续段沿用前一段预计关节姿态，进入插入通道需在新端点复核。拒绝的候选不生成 `next_move`，平行于通道但在开口外的路线不受影响。[`test_later_stroke_checks_projected_endpoint_without_spending_current_evidence`](GCWM/tests/test_insertion_preview.py)。
 
@@ -406,6 +452,8 @@
 
 `robo.home(arm: str = 'both', *, avoid=None, preview: bool = False) -> Home | dict`
 
+**2026-12-15 · v120**　有载荷时监测夹持。实际归位后让对应手的旧位置证据失效。
+
 - **2026-12-14 · v118 Bug 修复** 归位动作没有 xyz，以前可能留存工作手的旧撤离参照。实际归位终止对应手的撤离，预检或另一手单独归位不会消耗该参照。[`test_exit_tracks_only_the_moving_hand_and_ends_on_home`](GCWM/tests/test_withdrawal.py)。
 
 - **v104** 回初始关节时保留夹爪指令，低位手可先抬升再摆回。预检与执行检查桌面、双臂、登记障碍、负载及临时 `avoid` 盒。
@@ -462,6 +510,10 @@
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
 
+**2026-12-15 · v120**　工作手沿用尖端及通道检查，同时监测对侧持物手。发生夹持异常后要求复核接触。
+
+**v120 Bug 修复**　原先排除了插入手，现在每步检查保持夹持的工作手实测夹距。塌缩时本段暂停，`reached=False`，不生成落座依据。插入手不使用接触阶段的腕图变化判掉件，对侧手仍可使用两种信号。控制目标不能充当实测夹距。见 [`test_insert_loss_cannot_create_valid_seat`](GCWM/tests/test_retention_watch.py)、[`test_insert_contact_changes_only_suppress_the_working_wrist_view`](GCWM/tests/test_retention_watch.py)。
+
 - **2026-12-15 · v118 Bug 修复**　已登记多对配合、滑移或对中状态时，普通路径预检即提示须使用 `robo.insert`。补交接触标点不绕过配合校验，实际推进仍须当前证据。[`test_registered_pairs_require_insert_before_contact_retry`](GCWM/tests/test_insertion_preview.py)。
 
 - **2026-12-14 · v118 Bug 修复** 记录最近一次确认的直接推进位置和姿态。新证据仅适用于同一入口、方向、尖端偏移与容差。连续性中断后回到原位置也不能恢复局部授权。原始入口和多点配合复核继续使用原有几何。[`test_verified_travel_accepts_local_support_for_same_fit`](GCWM/tests/test_travel_contact.py)、[`test_changed_fit_cannot_reuse_local_travel_witness`](GCWM/tests/test_travel_contact.py)、[`test_local_travel_support_cannot_survive_leaving_and_returning`](GCWM/tests/test_travel_contact.py)。
@@ -496,6 +548,10 @@
 
 `robo.protect(name: str, center, size, margin: float = 0.01) -> dict`
 
+**2026-12-15 · v120**　登记或拆分保护盒不会把实体标成已经移动。相符的连续分片可用于历史受阻归类。
+
+**v120 Bug 修复**　新增和更新保护盒都复核已有的有效定位，先定位和先登记应一致。见 [`test_protection_is_independent_of_write_order`](GCWM/tests/test_scene_memory.py)。
+
 - **v104** 按名称登记或更新世界轴对齐盒，中心、完整三轴尺寸和余量均以米计。按实体分盒，给孔和通道留空。
 - **v114** 可将已登记的可移动盒指定为 `preview_layouts` 的比较对象，实际搬移后须重测并更新。
 - **回归约束** 登记仅对本局生效，预检和执行均须检查受保护物体。[`test_protected_scene_is_local_and_blocks_preview_and_execution`](GCWM/tests/test_robodojo_colour.py)。
@@ -510,6 +566,10 @@
 
 `robo.unprotect(name: str) -> dict`
 
+**2026-12-15 · v120**　删除代理时清除其临时补充保护。保留旧快照和无实际运动期间的受阻原因。
+
+**v120 Bug 修复**　恢复旧盒时，根据仍有效的定位重新生成保护。实际抓取后失效的位置不会恢复。见 [`test_inconclusive_view_cannot_erase_bounds_but_real_contact_invalidates_them`](GCWM/tests/test_scene_memory.py)。
+
 - **v104** 按名称移除过期静态盒。物体转为随手载荷时移除旧位置，避免留下重复障碍。
 - **回归约束** 只删除指定登记，不得通过修改返回快照改写真实登记。[`test_local_registry_snapshot_validation_and_removal`](GCWM/tests/test_robodojo_scene.py)。
 
@@ -518,6 +578,8 @@
 ### `robo.payload`
 
 `robo.payload(arm: str, size, offset=(0.0, 0.0, 0.0), margin: float = 0.0) -> dict`
+
+**2026-12-15 · v120**　载荷尺寸及相对偏移关联到抓持周期，握持异常后标为待复核。
 
 - **v104** 按手登记刚性盒。尺寸与工具中心到物体中心的偏移以夹爪局部坐标、米为单位，随腕姿变换。滑移或交接后重新登记。
 - **v106** 已登记载荷的手不参与空腕取景。
@@ -528,6 +590,8 @@
 ### `robo.clear_payload`
 
 `robo.clear_payload(arm: str) -> dict`
+
+**2026-12-15 · v120**　撤销载荷几何不会自动证明空爪或放置成功。
 
 - **2026-12-15 · v118 Bug 修复**　只清除载荷不解除抓持保护。确认掉件后，清除对应载荷才完成恢复。重新登记载荷、动作或抓持周期变化后旧确认无效。[`test_loss_confirmation_is_bound_to_the_original_motion`](GCWM/tests/test_empty_recovery.py)。
 
@@ -650,6 +714,10 @@
 ### `robo.locate`
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
+
+**2026-12-15 · v120**　多视角结果与旧整件保护盒对照。新中心超出旧范围、尺寸高度相符且位移有限时，预检和执行临时保护两处范围。单视角、估高和自拟合结果不会自动增加障碍。Slide 已确认的位移同步写入图谱。
+
+**v120 Bug 修复**　中心仍在原盒内时，符合条件的偏差也会参与沿程边界对照。复测没有结论时，最后有效的范围只供碰撞检查使用。自拟合数据不能生成独立障碍。
 
 - **v10 基线** 从 RGB 分割和多视角几何定位物体。只有一个视角可用时可沿用此前多视角一致的高度。
 - **v119 追加修复**　试移后的同名定位可补证。要求至少两个视角一致、本次位置及形状与受力物体相符，排除猜测高度、缺失和错对象。可靠结果自动刷新保护范围，后续矛盾撤销旧依据。[`test_two_view_masks_distinguish_stall_from_slide`](GCWM/tests/test_slide_motion.py)、[`test_predicted_box_never_replaces_current_slide_evidence`](GCWM/tests/test_slide_motion.py)、[`test_contradictory_remeasurement_revokes_previous_follow`](GCWM/tests/test_slide_motion.py)。
@@ -786,6 +854,10 @@
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='')`
 
+**2026-12-15 · v120**　明确要求某一面朝向且里程碑有扰动记录时，审核需引用当前实际收到的视图和可辨特征。普通落位沿用原流程。
+
+**v120 Bug 修复**　扰动保留原里程碑和实体归属。后续操作同一实体时继承风险，静止的另一手不牵连当前任务。无法分辨、仅描述平面轮廓和轴向的证据不通过。仍需视觉模型判断表面特征是否真实。见 [`test_planar_or_uncertain_evidence_cannot_establish_exposed_face`](GCWM/tests/test_pose_review.py)、[`test_pose_risk_follows_grasped_entity_not_stationary_arm_or_similar_label`](GCWM/tests/test_scene_memory.py)、[`test_grip_loss_risk_survives_unprotect_and_regrasp`](GCWM/tests/test_scene_memory.py)。
+
 - **2026-12-14 · v117 Bug 修复** 释放前取证不再取消最终释放要求。明确要求全开的手按实测开度核对，沿用 0.97 阈值，无须审核器主动填写 `maintain`。只要求脱离的普通放置仍允许部分张开后撤离。[`test_release_review_keeps_target_separate_from_before_release_evidence`](GCWM/tests/test_release_review.py)、[`test_release_review_checks_live_full_open_without_maintain`](GCWM/tests/test_release_review.py)。
 - **距离与偏移** 完整读取否定比较和双边不等式，明确并列的多个距离分别要求来源。反转两点和测量轴仍属同一证据。若成功拟合且唯一未决项是符号，只能据完整误差区间确认绝对偏移容差，不能用来建议方向。[`test_distance_comparisons_keep_the_intended_bounds`](GCWM/tests/test_distance_review.py)、[`test_parallel_outcomes_need_independent_edges_even_when_axis_is_reversed`](GCWM/tests/test_distance_review.py)、[`test_uncertain_sign_only_supports_a_confirmed_absolute_offset`](GCWM/tests/test_distance_review.py)。
 
@@ -829,6 +901,8 @@
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+**2026-12-15 · v120**　按需返回 `scene_memory` 摘要。可在 `motion.grasp_alerts` 查看对应手、信号类型和动作内步号。
 
 - **v119 追加修复**　同一轮滑动后再执行等待等其他动作，精简回包用 `motion.previous_slide` 保留最近一次滑动的步号和观察结果。等待的碰撞检查保持有效。[`test_wait_preserves_slide_feedback`](GCWM/tests/test_slide_motion.py)。
 

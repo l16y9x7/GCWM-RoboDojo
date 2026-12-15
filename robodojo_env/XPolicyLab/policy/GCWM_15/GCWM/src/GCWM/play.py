@@ -444,6 +444,10 @@ def play_episode(
                 json.dumps(arm_toolkit.turns, indent=2, ensure_ascii=False) + "\n"
             )
         ledger.write_jsonl(out_dir / "calls.jsonl")
+        (out_dir / "scene_memory.json").write_text(
+            json.dumps(ledger.memory.archive(), ensure_ascii=False, separators=(",", ":"), default=repr) + "\n",
+            encoding="utf-8",
+        )
         (out_dir / "preview_history.json").write_text(
             json.dumps(ledger.preview_history.summary(limit=None), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",

@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired
 from ._robot import motion_command
 from .grasp_geometry import grasp_issue, normalize_grasp
-from .gripper import OVERTRAVEL_MM, STROKE_MM, joint_gap_mm
+from .gripper import OVERTRAVEL_MM, STROKE_MM, joint_gap_mm, opening_for_gap
 from .preview_search import preview_passed
 from .robodojo import (
     MOVE_TOL_MM,
@@ -338,12 +338,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         Segment,
         SeenPoint,
     )
-    SUMMARY_KEYS: ClassVar[tuple[str, ...]] = (*RobodojoRobot.SUMMARY_KEYS, "views", "surface")
+    SUMMARY_KEYS: ClassVar[tuple[str, ...]] = (*RobodojoRobot.SUMMARY_KEYS, "views", "surface",
+                                             "geometry_error", "height_guess", "long_axis_deg",
+                                             "length_m", "height_m", "slide_proxy")
 
     def __init__(self, backend, *, ledger=None):
         from .observation_history import ObservationHistory
 
         super().__init__(backend, ledger=ledger)
+        if hasattr(type(backend), "bind_scene_memory"):
+            backend.bind_scene_memory(self._ledger.memory)
         self._held_points = {}
         self._alignment = {}
         self._insert_pairs = {}
@@ -367,6 +371,58 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._empty_returns = {}
         self._reviewed_losses = {}
 
+    def memory(self, name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(),
+               step=None, snapshot_id=None) -> dict:
+        """Read one named object's current facts or a previous snapshot in this episode.
+
+        With proxies=[box_name, ...], associate existing protection boxes with the
+        same object for failure attribution. With center_xyz in world metres, give
+        the current step, source cameras and optional error_mm to register a
+        candidate fit. A bounded multi-view fit may flag a conflicting path.
+        It never grants contact or replaces the registered box.
+        """
+        memory = self._ledger.memory
+        if snapshot_id is not None:
+            if proxies or center_xyz is not None or error_mm is not None or cameras or step is not None:
+                raise ValueError("Historical snapshots are read only.")
+            return memory.read(name, snapshot_id)
+        if center_xyz is not None:
+            center_xyz = list(center_xyz)
+            if self._latest_state().step != step:
+                raise ValueError("Use the current endpoint for a new measurement.")
+        before = memory.projection_key()
+        result = memory.register(name, proxies, center_xyz, error_mm, cameras, step)
+        if memory.projection_key() != before:
+            self._ledger.projection_changed()
+            self._preapproaches.clear()
+        return result
+
+    def preview_transport(self, name: str, arm: str, *, gap_mm, approach, carry, retreat,
+                          next_approach=None) -> dict:
+        """Hypothetical transport of one protected box. Use preview_routes segments per phase.
+
+        Approach the measured grasp. Assume closure to gap_mm, carry with KEEP to
+        placement and assume a full opening there. Retreat, optionally approaching
+        with the other hand next. Supply contact exceptions on the relevant segments.
+        For a sized first waypoint supply grasp on the next KEEP entry. A passing
+        chain shares its fit check with that exact waypoint only. Recheck the
+        real grasp, support, release and contacts as you go.
+        """
+        opening_for_gap(gap_mm)
+        kwargs = dict(object_name=name, arm=_arm(arm), gap_mm=float(gap_mm),
+                      approach=self._parse_route(approach)[0], carry=self._parse_route(carry)[0],
+                      retreat=self._parse_route(retreat)[0],
+                      next_approach=None if next_approach is None else self._parse_route(next_approach)[0])
+        search = self._ledger.preview_search
+        if search:
+            search.before(1, layout=True)
+        start = time.monotonic()
+        try:
+            return self._readonly("preview_transport", kwargs)
+        finally:
+            if search:
+                search.seconds += time.monotonic() - start
+
     def _loaded_arms(self):
         """Load evidence known to the colour robot in addition to the host's scene."""
         return self._supporting.union(
@@ -377,30 +433,41 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def _readonly(self, tool, kwargs, **options):
         staged = []
         removed = None
+        transport = tool == "preview_transport"
+        path_preview = tool in ("preview_both", "preview_routes", "preview_transport")
         if tool == "scene" and kwargs.get("op") == "clear_payload" and kwargs["arm"] in self._withdrawals:
             removed = self.scene()["payloads"].get(kwargs["arm"])
-        if tool in ("preview_both", "preview_routes") and "layout" not in kwargs:
+        if path_preview and "layout" not in kwargs:
             if tool == "preview_both":
                 kwargs = self._guard_entry_route([kwargs], preview=True)[0]
             else:
-                routes = kwargs["candidates"]
-                kwargs = {**kwargs, "candidates": [self._guard_entry_route(r, preview=True) for r in routes]}
+                # Only the pickup approach starts in the live state. Subsequent
+                # phases model a hypothetical grasp and cannot grant any rights.
+                routes = [kwargs["approach"]] if transport else kwargs["candidates"]
+                guarded = [self._guard_entry_route(r, preview=True) for r in routes]
+                kwargs = {**kwargs, "approach": guarded[0]} if transport else {**kwargs, "candidates": guarded}
                 if self._insert_corridors and any(len(route) > 1 for route in routes):
                     kwargs["_corridor_arms"] = sorted(self._insert_corridors)
                 staged = [(r[0], {a: r[1][a]["grasp"] for a in self.ARMS if self._staged_entry(r, a)})
                           for r in routes]
-        if tool in ("preview_both", "preview_routes") and (loaded := self._loaded_arms()):
+        if path_preview and (loaded := self._loaded_arms()):
             # Match the live load context used by motion dispatch.
             kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
+        revision = self._ledger.preview_history.geometry_version
         result = super()._readonly(tool, kwargs, **options)
+        if tool == "locate" and revision != self._ledger.preview_history.geometry_version:
+            self._preapproaches.clear()
         if tool in ("hold", "pause_open") or (tool == "scene" and kwargs.get("op") != "scene"):
             self._preapproaches.clear()
-        if tool in ("preview_both", "preview_routes") and (
+        if path_preview and (
                 self._pending_open or self._precision_release_arms or self._insert_corridors):
-            routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
+            routes = ([kwargs["approach"]] if transport else
+                      kwargs["candidates"] if tool == "preview_routes" else [[kwargs]])
             results = result["routes"] if tool == "preview_routes" else [result]
             for route, preview in zip(routes, results, strict=True):
                 starts = preview.pop("_segment_starts", ())
+                if transport and not preview_passed(preview):
+                    continue  # Preserve the host's failure stage and local segment index.
                 for index, segment in enumerate(route):
                     if index > preview.get("failed_segment", index):
                         break
@@ -418,11 +485,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                             preview["geometry_feasible"] = True
                         preview[readiness] = False
                         preview.update(feasible=False, predicted_reached=False, approximate=False, reason=issue)
-                        if tool == "preview_routes":
+                        if transport:
+                            preview.update(failed_stage="approach", failed_segment=index)
+                        elif tool == "preview_routes":
                             preview.update(failed_segment=index)
                         break
         if staged:
-            for (first, references), outcome in zip(staged, result["routes"], strict=True):
+            outcomes = [result] if transport else result["routes"]
+            for (first, references), outcome in zip(staged, outcomes, strict=True):
                 if references and preview_passed(outcome):
                     self._preapproaches.append(deepcopy((first, references)))
         if tool == "hold":
@@ -904,6 +974,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     return False
                 cleared |= record.kwargs.get("op") == "clear_payload"
         self._reviewed_losses[arm] = self._grasp_epoch()
+        self._ledger.memory.loss(arm, step)
         if cleared:
             self._resolve_loss(arm)
         return True
@@ -1237,9 +1308,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         call_index = len(self._ledger)
         try:
-            if tool in ("move_pose", "move_both") and (loaded := self._loaded_arms()):
+            if tool in ("move_pose", "move_both", "grip", "wait") and (loaded := self._loaded_arms()):
                 kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
-            return super()._stateful(tool, kwargs, update, milestones=milestones)
+            result = super()._stateful(tool, kwargs, update, milestones=milestones)
+            summary = self._ledger.records[call_index].summary
+            for arm in set(summary.get("grasp_alerts") or ()) | set(summary.get("grasp_changes") or ()):
+                self._require_tip_recheck(arm)
+                self._alignment.pop(arm, None)
+                if arm in self._grasp_checks:
+                    self._grasp_checks[arm].evidence_epoch = None
+            return result
         except BaseException:
             if (self._ledger.motion_pause or {}).get("action") == "milestone_assignment":
                 raise  # Input rejected before dispatch. The current evidence is still valid.

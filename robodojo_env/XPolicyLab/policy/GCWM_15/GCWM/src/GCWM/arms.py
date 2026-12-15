@@ -172,7 +172,7 @@ def _motion_outcome(record, *, measurements: bool) -> dict:
     outcome = {"action": record.tool}
     if arm := record.kwargs.get("arm"):
         outcome["arm"] = arm
-    for key in ("step", "reached", "blocked", "slide"):
+    for key in ("step", "reached", "blocked", "slide", "grasp_alerts"):
         if summary.get(key) is not None:
             outcome[key] = summary[key]
     if measurements and summary.get("arms"):
@@ -806,6 +806,8 @@ class ArmToolkit:
         history = self.robo._ledger.preview_feedback(stopped=bool(search and search.stopped))
         if history:
             extra["preview_history"] = history
+        if notice := self.robo._ledger.memory.notice():
+            extra["scene_memory"] = notice
         extra["stdout"] = _trim(stdout.getvalue())
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause

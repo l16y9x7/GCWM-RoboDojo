@@ -1,0 +1,171 @@
+"""Read-only transport hypothesis, including the two changes of support."""
+
+from copy import deepcopy
+
+import numpy as np
+
+from ..gripper import opening_for_gap
+from . import robodojo_kinematics as kin
+from . import robodojo_tools as tools
+from .layout_geometry import attach_pickup
+
+
+def _validate(stages, arm, occupied):
+    if arm not in kin.ARMS:
+        raise ValueError("Use left or right for the carrying arm")
+    if arm in occupied:
+        raise ValueError("The pickup arm is occupied or unconfirmed")
+    other = "left" if arm == "right" else "right"
+    for stage, route in stages.items():
+        if not isinstance(route, tuple | list) or not 1 <= len(route) <= 4:
+            raise ValueError(f"{stage} requires 1 to 4 segments")
+        side = other if stage == "next_approach" else arm
+        if side in occupied:
+            raise ValueError("The next pickup arm is occupied or unconfirmed")
+        if "xyz" not in route[-1][side]:
+            raise ValueError(f"End {stage} with a {side} pose")
+        for segment in route:
+            for a in kin.ARMS:
+                spec = segment[a]
+                if spec.get("gripper") == 1:
+                    raise ValueError("The preview inserts the assumed closure and release in place")
+                if spec.get("gripper") and (a in occupied or (stage == "carry" and a == arm)):
+                    raise ValueError("Keep the opening fixed on a loaded arm")
+
+
+def _pick_issue(state, arm, pose, box, opening):
+    """Reject a hypothetical grasp whose two pad centres cannot meet the raw box."""
+    if opening > tools._opening(state, arm):
+        return "The entry jaws are narrower than the assumed held width."
+    half_gap = tools.joint_gap_mm(opening) / 2000
+    contacts = kin.tcp(pose) + np.array([[-half_gap], [half_gap]]) * pose[:3, 1]
+    if np.any(abs(contacts - box["center"]) > np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M):
+        return "The assumed pad contacts lie outside the protected pickup box."
+
+
+def _placed_box(source, load, start_rotation, end_pose):
+    rotation = end_pose[:3, :3]
+    center = kin.tcp(end_pose) + rotation @ load["offset"]
+    # Rotate the original world box once. Reboxing the local conservative
+    # envelope at every stage would inflate it even at unchanged orientation.
+    size = np.abs(rotation @ start_rotation.T) @ source["size"]
+    return dict(source, center=center.tolist(), size=size.tolist())
+
+
+def preview_transport(
+    primitives,
+    start_joints,
+    *,
+    object_name,
+    arm,
+    gap_mm,
+    approach,
+    carry,
+    retreat,
+    next_approach=None,
+    scene,
+    loaded_arms=(),
+    _corridor_arms=(),
+):
+    """Project one possible operation without updating any live holds, scene or route."""
+    if not isinstance(object_name, str) or object_name not in scene["obstacles"]:
+        raise ValueError("Protect the pickup object first")
+    opening = opening_for_gap(gap_mm)
+    stages = {"approach": approach, "carry": carry, "retreat": retreat}
+    if next_approach is not None:
+        stages["next_approach"] = next_approach
+    occupied = tools._loads(primitives, scene, loaded_arms)
+    occupied.update(getattr(primitives, "_uncertain_grips", {}) or {})
+    _validate(stages, arm, occupied)
+
+    trial = deepcopy(scene)
+    source = trial["obstacles"][object_name]
+    projected = tools._RouteProjection(primitives, tools._obs(primitives)["state"])
+    report = dict(
+        geometry_only=True,
+        grasp_verified=False,
+        support_verified=False,
+        feasible=True,
+        predicted_reached=True,
+        approximate=False,
+        paired_targets=0,
+        stages=[],
+    )
+    other = "left" if arm == "right" else "right"
+
+    def stop(stage, index, reason, **details):
+        report.update(
+            feasible=False,
+            predicted_reached=False,
+            failed_stage=stage,
+            failed_segment=index,
+            reason=reason,
+            **details,
+        )
+        return False
+
+    def check(stage, route):
+        count = 0
+        for i, segment in enumerate(route):
+            slides = projected._slides.copy()
+            if stage == "approach" and i and _corridor_arms:
+                # The live insertion check needs each segment's predicted start.
+                report.setdefault("_segment_starts", []).append(
+                    {a: list(tools._joints(projected.state, a)) for a in _corridor_arms}
+                )
+            # Same checks as _preview_pair, without its single-segment suggestions.
+            # A different wrist angle would invalidate the downstream payload.
+            row = tools._pair(
+                primitives,
+                start_joints,
+                **segment,
+                scene=trial,
+                handoff=None,
+                preview=True,
+                projection=projected,
+                loaded_arms=loaded_arms,
+            )
+            if not (row["feasible"] and row["predicted_reached"]):
+                detail = {k: row[k] for k in ("collision", "left", "right") if k in row}
+                return stop(stage, i, row["reason"], **detail)
+            if any(value is not slides.get(key) for key, value in projected._slides.items()):
+                return stop(stage, i, "A sliding object would change the assumed scene.")
+            report["approximate"] |= row["approximate"]
+            count += row["paired_targets"]
+            report["paired_targets"] += row["paired_targets"]
+        report["stages"].append(dict(stage=stage, paired_targets=count))
+        return True
+
+    if not check("approach", approach):
+        return report
+    state = projected.state
+    pose = kin.fk(arm, tools._joints(state, arm))
+    issue = _pick_issue(state, arm, pose, source, opening)
+    if issue:
+        stop("close", 0, issue)
+        return report
+    contact = dict(arm=arm, body="gripper", obstacle=object_name, start=0.0)
+    close = {arm: {"gripper": 1}, other: {"hold": True}, "contact": contact}
+    if not check("close", [close]):
+        return report
+    # Check the full closing sweep above, then assume contact stops the jaws.
+    joints = {a: tools._joints(state, a) for a in kin.ARMS}
+    projected.advance(joints, {arm: opening, other: None}, (arm,))
+    attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
+    projected._slides.pop(object_name, None)
+    if not check("carry", carry):
+        return report
+
+    release = {arm: {"gripper": -1}, other: {"hold": True}}
+    last = carry[-1].get("contact") or {}
+    if last.get("arm") == arm and last.get("body") == "payload":
+        release["contact"] = dict(last, start=0.0)
+    if not check("release", [release]):
+        return report
+    end = kin.fk(arm, tools._joints(state, arm))
+    box = _placed_box(source, trial["payloads"].pop(arm), pose[:3, :3], end)
+    trial["obstacles"][object_name] = box
+    report["predicted_box"] = box
+    if check("retreat", retreat) and next_approach is not None:
+        check("next_approach", next_approach)
+    return report

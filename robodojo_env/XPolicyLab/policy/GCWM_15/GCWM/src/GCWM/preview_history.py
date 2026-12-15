@@ -68,6 +68,61 @@ def _entry_coordinates(route, approach):
     return tuple(cross_sections)
 
 
+def _entry_index(entries, key, across):
+    # Anchor to the first entry so small changes cannot drift to a parallel corridor.
+    anchors = entries.setdefault(key, [])
+    for i, anchor in enumerate(anchors):
+        if len(anchor) == len(across) and all(
+            dist(a, b) <= .03 for a, b in zip(anchor, across, strict=True)
+        ):
+            return i
+    anchors.append(across)
+    return len(anchors) - 1
+
+
+class _PredictedObstructions:
+    """Advisory counts across scene edits during one unchanged physical state."""
+
+    def __init__(self, epoch=None):
+        self.epoch = epoch
+        self.entries = {}
+        self.families = {}
+
+    def observe(self, *, owners, cell, version, scope, approach, contacts, across, segment,
+                blocker, collision, data):
+        arm, body, proxy = blocker
+        owner = owners.get(proxy)
+        if not isinstance(owner, str) or not owner:
+            return False
+        # At the live start, changing the far endpoint or the allowed contact does
+        # not move the hand. Later legs need the same entry and contact conditions.
+        at_start = segment == 0 and collision.get("path_progress") == 0
+        key = (scope, tuple(approach.items()), segment, at_start, arm, body, owner)
+        if not at_start:
+            allowed = tuple((a, b, owners.get(o) or o, t) for a, b, o, t in contacts)
+            key = (*key, allowed)
+            key = (*key, _entry_index(self.entries, key, across))
+        first, counts, seen, reported = self.families.setdefault(key, (cell, Counter(), {}, set()))
+        section = collision.get("hand_section")
+        if not isinstance(section, str) or not section:
+            section = body
+        counts[section] += 1
+        first_version, first_cell = seen.setdefault(section, (version, cell))
+        if first_version == version or first_cell == cell:
+            return False
+        # Copy the counts. New observations must not change earlier revision summaries.
+        data["recurring_obstacle"] = dict(
+            owner_id=owner, arm=arm, body=body, at_start=at_start, first_cell=first,
+            blocked_candidates=sum(counts.values()), by_section=dict(counts),
+            next=("Start conflict after scene edits. Check clearance and a safe exit."
+                  if at_start else "Path conflict after scene edits. Check clearance or reroute."),
+        )
+        if section in reported:
+            return False
+        reported.add(section)
+        return True
+
+
 def _include(bounds, name, values):
     point = [round(float(v), 5) for v in values]
     if len(point) == 1:
@@ -107,13 +162,17 @@ class PreviewHistory:
         self.geometry_version = 0
         self._groups = OrderedDict()
         self._entries = {}
+        self._obstructions = _PredictedObstructions()
 
     def geometry_changed(self):
         self.geometry_version += 1
         self._entries.clear()
 
-    def record(self, results, routes, *, target, purpose, cell, skill=None, milestone_id=None, starts=None):
+    def record(self, results, routes, *, target, purpose, cell, skill=None, milestone_id=None,
+               starts=None, owner_ids=None, physical_epoch=None):
         """Return True on the first cross-cell recurrence of a predicted obstruction."""
+        if self._obstructions.epoch != physical_epoch:
+            self._obstructions = _PredictedObstructions(physical_epoch)
         repeated = False
         for outcome, route in zip(results, routes):
             if type(outcome.get("feasible")) is not bool or not route:
@@ -130,15 +189,8 @@ class PreviewHistory:
             stage = (checked_route[-1].get("handoff") or {}).get("stage")
             key = (self.geometry_version, target, purpose, milestone_id, skill, stage,
                    tuple(approach.items()), contacts)
-            # A soft reminder about the same corridor should not match a parallel route
-            # on the other side of an object. Anchor to the first entry to avoid drift.
             across = _entry_coordinates(checked_route, approach)
-            anchors = self._entries.setdefault(key, [])
-            entry = next((i for i, anchor in enumerate(anchors) if len(anchor) == len(across)
-                          and all(dist(a, b) <= .03 for a, b in zip(anchor, across))), len(anchors))
-            if entry == len(anchors):
-                anchors.append(across)
-            key = (*key, entry)
+            key = (*key, _entry_index(self._entries, key, across))
             if key not in self._groups:
                 data = dict(target=target, purpose=purpose, milestone_id=milestone_id,
                             geometry_version=self.geometry_version, approach=approach,
@@ -155,6 +207,7 @@ class PreviewHistory:
             data, blockers, first_seen, reported = self._groups[key]
             self._groups.move_to_end(key)
             data["last_cell"] = cell
+            data.pop("recurring_obstacle", None)
             if passed:
                 data["passed"] += 1
                 _include_pose(data.setdefault("passed_endpoint_bounds", {}), route[-1])
@@ -179,6 +232,14 @@ class PreviewHistory:
             if not all(isinstance(v, str) and v for v in blocker):
                 continue
             blockers[blocker] += 1
+            if owner_ids and physical_epoch is not None and cell is not None and known_failure:
+                scope = (target, owner_ids.get(target), purpose, milestone_id, skill, stage)
+                if self._obstructions.observe(
+                    owners=owner_ids, cell=cell, version=self.geometry_version, scope=scope,
+                    approach=approach, contacts=contacts, across=across, segment=failed_segment,
+                    blocker=blocker, collision=collision, data=data,
+                ):
+                    repeated = True
             if cell is not None and first_seen.setdefault(blocker, cell) != cell and blocker not in reported:
                 reported.add(blocker)
                 repeated = True
@@ -202,6 +263,9 @@ class PreviewHistory:
         for data, counts, _, _ in selected:
             row = deepcopy(data)
             row["current_state"] = data["geometry_version"] == self.geometry_version
+            # Keep old notices in the archive, not in compact guidance for a new pose.
+            if limit is not None and not row["current_state"]:
+                row.pop("recurring_obstacle", None)
             if counts:
                 row["blockers"] = [dict(arm=a, body=b, obstacle=o, count=n)
                                    for (a, b, o), n in counts.most_common(3)]
