@@ -928,6 +928,18 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return ("xyz" in pre and "grasp" not in pre and "grasp" in entry
                 and entry.get("gripper") == 0 and pre["xyz"] != entry["xyz"])
 
+    def _withdrawal_progress_mm(self, arm, state):
+        """Report only a measured, incomplete exit from the live release origin."""
+        exit_check = self._withdrawals.get(arm)
+        if (not exit_check or exit_check.previous is None or exit_check.near_face is None
+                or arm in self._pending_open):
+            return None
+        measured = exit_check._backoff(state.arm(arm).tcp_pos)
+        minimum = exit_check.clearance()
+        if 0 < measured <= minimum:
+            return measured * 1000, minimum * 1000
+        return None
+
     def _guard_entry_route(self, route, *, preview=False):
         """Project each hand's aperture without granting any visual approval."""
         if route[0].get("handoff"):
@@ -1004,6 +1016,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     elif index == 0 and opening is None and self._ledger.memory.release_in_progress(arm):
                         reason = (f"The {arm} hand is partially open. Check support and separation, then "
                                   "finish the release in place before previewing retreat.")
+                        if preview and unloading:
+                            state = self._latest_state()
+                            if progress := self._withdrawal_progress_mm(arm, state):
+                                reason = str(ContactEvidenceRequired(
+                                    arm, "release", state.step, reason, withdrawal_mm=progress
+                                ))
                     else:
                         reason = (f"Supply grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) for "
                                   f"the {arm} sized entry. For a free waypoint preview it together "
@@ -1407,6 +1425,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         approach = kwargs.get(arm, kwargs).get("_approach_grasp")
                         if approach and approach[0] == "waypoint":
                             entry.grasp = None
+                            from .entry_view import check_waypoint
+
+                            summary = motion_record().summary
+                            hint = check_waypoint(getattr(self._backend, "_capture", None),
+                                                  self._last_state, summary, arm, approach[1])
+                            if hint:
+                                summary.setdefault("entry_view", {})[arm] = hint
                         entry.at_approach = True
                         entry.geometry_required = True
                 if (spec.get("gripper") in (self.OPEN, self.CLOSE)
@@ -1849,12 +1874,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 or not set(labels).issubset(evidence.marks)):
             issue = "Current contact evidence required"
             # A fresh contact_check would abandon an ongoing verified exit.
-            exit_check = self._withdrawals.get(arm) if purpose == "release" and plain_open else None
-            if exit_check and exit_check.previous is not None and arm not in self._pending_open:
-                measured = exit_check._backoff(state.arm(arm).tcp_pos)
-                minimum = exit_check.clearance()
-                if 0 < measured <= minimum:
-                    withdrawal_mm = measured * 1000, minimum * 1000
+            if purpose == "release" and plain_open:
+                withdrawal_mm = self._withdrawal_progress_mm(arm, state)
         elif evidence.flat_support:
             # Even without motion a new insertion preview or payload edit can
             # change what these marks would authorize.

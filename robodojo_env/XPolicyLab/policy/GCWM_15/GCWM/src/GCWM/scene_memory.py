@@ -1314,6 +1314,9 @@ class SceneMemory:
             recheck = acted or arm in alerts or not record.ok
             if recheck:
                 self._notices.pop("close/" + arm, None)
+            if (self.catalog and record.ok and not alerts and not handoff
+                    and arm not in self._holds and arm in s.get("entry_view", {})):
+                self._notices["close/" + arm] = s["entry_view"][arm]
             # The hand can be a visual endpoint even without a confirmed grasp.
             if self.catalog and recheck:
                 self._expire_reports("@" + arm, changes, "arm motion or grip change")

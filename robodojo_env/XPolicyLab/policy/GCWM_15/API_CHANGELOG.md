@@ -230,6 +230,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-16 · v122 迭代 11**　分段接近的前置点实际到位后，用同一步腕图检查预期夹持中心是否落在可疑边缘。命中时在动作摘要和图谱提示复测，缺图或歧义时不提示，不新增闭爪许可或运动拦截。见 [`test_staged_view_hint_expires_without_granting_closure`](GCWM/tests/test_entry_view.py)、[`test_wrist_edge_across_entry_centre_is_advisory`](GCWM/tests/test_entry_view.py)。
+
 - **2026-12-16 · v122**　沿撤离方向实测退距已足、仅更严位置目标未达时保留原未到位和暂停，同时记录已退离。碰撞、夹距或角度异常、端点不可信时保留保护。见 [`test_measured_clearance_survives_position_miss`](GCWM/tests/test_verified_retreat.py)、[`test_only_verified_position_miss_can_end_release`](GCWM/tests/test_verified_retreat.py)。
 
 **2026-12-15 · v120**　保持夹持时沿途检查夹距和腕图，异常可在到达前暂停。
@@ -264,6 +266,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_both`
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
+
+- **2026-12-16 · v122 迭代 11**　分段接近的前置点实际到位后，用同一步腕图检查预期夹持中心是否落在可疑边缘。命中时在动作摘要和图谱提示复测，缺图或歧义时不提示，不新增闭爪许可或运动拦截。见 [`test_staged_view_hint_expires_without_granting_closure`](GCWM/tests/test_entry_view.py)、[`test_wrist_edge_across_entry_centre_is_advisory`](GCWM/tests/test_entry_view.py)。
 
 - **2026-12-16 · v122 迭代 4**　修正迭代 3 的双臂遗漏。保留实际闭爪返回的 `holding=None`，向图谱与纠错专家提供未确认状态。仅关节反馈可报告实测夹距，静止手缺字段维持原义。见 [`test_no_closure_stop_survives_actual_motion_summary`](GCWM/tests/test_iteration.py)、[`test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported`](GCWM/tests/test_iteration.py)。
 
@@ -445,6 +449,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-16 · v122 迭代 11**　部分松爪后若已有实测退距且未越过净空线，返回与实际张爪一致的退距和要求。候选预检不累计实测进度，未开始撤离时保留原地复核建议。见 [`test_preview_reports_the_same_measured_shortfall_as_opening`](GCWM/tests/test_withdrawal_feedback.py)、[`test_projected_progress_never_changes_live_backoff`](GCWM/tests/test_withdrawal_feedback.py)。
+
 - **2026-12-16 · v122 迭代 5**　主模型预检空手、定姿、水平短推拉，若目标有明确边缘但起点未接触，每轮至多为一个请求补查两个几何候选。只在三段连续预检及实际投影落点检查通过后，才在当轮动态回包中建议短退、接近、试移。保持原请求被拒的结论。备选会标明高度差，不能用作视觉接触或跟随证据。见 [`test_checked_slide_setup_is_sequential_and_does_not_step`](GCWM/tests/test_slide_motion.py)。
 
 - **2026-12-16 · v122 迭代 4**　首段精确闭爪复用实际执行的证据检查，预检不消耗授权。部分松爪后因夹距受阻时，提示核实支撑、完成释放，停留和正常撤离仍走原流程。见 [`test_current_close_preview_requires_same_evidence_as_motion`](GCWM/tests/test_iteration_previews.py)、[`test_partial_release_previews_ask_for_support_instead_of_another_grasp`](GCWM/tests/test_iteration_previews.py)。
@@ -482,6 +488,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 11**　部分松爪后若已有实测退距且未越过净空线，返回与实际张爪一致的退距和要求。候选预检不累计实测进度，未开始撤离时保留原地复核建议。见 [`test_preview_reports_the_same_measured_shortfall_as_opening`](GCWM/tests/test_withdrawal_feedback.py)、[`test_projected_progress_never_changes_live_backoff`](GCWM/tests/test_withdrawal_feedback.py)。
 
 - **2026-12-16 · v122 迭代 5**　保留原生 `slide` 失效信息和预测推移段索引 `slide_segments`。内部建议沿用同一预检链和候选限额。旧几何失效时撤销建议，不代替模型提交的候选或覆盖 `next_move`。见 [`test_checked_slide_setup_is_sequential_and_does_not_step`](GCWM/tests/test_slide_motion.py)。
 
