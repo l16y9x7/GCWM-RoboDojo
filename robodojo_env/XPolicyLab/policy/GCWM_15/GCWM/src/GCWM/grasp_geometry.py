@@ -188,4 +188,12 @@ def grasp_required_gap_mm(grasp, tcp, rotation):
 
 def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
     """Return the first reason an entry would miss the pads, or None if it fits."""
-    return _fit(grasp, tcp, rotation, gap_mm, phase)[2]
+    _, window, issue = _fit(grasp, tcp, rotation, gap_mm, phase)
+    if issue and phase == "entry" and window and all(map(math.isfinite, window)):
+        # Round inwards. The shared interval is a geometric constraint, not a clear route.
+        low, high = math.ceil(window[0] * 100) / 100, math.floor(window[1] * 100) / 100
+        if low <= high and (low > 0 or high < 0):
+            direction = [round(float(row[0]), 4) for row in rotation]
+            issue += (f" Pad fit only: TCP shift [{low:g}, {high:g}] mm along world axis "
+                      f"{direction} from the checked pose. Recheck path and clearance.")
+    return issue

@@ -154,6 +154,61 @@ def _sized_pick(robot, arm="right"):
 
 
 @pytest.mark.parametrize("arm", ["left", "right"])
+def test_transport_uses_validated_pad_depth_without_moving_or_growing_box(station, arm):
+    robot, host, env = station
+    plan = _sized_pick(robot, arm)
+    entry = plan["approach"][-1][arm]
+    x, y, z = entry["xyz"]
+    robot.protect("part", [x, y, z - .010], [.04, .04, .014], .001)
+    plan.update(retreat=None, next_approach=None, carry=plan["carry"][:1])
+    for point in entry["grasp"]["contacts"]:
+        point[2] -= .0035
+    saved = deepcopy((plan, host._scene))
+    checked = robot.preview_transport(**plan)
+    assert checked["predicted_reached"] and checked["geometry_only"], checked
+    assert not checked["grasp_verified"] and not robot._grasp_checks
+    assert (plan, host._scene) == saved and env.step_count == 0
+    # Central pad locations alone miss this thin box. No marks means no exception.
+    plan["approach"][0][arm].pop("gap_mm")
+    entry.pop("grasp")
+    fallback = robot.preview_transport(**plan)
+    assert fallback["failed_stage"] == "close" and "outside" in fallback["reason"]
+
+
+@pytest.mark.parametrize("gap", [26, 51])
+def test_transport_rejects_held_span_inconsistent_with_measured_contacts(station, gap):
+    robot, _, env = station
+    plan = _sized_pick(robot)
+    result = robot.preview_transport(**{**plan, "gap_mm": gap})
+    assert result["failed_stage"] == "close" and "held span" in result["reason"]
+    assert "entry gap" in result["reason"] and env.step_count == 0
+
+
+def test_transport_checks_both_marks_against_raw_box(station):
+    robot, _, env = station
+    plan = _sized_pick(robot)
+    entry = plan["approach"][-1]["right"]
+    x, y, z = entry["xyz"]
+    robot.protect("part", [x, y, z], [.04, .04, .004], .01)
+    entry["grasp"]["contacts"][0][2] += .006
+    result = robot.preview_transport(**plan)
+    assert result["failed_stage"] == "close" and "Measured pad" in result["reason"], result
+    assert env.step_count == 0
+
+
+def test_table_lift_hint_is_not_a_contact_exception(station):
+    robot, _, env = station
+    plan = _plan(robot)
+    lift = plan["carry"][0]
+    contact = lift.pop("contact")
+    report = robot.preview_transport(**plan)
+    assert report["failed_stage"] == "carry" and "table" in report["reason"]
+    assert "lift" in report["reason"] and "contact" not in lift
+    lift["contact"] = contact
+    assert robot.preview_transport(**plan)["predicted_reached"] and env.step_count == 0
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
 def test_transport_checked_approach_needs_no_duplicate_preview(station, arm):
     robot, _, env = station
     plan = _sized_pick(robot, arm)

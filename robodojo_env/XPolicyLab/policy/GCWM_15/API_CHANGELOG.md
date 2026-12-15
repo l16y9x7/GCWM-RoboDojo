@@ -76,6 +76,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
 
+- **2026-12-16 · v122 迭代 3**　原闭合预检以两个指垫中心代替实际接触位置，斜向抓薄件时会误拦。末段通过双点抓取校验后，保留两点在指垫上的深度和横向位置，按假设持物夹距投到两指面，原标点与投影点都要落在旧盒容差内。持物夹距与闭合轴上的测量跨度不一致时单独提示。无标点和面带模式沿用保守检查。起升段触桌仍拒绝，只在起点贴桌且目标升高时提示复核支撑。见 [`test_transport_uses_validated_pad_depth_without_moving_or_growing_box`](GCWM/tests/test_transport_preview.py)、[`test_transport_rejects_held_span_inconsistent_with_measured_contacts`](GCWM/tests/test_transport_preview.py)、[`test_transport_checks_both_marks_against_raw_box`](GCWM/tests/test_transport_preview.py)、[`test_table_lift_hint_is_not_a_contact_exception`](GCWM/tests/test_transport_preview.py)。
+
 - **2026-12-16 · v122**　过去试算到中间操作位也要假设释放。现在显式传 `retreat=None` 可只检查接近、假设闭爪和带载搬运。返回 `scope=through_carry`、`release_checked=False` 和 `retreat_checked=False`，没有 `predicted_box`，不可同时指定 `next_approach`。提供实际 `retreat` 则沿用完整检查。见 [`test_staging_checks_transport_without_release`](GCWM/tests/test_strategy_memory.py)、[`test_staging_retains_collision_and_rejects_implicit_release`](GCWM/tests/test_strategy_memory.py)。
 
 输入单件保护盒名称、工作手、假设的夹持宽度和各阶段的 `preview_routes` 格式分段，每阶段 1–4 段。用副本投影闭爪、载荷、放置和全开，检查撤手及可选的另一手接近。读 `stages`、`failed_stage`、`failed_segment` 和 `reason`。通过时读 `predicted_box`。仍需在实际动作中确认接触、支撑和释放。
@@ -253,6 +255,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-16 · v122 迭代 3**　单独传 `gripper=KEEP` 且不移动时提示 `hold=True`，两臂仍需提交有效动作。纯格式错误不派发。闭爪未确认夹持时图谱提示检查两侧接触。见 [`test_stationary_keep_gives_an_actionable_error_without_dispatch`](GCWM/tests/test_iteration.py)。
+
 - **2026-12-16 · v122**　逐手按实际反馈复核直线退离，原动作结果不变。工作手未动时，观察手可独立换位，先前碰撞后缩小的保护范围仍需检查。见 [`test_stationary_squeeze_allows_observer_motion_but_new_path_keeps_checking`](GCWM/tests/test_proxy_guard.py)。
 
 **2026-12-15 · v121**　单、双臂动作共用撤离核对。只有实际执行且满足撤离条件后，才在对应动作的记录中写入 `verified_exits` 和手臂名称。预检、清理尖端或切换目标都不能代替实测。见 [`test_redundant_tip_cleanup_needs_a_measured_exit`](GCWM/tests/test_release_cleanup.py)。
@@ -321,6 +325,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.grasp_check`
 
 `robo.grasp_check(arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False, grasp=None) -> dict`
+
+- **2026-12-16 · v122 迭代 3**　在场景有保护盒时，随 `ready` 提醒当前证据和单次动作的接触声明分别检查。入位例外不继承。闭合结果未确认夹持时，图谱提醒先检查目标和邻居。见 [`test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported`](GCWM/tests/test_iteration.py)、[`test_confirmed_closure_clears_ready_hint`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122**　记录缺少抓取证据的重复尝试，参数格式错误不计入。通过后单独结束抓取补证，不清除其他用途记录。见 [`test_repeated_check_recovery_keeps_authority_separate`](GCWM/tests/test_strategy_memory.py)。
 
@@ -420,6 +426,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_both`
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
+
+- **2026-12-16 · v122 迭代 3**　抓取深度不合格时，仅在两侧共同存在可行区间时反馈沿手指方向的有符号位移区间，包含测量误差，区间向内取整。路径仍须另行复核。见 [`test_depth_feedback_reports_only_a_jointly_feasible_interval`](GCWM/tests/test_grasp_surface.py)。
 
 - **2026-12-16 · v122**　和分段预检共用抓取入口提示及碰撞复核。仅在明确整件、受保护、给出接触和抓取几何时推荐搬运预检。见 [`test_pickup_hint_before_first_success_once_and_never_for_partial_box`](GCWM/tests/test_strategy_memory.py)。
 

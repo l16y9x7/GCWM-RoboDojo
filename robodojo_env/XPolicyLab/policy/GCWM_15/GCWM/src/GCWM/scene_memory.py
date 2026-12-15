@@ -889,7 +889,8 @@ class SceneMemory:
             self._notices["pickup"] = dict(
                 entity=oid, arm=arm,
                 next=f"If carrying, test loaded reach before closing: robo.preview_transport("
-                     f"{name!r}, {arm!r}, gap_mm=..., approach=..., carry=..., retreat=None). "
+                     f"{name!r}, {arm!r}, gap_mm=held_span_mm, approach=..., carry=..., retreat=None). "
+                     "Set the wider entry gap on approach. "
                      "Include the other hand's clearance. Plan support and exit separately.",
             )
             if any("xyz" in follow.get(arm, {}) for follow in route[i + 1:]):
@@ -1197,6 +1198,8 @@ class SceneMemory:
             repositioned = record.tool in ("insert", "home") and k.get("arm") in (arm, "both")
             acted = "xyz" in spec or bool(spec.get("gripper")) or repositioned
             recheck = acted or arm in alerts or not record.ok
+            if recheck:
+                self._notices.pop("close/" + arm, None)
             # The hand can be a visual endpoint even without a confirmed grasp.
             if self.catalog and recheck:
                 self._expire_reports("@" + arm, changes, "arm motion or grip change")
@@ -1237,6 +1240,12 @@ class SceneMemory:
                 self._operation(
                     changes, arm, self._holds[arm], "grasp", opening=opening, holding=holding
                 )
+                if self.catalog and holding is None and ("holding" in out or "holding" in s):
+                    self._notices["close/" + arm] = dict(
+                        arm=arm, entity=oid, closure="unconfirmed",
+                        next="No closure stop confirmed. Check both pads and the object before lifting "
+                             "or removing its protection. Keep neighbours protected.",
+                    )
             hold = self._holds.get(arm)
             if not hold and previous and previous["status"] == "withdrawn":
                 if arm in alerts or not record.ok or spec.get("gripper") == 1:
@@ -1387,6 +1396,16 @@ class SceneMemory:
                     )
                 if data.get("status") == "ready" and record.tool in ("contact_check", "grasp_check"):
                     self.evidence_attempt(data.get("arm"), data.get("purpose", "grasp"), data.get("step"))
+                    if self.catalog and self.boxes and record.tool == "grasp_check":
+                        arm = data["arm"]
+                        self._notices["close/" + arm] = dict(
+                            arm=arm, step=data["step"],
+                            next="Ready checks your report. Confirm the same target is visibly between both "
+                                 "pads, clear of neighbours. Contact is per motion. If already touching only "
+                                 "that protected target, check stationary closure with "
+                                 f"contact=dict(arm={arm!r}, body='gripper', obstacle=target, start=0). "
+                                 "Keep all other obstacles protected.",
+                        )
                 hold = self._holds.get(data.get("arm", record.kwargs.get("arm")))
                 subject = (
                     dict(entity=hold["entity"], cycle=hold["cycle"])

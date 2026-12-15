@@ -21,6 +21,20 @@ def measured(x=6., error=.5, height=10., along=(14., 0, 0)):
                 error_mm=error, surface_mm=dict(along=along, height=height))
 
 
+@pytest.mark.parametrize("depth,interval", [(8., "[5, 16]"), (-11., "[-14, -3]")])
+def test_depth_feedback_reports_only_a_jointly_feasible_interval(depth, interval):
+    g = measured(depth, error=2)
+    del g["surface_mm"]
+    rot = np.eye(3)
+    issue = grasp_issue(g, np.zeros(3), rot, 30.)
+    assert f"TCP shift {interval} mm" in issue and "Recheck path" in issue
+    low, high = grasp_advance_mm(g, np.zeros(3), rot)
+    for x in (low, high):
+        assert not grasp_issue(g, [x / 1000, 0, 0], rot, 30.)
+    assert "shift" not in grasp_issue(g, [0, 0, .012], rot, 30.)
+    assert "shift" not in grasp_issue(g, [0, 0, 0], rot, 20.)
+
+
 @pytest.mark.parametrize("bad", [
     None, {}, dict(along=[5, 0], height=12), dict(along=[5, 0, True], height=12),
     dict(along=[0, 0, 0], height=12), dict(along=[5, np.inf, 0], height=12),

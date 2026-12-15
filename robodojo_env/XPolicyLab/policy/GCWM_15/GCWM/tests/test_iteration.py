@@ -83,6 +83,43 @@ def test_bad_identity_after_motion_keeps_the_review(robot, tmp_path):
     assert "Unknown object" in result.result["exception"]
 
 
+def test_stationary_keep_gives_an_actionable_error_without_dispatch(robot, tmp_path):
+    ledger = _audit_robot(robot, tmp_path)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    result = tools.execute_tool("python", {"code":
+        "robo.move_both(left=dict(gripper=robo.KEEP), right=dict(gripper=robo.OPEN))"})
+    assert not result.ok and "left=dict(hold=True)" in result.result["exception"]
+    assert not any(r.stateful for r in ledger.records)
+
+
+def test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported(graph):
+    from .test_scene_memory import box, call
+
+    box(graph, "O1")
+    graph.set_context(cell=2)
+    call(graph, "grasp_check", {"arm": "right"}, dict(status="ready", arm="right", step=0))
+    note = graph.memory.notice()["updates"][0]
+    assert "Contact is per motion" in note["next"]
+    assert not graph.memory._holds
+    args = dict(left=dict(hold=True), right=dict(gripper=1),
+                contact=dict(arm="right", body="gripper", obstacle="O1", start=0))
+    call(graph, "move_both", args, dict(step=1, arms={"right": dict(holding=None, opening=.185)}), n=5)
+    notice = graph.memory.notice()["updates"]
+    assert len(notice) == 1 and notice[0]["closure"] == "unconfirmed"
+    assert graph.memory._holds["right"]["closure_stop"] is False
+    assert not graph.memory._holds.get("left")
+
+
+def test_confirmed_closure_clears_ready_hint(graph):
+    from .test_scene_memory import box, call, close
+
+    box(graph, "O1")
+    graph.set_context(cell=2)
+    call(graph, "grasp_check", {"arm": "right"}, dict(status="ready", arm="right", step=0))
+    close(graph, name="O1")
+    assert graph.memory.notice() is None and graph.memory._holds["right"]["closure_stop"]
+
+
 def test_graph_gate_matches_frozen_decision_and_explicit_goals(graph, tmp_path):
     audit = IterationAudit(tmp_path)
     graph.audit = audit

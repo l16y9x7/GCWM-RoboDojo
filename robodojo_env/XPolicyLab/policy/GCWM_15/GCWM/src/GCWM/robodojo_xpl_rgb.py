@@ -439,7 +439,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """Hypothetical transport of one protected box. Use preview_routes segments per phase.
 
         Pass retreat=None to check only through carry to a staging pose, without
-        assuming support or release. Otherwise assume closure to gap_mm, carry with KEEP to
+        assuming support or release. gap_mm is the expected held span between
+        contacts. Set any wider entry gap on the approach. Carry with KEEP to
         placement and assume a full opening there. Retreat, optionally approaching
         with the other hand next. Supply contact exceptions on the relevant segments.
         For a sized first waypoint supply grasp on the next KEEP entry. A passing

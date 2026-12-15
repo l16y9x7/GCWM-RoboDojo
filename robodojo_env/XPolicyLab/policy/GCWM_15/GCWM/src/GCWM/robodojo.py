@@ -477,6 +477,10 @@ def _side_args(arm, spec) -> dict:
         raise ValueError(f"{arm} must be a dict with xyz or gripper")
     if set(spec) == {"hold"} and spec["hold"] is True:
         return {"hold": True}
+    if set(spec) == {"gripper"} and isinstance(spec["gripper"], Real) and spec["gripper"] == 0:
+        from .scene_catalog import SceneInputError
+
+        raise SceneInputError(f"Use {arm}=dict(hold=True) for a stationary arm. KEEP needs xyz.")
     try:
         return _move_args(**spec) if "xyz" in spec else _grip_args(**spec)
     except (TypeError, ValueError) as exc:

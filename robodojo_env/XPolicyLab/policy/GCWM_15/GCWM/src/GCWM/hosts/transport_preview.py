@@ -33,13 +33,31 @@ def _validate(stages, arm, occupied):
                     raise ValueError("Keep the opening fixed on a loaded arm")
 
 
-def _pick_issue(state, arm, pose, box, opening):
-    """Reject a hypothetical grasp whose two pad centres cannot meet the raw box."""
+def _pick_issue(state, arm, pose, box, opening, grasp=None):
+    """Check the assumed held span at the contact locations on the validated entry pads."""
     if opening > tools._opening(state, arm):
         return "The entry jaws are narrower than the assumed held width."
-    half_gap = tools.joint_gap_mm(opening) / 2000
-    contacts = kin.tcp(pose) + np.array([[-half_gap], [half_gap]]) * pose[:3, 1]
-    if np.any(abs(contacts - box["center"]) > np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M):
+    gap_mm = tools.joint_gap_mm(opening)
+    tcp, axis = kin.tcp(pose), pose[:3, 1]
+    limit = np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M
+    if grasp is not None and "surface_mm" not in grasp:
+        # _pair checked the final FK pose, entry gap, depth and transverse
+        # support. Preserve depth and height when projecting onto the pad faces.
+        marks = np.asarray(grasp["contacts"], dtype=float)
+        along = (marks - tcp) @ axis
+        span = abs(along[1] - along[0]) * 1000
+        error = 2 * grasp["error_mm"]
+        if abs(span - gap_mm) > error + 1e-8:
+            return (f"Held gap_mm={gap_mm:.2f} conflicts with pad contacts spanning "
+                    f"{span:.2f} ± {error:.2f} mm along the closing axis. "
+                    "Use the expected held span. Keep the larger entry gap on the approach.")
+        if np.any(abs(marks - box["center"]) > limit):
+            return "Measured pad contacts lie outside the protected pickup box. Recheck the marks and box."
+        pads = marks + (np.sign(along) * (gap_mm / 2000) - along)[:, None] * axis
+    else:
+        # No unique point pair (including contact strips). Keep the original test.
+        pads = tcp + np.array([[-1.], [1.]]) * (gap_mm / 2000) * axis
+    if np.any(abs(pads - box["center"]) > limit):
         return "The assumed pad contacts lie outside the protected pickup box."
 
 
@@ -133,7 +151,17 @@ def preview_transport(
             )
             if not (row["feasible"] and row["predicted_reached"]):
                 detail = {k: row[k] for k in ("collision", "left", "right") if k in row}
-                return stop(stage, i, row["reason"], **detail)
+                reason = row["reason"]
+                hit = row.get("collision") or {}
+                if (stage == "carry" and i == 0 and not segment.get("contact")
+                        and hit.get("arm") == arm and hit.get("body") == "payload"
+                        and hit.get("obstacle") == "table" and hit.get("path_progress") == 0
+                        and "xyz" in segment[arm] and segment[arm]["xyz"][2] > kin.tcp(pose)[2]
+                        and abs(source["center"][2] - source["size"][2] / 2 - kin.TABLE_Z)
+                        <= kin.IK_POS_TOL_M):
+                    reason += (" Check the starting support and payload bounds. If lifting straight off "
+                               "the table, declare payload/table contact from start=0 on that lift only.")
+                return stop(stage, i, reason, **detail)
             if any(value is not slides.get(key) for key, value in projected._slides.items()):
                 return stop(stage, i, "A sliding object would change the assumed scene.")
             report["approximate"] |= row["approximate"]
@@ -146,7 +174,7 @@ def preview_transport(
         return report
     state = projected.state
     pose = kin.fk(arm, tools._joints(state, arm))
-    issue = _pick_issue(state, arm, pose, source, opening)
+    issue = _pick_issue(state, arm, pose, source, opening, approach[-1][arm].get("grasp"))
     if issue:
         stop("close", 0, issue)
         return report
