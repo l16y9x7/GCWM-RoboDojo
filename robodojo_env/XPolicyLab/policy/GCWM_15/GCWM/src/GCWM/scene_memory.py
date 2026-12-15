@@ -641,8 +641,8 @@ class SceneMemory:
                     "error_mm=err). Bind box parts with proxies=[...]. Before a difficult pickup "
                     "compare loaded reach and the other hand's clearance via robo.preview_transport("
                     "name, arm, gap_mm=..., approach=..., carry=..., retreat=None) with preview_routes "
-                    "segments to a staging pose. Supply retreat and optional next_approach to test "
-                    "release and exit geometry too. Geometry only."
+                    "segments to a staging pose. Supply retreat to test release and exit. When "
+                    "clearing a path, include next_approach for either hand. Geometry only."
                 )
 
     def observe(self, name, *, evidence, orientation=None, relation=None, visibility=None,
@@ -915,7 +915,7 @@ class SceneMemory:
         for item in sorted(comparisons, key=lambda it: int(it["event_id"][1:]))[-2:]:
             strategy.append({k: item[k] for k in (
                 "geometry_only", "entity", "arm", "pickup", "destination", "scope", "status",
-                "failed_stage", "reason"
+                "failed_stage", "reason", "next_approach_checked", "blocked_by"
             ) if k in item})
         return dict(
             objects={v: k for k, v in self.entities.items() if v in ids},
@@ -1050,11 +1050,42 @@ class SceneMemory:
             pickup={k: entry[k] for k in ("xyz", "pitch", "yaw", "roll") if k in entry},
             destination=request["carry"][-1][arm].get("xyz"),
         )
+        if "next_approach_checked" in result:
+            attempt["next_approach_checked"] = result["next_approach_checked"]
         if not passed:
             attempt.update(failed_stage=stage, failed_segment=result.get("failed_segment"),
                            reason=str(result.get("reason", ""))[:150])
+            obstacle = (result.get("collision") or {}).get("obstacle")
+            if stage == "approach" and obstacle and (blocker := self.owners.get(obstacle)):
+                attempt["blocked_by"] = blocker
         key = f"transport/{oid}/{arm}/{status}"
+        if passed and mid is not None and "next_approach_checked" in attempt:
+            self._check_followup(attempt, self._facts.get(key, {}))
         self._write("transport_preview", {key: attempt})
+
+    def _check_followup(self, attempt, prior):
+        """A passing relocation may still obstruct another active pickup."""
+        oid, arm = attempt["entity"], attempt["arm"]
+        notice = ("next_approach", oid, arm)
+        if attempt["next_approach_checked"]:
+            self._notices.pop(notice, None)
+            return
+        blocked = self._facts.get(f"transport/{oid}/{arm}/blocked", {})
+        peer = blocked.get("blocked_by")
+        if not peer or peer == oid or peer in self._nodes(attempt["refs"]):
+            return
+        context = ("milestone_id", "refs", "epoch", "step", "geometry_version")
+        if any(blocked[k] != attempt[k] for k in context):
+            return
+        if "next_approach_checked" in prior and all(prior[k] == attempt[k] for k in context):
+            return
+        if any(goal["status"] == "active" and peer in self._nodes(goal["refs"])
+               for goal in self._goals.values()):
+            self._notices[notice] = dict(
+                entity=oid, blocked_by=peer,
+                next=f"{peer} blocked an earlier approach. If moving {oid} to clear {peer}, "
+                     f"compare placements with next_approach for {peer} before pickup. "
+                     "Either hand can approach. Loaded travel remains unchecked for that next pickup.")
 
     def evidence_attempt(self, arm, purpose, step, reason=None):
         """Group missing evidence by goal and grasp. A ready check ends only its own run."""

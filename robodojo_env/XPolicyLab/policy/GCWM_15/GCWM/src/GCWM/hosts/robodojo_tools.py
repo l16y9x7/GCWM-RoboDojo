@@ -45,6 +45,9 @@ from .retention_watch import RetentionWatch
 ARMS = kin.ARMS
 #: Extra native actions at the end of a motion while the joints settle on the target.
 SETTLE_ACTIONS = 8
+# Only for recognizing a retry already past contact onset. The total
+# endpoint overshoot budget is 0.1 mrad (at most 0.1 mm at 1 m radius).
+SETTLE_OVERRUN_RAD = 1e-4
 #: The motion has arrived when the grasp point is this close (metres) and turned this little.
 ARRIVE_M = MOVE_TOL_M
 ARRIVE_DEG = MOVE_TOL_DEG
@@ -596,13 +599,22 @@ def _settle_progress(interval, contact, origin, state, target):
     start = np.asarray(origin[arm])
     delta = np.subtract(target[arm], start)
     current = np.asarray(_joints(state, arm))
-    # Every joint must have passed the boundary without overshoot. A stalled
-    # joint cannot borrow progress from another joint or a faster partner.
+    # Every joint must have crossed the original boundary on its own.
+    # A residual past the end cannot be larger than the permitted tail
+    # of that joint. This also rejects drift of an uncommanded joint.
     fraction = (onset - lo) / (hi - lo)
     boundary = start + delta * fraction
-    if not np.all((current - boundary) * (target[arm] - current) >= 0) or delta @ delta <= 1e-18:
+    end_q = np.asarray(target[arm])
+    if not np.all(np.abs(current - end_q) <= np.abs(boundary - end_q)) or delta @ delta <= 1e-18:
         return interval
-    u = float((current - start) @ delta / (delta @ delta))
+    # Minor servo overrun on a subset of axes must not erase measured
+    # progress or contribute to it. Never clip FK or the actual live sweep.
+    over = (current - end_q) * delta > 0
+    if over.any() and (np.abs(current[over] - end_q[over]).sum() > SETTLE_OVERRUN_RAD
+                       or (current - end_q) @ delta >= 0):
+        return interval
+    credited = np.where(over, end_q, current)
+    u = float((credited - start) @ delta / (delta @ delta))
     expected = _pose_of(arm, start + u * delta)
     measured = _pose_of(arm, current)
     if (np.linalg.norm(measured[:3, 3] - expected[:3, 3]) > kin.IK_POS_TOL_M

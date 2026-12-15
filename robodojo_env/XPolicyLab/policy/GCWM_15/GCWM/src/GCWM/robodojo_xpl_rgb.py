@@ -441,8 +441,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         Pass retreat=None to check only through carry to a staging pose, without
         assuming support or release. gap_mm is the expected held span between
         contacts. Set any wider entry gap on the approach. Carry with KEEP to
-        placement and assume a full opening there. Retreat, optionally approaching
-        with the other hand next. Supply contact exceptions on the relevant segments.
+        placement and assume a full opening there. After retreat, next_approach
+        checks either hand's approach against the placed box, not a second pickup.
+        Supply contact exceptions on the relevant segments.
         For a sized first waypoint supply grasp on the next KEEP entry. A passing
         chain shares its fit check with that exact waypoint only. Recheck the
         real grasp, support, release and contacts as you go.

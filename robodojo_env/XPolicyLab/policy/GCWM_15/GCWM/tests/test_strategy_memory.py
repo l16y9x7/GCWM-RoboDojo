@@ -12,7 +12,7 @@ from GCWM.execution_review import actor_code_note, review_messages
 
 from .test_scene_graph import graph
 from .test_scene_memory import box, call, close
-from .test_transport_preview import _plan, _sized_pick, station
+from .test_transport_preview import _plan, _sized_pick, _step, station
 
 
 def _entry_history(graph, name="handle bar/edge", arm="right"):
@@ -96,6 +96,64 @@ def test_staging_checks_transport_without_release(station, arm):
     assert fact["scope"] == "through_carry" and fact["geometry_only"]
     assert fact["pickup"]["xyz"] == plan["approach"][-1][arm]["xyz"]
     assert memory.review_context(1)["strategy_history"][0]["status"] == "passed"
+
+
+@pytest.mark.parametrize("arm,sign", [("left", -1), ("right", 1)])
+def test_next_approach_with_released_hand_checks_relocated_box(station, arm, sign):
+    robot, host, env = station
+    memory = _activate(robot)
+    plan = _plan(robot, arm)
+    saved = deepcopy((host._scene, env.grip))
+    fact = f"transport/O1/{arm}/"
+    for cell, (route, status) in enumerate([
+        (None, "passed"),
+        ([_step(.23 * sign, -.14, .90, arm)], "passed"),
+        ([_step(.06 * sign, -.215, .795, arm)], "blocked"),
+    ], 3):
+        robot._ledger.set_context(cell=cell)
+        result = robot.preview_transport(**dict(plan, next_approach=route))
+        assert result["next_approach_checked"] == (route is not None)
+        assert result["feasible"] == (status == "passed")
+        record = memory.read("part")["facts"][fact + status]
+        assert record["next_approach_checked"] == (route is not None) and record["geometry_only"]
+        if status == "blocked":
+            assert result["failed_stage"] == "next_approach"
+            assert result["collision"]["obstacle"] == "part" and result["collision"]["arm"] == arm
+        assert (host._scene, env.grip) == saved and env.step_count == 0
+        assert not robot._loaded_arms() and not robot._grasp_checks
+
+
+@pytest.mark.parametrize("change", ["same", "measured", "completed", "different_arm", "checked"])
+def test_followup_notice_requires_current_related_blocker(station, change):
+    robot, _, env = station
+    memory = _activate(robot)
+    memory.declare(["peer"])
+    memory.sync_plan(dict(next_id=1, milestones=[
+        dict(id=1, status="active", target="move", refs=["part"]),
+        dict(id=2, status="completed" if change == "completed" else "active",
+             target="pick", refs=["peer"]),
+    ]))
+    request = _plan(robot)
+    request["object_name"] = request.pop("name")
+    robot.protect("peer", [-.20, .10, .85], [.03] * 3)
+    memory.begin_cell()
+    memory.transport_result(request, dict(feasible=False, failed_stage="approach",
+                                          collision=dict(obstacle="peer")))
+    if change == "measured":
+        robot.protect("peer", [-.23, .10, .85], [.03] * 3)
+    if change == "different_arm":
+        request["arm"] = "left"
+    memory.begin_cell()
+    passed = dict(feasible=True, predicted_reached=True, next_approach_checked=change == "checked")
+    memory.transport_result(request, passed)
+    if change == "same":
+        note, = memory.notice()["updates"]
+        assert note["blocked_by"] == "O3" and "next_approach" in note["next"]
+        memory.transport_result(request, dict(passed, next_approach_checked=True))
+        assert memory.notice() is None
+        memory.begin_cell()
+        memory.transport_result(request, passed)
+    assert not memory.notice() and not env.step_count
 
 
 def test_staging_retains_collision_and_rejects_implicit_release(station):

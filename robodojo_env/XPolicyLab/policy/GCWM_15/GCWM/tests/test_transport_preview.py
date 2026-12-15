@@ -66,6 +66,7 @@ def test_transport_projects_both_support_changes_without_authorizing_motion(stat
     ]
     assert result["paired_targets"] == sum(s["paired_targets"] for s in result["stages"])
     box = result["predicted_box"]
+    assert result["next_approach_checked"]
     assert box["center"] == pytest.approx(plan["carry"][-1][arm]["xyz"], abs=0.002)
     assert box["size"] == pytest.approx([0.04, 0.04, 0.06], abs=0.0004)
     assert box["margin"] == 0.001
@@ -132,6 +133,16 @@ def test_transport_rejects_floating_pickup_and_occupied_arms(station):
             robot.preview_transport(**plan)
         robot._supporting.remove(arm)
     assert env.step_count == 0
+
+
+def test_paired_next_approach_cannot_hide_occupied_hand(station):
+    robot, _, env = station
+    plan = _plan(robot)
+    plan["next_approach"][-1]["right"] = _step(.25, -.14, .90)["right"]
+    robot._supporting.add("left")
+    with pytest.raises(ToolError, match="occupied"):
+        robot.preview_transport(**plan)
+    assert not env.step_count
 
 
 @pytest.mark.parametrize("arm", ["left", "right"])

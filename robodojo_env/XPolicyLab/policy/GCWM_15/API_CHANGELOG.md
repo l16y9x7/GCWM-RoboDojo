@@ -88,6 +88,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
 
+- **2026-12-16 · v122 迭代 17**　同一手在同一物理与几何状态下，若先前接近被另一活动目标挡住，之后搬运通过但没有验下一次接近，图谱在工具回包中提示一次，避免模型筛选打印字段时丢掉检查范围。只提醒，不授予动作权限。见 [`test_followup_notice_requires_current_related_blocker`](GCWM/tests/test_strategy_memory.py)。
+
+- **2026-12-16 · v122 迭代 17**　`next_approach` 原先只接受另一臂的下一次接近。模拟松开并撤手后，同一臂也可检查后续接近，仍以预测落点的物体盒做碰撞检查。撤离可行后返回 `next_approach_checked`，并在图谱和审计记录是否尝试了该阶段。需结合 `failed_stage` 读结果，不推断下一次抓取和带载搬运。保留占用、未释放、双臂互碰限制。见 [`test_next_approach_with_released_hand_checks_relocated_box`](GCWM/tests/test_strategy_memory.py)、[`test_paired_next_approach_cannot_hide_occupied_hand`](GCWM/tests/test_transport_preview.py)。
+
 - **2026-12-16 · v122 迭代 13**　若首次携物即在起点碰到另一保护盒，核对原始两盒，区分登记尺寸已重叠和仅安全余量相交。前者报告三轴实际交集。保留原始碰撞、失败阶段和拒绝结果，不对途中受阻给出起点建议。见 [`test_transport_diagnoses_existing_box_overlap_at_pickup`](GCWM/tests/test_transport_preview.py)、[`test_transport_reports_first_blocked_sweep`](GCWM/tests/test_transport_preview.py)。
 
 - **2026-12-16 · v122 迭代 12**　若未显式指定预检目标而搬运对象在当前目标引用之外，保留该物体的几何结果，不归给旧目标。见 [`test_off_goal_transport_keeps_actual_subject_and_preview_result`](GCWM/tests/test_pickup_scope.py)。
@@ -238,6 +242,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-16 · v122 迭代 17**　`move_to`、`move_both` 与 `insert` 共用同一目标的跟踪进度。微小单轴过冲不计进度，实测扫掠仍检查新障碍。边界与对照见 `move_both` 和 [`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 15**　同一末路点跟踪补偿保留首次下发前的关节读数。实测已跨过原接触起点时，从该起点重新检查剩余扫掠。原预检、首次下发及其他物体的保护不变。见 [`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 11**　分段接近的前置点实际到位后，用同一步腕图检查预期夹持中心是否落在可疑边缘。命中时在动作摘要和图谱提示复测，缺图或歧义时不提示，不新增闭爪许可或运动拦截。见 [`test_staged_view_hint_expires_without_granting_closure`](GCWM/tests/test_entry_view.py)、[`test_wrist_edge_across_entry_centre_is_advisory`](GCWM/tests/test_entry_view.py)。
 
@@ -276,6 +281,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-16 · v122 迭代 17**　已进入许可区后，个别轴轻微越过终点曾使重试退回整段起点。现要求各轴独立跨过接触起点，剩余偏差不超过各自许可尾段，越界总量最多 0.1 mrad，整段投影仍未过终点。仅计算进度时将过冲轴计到终点，原始读数仍用于位姿和剩余扫掠。见 [`test_settle_servo_overrun_never_credits_a_lagging_joint`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 15**　同一关节目标重试时只核对获准接触的一侧，检查关节进度、腕姿与 TCP 剩余行程。切换路点清空起始参照。保持臂、交接、超调、停滞及新障碍不能借用进度。见 [`test_settle_progress_is_local_to_the_contact_arm`](GCWM/tests/test_contact_settling.py)、[`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 14**　初次试推被拒后，若重复的开闭命令与上次设定一致，且实测关节已到对应端点，允许用 KEEP 生成退开、重新接近和试移的候选。原请求仍拒绝，三段只做预检。无实测、指令不明、夹持监测中或仍需改变夹距时不做转换。见 [`test_slide_setup_requires_independent_stop_evidence`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-16 · v122 迭代 13**　接近到位仍可能离物体太远。首次 Slide 遇到这种零步拒绝时，沿用原有三段预检，通过后在当轮反馈中提供 `slide_setup`。保留暂停和零派发，实际接触和跟随须分别确认。变更场景会撤销建议。见 [`test_explicit_slide_setup_after_short_approach`](GCWM/tests/test_slide_motion.py)。
@@ -671,6 +677,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-16 · v122 迭代 17**　插入段的跟踪补偿与 `move_both` 使用相同的逐轴进度判断。只在原有接触许可内复查剩余行程。见 [`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 
 - **2026-12-16 · v122 迭代 16**　清除过尖端登记后仍拒绝手填偏移。提示区分需要重测与可以使用同一登记点两种状态，避免把主动清除报告为已发生滑移。见 [`test_paired_insert_release_and_subsequent_single_tip_slip`](GCWM/tests/test_robodojo_colour.py)。
 

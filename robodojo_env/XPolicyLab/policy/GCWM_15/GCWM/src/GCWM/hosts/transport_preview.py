@@ -19,7 +19,9 @@ def _validate(stages, arm, occupied):
     for stage, route in stages.items():
         if not isinstance(route, tuple | list) or not 1 <= len(route) <= 4:
             raise ValueError(f"{stage} requires 1 to 4 segments")
-        side = other if stage == "next_approach" else arm
+        # After release and retreat the carrying hand can approach again.
+        # Preserve the occupancy check on the other arm for paired endpoints.
+        side = other if stage == "next_approach" and "xyz" in route[-1][other] else arm
         if side in occupied:
             raise ValueError("The next pickup arm is occupied or unconfirmed")
         if "xyz" not in route[-1][side]:
@@ -228,6 +230,8 @@ def preview_transport(
     box = _placed_box(source, trial["payloads"].pop(arm), pose[:3, :3], end)
     trial["obstacles"][object_name] = box
     report["predicted_box"] = box
-    if check("retreat", retreat) and next_approach is not None:
-        check("next_approach", next_approach)
+    if check("retreat", retreat):
+        report["next_approach_checked"] = next_approach is not None
+        if next_approach is not None:
+            check("next_approach", next_approach)
     return report
