@@ -56,7 +56,8 @@ from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_display, compact_feedback_output
 from .execution_review import (
-    GIVE_UP_PROMPT, MILESTONE_PROMPT, FailedApproaches, compact_review_context, current_measurements,
+    GIVE_UP_PROMPT, STATIONARY_REVIEW_PROMPT, MILESTONE_PROMPT, FailedApproaches,
+    blocked_home_evidence, compact_review_context, current_measurements,
     loss_candidate, parse_give_up, parse_milestone, parse_review, recent_actions, review_messages, reviewed_plan,
     visual_request,
 )
@@ -921,6 +922,8 @@ def run_openai_agent(
     requests = 0
     review_requests = 0
     give_up_requests = 0
+    denied_home = None
+    blocked_reason = None
     milestone_requests = 0
     recorder = getattr(arm_toolkit, "milestone_recorder", None)
     declined_evidence: dict[int, dict[bytes, dict]] = {}
@@ -994,6 +997,7 @@ def run_openai_agent(
                 warnings.append(f"Could not index request ID: {type(exc).__name__}")
 
     def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
+                   stationary: bool = False,
                    milestone_id: int | None = None, distances=None, pending_release=(), pose=None):
         nonlocal review_requests, give_up_requests, milestone_requests
         timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
@@ -1005,7 +1009,7 @@ def run_openai_agent(
             milestone_requests += 1
         elif give_up:
             role, start_event = "give_up_reviewer", "give_up_review_start"
-            parse = parse_give_up
+            parse = partial(parse_give_up, stationary=stationary)
             give_up_requests += 1
         else:
             role, start_event = "execution_reviewer", "execution_review_start"
@@ -1076,7 +1080,7 @@ def run_openai_agent(
             if code == 200:
                 request_latency.append(elapsed)
             if give_up:
-                metadata["approved"] = detail
+                metadata["stop_in_place" if stationary else "approved"] = detail
             if milestone_id is not None and detail:
                 metadata.update(detail)
             event("request", role=role, **metadata, **trace, latency_s=elapsed, status_code=code,
@@ -1195,9 +1199,11 @@ def run_openai_agent(
         reports.append(decision)
         return decision
 
-    def assess_give_up(reason: str, avoid: list | None, *, call_id: str) -> dict:
-        from .views import snapshot
+    def assess_give_up(reason: str, avoid: list | None, *, call_id: str, explicit: bool) -> dict:
+        from .views import frame_digest, snapshot
 
+        nonlocal denied_home
+        previous, denied_home = denied_home, None
         robo = arm_toolkit.robo
         decision = {"approved": False}
         try:
@@ -1215,13 +1221,27 @@ def run_openai_agent(
                 "preview_history": robo._ledger.review_previews(plan, allow_unassigned=True),
                 "home_avoid": avoid or [],
             }
-            messages = visual_request(GIVE_UP_PROMPT, context, image_part(overview(cameras, step=step)))
-            advice, approved = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg", give_up=True)
+            image = overview(cameras, step=step)
+            evidence = blocked_home_evidence(robo._ledger, state, avoid) if explicit else None
+            if evidence:
+                # Rewording the request is not new physical evidence. A changed view,
+                # plan, graph, preview or motion must go through ordinary review again.
+                scope = {k: v for k, v in context.items() if k != "give_up_reason"}
+                evidence = (evidence, frame_digest(cameras), json.dumps(scope, default=str))
+            stationary = evidence is not None and previous == evidence
+            prompt = STATIONARY_REVIEW_PROMPT if stationary else GIVE_UP_PROMPT
+            messages = visual_request(prompt, context, image_part(image))
+            advice, approved = ask_expert(messages, step, call_id, f"step_{step:04d}_overview.jpg",
+                                          give_up=True, stationary=stationary)
         except Exception as exc:
             event("give_up_review_unavailable", call_id=call_id, error=type(exc).__name__)
             return {**decision, "reason": "Could not verify the current scene. Continue or inspect it again."}
         if over() or remaining() <= 0:
             return {**decision, "reason": "The episode ended during review."}
+        if stationary:
+            return {**decision, "stop_in_place": approved is True, "reason": advice or "No valid review decision."}
+        if approved is False:
+            denied_home = evidence
         return {**decision, "approved": approved is True, "reason": advice or "No valid review decision."}
 
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
@@ -1530,7 +1550,7 @@ def run_openai_agent(
                     result = ArmResult({"error": problem})
                 else:
                     if has_give_up:
-                        arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id)
+                        arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id, explicit=name == "give_up")
                     reports, notices = [], []
                     if recorder is not None:
                         recorder.review_completion = partial(assess_milestone, call_id=call_id, reports=reports)
@@ -1538,6 +1558,8 @@ def run_openai_agent(
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
+                    if name == "give_up" and (result.result.get("give_up_review") or {}).get("stop_in_place") is True:
+                        blocked_reason = result.result["give_up_review"]["reason"]
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
                     if notices:
@@ -1644,6 +1666,9 @@ def run_openai_agent(
                 transcript.enforce_image_limit(max_context_images)
             # `finish` only ends the episode when the toolkit actually recorded it: a call whose
             # arguments did not parse never reached the tool, and the agent must see the error.
+            if blocked_reason:
+                status = "blocked"
+                break
             if arm_toolkit.finish is not None:
                 break
             if malformed and malformed == len(calls):
@@ -1695,6 +1720,7 @@ def run_openai_agent(
         "compactions": 0,
         "max_turns_hit": False,
         "status": status,
+        **({"blocked_reason": blocked_reason} if status == "blocked" else {}),
         "returncode": returncode,
         "elapsed_s": round(time.perf_counter() - started, 3),
         "messages": len(transcript.recorded),

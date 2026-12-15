@@ -390,6 +390,8 @@ def play_episode(
         result["policy_wall_s"] = time.perf_counter() - policy_started
         result["status"] = status
         result["reason"] = "timeout" if status == "timeout" else None
+        if status == "blocked":
+            result["reason"] = generation["blocked_reason"]
         result["openai_returncode"] = returncode
         result["planner_attempts"] = attempts
         result["generation"] = generation or {

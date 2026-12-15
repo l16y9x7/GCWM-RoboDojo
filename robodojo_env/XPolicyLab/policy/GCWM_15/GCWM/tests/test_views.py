@@ -1123,6 +1123,117 @@ def test_review_reports_obstruction_even_within_pose_tolerance(robot, tmp_path):
     assert "Measured opening" in caption
 
 
+def _blocked_return(robot):
+    from .test_scene_memory import box, call
+
+    ledger = robot._ledger
+    ledger.memory.declare(["part"])
+    ledger.memory.sync_plan(dict(next_id=1, milestones=[
+        dict(id=1, target="Move a part.", status="active", refs=["part"])]))
+    ledger.memory.step = 1
+    box(ledger, "part")
+    return call(ledger, "preview_home", {"arm": "both"}, dict(
+        feasible=False, collision=dict(arm="left", body="gripper", obstacle="part",
+                                       clearance_mm=-2.8, path_progress=0.)))
+
+
+@pytest.mark.parametrize("case", ["allowed", "unloaded_unknown", "early", "late", "load", "grasp", "support",
+                                  "single", "avoid", "custom", "motion", "edit", "preview", "incomplete"])
+def test_stationary_review_requires_current_start_collision_and_unladen_arms(robot, case):
+    from GCWM.execution_review import blocked_home_evidence
+    from .test_scene_memory import box, call, close
+
+    home = _blocked_return(robot)
+    ledger = robot._ledger
+    state = dict(step=1, left_gripper=.996, right_gripper=1., truncated=False)
+    avoid = []
+    if case == "unloaded_unknown":
+        del state["right_gripper"]
+    elif case == "early":
+        state["left_gripper"] = .68
+    elif case == "late":
+        home.summary["collision"]["path_progress"] = .12
+    elif case in ("grasp", "support", "load"):
+        if case == "grasp":
+            close(ledger, name="part")
+        elif case == "support":
+            call(ledger, "hold", dict(arm="right", active=True))
+        else:
+            call(ledger, "scene", dict(op="payload", arm="right", size=[.05]*3))
+        call(ledger, "preview_home", home.kwargs, home.summary)
+    elif case == "single":
+        home.kwargs["arm"] = "left"
+    elif case == "avoid":
+        avoid = [[[0, 0, 0], [1, 1, 1]]]
+    elif case == "custom":
+        home.kwargs["avoid"] = [[[0, 0, 0], [1, 1, 1]]]
+    elif case == "motion":
+        call(ledger, "wait", {}, dict(step=2), n=1)
+        state["step"] = 2
+    elif case == "edit":
+        box(ledger, "part", x=.2)
+    elif case == "preview":
+        call(ledger, "preview_routes", {}, dict(feasible=True))
+    elif case == "incomplete":
+        home.summary["collision"].pop("clearance_mm")
+    assert bool(blocked_home_evidence(ledger, state, avoid)) == (case == "allowed")
+
+
+@pytest.mark.parametrize("case", ["approved", "declined", "conflicting", "bad_first", "bad_second",
+                                  "changed_view", "new_preview", "changed_plan"])
+def test_repeated_stop_requires_independent_stationary_verdict(robot, tmp_path, monkeypatch, case):
+    from GCWM.execution_review import GIVE_UP_PROMPT, STATIONARY_REVIEW_PROMPT
+    from .test_scene_memory import call
+
+    home = _blocked_return(robot)
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    state = dict(step=1, left_gripper=.996, right_gripper=1., truncated=False)
+    monkeypatch.setattr(robot, "_summary_dict", lambda: state)
+    monkeypatch.setattr(robot, "_last_state", SimpleNamespace(task="Move a part."))
+    plan = dict(milestone_id=1)
+    reviews, actor, motion = [], [], []
+    monkeypatch.setattr(robot, "home", lambda **k: motion.append(k))
+
+    def post(url, body, timeout):
+        if "tools" in body:
+            actor.append(len(actor)+1)
+            if len(actor) == 2:
+                if case == "new_preview":
+                    call(robot._ledger, "preview_home", home.kwargs, home.summary)
+                elif case == "changed_plan":
+                    plan["milestone_id"] = 2
+                elif case == "changed_view":
+                    original = robot._backend._capture.snapshot(1)
+                    monkeypatch.setattr(robot._backend._capture, "snapshot",
+                                        lambda step: {**original, "cam_head": original["cam_left_wrist"]})
+            reply = {"tool_calls": [{"id": f"stop-{len(actor)}", "type": "function", "function": {
+                "name": "give_up", "arguments": json.dumps(dict(reason=f"Blocked again {len(actor)}"))}}]}
+        else:
+            reviews.append(body["messages"][0]["content"])
+            if len(reviews) == 1:
+                result = {} if case == "bad_first" else dict(approved=False, reason="No safe return.")
+            else:
+                result = dict(stop_in_place=case != "declined", reason="Obstruction confirmed.")
+                if case == "conflicting":
+                    result["approved"] = True
+                if case == "bad_second":
+                    result["stop_in_place"] = "true"
+            reply = {"content": json.dumps(result)}
+        return 200, {"choices": [{"message": reply}]}
+
+    stats = run_openai_agent("Move a part.", [], tools, model="offline", base_url="offline", api_key=None,
+                             transport=post, retries=0, max_turns=4, budget_s=120, review_plan=lambda: plan,
+                             should_stop=lambda: len(actor) >= 3, out_dir=tmp_path / "run")
+    expected = case not in ("bad_first", "changed_view", "new_preview", "changed_plan")
+    assert reviews[:2] == [GIVE_UP_PROMPT, STATIONARY_REVIEW_PROMPT if expected else GIVE_UP_PROMPT]
+    assert not motion and tools.finish is None and not any(r.stateful for r in robot._ledger.records)
+    if case == "approved":
+        assert stats["status"] == "blocked" and stats["blocked_reason"] == "Obstruction confirmed."
+        assert len(actor) == stats["give_up_requests"] == 2
+    else:
+        assert stats["status"] != "blocked" and "blocked_reason" not in stats
+
+
 @pytest.mark.parametrize("has_milestone", [True, False])
 def test_give_up_sees_new_previews_even_without_another_motion(robot, tmp_path, monkeypatch, has_milestone):
     work = tmp_path / "work"

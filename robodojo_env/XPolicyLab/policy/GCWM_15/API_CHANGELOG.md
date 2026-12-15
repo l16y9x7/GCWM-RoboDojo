@@ -1091,6 +1091,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `give_up(reason: string, avoid?: array)`
 
+- **2026-12-16 · v122 迭代 9**　原审批拒绝后，相同证据反复要求无人值守环境等待人工清障。现在仅在明确重复请求、双手已张开且无载荷或支撑记录、双臂归位预检在起点即与登记对象碰撞、图像和决策证据不变时，改请独立审核员判断能否静止结束失败。只有单独的 `stop_in_place=true` 才记录 `blocked`。不执行动作，不写入成功或已归位放弃。改变视图、目标、路径预检、物理状态或场景后重新走原审批。见 [`test_repeated_stop_requires_independent_stationary_verdict`](GCWM/tests/test_views.py)、[`test_stationary_review_requires_current_start_collision_and_unladen_arms`](GCWM/tests/test_views.py)。
+
 - **v0.9–v103** 提交实际阻碍和已尝试方案，独立审核批准后才允许双臂回零。仅实测双臂到位且未受阻、未截断时结束。旧 `finish` 的 `stuck`、`failure` 同样走审批。
 - **v107–v108** 审核可查看最新预检，即使尚未执行新的运动。预检不能替代回零结果。
 - **回归约束** 审核不可用、拒绝或回零失败均不得标为已放弃。[`test_give_up_requires_independent_approval_and_measured_home`](GCWM/tests/test_views.py)、[`test_give_up_sees_new_previews_even_without_another_motion`](GCWM/tests/test_views.py)。

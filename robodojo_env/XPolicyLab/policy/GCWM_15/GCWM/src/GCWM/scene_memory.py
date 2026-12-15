@@ -289,6 +289,12 @@ class SceneMemory:
             if hold.get("closure_stop") and hold["status"] != "releasing"
         }
 
+    def unladen_for_review(self):
+        """Absence of load records is a prerequisite, never proof that jaws are empty."""
+        return bool(self.catalog and self.entities and not self._holds and not any(
+            key.startswith(("load/", "support/")) for key in self._facts
+        ))
+
     def projected_geometry(self, version):
         """Finish the pending locate transaction before the ledger publishes it."""
         self._clear_entry_hints()
