@@ -25,6 +25,11 @@ def joint_gap_mm(opening):
     return min(MAX_GAP_MM, max(0.0, STROKE_MM * opening - OVERTRAVEL_MM))
 
 
+def at_closed_stop(opening):
+    """For measured finger joints only. A controller target of zero is not feedback."""
+    return math.isclose(opening, OVERTRAVEL_MM / STROKE_MM, abs_tol=1e-6)
+
+
 def measured_joints(obs):
     # custom10 also supplies a robodojo compatibility alias. Never use the
     # alias, task name, or magnitude of a reading to infer the convention.

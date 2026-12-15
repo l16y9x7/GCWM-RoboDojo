@@ -3,6 +3,7 @@
 import pytest
 
 from GCWM.arms import ArmToolkit, _motion_outcome
+from GCWM.gripper import OVERTRAVEL_MM, STROKE_MM
 from GCWM.hosts import robodojo_native as native
 from GCWM.hosts import slide_guard
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
@@ -166,6 +167,62 @@ def test_explicit_slide_setup_after_short_approach(slide_rig, tmp_path, arm, sig
     turned = tools.execute_tool("python", {"code": f"print(robo.preview_both(**{move!r}))"})
     assert "slide_setup" not in str(turned.result)
     assert env.step_count == before
+
+
+@pytest.mark.parametrize("arm,sign", [("right", 1), ("left", -1)])
+@pytest.mark.parametrize("gripper", [1, 0, -1], ids=["closed", "keep_closed", "fully_open"])
+def test_slide_setup_holds_a_confirmed_end_stop(tmp_path, arm, sign, gripper):
+    class Measured(Scene):
+        def get_obs(self):
+            return dict(super().get_obs(), additional_info=dict(custom_benchmark=dict(benchmark_id="custom10")))
+
+    env = Measured([])
+    x, y = sign * .22, -.18
+    # Reach a pose first, then seed the measured jaw and its actual previous
+    # drive command independently of the kinematic fixture's aperture model.
+    approach = RobodojoOfficialColourRobot(native.NativeBackend(native.NativeToolkit(env, Segmenter(env), tmp_path)))
+    assert approach.move_to([x, y, .795], arm=arm, pitch=90, yaw=0, roll=0).reached
+    env.grip[arm] = 1. if gripper == -1 else OVERTRAVEL_MM / STROKE_MM
+    kit = native.NativeToolkit(env, Segmenter(env), tmp_path)
+    prior = float(gripper == -1)
+    kit._primitives._grip_commands = {arm: prior}
+    kit._primitives._grip_readback = env.grip.copy()
+    robot = RobodojoOfficialColourRobot(native.NativeBackend(kit))
+    robot.protect("part", [x, y + sign * .042, .785], [.15, .04, .04], margin=.002)
+    before = env.step_count
+    move = dict(left=dict(hold=True), right=dict(hold=True),
+                contact=dict(arm=arm, body="gripper", obstacle="part", start=0))
+    move[arm] = dict(xyz=[x, y + sign * .017, .795], path="line", gripper=gripper)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    out = tools.execute_tool("python", {"code": f"print(robo.preview_both(**{move!r}))"}).result
+    assert "clear of the box" in out["stdout"] and "'feasible': False" in out["stdout"]
+    setup = out["scene_memory"]["updates"][-1]["slide_setup"]
+    legs = [setup["next_move"], *setup["then"]]
+    assert all(leg[arm]["gripper"] == robot.KEEP for leg in legs)
+    assert setup["geometry_only"] and robot.preview_routes([legs])["routes"][0]["slide_segments"] == [2]
+    assert env.step_count == before and kit._primitives._grip_commands[arm] == prior
+
+
+@pytest.mark.parametrize("case", ["pending", "missing", "partial", "clipped", "unmeasured",
+                                   "uncertain", "watched", "sized", "grasp"])
+def test_slide_setup_requires_independent_stop_evidence(case):
+    from types import SimpleNamespace
+
+    obs = dict(additional_info=dict(custom_benchmark=dict(benchmark_id="custom10")))
+    p = SimpleNamespace(_last_obs={} if case == "unmeasured" else obs,
+                        _grip_commands={} if case == "missing" else {"left": float(case == "pending")},
+                        _uncertain_grips={"left"} if case == "uncertain" else set(),
+                        _scene_memory=SimpleNamespace(watched_arms=lambda: {"left"} if case == "watched" else set()))
+    actual = {"partial": .2, "clipped": 0.}.get(case, OVERTRAVEL_MM / STROKE_MM)
+    spec = dict(xyz=[-.22, -.197, .795], path="line", gripper=1)
+    if case == "sized":
+        spec["opening"] = .2
+    if case == "grasp":
+        spec["grasp"] = {"width_m": .04}
+    # Missing evidence must stop the proposal before consulting the route solver.
+    contact = dict(arm="left", obstacle="part", body="gripper", start=0)
+    assert not list(slide_guard.edge_routes(p, {}, contact, dict(left=spec, right=dict(hold=True)),
+                                            {}, {"left": (actual, 0.)}))
 
 
 def test_slide_requires_an_edge_even_with_a_generous_obstacle_margin(slide_rig):

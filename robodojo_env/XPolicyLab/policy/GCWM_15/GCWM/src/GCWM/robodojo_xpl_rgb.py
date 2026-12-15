@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
 from ._robot import motion_command
 from .grasp_geometry import grasp_issue, normalize_grasp
-from .gripper import OVERTRAVEL_MM, STROKE_MM, joint_gap_mm, opening_for_gap
+from .gripper import OVERTRAVEL_MM, STROKE_MM, at_closed_stop, joint_gap_mm, opening_for_gap
 from .preview_search import preview_passed
 from .robodojo import (
     MOVE_TOL_MM,
@@ -208,7 +208,7 @@ class _Withdrawal:
     def at_stop(wrist):
         # Only meaningful with measured joints. Never infer an empty grasp from
         # a CLOSE command, an inconclusive width estimate or a missing readout.
-        return math.isclose(wrist.gripper, OVERTRAVEL_MM / STROKE_MM, abs_tol=1e-6)
+        return at_closed_stop(wrist.gripper)
 
     def _backoff(self, xyz, start=None):
         from .hosts import robodojo_kinematics as kin

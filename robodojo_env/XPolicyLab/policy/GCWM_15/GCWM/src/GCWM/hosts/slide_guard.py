@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..gripper import joint_gap_mm, measured_joints
+from ..gripper import at_closed_stop, joint_gap_mm, measured_joints
 from ..slide_observation import matches_stroke, observe_slide
 from . import robodojo_kinematics as kin
 from .layout_geometry import shifted_scene
@@ -33,11 +33,22 @@ def edge_routes(primitives, scene, contact, specs, start, spans):
     other = "right" if arm == "left" else "left"
     spec = specs[arm]
     if (name in getattr(primitives, "_slides", {}) or not specs[other].get("hold")
-            or spec.get("gripper") or spec.get("path") != "line"
-            or any(k in spec for k in ("_entry_refusal", "_approach_grasp"))
-            or abs(spans[arm][1] - spans[arm][0]) > .001):
+            or spec.get("path") != "line" or arm in getattr(primitives, "_uncertain_grips", {})
+            or any(k in spec for k in ("_entry_refusal", "_approach_grasp", "grasp", "opening"))):
         return
     measured = measured_joints(primitives._last_obs)
+    actual, target = spans[arm]
+    if spec.get("gripper") or abs(target - actual) > .001:
+        # Only for an alternative after a refused stroke. Repeating an already
+        # attained end stop is a hold, even with commanded closing overtravel.
+        # A clipped zero span or an inferred KEEP setpoint alone cannot prove it.
+        previous = (getattr(primitives, "_grip_commands", None) or {}).get(arm)
+        memory = getattr(primitives, "_scene_memory", None)
+        if (not measured or previous != target
+                or not ((target == 0 and at_closed_stop(actual)) or (target == 1 and abs(actual - 1) <= 1e-6))
+                or (memory is not None and arm in memory.watched_arms())):
+            return
+        spec = dict(spec, gripper=0)
     pose = kin.fk(arm, start[arm])
     # A caller may spell out the current orientation. Keep those angles on
     # every proposed leg. A real wrist change requires a new approach plan.
