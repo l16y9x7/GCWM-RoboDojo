@@ -290,7 +290,8 @@ def play_episode(
         import harness.events as harness_events
 
         milestone_recorder = MilestoneRecorder(robo, workspace, out_dir)
-        harness_events.bind(milestone_recorder)
+        ledger.memory.enable_graph()
+        harness_events.bind(milestone_recorder, scene=ledger.memory)
         result["milestone_evidence"] = {
             "index": str(milestone_recorder.archive / "checks.jsonl"),
             "workspace_index": str(workspace / "harness/checkpoints.jsonl"),

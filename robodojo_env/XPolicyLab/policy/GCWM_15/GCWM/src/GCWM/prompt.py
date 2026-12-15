@@ -226,6 +226,7 @@ _SECTION_APIS = {
         "check_projection", "triangulate", "approach_gap",
     )),
     "## Demo API": ("", ("demo",)),
+    "## Scene objects": ("", ("objects", "observe")),
     "## Motion calls": ("### Motion API", ("move_to", "move_both", "set_gripper")),
     "## Contact views": ("### Contact API", ("contact_view", "contact_check")),
     "## Path checks": ("### Scene API", ("scene", "protect", "unprotect", "payload", "clear_payload")),

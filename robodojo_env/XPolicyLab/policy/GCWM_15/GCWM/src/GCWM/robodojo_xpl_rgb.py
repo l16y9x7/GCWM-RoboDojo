@@ -27,7 +27,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from ._backend import ContactEvidenceRequired, GraspEvidenceRequired
+from ._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
 from ._robot import motion_command
 from .grasp_geometry import grasp_issue, normalize_grasp
 from .gripper import OVERTRAVEL_MM, STROKE_MM, joint_gap_mm, opening_for_gap
@@ -371,6 +371,35 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._empty_returns = {}
         self._reviewed_losses = {}
 
+    def objects(self, names=(), *, aliases=None) -> dict:
+        """Declare visible objects or query the current name-to-ID map.
+
+        Additional calls extend the same inventory. Use aliases={label: existing_object}
+        for another description, and 'object/part' for a distinct collision box.
+        """
+        return self._ledger.memory.declare(names, aliases=aliases)
+
+    def observe(self, name: str, *, evidence: str, orientation=None, relation=None,
+                visibility=None, changed=False, uncertain=False, step=None) -> dict:
+        """Report a visible change to a registered object in the latest delivered view.
+
+        Give the camera name as evidence. A relation is (predicate, other_object).
+        Use stable tags for orientations and predicates. Give visibility as
+        visible/partial/hidden. Set changed=True for an observed shift or turn,
+        uncertain=True for tentative observations. Omit unchanged fields.
+        This records a visual report only. It cannot certify contact or completion.
+        """
+        camera = _camera(evidence, self.CAMERAS)
+        capture = getattr(self._backend, "_capture", None)
+        memory = self._ledger.memory
+        if step is not None and (type(step) is not int or step != memory.step):
+            raise ValueError("Use the current observation step.")
+        if (capture is None or capture.index(-1) != memory.step
+                or camera not in capture.delivered_endpoint_cameras(memory.step)):
+            raise ValueError("Use a camera delivered at the current endpoint. Wait for the view before reporting.")
+        return memory.observe(name, evidence=camera, orientation=orientation, relation=relation,
+                              visibility=visibility, changed=changed, uncertain=uncertain)
+
     def memory(self, name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(),
                step=None, snapshot_id=None) -> dict:
         """Read one named object's current facts or a previous snapshot in this episode.
@@ -422,6 +451,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         finally:
             if search:
                 search.seconds += time.monotonic() - start
+
+    def _release_check_summary(self):
+        """Report outstanding checks to the reviewer. This issues no permission."""
+        return {
+            arm: {"precision_guard": arm in self._precision_release_arms,
+                  "recheck_tip": bool(getattr(self._release_supports.get(arm), "needs_tip", False)),
+                  "tracking_exit": arm in self._withdrawals,
+                  "pending_open": self._pending_open.get(arm)}
+            for arm in self.ARMS if arm in self._precision_release_arms
+            or arm in self._withdrawals or arm in self._pending_open
+        }
 
     def _loaded_arms(self):
         """Load evidence known to the colour robot in addition to the host's scene."""
@@ -1061,6 +1101,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._grasp_checks[arm] = _PrecisionGrasp(
                 opening_target=None if pushing else measured.gripper,
                 at_approach=True, geometry_required=True)
+            return True
 
     def _pause_open(self, arm):
         """Cancel the controller's target, including residual travel inside the grip tolerance."""
@@ -1198,10 +1239,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._require_contact_check(arm, "release", plain_open=plain_open)
             approved[arm] = self._latest_state().arm(arm).gripper
 
+        def motion_record():
+            # Plan binding and result construction may themselves log observations.
+            return next((r for r in self._ledger.records[call_index:]
+                         if r.stateful and r.tool == tool), None)
+
         def update(payload):
             if payload.get("steps_used") == 0:
                 # Measurements were reconciled before dispatch. No motion to record.
                 return build(payload)
+            verified_exits = []
             if payload.get("steps_used", 0):
                 self._precision_release_arms.update(advancing)
                 self._preapproaches.clear()
@@ -1289,7 +1336,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if payload.get("steps_used") and (arm in self._withdrawals or arm in approved):
                     # Home and insert can move this wrist without an xyz field.
                     repositioned = tool in ("home", "insert") and (arm in specs or "both" in specs)
-                    self._track_withdrawal(arm, spec, payload, approved, repositioned or "handoff" in kwargs)
+                    if self._track_withdrawal(arm, spec, payload, approved, repositioned or "handoff" in kwargs):
+                        verified_exits.append(arm)
             result = build(payload)
             if payload.get("steps_used", 0) and payload.get("reached", True):
                 for arm in guarded:
@@ -1304,33 +1352,55 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         check.evidence_epoch = None
                         check.opening_target = 0.
                         check.retry_on_open = True
+            if verified_exits and (record := motion_record()) is not None:
+                record.summary["verified_exits"] = verified_exits
             return result
 
         call_index = len(self._ledger)
+        before = self._last_state
         try:
             if tool in ("move_pose", "move_both", "grip", "wait") and (loaded := self._loaded_arms()):
                 kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
             result = super()._stateful(tool, kwargs, update, milestones=milestones)
-            summary = self._ledger.records[call_index].summary
+            summary = motion_record().summary
             for arm in set(summary.get("grasp_alerts") or ()) | set(summary.get("grasp_changes") or ()):
                 self._require_tip_recheck(arm)
                 self._alignment.pop(arm, None)
                 if arm in self._grasp_checks:
                     self._grasp_checks[arm].evidence_epoch = None
             return result
-        except BaseException:
+        except BaseException as exc:
             if (self._ledger.motion_pause or {}).get("action") == "milestone_assignment":
                 raise  # Input rejected before dispatch. The current evidence is still valid.
-            self._held_points.clear()
-            self._alignment.clear()
-            self._pair_references.clear()
-            self._observation_history.clear()
+            record = motion_record()
+            # A rejected stroke can create a new camera endpoint without moving.
+            # Keep geometry only when both counters agree. Always revoke old checks.
+            stationary = (
+                isinstance(exc, ToolError) and exc.tool == tool and exc.payload.get("blocked")
+                and record is not None and record.env_steps == 0
+                and record.summary.get("steps_used") == 0 and "step" in record.summary
+                and isinstance(before, State) and isinstance(self._last_state, State)
+                and all(before.arm(a) == self._last_state.arm(a) for a in self.ARMS)
+                and not (self._truncated or record.summary.get("truncated")
+                         or record.summary.get("grasp_alerts") or record.summary.get("grasp_changes"))
+            )
+            if stationary:
+                self._ledger.memory.refusal(record)
+            else:
+                # An unexplained change in aperture must not look like the
+                # intentional removal of a tip after an approved partial release.
+                for arm in self._release_supports.keys() & self._held_points.keys():
+                    self._require_tip_recheck(arm)
+                self._held_points.clear()
+                self._alignment.clear()
+                self._pair_references.clear()
+                self._observation_history.clear()
             self._contact_evidence.clear()
             self._withdrawals.clear()
             self._empty_returns.clear()
             self._reviewed_losses.clear()
             # A failed backend reply may follow partial motion with no new endpoint.
-            if len(self._ledger) > call_index and self._ledger.records[call_index].env_steps != 0:
+            if record is not None and record.env_steps != 0:
                 for seat in self._release_supports.values():
                     seat.guide_rotation = None
                 self._last_state = None
@@ -1422,7 +1492,18 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if views is None or clear:
                 raise ValueError("Declare required_pairs when registering the visible reference tip")
         if clear:
+            # An approved partial opening already discarded the tip. Removing the
+            # load then clearing that absent tip must not cancel the measured exit.
+            # Once retreat starts, a fresh dispute still cancels its authority.
+            exit_check = self._withdrawals.get(arm)
+            seat = self._release_supports.get(arm)
+            if (views is None and arm not in self._held_points and arm not in self._supporting
+                    and seat and not seat.needs_tip and exit_check and exit_check.near_face is not None
+                    and exit_check.push_axis is None and exit_check.previous is None):
+                self._ledger.memory.tip_cleanup(arm, retained=True)
+                return dict(status="cleared")
             self._invalidate_tip(arm)
+            self._ledger.memory.tip_cleanup(arm, retained=False)
             return dict(status="cleared")
         state = self.state()
         wrist = state.arm(arm)
@@ -2480,6 +2561,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         prompt = str(text_prompt)
         if not prompt.strip():
             raise ValueError("text_prompt must not be empty")
+        memory = self._ledger.memory
+        if memory.catalog and prompt.strip().casefold().startswith("o"):
+            # Segment by the declared visual description, never by an opaque ID.
+            oid = memory.lookup(prompt)
+            if oid and prompt.strip().casefold() == oid.casefold():
+                prompt = next(n for n, value in memory.entities.items() if value == oid)
         kwargs: dict[str, Any] = {
             "text_prompt": prompt,
             "camera": camera,

@@ -284,7 +284,8 @@ class Ledger:
     def set_preview_focus(self, target: str, purpose: str) -> None:
         if any(not isinstance(v, str) or not v.strip() for v in (target, purpose)):
             raise ValueError("supply a target and an operation purpose")
-        self._preview_focus[self._plan_scope(self.preview_plan())] = (target.strip(), purpose.strip())
+        target = self.memory.focus_label(target.strip())
+        self._preview_focus[self._plan_scope(self.preview_plan())] = (target, purpose.strip())
 
     def _current_preview_scope(self) -> tuple[int | None, str, str]:
         scope = self._plan_scope(self.preview_plan())
@@ -336,7 +337,7 @@ class Ledger:
 
     def recall_previews(self, target=None, purpose=None) -> list[dict]:
         if target is not None:
-            return self.preview_history.summary(target=target, purpose=purpose)
+            return self.preview_history.summary(target=self.memory.focus_label(target), purpose=purpose)
         mid, focus_target, focus_purpose = self._current_preview_scope()
         if not focus_target and mid is None:
             return []
@@ -394,8 +395,10 @@ class Ledger:
             raise PreviewSearchStopped()
         if self.motion_pause is not None:
             raise MotionPaused()
+        self.memory.require_plan()
 
     def open(self, tool: str, kwargs: dict[str, Any], *, stateful: bool, milestones=None) -> CallRecord:
+        self.memory.check_call(tool, kwargs, stateful=stateful)
         if stateful:
             self.require_motion_allowed()
             self.preview_starts = {}

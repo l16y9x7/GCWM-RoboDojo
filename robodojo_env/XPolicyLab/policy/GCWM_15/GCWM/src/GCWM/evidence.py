@@ -25,6 +25,11 @@ from .robodojo import HOME_TOL_RAD
 _FULL_OPEN = 1.0 - .03  # Same feedback tolerance as the controller's completed OPEN.
 
 
+def _criteria(item):
+    criteria = (item.get("target", ""), item.get("evidence", ""))
+    return criteria + (json.dumps(item["refs"]),) if "refs" in item else criteria
+
+
 class MilestoneRecorder:
     """Host callback used by the workspace harness; it never executes robot actions."""
 
@@ -38,7 +43,7 @@ class MilestoneRecorder:
         self._lock = threading.Lock()
         self.review_completion: Callable[[dict], dict] | None = None
         self.review_notice: Callable[[dict], None] | None = None
-        self._approved: dict[int, tuple[str, str]] = {}
+        self._approved: dict[int, tuple[str, ...]] = {}
         self._maintain: dict[int, tuple[str, ...]] = {}
         self._initial = None
 
@@ -81,6 +86,9 @@ class MilestoneRecorder:
             notices.append({"milestone_id": mid, "status": "reopened",
                             "plan_status": item["status"], **detail})
         if notices:
+            memory = getattr(getattr(self.robo, "_ledger", None), "memory", None)
+            if memory is not None:
+                memory.sync_plan(plan)
             (self.workspace / "harness/plan.json").write_text(
                 json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
@@ -101,7 +109,7 @@ class MilestoneRecorder:
         for m in milestones:
             if m.get("recheck") or (m.get("critical", True) and (
                 m.get("status") != "completed" or (m.get("acceptance") or {}).get("verdict") != "approved"
-                or self._approved.get(m.get("id")) != (m.get("target", ""), m.get("evidence", ""))
+                or self._approved.get(m.get("id")) != _criteria(m)
             )):
                 pending.append(m.get("id"))
         return pending
@@ -194,6 +202,7 @@ class MilestoneRecorder:
                 verification = {"ok": True, "evidence": payload.get("note", ""), "acceptance": item["acceptance"]}
         return {
             "id": item.get("id") or (record or {}).get("milestone_id"),
+            **({"refs": item["refs"]} if item.get("refs") else {}),
             "name": name,
             "goal": str(plan.get("goal") or payload.get("goal") or ""),
             "target": str(item.get("target") or payload.get("target") or ""),
@@ -233,7 +242,7 @@ class MilestoneRecorder:
                 else:
                     self._maintain[item["id"]] = fields
             if decision.get("verdict") == "approved":
-                self._approved[item["id"]] = item.get("target", ""), item.get("evidence", "")
+                self._approved[item["id"]] = _criteria(item)
             else:
                 self._approved.pop(item["id"], None)
             return decision

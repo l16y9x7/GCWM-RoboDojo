@@ -22,11 +22,14 @@ HARNESS_FILES = {
         '''\
         from __future__ import annotations
 
-        _sink = None
+        _sink = _scene = None
 
-        def bind(callback):
-            global _sink
-            _sink = callback
+        def bind(callback, *, scene=None):
+            global _sink, _scene
+            _sink, _scene = callback, scene
+
+        def primary(path, default):
+            return path == default or path.resolve() == default.resolve()
 
         def emit(kind, payload):
             if _sink is None:
@@ -56,7 +59,7 @@ HARNESS_FILES = {
 
         import json
         from pathlib import Path
-        from .events import emit
+        from . import events
         from .status import find_milestone, milestone_status, milestone_summary, number_milestones, reopen_milestones
 
         _PATH = Path("harness") / "plan.json"
@@ -64,7 +67,7 @@ HARNESS_FILES = {
         def _registration(item, compact):
             if compact:
                 return milestone_summary(item)
-            return {key: item[key] for key in ("id", "name", "status")}
+            return {key: item[key] for key in ("id", "name", "status", "refs") if key in item}
 
         class Plan:
             def __init__(self, path=None):
@@ -85,6 +88,19 @@ HARNESS_FILES = {
             def _write(self, data):
                 self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n",
                                      encoding="utf-8")
+                if events._scene is not None and events.primary(self.path, _PATH):
+                    events._scene.sync_plan(data)
+
+            def _refs(self, refs):
+                scene = events._scene
+                if scene is not None and (events.primary(self.path, _PATH) or refs is not None):
+                    return scene.resolve_refs(refs)
+                if refs is not None:
+                    raise ValueError("Milestone refs require a bound scene.")
+
+            def _emit(self, kind, payload):
+                if events._scene is None or events.primary(self.path, _PATH):
+                    return events.emit(kind, payload)
 
             def set_goal(self, goal):
                 data = self._read()
@@ -92,7 +108,8 @@ HARNESS_FILES = {
                 self._write(data)
                 return {"goal": data["goal"]}
 
-            def add_milestone(self, name=None, *, target="", evidence="", status="pending", before=None, critical=True):
+            def add_milestone(self, name=None, *, target="", evidence="", status="pending", before=None,
+                              critical=True, refs=None):
                 # Historical cells supply a label. New plans use the target as the internal label.
                 compact = name is None
                 if compact and (not isinstance(target, str) or not target.strip()):
@@ -105,6 +122,7 @@ HARNESS_FILES = {
                     raise TypeError("critical must be a bool")
                 if critical and status == "completed":
                     raise ValueError("Register the outcome first, then submit the observed evidence to verify.check.")
+                refs = self._refs(refs)
                 parent = None
                 if before is not None:
                     parent = find_milestone(data, before)
@@ -112,9 +130,13 @@ HARNESS_FILES = {
                         raise KeyError(f"unknown milestone: {before!r}")
                     for existing in items:
                         if existing.get("before_id") == parent["id"] and existing["name"] == name:
+                            if refs != existing.get("refs"):
+                                raise ValueError(f"Prerequisite {existing['id']} has different refs. Use plan.revise.")
                             return _registration(existing, compact)
                 item = {"id": 1 + max((m["id"] for m in items), default=0), "name": name,
                         "target": str(target), "evidence": str(evidence), "status": status, "critical": critical}
+                if refs is not None:
+                    item["refs"] = refs
                 if compact:
                     item["_label_from_target"] = True
                 if parent is None:
@@ -131,7 +153,7 @@ HARNESS_FILES = {
                 self._write(data)
                 return _registration(item, compact)
 
-            def revise(self, milestone, *, reason, name=None, target=None, evidence=None):
+            def revise(self, milestone, *, reason, name=None, target=None, evidence=None, refs=None):
                 data = self._read()
                 item = find_milestone(data, milestone)
                 if item is None:
@@ -140,6 +162,10 @@ HARNESS_FILES = {
                     raise ValueError("describe the observation that changed the plan")
                 changes = {k: str(v) for k, v in dict(name=name, target=target, evidence=evidence).items()
                            if v is not None and str(v) != item.get(k)}
+                if refs is not None:
+                    resolved = self._refs(refs)
+                    if resolved != item.get("refs"):
+                        changes["refs"] = resolved
                 if changes:
                     if "name" in changes:
                         item.pop("_label_from_target", None)
@@ -151,11 +177,11 @@ HARNESS_FILES = {
                     data.setdefault("notes", []).append({"milestone_id": item["id"], "reason": reason.strip(),
                                                          "previous": previous, "changes": changes})
                     item.update(changes)
-                    if "target" in changes or "evidence" in changes:
+                    if changes.keys() & {"target", "evidence", "refs"}:
                         item.pop("acceptance", None)
-                    if item["status"] == "completed" and ("target" in changes or "evidence" in changes):
-                        item["status"] = "active"
-                        data["next_id"] = item["id"]
+                        if item["status"] == "completed":
+                            item["status"] = "active"
+                            data["next_id"] = item["id"]
                     if data["next_id"] == item["id"]:
                         data["next"] = item["name"]
                     self._write(data)
@@ -177,7 +203,7 @@ HARNESS_FILES = {
                         affected.append(item)
                 reopened = [item["id"] for item in affected]
                 if reopened:
-                    notice = emit("plan.recheck", {"ids": reopened}) or {}
+                    notice = self._emit("plan.recheck", {"ids": reopened}) or {}
                     detail = {"reason": reason.strip()}
                     if "step" in notice:
                         detail["step"] = notice["step"]
@@ -207,8 +233,10 @@ HARNESS_FILES = {
                 if status == "completed" and item.get("critical", True):
                     previous = item.get("acceptance") or {}
                     if item.get("recheck") or item["status"] != "completed" or previous.get("verdict") != "approved":
-                        decision = emit("milestone.accept", {"milestone": dict(item), "goal": data.get("goal", ""),
-                                                            "claim": str(claim or note), "panels": panels})
+                        decision = self._emit("milestone.accept", {
+                            "milestone": dict(item), "goal": data.get("goal", ""),
+                            "claim": str(claim or note), "panels": panels,
+                        })
                         if not isinstance(decision, dict) or decision.get("verdict") not in (
                             "approved", "insufficient_evidence", "not_met"
                         ):
@@ -242,7 +270,7 @@ HARNESS_FILES = {
                     data["next"], data["next_id"] = item["name"], item["id"]
                 self._write(data)
                 if capture and (status == "completed" or issue):
-                    checkpoint = emit("plan.mark", {
+                    checkpoint = self._emit("plan.mark", {
                         "plan": data, "milestone": dict(item), "goal": data.get("goal", ""),
                         "name": item["name"], "status": status, "issue": issue,
                         "target": item.get("target", ""), "evidence": item.get("evidence", ""),
@@ -279,6 +307,7 @@ HARNESS_FILES = {
         import json
         from collections import deque
         from pathlib import Path
+        from . import events
         from .events import emit, plan_snapshot
         from .plan import Plan
         from .status import find_milestone
@@ -309,14 +338,15 @@ HARNESS_FILES = {
 
             def check_result(self, milestone, result, *, arm=None, observation=""):
                 """Check an action's return values locally and record its outcome without approving the milestone."""
-                if self._action is None and self.path == _PATH:
+                primary = events.primary(self.path, _PATH)
+                if self._action is None and primary:
                     for previous, row in reversed(_automatic):
                         if previous is result and milestone in (row["milestone_id"], row["milestone"]) and (
                             arm is None or arm == row.get("arm")
                         ):
                             return dict(row)
                 row = self._check_result(milestone, result, arm)
-                if self._action is not None:
+                if self._action is not None and primary and "milestone_id" in row:
                     _automatic.append((result, dict(row)))
                 return row
 
@@ -400,6 +430,11 @@ HARNESS_FILES = {
             def _append(self, record, *, capture, panels=None):
                 if self._action is not None:
                     record["action"], record["step"], record["call_index"] = self._action
+                # A scratch log cannot attest to, or update, an episode milestone.
+                if events._scene is not None and not events.primary(self.path, _PATH):
+                    record.pop("plan_status", None)
+                    self._log(record)
+                    return record
                 plan = plan_snapshot()
                 ref = record["milestone"]
                 item = find_milestone(plan, ref)
@@ -439,14 +474,17 @@ HARNESS_FILES = {
                         "repeat only the check with its integer id. "
                         "Do not repeat the motion to fix this reference."
                     )
-                with self.path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
+                self._log(record)
                 if capture:
                     checkpoint = emit("verify.check", {"record": dict(record),
                                                          "plan": plan})
                     if checkpoint is not None:
                         record["checkpoint"] = checkpoint
                 return record
+
+            def _log(self, record):
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
 
             def recent(self, n=5):
                 lines = [line for line in self.path.read_text(encoding="utf-8").splitlines()
@@ -469,8 +507,7 @@ def seed_workspace(workspace: Path) -> list[str]:
 
 
 ROLE = """\
-You control a dual-arm robot. Follow the task card to complete the user's
-goal, respecting its constraints and required final state.
+You control a dual-arm robot. Follow the task card and its constraints.
 
 # Workflow
 
@@ -482,76 +519,79 @@ import harness
 plan, verify = harness.Plan(), harness.Verify()
 ```
 
-1. Read the task card and inspect the opening views and any demonstration.
-2. Set the goal and plan milestones before moving.
-3. Select a skill, act and check the result. Stop for a new view whenever
-   the next decision depends on it.
-4. Verify each outcome. Revise the plan if the scene changes.
-5. Finish once all milestones are approved and the final state holds."""
+1. Inspect the scene and any demo. Register objects and plan milestones before moving.
+2. Choose a skill, act and check results. Pause when you need a new view.
+3. Revise as needed. Finish when all outcomes are approved and still hold."""
 
 PLANNING_GUIDE = """\
 # Demonstrations
 
-Study hand coordination, support and release in the attached grid, if any.
-Skip lookup when the task card says no demo is available.
-Measure poses in the live scene.
+Study coordination, support and release. Measure poses in the live scene.
 
 ## Demo API
 
-- `robo.demo()` retrieves the grid and gripper events on demand. Reuse an
-  attached grid. If `available=False`, plan from live observations.
-- Examples start at 1, frames at 0. Choose either `robo.demo(frames=selected_frames)`
-  or an inclusive start/end/count range (default count 6). Both allow up to 8 frames.
+- Reuse any attached grid. Otherwise `robo.demo()` gets the grid and gripper events
+  on demand. Skip if unavailable.
+- Examples start at 1, frames at 0. Use `robo.demo(frames=selected_frames)`
+  or inclusive start/end/count (default 6, max 8).
+
+## Scene objects
+
+Register visible objects once with `ids = robo.objects(labels)`. Reuse IDs across
+changes. Add only new objects. Bind aliases with `robo.objects(aliases={label: obj})`.
+Use `f'{obj}/part'` for separate protection boxes.
+
+Before acting or replanning, call `robo.observe` only for relevant changes.
+Give the current camera as evidence. Use stable one-word tags for orientation
+and relation=(predicate, other_id). Visibility is visible/partial/hidden.
+Set changed=True for a visible shift or rotation, uncertain=True if unclear.
+`robo.memory(obj)` shows facts and recent operations.
 
 # Milestones
 
-A milestone is an observable outcome that marks progress toward the task goal.
+A milestone is an observable outcome.
 
 ## Goal and milestones
 
-Call `plan.set_goal(goal)`. Break the goal into milestones. Keep measurements
-in Python. Combine independent outcomes only when the same evidence confirms both.
+Call `plan.set_goal(goal)`. Break the goal into milestones. Combine only independent
+outcomes proven together. Link each goal to objects or desired relations with
+`refs=[obj]` or `refs=[(obj, relation, other)]`. Arms use `'@left'`, `'@right'`.
 
-- `id` is assigned by the plan and stays the same across revisions.
-- `target` states what must be true.
-- `evidence` describes what you would observe to confirm the target.
-- Keep each required distance and its units in its own outcome. After release
-  and withdrawal, check for shifts. For bounded gaps, measure the actual edges
-  with `approach_gap` at the current step. The reviewer can reuse that result.
+- `id` stays fixed.
+- `target` states the desired result.
+- `evidence` describes how to verify it.
+- Keep each distance and units in its own outcome. Check for shifts after release
+  and withdrawal. Measure bounded gaps between actual edges with `approach_gap`
+  at the current step for review.
 - `status` is `pending`, `active` or `completed`.
 
 Report the initial list once, then only changed milestones by ID and status.
 
 ## Verify outcomes
 
-The reviewer sees the current overview and must approve each milestone.
-Show before and after views for changes, ordered frames for sequences, counts
-or crossings. Attach 1–6 previously shown views with `panels`, e.g.
-`panels=[dict(camera='cam_head', step=s)]`. A missing view prevents review.
+The reviewer sees the current overview. For changes show before and after.
+For order, counts or crossings show the sequence. Attach 1–6 previously shown views
+with `panels`, e.g. `panels=[dict(camera='cam_head', step=s)]`.
 
 ## Update the plan
 
-Changing a target or its evidence criteria clears approval and reopens a completed
-milestone under the same ID. For a fresh review of the same criteria, reopen
-the outcome and submit new observations.
+Changing target, evidence criteria or refs reopens the outcome for review.
 
 ## Milestone API
 
 - `plan.set_goal(goal)` records the goal.
-- `mid = plan.add_milestone(target=target, evidence=evidence)["id"]` registers
-  one outcome. Add `before=existing_id` to insert a prerequisite.
-- `plan.show(compact=True)` lists each milestone's four fields.
+- `mid = plan.add_milestone(target=target, evidence=evidence, refs=refs)["id"]`
+  Add `before=existing_id` for a prerequisite.
+- `plan.show(compact=True)` lists milestones and refs.
 - `plan.set_next(mid)` selects an unfinished milestone for subsequent actions.
 - `verify.check(mid, ok=True, evidence=claim, panels=panels)`
-  Args  Pass a bool. `ok=True` requests review. `ok=False` reports an unmet or lost
-  outcome. Describe what you saw in `claim`. Panels are optional.
-  Returns  Check `result["plan_status"] == "completed"`. `result["ok"]` may be
-  None for insufficient evidence or an already completed outcome.
+  Describe observations in `claim`. Panels are optional. `ok=True` requests review,
+  `ok=False` reports failure or loss. Check `result["plan_status"] == "completed"`.
+  `result["ok"]` can be None.
 - `verify.recent(n=5)` returns recent checks.
-- `plan.recheck(ids, reason=reason)` reopens affected outcomes and selects
-  the first reopened ID.
-- `plan.revise(mid, reason=reason, target=target, evidence=evidence)` takes
-  a reason and only the fields that changed."""
+- `plan.recheck(ids, reason=reason)` selects the first reopened ID.
+- `plan.revise(mid, reason=reason, target=target, evidence=evidence, refs=refs)`
+  Give a reason and only changed fields."""
 
 
 def build_harness_prompt(base_prompt: str, *, definitions: str = "") -> str:

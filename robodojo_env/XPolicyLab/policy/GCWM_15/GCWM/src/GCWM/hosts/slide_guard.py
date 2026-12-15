@@ -90,12 +90,14 @@ class Stroke:
                 report["center"] = updated["center"]
                 report["size"] = updated["size"]
         if "center" not in report:
-            report["next"] = self.recovery()
+            report["next"] = self.recovery(primitives)
         result["slide"] = report
         return result
 
-    def recovery(self):
-        if self.status in ("drift", "stalled") or not self.completed:
+    def recovery(self, primitives=None):
+        catalog = getattr(getattr(primitives, "_scene_memory", None), "catalog", None)
+        if (self.status in ("drift", "stalled") or not self.completed
+                or (catalog is not None and not catalog.lookup(self.name))):
             return "Back away and re-establish contact."
         return (f"Remeasure with robo.locate({self.name!r}) in two agreeing views, or back away "
                 "and re-establish contact. A protect update alone cannot verify a slide.")
@@ -139,7 +141,17 @@ class Stroke:
 def observe_location(primitives, scene, result):
     """Called only on the host's live locate result, never a caller-supplied box."""
     label = result.get("text_prompt", "").strip().casefold()
-    candidates = [s for name, s in primitives._slides.items() if name.casefold() == label]
+    catalog = getattr(getattr(primitives, "_scene_memory", None), "catalog", None)
+    if catalog is None:
+        candidates = [s for name, s in primitives._slides.items() if name.casefold() == label]
+    else:
+        # SAM sees a visual label even for locate("O1"). Resolve identity here
+        # only. Contact and continuation still require the exact obstacle key.
+        oid = catalog.lookup(label)
+        if not oid:
+            return
+        candidates = [s for name, s in primitives._slides.items()
+                      if name in scene["obstacles"] and catalog.lookup(name) == oid]
     if len(candidates) == 1:
         stroke = candidates[0]
         previous = scene["obstacles"].get(stroke.name)
@@ -218,7 +230,8 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     if float(contact["start"]) > 0 and (not continuing or layout is not None):
         return None, None
     if layout is None and not continuing and withdrawing(
-            arm, start, targets, spans[arm], box, joint_feedback=measured, prior=prior if same_edge else None):
+            arm, start, targets, spans[arm], box, joint_feedback=measured,
+            prior=prior if same_edge else None):
         return None, None
     if layout is not None:
         delta = np.asarray(row["shift_xy"])
@@ -240,7 +253,8 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
             sweep.update(clear=False, blockers=[issue.details["arm"] + "_" + issue.details["body"]])
         return None, issue
     if same_edge and not prior.matches_box(box):
-        return None, f"Slide of {name!r} not verified ({prior.status}). {prior.recovery()}"
+        advice = prior.recovery(primitives)
+        return None, f"Slide of {name!r} not verified ({prior.status}). {advice}"
     if layout is not None:
         return None, None
     # Start a new trial when changing contact side or direction. One
@@ -267,5 +281,6 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
         if not sweep["clear"]:
             return None, _blocked(name, sweep)
         previous = position
-    pose = (prior.pose if prior is not None else None) or SlidePose(tuple(box["size"]), box["margin"])
+    pose = (prior.pose if prior is not None else None) or SlidePose(
+        tuple(box["size"]), box["margin"])
     return Stroke(name, arm, initial, center, motion[:2], measured, pose=pose), None

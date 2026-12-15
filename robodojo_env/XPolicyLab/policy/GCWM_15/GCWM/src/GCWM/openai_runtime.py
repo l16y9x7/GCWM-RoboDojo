@@ -1122,6 +1122,8 @@ def run_openai_agent(
             if release:
                 context["release_evidence"] = release
             memory = getattr(robo._ledger, "memory", None)
+            if item.get("refs") and memory is not None:
+                context["scene"] = memory.review_context(item["id"])
             risk = (memory.pose_risk(item["id"], target=item.get("target"))
                     if memory is not None else None)
             pose = pose_review(item, risk, step, cameras)
@@ -1261,6 +1263,9 @@ def run_openai_agent(
             # action may belong to a different hand or an earlier milestone.
             plan = after if stall else reviewed_plan(review_result, step, before, after, records)
             milestone_id = plan.get("milestone_id")
+            if scene := ledger.memory.review_context(milestone_id):
+                scene["release_checks"] = arm_toolkit.robo._release_check_summary()
+                plan = dict(plan, scene=scene)
             data = dict(images).get(label)
             if stall:
                 if milestone_id != stall["milestone_id"]:

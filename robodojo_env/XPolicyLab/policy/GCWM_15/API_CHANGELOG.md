@@ -1,16 +1,46 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-15 · v120（v10.20） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-15 · v121（v10.21） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## v121 · 2026-12-15 · 物体身份与里程碑
+
+v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一物体的记录分散。现在 `play_episode` 为每局建立独立的物体清单，绑定主计划和审核记录。先声明物体，再用 `refs` 把目标关联到物体或双手。缺少清单或里程碑时，运动在发往后端前被拒绝。未绑定图谱的旧记录仍可按旧方式回放。
+
+图谱归档 `scene_memory.json` 中，`entities` 与 `aliases` 记录名称，`goals` 记录目标、引用及验收状态，决策中的 `milestone_refs` 保留调用时的对象关系。仅已完成且审核结论为 `approved` 的目标记为获批。另修复了[零步拒绝后丢失尖端几何](#robo-set_gripper)和[重复清理尖端破坏撤离记录](#robo-held_tip)。
+
+新增 `held_tip_clear` 事件，记录所属手、物体、抓持周期及撤离参照是否保留。`zero_step_refusal` 记录已确认的零步拒绝，重复原因按当前物理状态和同一只手的抓持周期计数。`verified_exits` 由执行层在实测撤离后提供，若夹爪尚未全开，本轮反馈单独提示该状态。历史记录不授予执行权限。
+
+<a id="robo-objects"></a>
+
+### `robo.objects`
+
+`robo.objects(names=(), *, aliases=None) -> dict`
+
+- **v121**　传单个名称或名称列表登记物体，返回本局全部主名称到稳定编号的字典副本。省略参数可查询，后续追加不重排。匹配时忽略大小写、空白、下划线和连字符。同类物体需各用可区分的名称。编号由框架分配。
+- `aliases={别名: 主名称或编号}` 可绑定同批新登记的物体。别名不另分配编号。拒绝空名、保留编号作新名称、包含 `@` 或斜线的名称以及跨物体的别名冲突。仅在保护盒名称中用 `物体/部件` 表示独立几何。邻近、名称相似或重叠均不能自行合并物体。
+- **回归约束**　重复登记不增号，别名冲突整批回滚，新局清空。缺少有效计划时不得动手。见 [`test_declared_names_are_stable_and_distinct`](GCWM/tests/test_scene_catalog.py)、[`test_invalid_alias_rolls_back_entire_batch`](GCWM/tests/test_scene_catalog.py)、[`test_play_episode_requires_scene_refs_and_resets_between_runs`](GCWM/tests/test_scene_play.py)。
+
+<a id="robo-observe"></a>
+
+### `robo.observe`
+
+`robo.observe(name: str, *, evidence: str, orientation=None, relation=None, visibility=None, changed=False, uncertain=False, step=None) -> dict`
+
+- **v121**　两帧回放中，模型把变化留在工作区，图谱只记录计划。现在可用已有 ID、主名称或别名登记视觉变化。`evidence` 取当前步已送达的相机名。`step` 默认当前步。主要空间关系用 `(关系, 对方编号)`，可见性为 `visible`、`partial` 或 `hidden`。只填有变化的项，存疑时标 `uncertain=True`。
+- `visual/<ID>/<字段>` 保存来源、步号和 `reported` 或 `uncertain` 状态。主要关系可从两端查询。返回 `object_id`、`snapshot_id`、`conflicts`、`invalidated`。用稳定的单词标签表示姿态和关系。标签冲突、关系对象改变时提醒复核。观察到移动或旋转时传 `changed=True`，即便没有旧标签也会把物理动作前的几何标为待复测。同义长句不作自动语义比较，遮挡不删除物体。
+- **回归约束**　拒绝未登记对象、旧帧和未送达相机。视觉描述不得批准验收、改变抓持或撤离状态、移除碰撞保护。见 [`test_observe_requires_delivered_current_camera`](GCWM/tests/test_visual_reports.py)、[`test_observe_relation_uses_existing_ids`](GCWM/tests/test_visual_reports.py)、[`test_visual_conflict_preserves_protection_until_fresh_measurement`](GCWM/tests/test_scene_graph.py)。
 
 ## v120 · 2026-12-15 · GCWM-Mem 动态场景记忆
 
 此前几何编辑会清空同一起点受阻的提示，持物复核集中在动作端点。本版将单局物体、关系、观测、快照和决策关联起来。每次预检或执行记录当时可见的关系，单局结束归档 `scene_memory.json`。新增两个可选 Python 接口。固定提示和已有方法签名不变。
 
 **2026-12-15 · v120 Bug 修复**　补充保护原先只在定位后生成，Insert 工作手未监测夹距，姿态复核接受了不能区分正反面的描述，完整搬运预检与预接近检查各自判定。以下相关接口追加了修复后的约束。保持原公开签名和固定 Prompt。
+
+<a id="robo-memory"></a>
 
 ### `robo.memory`
 
@@ -20,7 +50,13 @@
 
 **v120 Bug 修复**　旧范围内的中心偏差也可能影响贴边路线。两台不同相机、当前步、带误差的自拟合结果可以触发同一物体的边界对照。位移必须超过保护余量和误差，并满足尺寸及高度条件。图谱将对照记录在 `boundary/<名称>`。缺少误差、相机重复或误差覆盖差异时不改变路线判定。见 [`test_uncertain_candidates_do_not_change_collision_geometry`](GCWM/tests/test_scene_memory.py)。
 
+**v121**　按对象身份查找相关事实与目标。正式运行中 `proxies` 只能关联归属相同的已有保护盒，不能借此转移别的物体的几何。在 [`robo.objects`](#robo-objects) 登记别名，在 [`robo.protect`](#robo-protect) 声明部件。
+
+有操作记录时，`operations` 按时间顺序返回截至该快照的最近六条记录。零步拒绝保留记录，释放进度不变。无异常且经实测确认撤离的手可结束 `releasing`，记为 `withdrawn`。只有实测全开才记为 `fully_open`。见 [`test_refusal_has_history_but_does_not_change_progress`](GCWM/tests/test_scene_graph.py)、[`test_dispute_wins_over_release_progress`](GCWM/tests/test_scene_graph.py)、[`test_verified_exit_and_final_open_belong_to_the_same_graph_object`](GCWM/tests/test_release_cleanup.py)。
+
 **回归约束**　新证据不能改写旧决策。别名只用于关系和冲突归属，历史读取与当前证据分开记录。见 [`test_snapshots_and_decisions_are_causal`](GCWM/tests/test_scene_memory.py) 和 [`test_explicit_proxy_and_custom_fit_are_advisory`](GCWM/tests/test_scene_memory.py)。
+
+<a id="robo-preview_transport"></a>
 
 ### `robo.preview_transport`
 
@@ -93,9 +129,9 @@
 | 范围 | 接口 |
 | --- | --- |
 | 抓取与释放 | [`move_to`](#robo-move_to) · [`move_both`](#robo-move_both) · [`set_gripper`](#robo-set_gripper) · [`grasp_check`](#robo-grasp_check) · [`contact_check`](#robo-contact_check) · [`wait`](#robo-wait) · [`hold`](#robo-hold) · [`transfer`](#robo-transfer) · [`handoff`](#robo-handoff) |
-| 预检、布局与回零 | [`preview_both`](#robo-preview_both) · [`preview_routes`](#robo-preview_routes) · [`preview_layouts`](#robo-preview_layouts) · [`preview_focus`](#robo-preview_focus) · [`preview_history`](#robo-preview_history) · [`preview_home`](#robo-preview_home) · [`home`](#robo-home) |
+| 预检、布局与回零 | [`preview_both`](#robo-preview_both) · [`preview_routes`](#robo-preview_routes) · [`preview_transport`](#robo-preview_transport) · [`preview_layouts`](#robo-preview_layouts) · [`preview_focus`](#robo-preview_focus) · [`preview_history`](#robo-preview_history) · [`preview_home`](#robo-preview_home) · [`home`](#robo-home) |
 | 接触测量与插入 | [`contact_view`](#robo-contact_view) · [`approach_gap`](#robo-approach_gap) · [`held_tip`](#robo-held_tip) · [`insert`](#robo-insert) |
-| 场景与负载 | [`scene`](#robo-scene) · [`protect`](#robo-protect) · [`unprotect`](#robo-unprotect) · [`payload`](#robo-payload) · [`clear_payload`](#robo-clear_payload) |
+| 场景与负载 | [`objects`](#robo-objects) · [`memory`](#robo-memory) · [`scene`](#robo-scene) · [`protect`](#robo-protect) · [`unprotect`](#robo-unprotect) · [`payload`](#robo-payload) · [`clear_payload`](#robo-clear_payload) |
 | 观测与定位 | [`task`](#robo-task) · [`state`](#robo-state) · [`demo`](#robo-demo) · [`image`](#robo-image) · [`show`](#robo-show) · [`artifact`](#robo-artifact) · [`sim_frames`](#robo-sim_frames) · [`inspect_views`](#robo-inspect_views) · [`intrinsics`](#robo-intrinsics) · [`camera_meta`](#robo-camera_meta) · [`segment`](#robo-segment) · [`locate`](#robo-locate) · [`back_project`](#robo-back_project) · [`project`](#robo-project) · [`intersect_plane`](#robo-intersect_plane) · [`triangulate`](#robo-triangulate) · [`check_projection`](#robo-check_projection) |
 | 计划与验收 | [`plan.set_goal`](#plan-set_goal) · [`plan.add_milestone`](#plan-add_milestone) · [`plan.show`](#plan-show) · [`plan.set_next`](#plan-set_next) · [`plan.revise`](#plan-revise) · [`plan.recheck`](#plan-recheck) · [`plan.mark`](#plan-mark) · [`verify.check`](#verify-check) · [`verify.check_result`](#verify-check_result) · [`verify.recent`](#verify-recent) |
 | 工具调用 | [`python`](#python) · [`finish`](#finish) · [`give_up`](#give_up) |
@@ -193,6 +229,8 @@
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+**2026-12-15 · v121**　单、双臂动作共用撤离核对。只有实际执行且满足撤离条件后，才在对应动作的记录中写入 `verified_exits` 和手臂名称。预检、清理尖端或切换目标都不能代替实测。见 [`test_redundant_tip_cleanup_needs_a_measured_exit`](GCWM/tests/test_release_cleanup.py)。
+
 **2026-12-15 · v120**　静止的持物手也监测。夹持异常归给对应抓持周期。出现 `grasp_alerts` 后需重新确认物体和接触点。
 
 - **2026-12-15 · v118 Bug 修复**　双臂执行和单臂执行沿用同一持物路径选择。显式到位容差、双持、碰撞和沿程检查继续生效。[`test_loaded_path_honours_explicit_tolerances_in_preview_and_dispatch`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_cannot_override_strict_miss_or_obstacle`](GCWM/tests/test_loaded_motion.py)。持物首选路径预检受阻时，从同一起点重查已有合格逆解和双臂同步轨迹。显式直线不改走关节摆动。全被挡时保留原碰撞原因，执行途中不切换路线。[`test_loaded_turn_retries_a_clear_branch_in_preview_and_dispatch`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_blocks_before_dispatch_when_post_also_hits_payload`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_turn_never_substitutes_a_swing_for_a_required_line`](GCWM/tests/test_loaded_motion.py)、[`test_loaded_fallback_keeps_the_other_arm_and_projects_the_next_segment`](GCWM/tests/test_loaded_motion.py)。
@@ -224,6 +262,8 @@
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+**2026-12-15 · v121**　此前张爪受阻会同时丢失尖端几何。现在仅当后端明确拒绝、环境步数与动作回包均为零、双臂状态不变且无截断或滑移告警时，保留尖端与配对参照。旧接触证据和撤离许可仍失效，重试前须重新验证支撑。回包丢失、步数不明或发生运动时不得沿用该几何。见 [`test_refused_open_preserves_geometry_but_requires_fresh_support`](GCWM/tests/test_release_cleanup.py)、[`test_refusal_must_prove_stationary_undisputed_state`](GCWM/tests/test_release_cleanup.py)。
 
 **2026-12-15 · v120**　监测对侧手。受阻中断的闭合不能推定成功。主动张爪不触发本手滑移警报。
 
@@ -435,6 +475,7 @@
 - **v107–v108** 跨轮查询本局预测通过的端点、受阻段及障碍。主控和审核均可读取。运动或场景更新后旧结果仅供参考，预测不能作为实际接触或验收证据。
 - **v109** 记录止于首个预计超差段，不推断后续段。
 - **v115 · 2026-12-13** 对带有入位诊断的失败记录，`last_reason` 最多保留 360 个字符，供下一轮查看受阻深度、所需行程及经预检的横向修正。普通原因仍上限 180。
+- **2026-12-15 · v121**　同一物体的别名和部件共享受阻记录，按 `purpose` 区分操作目的，不跨物体借用。见 [`test_aliases_share_blocked_routes_and_preserve_purpose`](GCWM/tests/test_scene_graph.py)。
 - **回归约束** 起点或场景变化后不沿用旧可行路线。[`test_start_or_scene_change_invalidates_cached_feasible_route`](GCWM/tests/test_preview_search.py)、[`test_predicted_miss_ends_history_at_the_failed_segment`](GCWM/tests/test_preview_history.py)。
 
 <a id="robo-preview_home"></a>
@@ -499,6 +540,8 @@
 
 `robo.held_tip(arm, views=None, *, step=None, clear=False, required_pairs=None) -> dict`
 
+- **2026-12-15 · v121**　部分张爪后尖端可能已自动清除。确认脱离并清除载荷后、尚未开始撤离时，对已清空的尖端再次调用 `clear=True` 不再抹去有效的撤离起点。仍须实际直退并核对净空，才能继续原位张开。仍有载荷、撤离过短、证据有争议或重新承托时继续拒绝。见 [`test_redundant_tip_cleanup_needs_a_measured_exit`](GCWM/tests/test_release_cleanup.py)、[`test_tip_cleanup_never_confers_withdrawal_authority`](GCWM/tests/test_release_cleanup.py)。
+
 - **v102、v108** 从多视角登记相对工具中心的尖端偏移，随腕姿推算尖端位置。多点配合登记 `required_pairs`，滑移后重测。
 - **v112** 同一抓持的重复登记保留失败视角、配对参照和推进进度，不延长过期的接触授权。
 - **v113** 用初始和最近可信测量检查累积漂移。矛盾时保留参照、暂停推进和松爪，复测确认滑移后重建。微调方向、增加配合点不能覆盖原有参照。
@@ -547,6 +590,8 @@
 ### `robo.protect`
 
 `robo.protect(name: str, center, size, margin: float = 0.01) -> dict`
+
+**2026-12-15 · v121**　正式运行先登记物体。整件用已登记名称、别名或编号，分盒用 `名称/部件` 或 `编号/部件`。各部件共享物体身份，独立保留几何与接触权限。正式图谱中按声明归属，停用按切片形状推断身份。见 [`test_optional_part_lookup_resolves_parent_only`](GCWM/tests/test_scene_catalog.py)、[`test_part_never_replaces_or_suppresses_whole_object_fit`](GCWM/tests/test_scene_graph.py)。
 
 **2026-12-15 · v120**　登记或拆分保护盒不会把实体标成已经移动。相符的连续分片可用于历史受阻归类。
 
@@ -715,6 +760,10 @@
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
 
+**2026-12-15 · v121**　正式运行只接受已登记的物体描述、别名或编号。传入编号时，使用对应主名称请求分割。需要新的描述时先用 `robo.objects(aliases=...)` 绑定。检测结果不会新建物体。
+
+Slide 复测可用对应整件的别名。若新测量与此前的跟随判断矛盾，立即停止继续推进。部件、邻近物体和多段归属不明的推移不能借用整件的测量。接触仍须指定原保护盒。见 [`test_slide_resolves_unique_whole_object_fit`](GCWM/tests/test_slide_scene_ids.py)、[`test_slide_alias_contradiction_revokes_followed_stroke`](GCWM/tests/test_slide_scene_ids.py)、[`test_slide_does_not_borrow_parent_or_neighbour_fit`](GCWM/tests/test_slide_scene_ids.py)、[`test_slide_rejects_ambiguous_active_strokes`](GCWM/tests/test_slide_scene_ids.py)。
+
 **2026-12-15 · v120**　多视角结果与旧整件保护盒对照。新中心超出旧范围、尺寸高度相符且位移有限时，预检和执行临时保护两处范围。单视角、估高和自拟合结果不会自动增加障碍。Slide 已确认的位移同步写入图谱。
 
 **v120 Bug 修复**　中心仍在原盒内时，符合条件的偏差也会参与沿程边界对照。复测没有结论时，最后有效的范围只供碰撞检查使用。自拟合数据不能生成独立障碍。
@@ -785,7 +834,9 @@
 
 ### `plan.add_milestone`
 
-`plan.add_milestone(name=None, *, target='', evidence='', status='pending', before=None, critical=True)`
+`plan.add_milestone(name=None, *, target='', evidence='', status='pending', before=None, critical=True, refs=None)`
+
+- **2026-12-15 · v121**　正式主计划要求非空 `refs` 列表。成员可以是已登记名称、别名、编号、`@left`、`@right` 或 `[主体, 关系描述, 客体]`。端点按身份解析，关系为非空文本，列表保序去重。缺失、未知或非法引用在写入前拒绝。重加同名前置项时，引用冲突必须用 `plan.revise` 处理。见 [`test_bound_milestones_resolve_refs_before_registration`](GCWM/tests/test_graph_harness.py)、[`test_bound_prerequisite_rejects_conflicting_refs`](GCWM/tests/test_graph_harness.py)。
 
 - **v0.9** 允许多项同时 `active`。独立结果分开验收，同一结果可由双臂共享 ID。`before` 将前置项插入原目标之前。
 - **v103** 按可观察结果拆分，顺序敏感的目标分开记录。仅在相同证据足以证明多个结果时合并。
@@ -797,6 +848,8 @@
 ### `plan.show`
 
 `plan.show(*, compact=False)`
+
+- **2026-12-15 · v121**　主计划的精简列表增加 `refs`，与无名称参数的登记结果一致。未绑定场景且无引用的旧计划仍返回四个字段。见 [`test_bound_milestones_resolve_refs_before_registration`](GCWM/tests/test_graph_harness.py)、[`test_unbinding_restores_the_legacy_summary`](GCWM/tests/test_graph_harness.py)。
 
 - **v109** `compact=True` 只列 `id`、`target`、`evidence`、`status`。无参数仍返回完整计划，保留验收记录、备注和当前项。
 - **回归约束** 插入前置项、修订目标均不得改变旧 ID。[`test_four_field_plan_keeps_ids_and_requires_approval`](GCWM/tests/test_harness.py)。
@@ -816,7 +869,9 @@
 
 ### `plan.revise`
 
-`plan.revise(milestone, *, reason, name=None, target=None, evidence=None)`
+`plan.revise(milestone, *, reason, name=None, target=None, evidence=None, refs=None)`
+
+- **2026-12-15 · v121**　省略 `refs` 保留原引用。更换对象或关系会清除旧验收，已完成项按原编号重新激活。换用解析结果相同的别名不改变状态，未知对象不会改写计划。见 [`test_revising_refs_reopens_and_replaces_approval`](GCWM/tests/test_graph_harness.py)、[`test_plan_writes_sync_verification_and_rollback`](GCWM/tests/test_graph_harness.py)。
 
 - **v0.9** 按原 ID 修订并记录原因及修改前后的字段。目标或验收条件变化会清除旧裁决，只改标签保留原验收。
 - **v109** 原已完成项修订后重开时，即使另有下一项也将该项设为当前项。

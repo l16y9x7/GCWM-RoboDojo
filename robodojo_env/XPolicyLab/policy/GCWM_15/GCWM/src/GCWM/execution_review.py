@@ -427,6 +427,7 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
         "expected_evidence": str(plan.get("milestone_evidence") or "")[:220],
         "actor_intent": intent[-700:], "recent_actions": recent_actions(records, step),
         "checks": checks[-2:], "motion_evidence": evidence[:1000], "preview_history": preview_history,
+        **({"scene": plan["scene"]} if plan.get("scene") else {}),
     }
     for m in current_measurements(records, step=step):
         if m.get("tool") != "approach_gap":

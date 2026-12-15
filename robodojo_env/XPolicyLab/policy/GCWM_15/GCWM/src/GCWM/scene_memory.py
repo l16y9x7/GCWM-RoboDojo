@@ -10,6 +10,8 @@ from copy import deepcopy
 from math import dist, isfinite
 from time import time
 
+from .scene_catalog import SceneCatalog
+
 
 def _vec(values):
     if not isinstance(values, list | tuple) or len(values) != 3:
@@ -25,6 +27,19 @@ def _box(data):
     center, size = _vec(data.get("center")), _vec(data.get("size"))
     if center and size and min(size) > 0:
         return dict(center=center, size=size, margin=float(data.get("margin", 0.01)))
+
+
+def _label(value):
+    if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 320:
+        raise ValueError("Use a single line of up to 320 characters.")
+    return " ".join(value.strip().split())
+
+
+def _tag_changed(old, new):
+    # Preserve prose as an observation. Different wording alone says nothing
+    # about physical motion. Only compare compact, machine-readable tags.
+    a, b = (text.casefold().replace("-", "_") for text in (old, new))
+    return a.isidentifier() and b.isidentifier() and a != b
 
 
 def _union(a, b):
@@ -76,6 +91,9 @@ class SceneMemory:
     def __init__(self):
         self.physical_epoch = self.step = self.geometry = 0
         self.entities = {}
+        self.catalog = None  # Legacy tool traces have no opening inventory.
+        self._goals = {}
+        self._current = None
         self.boxes = {}
         self.owners = {}
         self._removed = {}
@@ -98,10 +116,102 @@ class SceneMemory:
         self._introduced = False
         self.guards = {}
 
-    def entity(self, name):
+    def enable_graph(self):
+        if self.catalog is None:
+            self.catalog = SceneCatalog(self.entities)
+
+    def declare(self, names=(), *, aliases=None):
+        self.enable_graph()
+        old = set(self.entities)
+        known = set(self.catalog.aliases)
+        result = self.catalog.declare(names, aliases=aliases)
+        changes = {
+            "node/" + oid: dict(entity=oid, name=name, status="declared")
+            for name, oid in result.items()
+            if name not in old
+        }
+        for alias, oid in self.catalog.aliases.items():
+            if alias not in known:
+                changes["alias/" + alias] = dict(entity=oid, status="declared")
+        if changes:
+            self._write("objects", changes)
+        return result
+
+    def lookup(self, name, *, part=False):
+        if self.catalog is not None:
+            return self.catalog.lookup(name, part=part)
+        return self.entities.get(name)
+
+    def entity(self, name, *, part=False):
+        if self.catalog is not None:
+            oid = self.lookup(name, part=part)
+            if not oid:
+                raise ValueError(
+                    f"Unknown object {name!r}. Check robo.objects(). Use an existing object, "
+                    "bind a label with robo.objects(aliases={label: obj}), or declare a new object."
+                )
+            return oid
         if name not in self.entities:
             self.entities[name] = f"O{len(self.entities) + 1}"
         return self.entities[name]
+
+    def resolve_refs(self, refs):
+        if not self.entities:
+            raise ValueError("Register visible physical objects with robo.objects([...]) first.")
+        return self.catalog.resolve_refs(refs)
+
+    @staticmethod
+    def _nodes(refs):
+        return {oid for ref in refs for oid in ([ref] if isinstance(ref, str) else ref[::2])}
+
+    def sync_plan(self, plan):
+        """Goals are intentions. Only retain the review verdict as evidence of approval."""
+        if self.catalog is None:
+            return
+        goals = {}
+        for item in plan.get("milestones", ()):
+            mid = item["id"]
+            refs = self.resolve_refs(item.get("refs"))
+            goals[mid] = dict(
+                milestone_id=mid,
+                refs=refs,
+                target=item.get("target") or item["name"],
+                evidence=item.get("evidence", ""),
+                status=item["status"],
+                approved=item["status"] == "completed"
+                and (item.get("acceptance") or {}).get("verdict") == "approved",
+            )
+        changes = {
+            f"goal/M{mid}": goals.get(mid)
+            for mid in sorted(self._goals.keys() | goals.keys())
+            if self._goals.get(mid) != goals.get(mid)
+        }
+        self._current = plan.get("next_id")
+        self._goals = goals
+        if changes:
+            self._write("plan", changes)
+
+    def focus_label(self, target):
+        if self.catalog and (oid := self.lookup(target, part=True)):
+            return next(k for k, v in self.entities.items() if v == oid)
+        return target
+
+    def require_plan(self):
+        if self.catalog and (not self.entities or not self._goals):
+            raise ValueError(
+                "Before motion, call robo.objects([...]) and plan.add_milestone(..., refs=[...])."
+            )
+
+    def check_call(self, tool, kwargs, *, stateful):
+        """Reject unbound writes before they can reach the backend."""
+        if self.catalog is None:
+            return
+        if stateful:
+            return self.require_plan()
+        if tool == "scene" and kwargs.get("op") == "protect":
+            self.entity(kwargs.get("name"), part=True)
+        if tool == "locate":
+            self.entity(kwargs.get("text_prompt"))
 
     def _write(self, kind, changes, *, call=None, observed=None, **data):
         index = len(self._events) + 1
@@ -168,6 +278,7 @@ class SceneMemory:
             schema="GCWM-Mem/1",
             latest=self.version,
             entities=self.entities,
+            **({"aliases": self.catalog.aliases, "goals": self._goals} if self.catalog else {}),
             events=self._events,
             snapshots=self._changes,
             decisions=self._decisions,
@@ -184,7 +295,7 @@ class SceneMemory:
 
     def _resolve_edits(self):
         # The hints never change collision permission, attachment or measured pose.
-        if self._removed and self._written:
+        if self.catalog is None and self._removed and self._written:
             names = sorted(self._written)
             parts = [self.boxes[n] for n in names]
             possible = [oid for oid, box in self._removed.items() if _partition(parts, box)]
@@ -207,6 +318,13 @@ class SceneMemory:
     def decision(self, record, cell, scope, milestones=None):
         self._resolve_edits()
         mid, target, purpose = scope
+        if mid is None and self.catalog:
+            mid = self._current
+        selected = set(milestones.values()) if milestones else {mid}
+        linked = {m: g["refs"] for m, g in self._goals.items() if m in selected}
+        subjects = {self.lookup(target, part=True)} - {None}
+        for links in linked.values():
+            subjects.update(self._nodes(links))
         refs = set()
         historical = set(self._historical_reads)
         active = {fact["relation_id"] for fact in self._facts.values()}
@@ -216,9 +334,23 @@ class SceneMemory:
             else:
                 historical.add((version, relation))
         for key, fact in self._facts.items():
-            if key.startswith(
-                ("proxy/", "load/", "holds/", "owner/", "guard/", "support/", "boundary/")
-            ) or (target and fact.get("entity") == self.entities.get(target)):
+            if (
+                key.startswith(
+                    (
+                        "proxy/",
+                        "load/",
+                        "holds/",
+                        "owner/",
+                        "guard/",
+                        "support/",
+                        "boundary/",
+                        "operation/",
+                    )
+                )
+                or fact.get("entity") in subjects
+                or fact.get("other") in subjects
+                or (key.startswith("goal/") and fact["milestone_id"] in linked)
+            ):
                 refs.add(fact["relation_id"])
         self._decisions.append(
             dict(
@@ -227,6 +359,7 @@ class SceneMemory:
                 cell=cell,
                 milestone_id=mid,
                 assignments=dict(milestones or {}),
+                **({"milestone_refs": deepcopy(linked)} if linked else {}),
                 target=target,
                 purpose=purpose,
                 snapshot_id=self.version,
@@ -242,7 +375,9 @@ class SceneMemory:
         """Resolve actual manipulation links or an exact name, never a substring guess."""
         subjects = set(self._handled.get(mid, ()))
         if isinstance(target, str) and target not in self._inferred:
-            subjects.add(self.owners.get(target) or self.entities.get(target))
+            subjects.add(self.owners.get(target) or self.lookup(target, part=True))
+        for ref in self._goals.get(mid, {}).get("refs", ()):
+            subjects.add(ref if isinstance(ref, str) else ref[0])
         risks = [self._risks.get(mid), *(self._object_risks.get(oid) for oid in subjects)]
         return deepcopy(
             max(filter(None, risks), key=lambda r: int(r["event_id"][1:]), default=None)
@@ -265,7 +400,9 @@ class SceneMemory:
             return dict(snapshot_id=self.version, updates=list(self._notices.values())[:3])
 
     def _check_center(self, name):
-        oid = self.entities.get(name)
+        oid = self.lookup(name)
+        if not oid:
+            return
         fact = max(
             (
                 self._facts[key]
@@ -335,7 +472,10 @@ class SceneMemory:
         box = self.boxes.get(name)
         if not box:
             return
-        oid = self.entities[name]
+        oid = self.lookup(name)
+        if not oid:
+            # A part's center and size must never be compared to a whole-object fit.
+            return
         if self.guards.pop(name, None):
             changes["guard/" + name] = None
         if box.pop("recheck_offset", None) is not None or "boundary/" + name in self._facts:
@@ -343,14 +483,14 @@ class SceneMemory:
         if (
             name in self._inferred
             or self.owners.get(name) != oid
-            or sum(owner == oid for owner in self.owners.values()) != 1
+            or (self.catalog is None and sum(owner == oid for owner in self.owners.values()) != 1)
             or any(h["entity"] == oid for h in self._holds.values())
         ):
             return
         # A candidate cannot erase an unresolved multi-view conflict.
         for key in ("position/" + oid, "candidate/" + oid):
             fact = changes.get(key, self._facts.get(key))
-            if fact and fact["status"] == "unconfirmed":
+            if fact and fact["status"] in ("unconfirmed", "needs_review"):
                 fact = fact.get("prior_bounds")
             comparison = self._comparison(box, fact) if fact else None
             if comparison:
@@ -367,6 +507,13 @@ class SceneMemory:
                     )
                 return
 
+    def _fit_boxes(self, name):
+        # Keep separate obstacles and contact permissions, even for shared owners.
+        if self.catalog is None:
+            return [name]
+        oid = self.lookup(name)
+        return [n for n in self.boxes if oid and self.lookup(n) == oid]
+
     def _scene(self, record):
         k = record.kwargs
         op = k.get("op")
@@ -378,12 +525,14 @@ class SceneMemory:
             box = _box(record.summary.get("registered_box") or k)
             if not box:
                 return
-            oid = self.entity(name)
+            oid = self.entity(name, part=True)
             self.boxes[name] = box
             self.owners.setdefault(name, oid)
             if self._removed:
                 self._written.add(name)
             changes["proxy/" + name] = dict(entity=self.owners[name], status="estimated", **box)
+            if self.catalog and name not in self.entities:
+                changes["owner/" + name] = dict(entity=oid, status="declared")
             self._reconcile(name, changes)
         elif op == "unprotect" and name:
             if self.guards.pop(name, None):
@@ -399,6 +548,10 @@ class SceneMemory:
                 )
             self._written.discard(name)
             changes.update({"proxy/" + name: None, "owner/" + name: None})
+            if self.catalog and owner:
+                for other in self.boxes:
+                    if self.lookup(other) == owner:
+                        self._reconcile(other, changes)
             self._notices.pop(owner, None)
         elif op in ("payload", "clear_payload") and arm:
             self._end_edits()
@@ -427,6 +580,86 @@ class SceneMemory:
                     "robo.preview_transport(name, arm, gap_mm=..., approach=..., carry=..., "
                     "retreat=..., next_approach=...) with preview_routes segments. Geometry only."
                 )
+
+    def observe(self, name, *, evidence, orientation=None, relation=None, visibility=None,
+                changed=False, uncertain=False):
+        """Record qualitative reports separately from sensor measurements and goal edges."""
+        if self.catalog is None:
+            raise ValueError("Register visible objects with robo.objects first.")
+        oid = self.entity(name)
+        if type(uncertain) is not bool or type(changed) is not bool:
+            raise ValueError("Use booleans for changed and uncertain.")
+        if evidence not in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
+            raise ValueError("Supply the camera used for this observation.")
+        fields = {}
+        if orientation is not None:
+            fields["orientation"] = dict(value=_label(orientation))
+        if relation is not None:
+            if not isinstance(relation, (list, tuple)) or len(relation) != 2:
+                raise ValueError("Use relation=(predicate, other_object).")
+            other = self.entity(relation[1])
+            if oid == other:
+                raise ValueError("Use two distinct objects for a relation.")
+            fields["relation"] = dict(value=_label(relation[0]), other=other)
+        if visibility is not None:
+            if visibility not in ("visible", "partial", "hidden"):
+                raise ValueError("Use visible, partial or hidden.")
+            if visibility == "hidden" and (fields or changed):
+                raise ValueError("A hidden object has no visible pose or relation in this view.")
+            fields["visibility"] = dict(value=visibility)
+        if not fields:
+            raise ValueError("Supply orientation, relation or visibility.")
+
+        changes = {}
+        status = "uncertain" if uncertain else "reported"
+        conflicts = []
+        for field, data in fields.items():
+            key = f"visual/{oid}/{field}"
+            old = self._facts.get(key)
+            report = dict(entity=oid, **data, evidence=evidence, step=self.step, status=status)
+            if old and all(old.get(k) == v for k, v in report.items()):
+                continue
+            changes[key] = report
+            if field != "visibility" and old and old["status"] != "needs_review":
+                if _tag_changed(old["value"], data["value"]) or old.get("other") != data.get("other"):
+                    conflicts.append(field)
+        # Seeing a feature again disproves total occlusion in that camera only.
+        visibility_key = f"visual/{oid}/visibility"
+        last_view = self._facts.get(visibility_key, {})
+        if (visibility is None and last_view.get("value") == "hidden"
+                and last_view["evidence"] == evidence):
+            changes[visibility_key] = None
+        if changed or conflicts:
+            self._expire_reports(oid, changes, "visual change", older_only=True)
+
+        # An earlier fit can constrain collisions even after it ceases to be a
+        # usable grasp target. Only physical evidence can release that protection.
+        stale = []
+        for prefix in ("position", "candidate"):
+            key = f"{prefix}/{oid}"
+            fit = self._facts.get(key)
+            if not fit or fit["status"] not in ("measured", "candidate", "observed_motion"):
+                continue
+            source = self._events[int(fit["event_id"][1:]) - 1]
+            if not conflicts and not (changed and source["physical_epoch"] < self.physical_epoch):
+                continue
+            changes[key] = dict(
+                entity=oid, status="needs_review", reason="visual change", previous=fit["relation_id"],
+                prior_bounds=fit,
+            )
+            stale.append(prefix)
+        if changes:
+            event = self._write("visual_report", changes, entity=oid, camera=evidence, changed=changed,
+                                conflicts=conflicts, invalidated=stale)
+            if "orientation" in conflicts:
+                self._risk(None, "orientation report changed", event, oid)
+            if stale or conflicts:
+                self._notices.pop(oid, None)
+                self._notices["visual/" + oid] = dict(
+                    entity=oid, conflicts=conflicts, invalidated=stale,
+                    next="Recheck this object's pose before relying on earlier geometry.",
+                )
+        return dict(object_id=oid, snapshot_id=self.version, invalidated=stale, conflicts=conflicts)
 
     def register(self, name, proxies, center, error, cameras, step):
         """Bind proxies or candidate estimates. Neither can confirm contact or release."""
@@ -458,6 +691,10 @@ class SceneMemory:
         if not proxies and center is None:
             return self.read(name)
         oid = self.entity(name)
+        if self.catalog and any(self.owners[p] != oid for p in proxies):
+            raise ValueError(
+                "A proxy cannot change objects. Use its registered parent or remove it first."
+            )
         changes = {}
         for p in proxies:
             self._inferred.discard(p)
@@ -467,10 +704,11 @@ class SceneMemory:
             changes["candidate/" + oid] = dict(
                 entity=oid, center=center, status="candidate", cameras=list(cameras), error_mm=error
             )
-        for proxy in sorted(set(proxies).union([name])):
+        for proxy in sorted(set(proxies).union(self._fit_boxes(name))):
             self._reconcile(proxy, changes)
         self._write("registration", changes)
-        self._check_center(name)
+        for proxy in self._fit_boxes(name):
+            self._check_center(proxy)
         return self.read(name)
 
     def read(self, name, version=None):
@@ -491,17 +729,105 @@ class SceneMemory:
                 if version != "v0":
                     raise ValueError("Unknown scene snapshot.")
                 facts.clear()
-        oid = self.entities.get(name)
+        oid = self.lookup(name, part=True)
         subset = {}
         for key, fact in facts.items():
             owner = facts.get("owner/" + key[6:]) if key.startswith("proxy/") else None
-            if oid and (owner or fact).get("entity") == oid:
+            if oid and (
+                (owner or fact).get("entity") == oid
+                or fact.get("other") == oid
+                or (key.startswith("goal/") and oid in self._nodes(fact["refs"]))
+            ):
                 subset[key] = deepcopy(fact)
         reads = self._reads if version is None else self._historical_reads
         reads.update((version or self.version, v["relation_id"]) for v in subset.values())
-        return dict(
+        result = dict(
             snapshot_id=version or self.version, object_id=oid if subset else None, facts=subset
         )
+        if self.catalog and subset:
+            recent = []
+            for i in range(int(result["snapshot_id"][1:]) - 1, -1, -1):
+                snap = self._changes[i]
+                for key, fact in snap["changes"].items():
+                    if key.startswith("operation/") and fact and fact.get("entity") == oid:
+                        recent.append(dict(snapshot_id=snap["snapshot_id"], **deepcopy(fact)))
+                        self._historical_reads.add((snap["snapshot_id"], fact["relation_id"]))
+                if len(recent) >= 6:
+                    break
+            if recent:
+                result["operations"] = recent[:6][::-1]
+        return result
+
+    def review_context(self, mid):
+        """Current bindings only. Facts here never grant permission to move."""
+        if not self.catalog:
+            return {}
+        refs = self._goals.get(mid, {}).get("refs", [])
+        arms = {
+            f["arm"]: {k: f[k] for k in ("entity", "cycle", "status", "step", "opening") if k in f}
+            for key, f in self._facts.items()
+            if key.startswith("operation/")
+        }
+        ids = self._nodes(refs) | {f["entity"] for f in arms.values()}
+        ids.discard(None)
+        reports = {
+            key: {k: f[k] for k in ("entity", "other", "value", "step", "evidence", "status") if k in f}
+            for key, f in self._facts.items()
+            if key.startswith("visual/") and f["status"] != "needs_review"
+            and (f["entity"] in ids or f.get("other") in ids)
+        }
+        blocked = [
+            dict(entity=f["entity"], arm=f["arm"], reason=f["reason"], count=f["count"])
+            for key, f in self._facts.items()
+            if key.startswith("refusal/")
+            and f["epoch"] == self.physical_epoch
+            and f["entity"] in ids
+        ]
+        return dict(
+            objects={v: k for k, v in self.entities.items() if v in ids},
+            arms=arms,
+            **({"visual_reports": reports} if reports else {}),
+            **({"recent_blocks": blocked} if blocked else {}),
+        )
+
+    def refusal(self, record):
+        """Log a confirmed zero-motion refusal without overwriting grip progress."""
+        if self.catalog is None:
+            return
+        collision = record.summary.get("collision")
+        if not isinstance(collision, dict):
+            collision = {}
+        arm = collision.get("arm") or record.kwargs.get("arm")
+        if arm not in ("left", "right"):
+            return
+        hold = self._holds.get(arm, {})
+        obstacle = self.lookup(collision.get("obstacle"), part=True)
+        oid = hold.get("entity") or obstacle
+        if not oid:
+            return
+        key = f"refusal/{arm}/{oid}"
+        prior = self._facts.get(key, {})
+        issue = dict(
+            entity=oid,
+            arm=arm,
+            cycle=hold.get("cycle"),
+            obstacle=obstacle,
+            reason=str(record.summary.get("reason") or record.error)[:240],
+            epoch=self.physical_epoch,
+            tool=record.tool,
+        )
+        repeated = all(prior.get(k) == v for k, v in issue.items())
+        issue.update(step=self.step, count=prior.get("count", 0) + 1 if repeated else 1)
+        self._write("zero_step_refusal", {key: issue}, call=record.index)
+        if repeated:
+            self._notices[key] = dict(
+                entity=oid,
+                arm=arm,
+                repeated=issue["count"],
+                reason=issue["reason"],
+                motion_steps=0,
+                geometry_retained=True,
+            )
 
     def _locate(self, record, capture):
         data = record.summary
@@ -549,6 +875,7 @@ class SceneMemory:
             if bounded:
                 fact["prior_bounds"] = bounded
         if valid:
+            self._notices.pop("visual/" + oid, None)
             actual = data.get("slide_proxy") or {}
             proxy = actual.get("name")
             if proxy in self.boxes and (box := _box(actual)):
@@ -558,28 +885,47 @@ class SceneMemory:
                 )
             if "candidate/" + oid in self._facts:
                 changes["candidate/" + oid] = None
-            self._reconcile(name, changes)
+            for proxy_name in self._fit_boxes(name):
+                self._reconcile(proxy_name, changes)
         self._write("locate", changes, call=record.index, observed=observed, source_step=step)
-        self._check_center(name)
+        for proxy_name in self._fit_boxes(name):
+            self._check_center(proxy_name)
+
+    def _expire_reports(self, oid, changes, reason, *, older_only=False):
+        # A spatial relation may be affected by movement of either endpoint.
+        for key, fact in self._facts.items():
+            if (not key.startswith("visual/") or key in changes
+                    or fact["status"] == "needs_review"
+                    or oid not in (fact["entity"], fact.get("other"))
+                    or (older_only and fact["step"] == self.step)):
+                continue
+            changes[key] = dict(
+                entity=fact["entity"], status="needs_review", reason=reason, previous=fact["relation_id"],
+                **({"other": fact["other"]} if "other" in fact else {}),
+            )
 
     def _invalidate(self, oid, changes, reason):
         if not oid:
             return
         for prefix in ("position/", "candidate/", "orientation/"):
             key = prefix + oid
-            if key in self._facts and self._facts[key]["status"] != "needs_review":
+            if key in self._facts and (
+                self._facts[key]["status"] != "needs_review" or "prior_bounds" in self._facts[key]
+            ):
                 changes[key] = dict(
                     entity=oid,
                     status="needs_review",
                     reason=reason,
                     previous=self._facts[key]["relation_id"],
                 )
+        self._expire_reports(oid, changes, reason)
+        self._notices.pop("visual/" + oid, None)
         self._notices.pop(oid, None)
         for name, box in self.boxes.items():
-            if self.entities.get(name) == oid and box.pop("recheck_offset", None) is not None:
+            if self.lookup(name, part=True) == oid and box.pop("recheck_offset", None) is not None:
                 changes["boundary/" + name] = None
         for name in list(self.guards):
-            if self.entities.get(name) == oid:
+            if self.lookup(name, part=True) == oid:
                 del self.guards[name]
                 changes["guard/" + name] = None
 
@@ -603,14 +949,54 @@ class SceneMemory:
         hold = self._holds.pop(arm, None)
         if hold:
             changes = {"holds/" + arm: None, "load/" + arm: None, "support/" + arm: None}
+            self._operation(changes, arm, hold, "lost", step=step)
             self._invalidate(hold["entity"], changes, "loss")
             event = self._write("confirmed_empty", changes, arm=arm, review_step=step)
             self._risk(hold["mid"], "grasp lost", event, hold["entity"])
 
+    def tip_cleanup(self, arm, *, retained):
+        """Audit a logical cleanup without synthesizing any physical progress."""
+        if self.catalog and (hold := self._holds.get(arm)):
+            self._write(
+                "held_tip_clear",
+                {},
+                arm=arm,
+                entity=hold["entity"],
+                cycle=hold["cycle"],
+                exit_reference_retained=retained,
+            )
+
+    def _operation(self, changes, arm, hold, status, *, opening=None, holding=None, step=None):
+        if self.catalog is None:
+            return
+        changes["operation/" + arm] = dict(
+            entity=hold.get("entity"),
+            cycle=hold["cycle"],
+            arm=arm,
+            status=status,
+            step=self.step if step is None else step,
+            **({"opening": opening} if isinstance(opening, int | float) else {}),
+            **({"reported_holding": holding} if type(holding) is bool else {}),
+        )
+        key = "exit/" + arm
+        if status == "withdrawn":
+            self._notices[key] = dict(
+                arm=arm,
+                entity=hold.get("entity"),
+                cycle=hold["cycle"],
+                withdrawal="verified",
+                fully_open=False,
+            )
+        else:
+            self._notices.pop(key, None)
+
     def _motion(self, record):
         s, k = record.summary, record.kwargs
         self.step = s.get("step") if type(s.get("step")) is int else self.step
-        if record.env_steps == 0 or (record.env_steps is None and s.get("steps_used") == 0):
+        no_steps = record.env_steps == 0 or (record.env_steps is None and s.get("steps_used") == 0)
+        if no_steps and not (
+            s.get("grasp_alerts") or s.get("grasp_changes") or s.get("steps_used")
+        ):
             return
         self._end_edits()
         self.physical_epoch += 1
@@ -638,7 +1024,10 @@ class SceneMemory:
             if spec.get("gripper") == 1 and name:
                 self._disturb(name, changes)
             new_close = arm not in self._holds or record.tool == "grip" or "xyz" not in spec
-            holding = out.get("holding", s.get("holding"))
+            holding = out.get("holding", s.get("holding") if k.get("arm") == arm else None)
+            opening = out.get("opening", s.get("opening") if k.get("arm") == arm else None)
+            full = isinstance(opening, int | float) and opening >= 0.97
+            previous = self._facts.get("operation/" + arm)
             interrupted = s.get("blocked") or s.get("truncated") or s.get("reached") is False
             if (
                 spec.get("gripper") == 1
@@ -661,13 +1050,24 @@ class SceneMemory:
                     closure_stop=holding is True,
                 )
                 changes["holds/" + arm] = self._holds[arm].copy()
+                self._operation(
+                    changes, arm, self._holds[arm], "grasp", opening=opening, holding=holding
+                )
             hold = self._holds.get(arm)
+            if not hold and previous and previous["status"] == "withdrawn":
+                if arm in alerts or not record.ok or spec.get("gripper") == 1:
+                    self._operation(changes, arm, previous, "needs_review")
+                elif full and holding is not True:
+                    self._operation(
+                        changes, arm, previous, "fully_open", opening=opening, holding=holding
+                    )
             if arm in alerts or (hold and not record.ok):
                 cause = "possible grip change" if record.ok else "motion result unknown"
                 owner = hold["mid"] if hold and hold["mid"] is not None else hand_mid
                 risks.append((owner, cause, hold.get("entity") if hold else oid))
                 if hold:
                     hold["status"] = "needs_review"
+                    self._operation(changes, arm, hold, "needs_review", opening=opening)
                     changes["holds/" + arm] = hold.copy()
                     changes["load/" + arm] = dict(
                         entity=hold["entity"], status="needs_review", cycle=hold["cycle"]
@@ -688,15 +1088,38 @@ class SceneMemory:
                     or not record.ok
                 ):
                     self._invalidate(hold["entity"], changes, "held object moved or grip changed")
-                if spec.get("gripper") == -1 and record.ok:
+                if (
+                    spec.get("gripper") == -1
+                    and record.ok
+                    and arm not in alerts
+                    and not out.get("blocked")
+                ):
                     hold["status"] = "releasing"
                     changes["holds/" + arm] = hold.copy()
-                opening = out.get("opening", s.get("opening") if k.get("arm") == arm else None)
-                if (
-                    hold["status"] == "releasing"
-                    and isinstance(opening, int | float)
-                    and opening >= 0.97
-                ):
+                    self._operation(
+                        changes,
+                        arm,
+                        hold,
+                        "partial_open" if not full else "fully_open",
+                        opening=opening,
+                        holding=holding,
+                    )
+                exited = (
+                    arm in (s.get("verified_exits") or ())
+                    and record.ok
+                    and not interrupted
+                    and not out.get("blocked")
+                    and arm not in alerts
+                )
+                if hold["status"] == "releasing" and (full or exited):
+                    self._operation(
+                        changes,
+                        arm,
+                        hold,
+                        "fully_open" if full else "withdrawn",
+                        opening=opening,
+                        holding=holding,
+                    )
                     self._holds.pop(arm, None)
                     changes["holds/" + arm] = None
                     changes["load/" + arm] = None
@@ -716,19 +1139,20 @@ class SceneMemory:
             name = slide["object"]
             self._disturb(name, changes)
             oid = (
-                self.entity(name)
+                self.entity(name, part=True)
                 if name in self._inferred
-                else self.owners.get(name) or self.entity(name)
+                else self.owners.get(name) or self.entity(name, part=True)
             )
             self._invalidate(oid, changes, "slide")
             self._handled_object(mid, oid)
             if slide.get("status") == "followed" and _vec(slide.get("center")):
-                changes["position/" + oid] = dict(
-                    entity=oid,
-                    center=slide["center"],
-                    status="observed_motion",
-                    yaw_delta_deg=slide.get("yaw_deg"),
-                )
+                if self.catalog is None or self.lookup(name) == oid:
+                    changes["position/" + oid] = dict(
+                        entity=oid,
+                        center=slide["center"],
+                        status="observed_motion",
+                        yaw_delta_deg=slide.get("yaw_deg"),
+                    )
                 if name in self.boxes and _vec(slide.get("size")):
                     box = dict(
                         self.boxes[name], center=_vec(slide["center"]), size=_vec(slide["size"])
@@ -778,10 +1202,17 @@ class SceneMemory:
                 )
             elif record.tool in ("approach_gap", "contact_check", "grasp_check"):
                 data = record.summary
+                hold = self._holds.get(data.get("arm", record.kwargs.get("arm")))
+                subject = (
+                    dict(entity=hold["entity"], cycle=hold["cycle"])
+                    if self.catalog and hold and record.tool == "contact_check"
+                    else {}
+                )
                 self._write(
                     record.tool,
                     {},
                     call=record.index,
+                    **subject,
                     measurement={
                         key: deepcopy(data[key])
                         for key in (

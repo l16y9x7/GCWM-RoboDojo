@@ -2541,7 +2541,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
         "right=dict(xyz=[0.25, 0.0, 0.95], pitch=45))"
         if paired else "robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)"
     )
-    cell = ("import harness\np = harness.Plan()\np.add_milestone('approach', target='gripper reaches approach pose')\n"
+    registration = ("import harness\np = harness.Plan()\nrobo.objects(['the cube'])\n"
+                    "p.add_milestone('approach', target='gripper reaches approach pose', refs=['the cube'])\n")
+    cell = (registration +
             f"seen = robo.locate('the cube')\nmoved = {motion}\nprint(seen.found, moved.reached)\n")
     if paired:
         cell += "assert moved.reached and moved.left.reached and moved.right.reached\n"
@@ -2560,6 +2562,9 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
                 assert body["model"] == "some-model"  # No review override: follow the actor.
                 assert [m["role"] for m in body["messages"]] == ["system", "user"]
                 context = json.loads(body["messages"][1]["content"][0]["text"])
+                if "actor_claim" in context:
+                    assert context["milestone"]["refs"] == ["O1"]
+                    assert context["scene"]["objects"] == {"O1": "the cube"}
                 verdict = json.dumps({"verdict": "approved", "reason": "Gripper is at the approach pose."}
                                      if "actor_claim" in context else
                                      {"approved": True, "reason": "The obstruction prevents further progress."})
@@ -2642,6 +2647,7 @@ def test_an_episode_under_the_adapter_runs_the_real_loop(monkeypatch, tmp_path, 
     ]
     assert turn["ok"] is True and turn["moved"] is True
     # the next episode of the same server: SAM3 is the one already loaded
+    replies.append(reply("python", {"code": registration}, "setup"))
     replies.append(reply("give_up", {"reason": "An obstruction blocks the remaining work."}, "c3"))
     second_identity = {"policy_session_id": "session_second"}
     _deploy().eval_one_episode(TaskEnv(scene, step_lim=200), Client(model, identity=second_identity))
@@ -2735,7 +2741,9 @@ def test_a_trial_the_client_ends_is_wrapped_up_without_another_request(monkeypat
     from GCWM.hosts import sam3_local
 
     scene = DepthScene([CUBE])
-    cell = "moved = robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)\nprint(moved.reached)\n"
+    cell = ("import harness\nrobo.objects(['cube'])\n"
+            "harness.Plan().add_milestone(target='approach', refs=['cube'])\n"
+            "moved = robo.move_to([0.25, 0.0, 0.95], arm='right', pitch=45)\nprint(moved.reached)\n")
     call = {"name": "python", "arguments": json.dumps({"code": cell})}
     message = {
         "role": "assistant",
