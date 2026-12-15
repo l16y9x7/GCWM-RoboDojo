@@ -238,6 +238,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-16 · v122 迭代 15**　同一末路点跟踪补偿保留首次下发前的关节读数。实测已跨过原接触起点时，从该起点重新检查剩余扫掠。原预检、首次下发及其他物体的保护不变。见 [`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 11**　分段接近的前置点实际到位后，用同一步腕图检查预期夹持中心是否落在可疑边缘。命中时在动作摘要和图谱提示复测，缺图或歧义时不提示，不新增闭爪许可或运动拦截。见 [`test_staged_view_hint_expires_without_granting_closure`](GCWM/tests/test_entry_view.py)、[`test_wrist_edge_across_entry_centre_is_advisory`](GCWM/tests/test_entry_view.py)。
 
 - **2026-12-16 · v122**　沿撤离方向实测退距已足、仅更严位置目标未达时保留原未到位和暂停，同时记录已退离。碰撞、夹距或角度异常、端点不可信时保留保护。见 [`test_measured_clearance_survives_position_miss`](GCWM/tests/test_verified_retreat.py)、[`test_only_verified_position_miss_can_end_release`](GCWM/tests/test_verified_retreat.py)。
@@ -275,6 +276,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-16 · v122 迭代 15**　同一关节目标重试时只核对获准接触的一侧，检查关节进度、腕姿与 TCP 剩余行程。切换路点清空起始参照。保持臂、交接、超调、停滞及新障碍不能借用进度。见 [`test_settle_progress_is_local_to_the_contact_arm`](GCWM/tests/test_contact_settling.py)、[`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122 迭代 14**　初次试推被拒后，若重复的开闭命令与上次设定一致，且实测关节已到对应端点，允许用 KEEP 生成退开、重新接近和试移的候选。原请求仍拒绝，三段只做预检。无实测、指令不明、夹持监测中或仍需改变夹距时不做转换。见 [`test_slide_setup_requires_independent_stop_evidence`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-16 · v122 迭代 13**　接近到位仍可能离物体太远。首次 Slide 遇到这种零步拒绝时，沿用原有三段预检，通过后在当轮反馈中提供 `slide_setup`。保留暂停和零派发，实际接触和跟随须分别确认。变更场景会撤销建议。见 [`test_explicit_slide_setup_after_short_approach`](GCWM/tests/test_slide_motion.py)。
 
@@ -666,6 +668,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
 
+- **2026-12-16 · v122 迭代 15**　带载首段预检通过且尖端仍在入口外时，沿当前轴投影手指保护包络。若更深处可能碰到登记障碍，返回 `deeper_stroke_warning`，提醒核对实际所需深度。投影不决定目标深度、可达性或接触许可。每个路点的跟踪补偿共用实测接触进度复核。见 [`test_shallow_insert_reports_deeper_finger_risk_without_authorizing_contact`](GCWM/tests/test_insertion_preview.py)、[`test_finger_overlap_uses_world_axis_and_registered_bounds`](GCWM/tests/test_insertion_preview.py)、[`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122**　预测值不充当独立对齐证据。允许可信尖端配合当前接触证据分段操作。若碰撞后缩小障碍，预检与执行均复查原外廓。见 [`test_projected_insert_cannot_verify_alignment`](GCWM/tests/test_projection_provenance.py)、[`test_registered_tip_and_real_contact_can_advance`](GCWM/tests/test_projection_provenance.py)。
 
 **2026-12-15 · v120**　工作手沿用尖端及通道检查，同时监测对侧持物手。发生夹持异常后要求复核接触。

@@ -581,6 +581,41 @@ def _segment(index, count):
     return index / count, (index + 1) / count
 
 
+def _settle_progress(interval, contact, origin, state, target):
+    """A retry of the same waypoint can already be inside its contact window.
+
+    Keep the first live sweep's origin until the target changes. Only credit
+    measured travel of the named arm. The remaining sweep still has to pass.
+    """
+    if not origin or not contact or contact["obstacle"] in ("left_payload", "right_payload"):
+        return interval
+    lo, hi = interval
+    arm, onset = contact["arm"], float(contact["start"])
+    if arm not in origin or not lo < onset < hi:
+        return interval
+    start = np.asarray(origin[arm])
+    delta = np.subtract(target[arm], start)
+    current = np.asarray(_joints(state, arm))
+    # Every joint must have passed the boundary without overshoot. A stalled
+    # joint cannot borrow progress from another joint or a faster partner.
+    fraction = (onset - lo) / (hi - lo)
+    boundary = start + delta * fraction
+    if not np.all((current - boundary) * (target[arm] - current) >= 0) or delta @ delta <= 1e-18:
+        return interval
+    u = float((current - start) @ delta / (delta @ delta))
+    expected = _pose_of(arm, start + u * delta)
+    measured = _pose_of(arm, current)
+    if (np.linalg.norm(measured[:3, 3] - expected[:3, 3]) > kin.IK_POS_TOL_M
+            or kin.rotation_error(measured[:3, :3], expected[:3, :3]) > kin.IK_ROT_TOL_DEG):
+        return interval
+    # Also require physical approach, even if joint changes mostly turn the wrist.
+    end = _pose_of(arm, target[arm])[:3, 3]
+    travel = np.linalg.norm(end - _pose_of(arm, start)[:3, 3])
+    if travel <= kin.IK_POS_TOL_M or np.linalg.norm(end - measured[:3, 3]) > travel * (1 - fraction):
+        return interval
+    return onset, hi
+
+
 def _path_issue(primitives, start, target, spans, **checks):
     """Use the observation's feedback contract for every path and live recheck."""
     obs = primitives._last_obs
@@ -753,6 +788,11 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     out.update(feasible=True, predicted_reached=True, planned_steps=len(plan),
                target_xyz=goal[:3, 3].tolist())
     if preview:
+        warning = kin.deeper_finger_overlap(
+            arm, start[arm], spans[arm], scene, axis, initial_depth, depth, float(offset @ axis),
+            joint_feedback=measured_joints(primitives._last_obs))
+        if warning:
+            out["deeper_stroke_warning"] = warning
         return out
 
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
@@ -763,6 +803,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         loads.add(arm)
     watch = _carry_watch(primitives, state, loads, gap_only={arm})
     for index, (target, expected) in enumerate(plan, 1):
+        origin = None
         for _ in range(SETTLE_ACTIONS + 1):
             primitives._check_cancelled()
             if _spent(status):
@@ -770,10 +811,12 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                 return stop("episode ended")
             actual = {a: _joints(state, a) for a in ARMS}
             spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
-            issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
-                                progress=_segment(index - 1, len(plan)))
+            window = _settle_progress(_segment(index - 1, len(plan)), contact, origin, state, target)
+            issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact, progress=window)
             if issue:
                 return stop(issue)
+            if origin is None:
+                origin = {arm: actual[arm]}
             state, status = _act(primitives, state, target, grips, acting=(arm,))
             tip, progress, lateral = measure(_joints(state, arm))
             out.update(steps_used=out["steps_used"] + 1, estimated_depth=progress,
@@ -1000,7 +1043,7 @@ def move_pose(
 
     stroke = None
 
-    def check(way, i):
+    def check(way, i, origin=None):
         joints = _joint_targets(primitives, state, acting=(arm,))
         joints[arm] = way
         if stroke:
@@ -1008,7 +1051,8 @@ def move_pose(
             current = {a: (_opening(state, a), g) for a, g in commands().items()}
             if issue := stroke.live_issue(observed, joints, current, scene):
                 return issue
-        return _observed_issue(primitives, state, joints, commands(), scene, contact, _segment(i, len(ways)))
+        window = _settle_progress(_segment(i, len(ways)), contact, origin, state, joints)
+        return _observed_issue(primitives, state, joints, commands(), scene, contact, window)
 
     guarded = _has_scene(scene) or contact is not None
     if guarded:
@@ -1031,6 +1075,7 @@ def move_pose(
     if issue:
         return refused(issue)
     watch = _carry_watch(primitives, state, loads, {arm: grip})
+    final_origin = None
     for i, way in enumerate(ways):
         primitives._check_cancelled()
         if guarded:
@@ -1039,6 +1084,8 @@ def move_pose(
                 return refused(issue)
         if stroke and not steps:
             snapshot = stroke.begin(primitives)
+        if contact and i == len(ways) - 1:
+            final_origin = {arm: _joints(state, arm)}
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
         steps += 1
         if _spent(status):
@@ -1054,7 +1101,7 @@ def move_pose(
             break
         primitives._check_cancelled()
         if guarded:
-            issue = check(final_q, len(ways) - 1)
+            issue = check(final_q, len(ways) - 1, final_origin)
             if issue:
                 return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
@@ -1647,13 +1694,14 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     # Gripper-only strokes get the same settling criterion as set_gripper.
     moving_fingers = {a for a in ARMS if a not in goals and grips[a] is not None}
     watch = _carry_watch(primitives, state, loads, grips, exclude=moving_fingers)
+    origin = None
     while True:
         primitives._check_cancelled()
         target = targets[index]
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
-        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
-                            progress=_segment(index, len(targets)))
+        window = _settle_progress(_segment(index, len(targets)), contact, origin, state, target)
+        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact, progress=window)
         if stroke and not issue:
             issue = stroke.live_issue(actual, target, spans(state), scene)
         if issue:
@@ -1662,6 +1710,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         before = state
         if stroke and not steps:
             snapshot = stroke.begin(primitives)
+        if contact and origin is None:
+            origin = {a: actual[a] for a in goals}
         state, status = _act(primitives, state, target, grips, acting=acting)
         steps += 1
         if _spent(status) or status.get("over"):
@@ -1701,6 +1751,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         retries = 0
         if not final:
             index += 1
+            origin = None
         elif not moving_fingers:
             break
 

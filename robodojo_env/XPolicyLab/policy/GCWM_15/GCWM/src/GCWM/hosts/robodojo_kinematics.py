@@ -437,8 +437,8 @@ def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
     return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half, protected)
 
 
-def _box_gaps(left, lb, right, rb):
-    """Signed separating-axis gaps in metres, one per box pair (negative overlaps)."""
+def _box_projections(left, lb, right, rb):
+    """Separating axes, signed centre differences and projected half extents."""
     a, b = left[:3, :3].T, right[:3, :3].T
     axes = np.vstack((a, b, np.cross(a[:, None], b).reshape(-1, 3)))
     lengths = np.linalg.norm(axes, axis=1)
@@ -446,9 +446,47 @@ def _box_gaps(left, lb, right, rb):
     axes = (axes[valid] / lengths[valid, None]).T
     lc, lh = lb
     rc, rh = rb
-    distance = np.abs(((lc @ a + left[:3, 3]) @ axes)[:, None]
-                      - (rc @ b + right[:3, 3]) @ axes)
-    return np.max(distance - (lh @ np.abs(a @ axes))[:, None] - rh @ np.abs(b @ axes), axis=2)
+    delta = ((lc @ a + left[:3, 3]) @ axes)[:, None] - (rc @ b + right[:3, 3]) @ axes
+    return axes, delta, (lh @ np.abs(a @ axes))[:, None], rh @ np.abs(b @ axes)
+
+
+def _box_gaps(left, lb, right, rb):
+    """Signed separating-axis gaps in metres, one per box pair (negative overlaps)."""
+    _, delta, lh, rh = _box_projections(left, lb, right, rb)
+    return np.max(np.abs(delta) - lh - rh, axis=2)
+
+
+def deeper_finger_overlap(arm, q, span, scene, axis, initial_depth, depth, tip_lead, *, joint_feedback):
+    """Advisory only. Translate the padded fingers to the entry plane at fixed orientation.
+
+    Stop the projection when the TCP reaches that plane. No seating depth is
+    inferred and no contact permission is transferred to a longer stroke.
+    """
+    if (initial_depth >= 0 or depth >= tip_lead or not scene or not scene.get("obstacles")
+            or arm not in scene.get("payloads", {})):
+        return None
+    sweep = _SceneSweep({"obstacles": scene["obstacles"]}, None, None, {})
+    fingers = tuple(box[4:] for box in _hand_boxes(span, joint_feedback=joint_feedback))
+    axes, delta, lh, rh = _box_projections(fk(arm, q), fingers, np.eye(4), sweep.fixed)
+    # For each pair, intersect the intervals where |delta + travel * rate|
+    # is within the combined extents on every axis, including parallel faces.
+    rate = axis @ axes
+    fixed = np.abs(rate) < 1e-10
+    radius = lh + rh
+    moving = np.where(fixed, 1., rate)
+    first = (-radius - delta) / moving
+    last = (radius - delta) / moving
+    enter = np.where(fixed, -np.inf, np.minimum(first, last)).max(axis=2)
+    leave = np.where(fixed, np.inf, np.maximum(first, last)).min(axis=2)
+    separate = (fixed & (np.abs(delta) > radius)).any(axis=2)
+    hit = np.where(separate | (enter > leave), np.inf, initial_depth + enter)
+    hit[hit <= depth] = np.inf
+    i, j = np.unravel_index(hit.argmin(), hit.shape)
+    if hit[i, j] <= tip_lead:
+        return dict(obstacle=sweep.names[j], projected_finger_overlap_depth_mm=round(float(hit[i, j]) * 1000, 2),
+                    next_action="Only the requested depth was checked. If seating needs a deeper stroke, "
+                                "preview its measured final depth before entry. Reconsider the grasp if blocked.")
+    return None
 
 
 def _link_gaps(envelope, pose, boxes):

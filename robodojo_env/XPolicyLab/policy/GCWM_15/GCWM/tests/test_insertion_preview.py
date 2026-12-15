@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from GCWM._backend import ContactEvidenceRequired
+from GCWM.hosts import robodojo_kinematics as kin
 from GCWM.hosts import robodojo_native as native
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
@@ -82,6 +83,59 @@ def test_registered_pairs_require_insert_before_contact_retry(paired_insert):
             robot.move_to(**inward["right"])
     assert scene.step_count == start
     assert robot.insert(**args, paired_views=marks)["reached"]
+
+
+def test_shallow_insert_reports_deeper_finger_risk_without_authorizing_contact(world, tmp_path):
+    robot, env, tcp, _ = _register(world, tmp_path)
+    start = env.step_count
+    args = dict(target=tcp - [0, 0, .065], direction=[0, 0, -1], tip_offset=[0, 0, -.045])
+    robot.payload_world("right", tcp, [.02, .02, .01], 0)
+    robot.protect("edge", tcp - [0, 0, .070], [.09, .09, .01], margin=0)
+    short = robot.insert(**args, depth=.005, preview=True)
+    assert short["feasible"] and short["predicted_reached"] and short["steps_used"] == 0
+    warning = short["deeper_stroke_warning"]
+    assert warning["obstacle"] == "edge"
+    assert warning["projected_finger_overlap_depth_mm"] == pytest.approx(30.5, abs=.1)
+    assert robot.insert(**args, depth=.025, preview=True)["feasible"]
+    blocked = robot.insert(**args, depth=.036, preview=True)
+    assert not blocked["feasible"] and blocked["collision"]["hand_section"] == "finger_tip"
+    assert "deeper_stroke_warning" not in blocked
+    with pytest.raises(ContactEvidenceRequired):
+        robot.insert(**args, depth=.005)
+    assert env.step_count == start
+
+
+@pytest.mark.parametrize("arm", kin.ARMS)
+@pytest.mark.parametrize("tilted", [False, True])
+def test_finger_overlap_uses_world_axis_and_registered_bounds(arm, tilted):
+    q = [.3, 1.2, .5, -.6, .35, .7] if tilted else [0.] * 6
+    pose = kin.fk(arm, q)
+    axis = pose[:3, 0]
+    span = (.38, 0.)
+    centers, half = kin._hand_boxes(span, joint_feedback=True)
+    boxes = centers[4:], half[4:]
+    # Only the remeasured position intersects the moving fingers.
+    center = pose[:3, :3] @ centers[-1] + pose[:3, 3] + .05 * axis
+    wall = dict(center=center + pose[:3, 1], size=[.006] * 3, margin=.001)
+    scene = dict(obstacles={"rim": wall}, payloads={arm: {}})
+
+    def probe(initial=-.02, lead=.06):
+        return kin.deeper_finger_overlap(arm, q, span, scene, axis, initial, .005, lead, joint_feedback=True)
+
+    assert probe() is None
+    wall["recheck_offset"] = -pose[:3, 1]
+    result = probe()
+    assert result["obstacle"] == "rim"
+    travel = result["projected_finger_overlap_depth_mm"] / 1000 + .02
+    for delta in [-.00005, .00005]:
+        moved = pose.copy()
+        moved[:3, 3] += axis * (travel + delta)
+        gap = kin._box_gaps(moved, boxes, np.eye(4), (center[None], np.full((1, 3), .004)))
+        assert bool(gap.min() < 0) == (delta > 0)
+    assert probe(initial=.001) is None
+    assert probe(lead=.006) is None
+    scene["payloads"].clear()
+    assert probe() is None
 
 
 def test_observer_accepts_both_landmark_forms(world, tmp_path):
