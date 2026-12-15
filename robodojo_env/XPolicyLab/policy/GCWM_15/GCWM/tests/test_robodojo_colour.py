@@ -925,8 +925,13 @@ def test_contact_check_needs_current_delivered_view_and_all_edges(world, tmp_pat
     with pytest.raises(ValueError, match="Current contact evidence required"):
         robot._require_contact_check("right", "insert")
     pose[0, 3] += 2  # The working hand is completely outside this camera's frame.
-    with pytest.raises(ValueError, match="outside the observer image"):
+    with pytest.raises(ValueError, match="outside the observer image.*No current registered tip"):
         robot.contact_check("right", "insert", **args)
+    monkeypatch.setitem(robot._held_points, "right", object())
+    monkeypatch.setattr(robot, "held_tip", lambda side: dict(xyz=robot.state().arm(side).tcp_pos))
+    with pytest.raises(ValueError, match="TCP and registered tip are outside the observer image"):
+        robot.contact_check("right", "insert", **args)
+    del robot._held_points["right"]
     assert scene.step_count == 0
     robot.wait(1)
     with pytest.raises(ValueError, match="Current contact evidence required"):
@@ -2106,12 +2111,16 @@ def test_paired_insert_release_and_subsequent_single_tip_slip(paired_insert):
     for extra in ({"tip_offset": offset}, {}):
         stopped = robot.insert(**args, **extra)
         assert not stopped["feasible"] and stopped["steps_used"] == 0
+        if extra:
+            assert "Remeasure" in stopped["reason"] and "After slip" not in stopped["reason"]
     tip = tips["first"] + [0, 0, .012]
     marks = {cam: robot.project(tip, cam) for cam in ("cam_head", "cam_right_wrist")}
     assert robot.held_tip("right", marks, step=args["step"])["status"] == "unknown"
     toolkit.state.on_delivery([dict(step=args["step"], images=dict.fromkeys(marks))])()
     assert robot.held_tip("right", marks, step=args["step"])["status"] == "measured"
-    assert not robot.insert(**args, tip_offset=offset, preview=True)["feasible"]
+    stale = robot.insert(**args, tip_offset=offset, preview=True)
+    assert not stale["feasible"] and stale["steps_used"] == 0
+    assert "same registered point" in stale["reason"] and "After slip" not in stale["reason"]
     current = robot.insert(**args, use_held_tip=True, preview=True)
     assert current["feasible"] and current["estimated_tip_xyz"] == pytest.approx(tip)
 

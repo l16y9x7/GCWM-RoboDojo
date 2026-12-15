@@ -1830,7 +1830,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             view = views[cam] = self._view(cam, step)
             rows, cols, depths = view.project(np.asarray(anchors))
             if not np.any((depths > 0) & (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)):
-                refuse(f"The working gripper and its registered tip are outside the observer image ({cam})")
+                if len(anchors) == 1:
+                    refuse(f"Working TCP is outside the observer image ({cam}). "
+                           "No current registered tip projection is available")
+                refuse(f"Working TCP and registered tip are outside the observer image ({cam})")
         marks = {}
         for label, rc in edges.items():
             cam = sources[label]
@@ -1958,7 +1961,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             direction = _floats(direction, 3, "direction")
             if tolerance is None or not 0 < math.hypot(*direction) < math.inf:
                 raise ValueError("Pass a nonzero direction together with tolerance")
-        if arm in self._loaded_arms() or arm in self.scene()["payloads"]:
+        loaded = arm in self._loaded_arms()
+        payloads = {} if loaded else self.scene()["payloads"]
+        if loaded or arm in payloads:
             return dict(feasible=False, precision_ok=False,
                         reason="Observer hand is supporting a load. Keep its pose and use current views.")
         if _camera(reference, self.CAMERAS) == f"cam_{arm}_wrist":
@@ -1976,7 +1981,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         points = np.asarray(points)
         return observer_pose(self, arm, points, reference, direction=direction, tolerance=tolerance,
                              axial_tolerance=axial_tolerance, pixel_error_px=pixel_error_px,
-                             history=self._observation_history)
+                             history=self._observation_history, payloads=payloads)
 
     def _reported_success(self) -> bool:
         # RoboDojo's client ends the episode itself the moment the task is solved, and reports
@@ -2272,7 +2277,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         elif paired_views is not None:
             return self._insert_stop("Register the reference tip and required_pairs with held_tip first", preview)
         if arm in self._slipped_grasps and tip_offset is not None:
-            return self._insert_stop("After slip, remeasure with held_tip and use the registered offset", preview)
+            registration = self._held_points.get(arm)
+            guidance = ("Set use_held_tip=True for the same registered point."
+                        if registration and not registration.recheck else
+                        "Remeasure with held_tip, then set use_held_tip=True.")
+            return self._insert_stop(
+                "Prior tip registration cleared or invalidated. Omit tip_offset. " + guidance, preview)
         if (use_held_tip or views is not None) and tip_offset is not None:
             raise ValueError("Use a registered tip or supply tip_offset, not both")
         depth, tolerance, min_score = _floats((depth, tolerance, min_score), 3,

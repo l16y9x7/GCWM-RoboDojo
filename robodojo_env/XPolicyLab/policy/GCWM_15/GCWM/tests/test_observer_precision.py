@@ -8,9 +8,28 @@ import pytest
 from GCWM import contact, geometry
 from GCWM.hosts import robodojo_kinematics as kin
 from GCWM.hosts import robodojo_sight as sight
-from GCWM.observer import ViewPrecision
+from GCWM.observer import ViewPrecision, payload_screens_surface
 
 PAIR = np.array([[-.18, 0., .86], [-.18, 0., .84]])
+
+
+@pytest.mark.parametrize("xyz,size,expected", [
+    ([0, 0, -.15], [.05, .05, .04], True),
+    ([.04, 0, -.15], [.02, .12, .04], False),  # only padded box intersects
+    ([0, 0, -.15], [.0005, .05, .04], False),  # sub-window sliver
+    ([0, 0, -.30], [.04, .04, .04], False),  # surface inside
+    ([0, 0, 0], [.04, .04, .04], False),  # lens inside
+    ([0, 0, -.40], [.04, .04, .04], False),  # beyond surface
+])
+def test_load_screen_requires_full_crossing(xyz, size, expected):
+    view = sight.View(sight.intrinsic_matrix(sight.WRIST_FOCAL_PX), np.eye(4))
+    wrist = SimpleNamespace(tcp_pos=np.zeros(3), eef_quat=[1., 0., 0., 0.])
+    load = dict(offset=xyz, size=size, margin=.05)
+    surfaces = np.array([[0., 0., -.3]])
+    assert payload_screens_surface(view, wrist, load, surfaces, 2.) is expected
+    if xyz[0]:
+        load["axes"] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+        assert payload_screens_surface(view, wrist, load, surfaces, 2.)
 
 
 def _camera(joints):
@@ -46,6 +65,40 @@ class _Robot:
             return {"feasible": False}
         self.predicted_view = _camera(path[-1])
         return dict(feasible=True, paired_targets=len(path), final_joints={"left": path[-1]})
+
+
+def test_optional_wrist_behind_load_does_not_supply_precision():
+    class Robot(_Robot):
+        CAMERAS = (*_Robot.CAMERAS, "cam_right_wrist")
+
+        def state(self):
+            state = super().state()
+            original = state.arm
+            state.arm = lambda side: original(side) if side == "left" else SimpleNamespace(
+                tcp_pos=PAIR[1], eef_pos=PAIR[1] - [kin.TCP_OFFSET, 0., 0.],
+                eef_quat=[1., 0., 0., 0.], gripper=.5, joints=(0.,) * 6)
+            return state
+
+        def _view(self, camera, step):
+            if camera == "cam_head":
+                return sight.head_view()
+            pose = np.eye(4)
+            pose[:3, 3] = PAIR[1] + [.035, 0., .135]
+            return sight.View(sight.intrinsic_matrix(sight.WRIST_FOCAL_PX), pose)
+
+    load = dict(offset=[.0175, 0., .0675], size=[.024, .024, .04])
+
+    def plan(ref="cam_head", tol=.02, **kw):
+        return contact.observer_pose(Robot(), "left", PAIR, ref, tolerance=tol, **kw)
+
+    screened = plan(payloads={"right": load})
+    assert screened["occlusion_risk"]["camera"] == "cam_right_wrist"
+    assert screened["cameras"] == ["cam_left_wrist", "cam_head"] and screened["precision_ok"]
+    assert "occlusion_risk" not in plan()
+    explicit = plan("cam_right_wrist", payloads={"right": load})
+    assert "occlusion_risk" not in explicit and "cam_right_wrist" in explicit["cameras"]
+    strict = plan(tol=.001, payloads={"right": load})
+    assert not strict["precision_ok"] and "move_both" not in strict
 
 
 def test_precision_checks_all_pairs_at_predicted_pose():

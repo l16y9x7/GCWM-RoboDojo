@@ -382,6 +382,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+**2026-12-16 · v122 · 迭代 16**　工作手 TCP 出画时区分尖端投影出画和缺少有效尖端投影。两者仍暂停，未登记时不推断尖端可见性。见 [`test_contact_check_needs_current_delivered_view_and_all_edges`](GCWM/tests/test_robodojo_colour.py)。
+
 **2026-12-16 · v122 · 迭代 10**　平面支撑复核按现有载荷姿态求视线交点。世界盒只旋转自身的轴，偏心向量仍按 TCP 旋转。局部载荷与标点不符时提醒复查坐标系。[`test_tilted_grasp_turns_the_entire_offset_box_about_the_tcp`](GCWM/tests/test_world_payload_contact.py)。
 
 - **2026-12-16 · v122**　拒绝直接回填公开投影作可见接触边。跟踪同一只手、用途和抓持周期的缺证情况，同端点第二次或持续抓持第四次提示。真实可见入口仍可配合可信尖端继续推进。见 [`test_registered_tip_and_real_contact_can_advance`](GCWM/tests/test_projection_provenance.py)。
@@ -620,6 +622,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_view(arm, tip_xyz, surface_xyz, *, also_frame=(), reference='cam_head', direction=None, tolerance=None, axial_tolerance=None, pixel_error_px=2.0) -> dict`
 
+- **2026-12-16 · v122 迭代 16**　精度预检曾隐式依赖被载荷遮住的工作腕。若某个入口的整个标点误差窗都需穿过该腕未加余量的载荷盒，返回 `occlusion_risk`，去掉该隐式相机重算。有真实可见证据时仍可显式指定该腕。盒内点、擦边、仅取景的末点不触发。见 [`test_load_screen_requires_full_crossing`](GCWM/tests/test_observer_precision.py)、[`test_optional_wrist_behind_load_does_not_supply_precision`](GCWM/tests/test_observer_precision.py)。
+
 - **2026-12-15 · v118 Bug 修复**　`also_frame` 可传展开的点列表或成对的 `[(tip, surface)]`，两者按相同顺序参与精度与取景检查。保留末尾独立点，拒绝缺维、非有限值和错位配对。[`test_observer_accepts_both_landmark_forms`](GCWM/tests/test_insertion_preview.py)。
 
 - **v102、v106** 由空闲腕选取同时看见操作点和目标的视角，`also_frame` 可要求更多接触点入画。持物腕不可充当观察腕。
@@ -667,6 +671,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-16 · v122 迭代 16**　清除过尖端登记后仍拒绝手填偏移。提示区分需要重测与可以使用同一登记点两种状态，避免把主动清除报告为已发生滑移。见 [`test_paired_insert_release_and_subsequent_single_tip_slip`](GCWM/tests/test_robodojo_colour.py)。
 
 - **2026-12-16 · v122 迭代 15**　带载首段预检通过且尖端仍在入口外时，沿当前轴投影手指保护包络。若更深处可能碰到登记障碍，返回 `deeper_stroke_warning`，提醒核对实际所需深度。投影不决定目标深度、可达性或接触许可。每个路点的跟踪补偿共用实测接触进度复核。见 [`test_shallow_insert_reports_deeper_finger_risk_without_authorizing_contact`](GCWM/tests/test_insertion_preview.py)、[`test_finger_overlap_uses_world_axis_and_registered_bounds`](GCWM/tests/test_insertion_preview.py)、[`test_contact_rechecked_on_settling`](GCWM/tests/test_contact_settling.py)。
 - **2026-12-16 · v122**　预测值不充当独立对齐证据。允许可信尖端配合当前接触证据分段操作。若碰撞后缩小障碍，预检与执行均复查原外廓。见 [`test_projected_insert_cannot_verify_alignment`](GCWM/tests/test_projection_provenance.py)、[`test_registered_tip_and_real_contact_can_advance`](GCWM/tests/test_projection_provenance.py)。

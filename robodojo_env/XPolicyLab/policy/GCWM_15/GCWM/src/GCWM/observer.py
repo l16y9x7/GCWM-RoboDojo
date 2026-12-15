@@ -6,6 +6,41 @@ from . import geometry
 from .hosts import robodojo_kinematics as kin
 
 
+def payload_screens_surface(view, wrist, payload, surfaces, pixels):
+    """Does the entire marking window for an entry cross the unpadded load?
+
+    A fitted box may contain empty space. Use this only to avoid silently
+    relying on an extra camera, never as evidence of actual visibility.
+    """
+    rotation = kin.rot_from_quat(wrist.eef_quat)
+    center = wrist.tcp_pos + rotation @ payload["offset"]
+    axes = rotation @ payload.get("axes", np.eye(3))
+    half = np.asarray(payload["size"]) / 2
+    start = (view.pos - center) @ axes
+    if np.all(np.abs(start) <= half):
+        return False
+    corners = pixels * np.array([[-1, -1, 1, 1], [-1, 1, -1, 1]])
+    for row, col, depth in zip(*view.project(surfaces)):
+        rays = (view.rays(row + corners[0], col + corners[1]) @ axes) * depth
+        # All endpoints must lie beyond one face. A mark on the load itself
+        # or one straddling its boundary is not a reliable occlusion cue.
+        ends = start + rays
+        if not ((ends.min(axis=0) > half) | (ends.max(axis=0) < -half)).any():
+            continue
+        parallel = np.abs(rays) < 1e-12
+        if (parallel & (np.abs(start) >= half)).any():
+            continue
+        divisor = np.where(parallel, 1., rays)
+        a, b = (-half - start) / divisor, (half - start) / divisor
+        # One common interior slice across all four corners covers the
+        # convex footprint. Exclude grazing and intersections past the mark.
+        enter = np.where(parallel, -np.inf, np.minimum(a, b)).max()
+        leave = np.where(parallel, np.inf, np.maximum(a, b)).min()
+        if max(enter, 0.) < min(leave, 1.):
+            return True
+    return False
+
+
 class ViewPrecision:
     """Evaluate a single camera set for all feature pairs, in world metres."""
 

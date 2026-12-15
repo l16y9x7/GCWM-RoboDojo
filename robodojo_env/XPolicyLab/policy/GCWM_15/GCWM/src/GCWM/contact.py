@@ -80,7 +80,7 @@ def view_quality(view, reference, points):
 
 
 def observer_pose(robot, arm, points, reference, *, direction=None, tolerance=None,
-                  axial_tolerance=None, pixel_error_px=2., history=None):
+                  axial_tolerance=None, pixel_error_px=2., history=None, payloads=None):
     from .observation_history import Observation
 
     state = robot.state()
@@ -96,7 +96,7 @@ def observer_pose(robot, arm, points, reference, *, direction=None, tolerance=No
     precision = None
     pitches, yaws, distances = (30., 60.), (wrist.yaw, -65., 0., 65.), (.20, .28)
     if tolerance is not None:
-        from .observer import ViewPrecision, shortlist
+        from .observer import ViewPrecision, payload_screens_surface, shortlist
 
         precision = ViewPrecision(points, direction, tolerance, axial_tolerance, pixel_error_px)
         base.update(precision_ok=False, predicted_lateral_error_m=None,
@@ -108,6 +108,17 @@ def observer_pose(robot, arm, points, reference, *, direction=None, tolerance=No
 
         if not _frames(ref, points):
             return dict(base, reason="Reference does not frame every landmark")
+
+        work = "left" if arm == "right" else "right"
+        extra = f"cam_{work}_wrist"
+        load = (payloads or {}).get(work)
+        if (load and extra != reference and extra in fixed and _frames(fixed[extra], points)
+                and payload_screens_surface(fixed[extra], state.arm(work), load,
+                                            precision.pairs[:, 1], pixel_error_px)):
+            del fixed[extra]
+            base["occlusion_risk"] = dict(
+                camera=extra, reason="Sightline to entry crosses held box.",
+                next=f"If all marks are visible, set reference='{extra}'.")
 
         pitches, distances = (0., 15., 30., 45., 60.), (.14, .20, .28)
         yaws = (-65., -30., 0., 30., 65.)
