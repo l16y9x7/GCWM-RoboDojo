@@ -184,6 +184,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 #### `run_openai_agent`
 
+- **2026-12-16 · v122 迭代 1**　可选记录本轮模型调用编号、代码摘要、技能预检、异常和图谱增量。工作手真实指令逐次关联派发和反馈，拒绝不完整的引用、非法关节数据或失配的回包。开关随策略实例设置，观测与验收结论不会由日志自动构造。见 [`test_iteration_journal_keeps_graph_snapshots_outside_prompt`](GCWM/tests/test_scene_play.py)、[`test_graph_gate_matches_frozen_decision_and_explicit_goals`](GCWM/tests/test_iteration.py)、[`test_invalid_action_never_enters_queue`](GCWM/tests/test_dispatch_audit.py)、[`test_broken_reply_stops_before_another_queued_action`](GCWM/tests/test_dispatch_audit.py)。
+
 - **2026-12-16 · v122**　纠错请求原先只带主模型正文。缺少正文时从当前 Python 调用提取首条独立注释，最多 200 字符，以 `unverified_actor_comment` 单独传入。没有注释时不补写。受阻时比较替代方案与局部纠偏，已有释放限制一并传入。沿用原纠错入口。见 [`test_actor_note_is_optional_and_separate_from_evidence`](GCWM/tests/test_strategy_memory.py)。
 
 - **2026-12-15 · v118 Bug 修复**　以前掉件时，清除场景载荷后仍反复要求箱沿标点。实测闭爪持物后夹距降到止点且附有同一动作的抓持复核图时，在当次执行复核的系统消息中说明可选的 `failure.empty_after_loss`。仅在图中能看清指定手已空且掉落物与手分离时允许确认。缺图、缺确认或错手都不解锁。[`test_loss_review_only_extends_the_system_message_with_image_and_candidate`](GCWM/tests/test_empty_recovery.py)、[`test_open_after_loss_requires_matching_visual_verdict_and_clear`](GCWM/tests/test_empty_recovery.py)。
@@ -444,6 +446,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 1**　原来只在最后一段识别抓取。含中间抓取和后续同手移动的普通路径也应指出空载假设，并按入位段提示切分 `approach` 和 `carry`。仍不自动假设闭爪或修改碰撞配置。见 [`test_pickup_midroute_does_not_count_as_a_loaded_preview`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122**　首次出现整件抓取候选时就可以提示检查另一手让位和带载可达性。不强制增加预检，局部保护盒不视为整件。见 [`test_rebinding_and_partial_box_do_not_recycle_stale_evidence`](GCWM/tests/test_strategy_memory.py)。
 

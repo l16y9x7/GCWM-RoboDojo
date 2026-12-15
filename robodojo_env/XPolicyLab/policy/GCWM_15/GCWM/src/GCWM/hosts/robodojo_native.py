@@ -327,7 +327,13 @@ class NativeToolkit:
         sam3_client: Any,
         out_dir: Path,
         verdict: Callable[[], bool] | None = None,
+        *,
+        audit_dir: Path | str | None = None,
     ) -> None:
+        bridge = getattr(env, "bridge", None)
+        self._audit = None
+        if audit_dir and callable(getattr(bridge, "audit_dispatch", None)):
+            self._audit = bridge.audit_dispatch(out_dir if Path(audit_dir) == Path(".") else audit_dir)
         obs = env.get_obs()
         self._primitives = _Primitives(env, sam3_client)
         self.state = Steps(out_dir)
@@ -362,7 +368,6 @@ class NativeToolkit:
             "segment": partial(segment, self._primitives),
         }
         self.state.record(obs, self._status())
-        bridge = getattr(env, "bridge", None)
         self._frame_unsubscribe = None
         if bridge is not None and callable(getattr(bridge, "subscribe_frames", None)):
             bridge.subscribe_frames(self._record_bridge_frame)
@@ -425,6 +430,8 @@ class NativeToolkit:
             return {"error": f"this RoboDojo host has no tool {name!r}"}
         with self._lock:
             capture_step = len(self.state.records) if name in STATEFUL else None
+            if self._audit is not None and capture_step is not None:
+                self._audit.bind(self._memory, name, capture_step)
             with self._capture_lock:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None

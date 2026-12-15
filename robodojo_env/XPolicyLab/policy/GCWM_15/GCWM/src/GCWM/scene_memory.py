@@ -862,10 +862,8 @@ class SceneMemory:
 
     def pickup_options(self, mid, routes):
         """Offer the chain check at a real pickup choice, never require it for motion."""
-        for route in routes:
-            if not route:
-                continue
-            end = route[-1]
+        entries = ((route, i, segment) for route in routes for i, segment in enumerate(route))
+        for route, i, end in entries:
             contact = end.get("contact") or {}
             name, arm = contact.get("obstacle"), contact.get("arm")
             if (contact.get("body") != "gripper" or arm in self._holds
@@ -882,6 +880,12 @@ class SceneMemory:
                      f"{name!r}, {arm!r}, gap_mm=..., approach=..., carry=..., retreat=None). "
                      "Include the other hand's clearance. Plan support and exit separately.",
             )
+            if any("xyz" in follow.get(arm, {}) for follow in route[i + 1:]):
+                self._notices["pickup"]["unloaded_preview"] = (
+                    f"Ordinary routes do not assume pickup. If carrying, split after segment {i} "
+                    f"(zero based). Use approach=segments[:{i+1}] and carry=segments[{i+1}:] "
+                    "with the grip held and payload contacts checked."
+                )
             self._pickup_hints.add(key)
             break
 

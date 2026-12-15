@@ -25,6 +25,7 @@ once, and when the program has finished it judges the scene as it stands
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,7 @@ ROBOT = "robodojo_xpl_rgb"
 BOOT_TIMEOUT_S = 1500.0
 
 
-def _toolkit(bridge: Bridge, cell: Cell, out_dir: Path, env_only: bool) -> NativeToolkit:
+def _toolkit(bridge: Bridge, cell: Cell, out_dir: Path, env_only: bool, audit_dir=None) -> NativeToolkit:
     """The robot's tools over ``bridge``; the verdict is the one the client reports."""
 
     sam3 = None
@@ -52,6 +53,7 @@ def _toolkit(bridge: Bridge, cell: Cell, out_dir: Path, env_only: bool) -> Nativ
         sam3,
         out_dir,
         verdict=lambda: bool((bridge.over or {}).get("success")),
+        audit_dir=audit_dir,
     )
 
 
@@ -62,6 +64,7 @@ def boot(
     bridge: Bridge,
     env_only: bool = False,
     boot_timeout_s: float = BOOT_TIMEOUT_S,
+    audit_dir: Path | str | None = None,
     **_: Any,
 ) -> tuple[NativeToolkit, list[Any]]:
     """Wait for the evaluation client's first observation on ``bridge``; return
@@ -74,7 +77,9 @@ def boot(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     bridge.first_obs(boot_timeout_s)
-    return _toolkit(bridge, cell, out_dir, env_only), []
+    if audit_dir is None:
+        audit_dir = os.environ.get("GCWM_AUDIT_DIR")
+    return _toolkit(bridge, cell, out_dir, env_only, audit_dir), []
 
 
 def make_backend(toolkit: NativeToolkit) -> NativeBackend:

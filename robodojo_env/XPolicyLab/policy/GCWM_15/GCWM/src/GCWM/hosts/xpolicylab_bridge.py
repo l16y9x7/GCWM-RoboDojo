@@ -34,6 +34,8 @@ import threading
 import time
 from typing import Any
 
+from .dispatch_audit import DispatchAudit, DispatchRejected
+
 #: ``get_action``'s answer while the program is still thinking.
 WAIT = [{"robodojo": "wait"}]
 #: Shared key used by the RoboDojo XPolicyLab adapters for episode status.
@@ -57,7 +59,23 @@ class Bridge:
         self._over: dict[str, Any] | None = None
         self._status: dict[str, Any] = {}
         self._frame_subscribers: set[Any] = set()
+        self._audit: DispatchAudit | None = None
         self.resets = 0
+
+    def audit_dispatch(self, directory) -> DispatchAudit:
+        """Enable before booting the tools, after the first client observation."""
+        with self._cv:
+            self._audit = DispatchAudit(directory)
+            self._audit.feedback(self._obs, self._serial)
+            if self._audit.fault:
+                self._stop_dispatch()
+                raise RuntimeError(self._audit.fault)
+            return self._audit
+
+    def _stop_dispatch(self):
+        self._finished = True
+        self._action = None
+        self._cv.notify_all()
 
     # -- the evaluation client's side (the policy server calls these) -------------------------
 
@@ -70,6 +88,16 @@ class Bridge:
         callbacks: tuple[Any, ...]
         frame_event: dict[str, Any] | None = None
         with self._cv:
+            if self._audit is not None:
+                if self._audit.fault:
+                    return
+                try:
+                    self._audit.feedback(obs, self._serial + 1)
+                finally:
+                    if self._audit.fault:
+                        self._stop_dispatch()
+                if self._audit.fault:
+                    return
             info = (obs.get("additional_info") or {}).get(STATUS_KEY)
             if isinstance(info, dict):
                 self._status = dict(info)
@@ -112,6 +140,12 @@ class Bridge:
             self._cv.wait_for(lambda: self._action is not None or self._finished, self.poll_s)
             if self._action is not None:
                 action, self._action = self._action, None
+                if self._audit is not None:
+                    try:
+                        self._audit.dispatched()
+                    finally:
+                        if self._audit.fault:
+                            self._stop_dispatch()
                 self._cv.notify_all()
                 return [action]
             return [] if self._finished else WAIT
@@ -179,15 +213,33 @@ class Bridge:
             if self._over is not None or self._finished:
                 raise EpisodeOver("the episode is over")
             before = self._serial
+            audit = self._audit
+            if audit:
+                try:
+                    action = audit.prepare(action, self._obs, before)
+                finally:
+                    if audit.fault:
+                        self._stop_dispatch()
             self._action = action
             self._cv.notify_all()
-            while self._serial == before and self._over is None:
+            while self._serial == before:
+                if audit and audit.fault:
+                    if not audit.sent:
+                        raise DispatchRejected(audit.fault)
+                    raise RuntimeError(audit.fault)
+                if self._over is not None:
+                    break
                 left = deadline - time.monotonic()
                 if left <= 0:
                     self._action = None
+                    if audit:
+                        self._stop_dispatch()
+                        audit.reject("No matching observation from the evaluation client")
                     raise TimeoutError(f"the evaluation client did not answer in {timeout_s:.0f} s")
                 self._cv.wait(min(left, 2.0))
             if self._serial == before:
+                if audit:
+                    audit.terminal()
                 raise EpisodeOver("the episode ended on this action")
             assert self._obs is not None
             return self._obs

@@ -39,6 +39,7 @@ from ..robodojo import (
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 from . import slide_guard
+from .dispatch_audit import DispatchRejected
 from .retention_watch import RetentionWatch
 
 ARMS = kin.ARMS
@@ -205,11 +206,17 @@ def _act(
         if g is None:
             g = _keep(primitives, state, arm)
         action[f"{arm}_ee_joint_state"] = [float(g)]
-    if hasattr(primitives, "endpoint_pending"):
+    was_pending = getattr(primitives, "endpoint_pending", None)
+    if was_pending is not None:
         primitives.endpoint_pending = True
     try:
         _obs_step, _reward, done, info = primitives.env.step(action)
         obs = _obs(primitives)
+    except DispatchRejected:
+        # This command never left the queue. Keep the last measured grip and endpoint.
+        if was_pending is not None:
+            primitives.endpoint_pending = was_pending
+        raise
     except Exception:
         # The simulator may have acted even when its reply was lost. A changed
         # setpoint is unknown; a hand commanded to keep squeezing still owns it.

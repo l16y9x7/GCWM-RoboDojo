@@ -330,6 +330,8 @@ class RobotBase:
                 raise_for_error(tool, payload)
             record.ok = True
             record.summary = self._summary(tool, payload)
+            if self._ledger.audit and tool.startswith("preview_"):
+                self._ledger.audit.preview(self._ledger, record, payload)
             if tool == "scene" and kwargs.get("op") == "protect":
                 obstacles = payload.get("obstacles")
                 box = obstacles.get(kwargs["name"]) if isinstance(obstacles, dict) else None
@@ -365,6 +367,9 @@ class RobotBase:
         steps_before = self._backend.env_steps()
         started = time.perf_counter()
         try:
+            if self._ledger.audit and (reason := self._ledger.audit.before_motion(self._ledger, record)):
+                self._ledger.pause_motion(tool, reason)
+                raise MotionPaused(reason)
             payload, envelope = unwrap(self._backend.execute_tool(tool, kwargs), tool)
             self._absorb(envelope)
             # Capture this endpoint before later calls can read a different step.

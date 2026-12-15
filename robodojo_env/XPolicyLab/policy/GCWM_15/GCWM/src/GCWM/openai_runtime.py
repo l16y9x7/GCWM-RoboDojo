@@ -1584,6 +1584,9 @@ def run_openai_agent(
                                            actor_code=(arguments or {}).get("code"))
                         if caption:
                             review_captions[caption[0]] = caption[1]
+                audit_ledger = getattr(getattr(arm_toolkit, "robo", None), "_ledger", None)
+                if getattr(audit_ledger, "audit", None):
+                    audit_ledger.audit.reply(audit_ledger, requests, call_id, name, arguments or {}, result)
                 feedback_text = _tool_result_text(result)
                 transcript.add({"role": "tool", "tool_call_id": call_id, "content": feedback_text})
                 # A truncated tool message cannot stand in for the full image caption.

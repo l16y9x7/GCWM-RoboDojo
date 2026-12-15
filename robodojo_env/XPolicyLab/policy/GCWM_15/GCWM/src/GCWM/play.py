@@ -291,6 +291,9 @@ def play_episode(
 
         milestone_recorder = MilestoneRecorder(robo, workspace, out_dir)
         ledger.memory.enable_graph()
+        if getattr(toolkit, "_audit", None) is not None:
+            from .iteration import IterationAudit
+            ledger.audit = IterationAudit(out_dir)
         harness_events.bind(milestone_recorder, scene=ledger.memory)
         result["milestone_evidence"] = {
             "index": str(milestone_recorder.archive / "checks.jsonl"),

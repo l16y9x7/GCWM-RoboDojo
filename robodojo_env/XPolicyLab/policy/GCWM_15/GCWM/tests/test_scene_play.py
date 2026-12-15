@@ -48,7 +48,20 @@ def test_play_episode_requires_scene_refs_and_resets_between_runs(tmp_path):
     assert first_prompt == second_prompt
 
 
-def _check_episode(tmp_path, item):
+def test_iteration_journal_keeps_graph_snapshots_outside_prompt(tmp_path):
+    original = _check_episode(tmp_path / "plain", "piece_a")
+    out = tmp_path / "audit"
+    assert _check_episode(out, "piece_a", audit=True) == original
+    rows = [json.loads(line) for line in (out / "iteration.live.jsonl").read_text("utf8").splitlines()]
+    assert any(r["kind"] == "reply" and r["issue"] for r in rows)
+    checks = [r for r in rows if r["kind"] == "check"]
+    assert checks and checks[0]["decision"]["milestone_refs"] == {"1": [["@left", "beside", "O1"]]}
+    assert all(r["snapshot_id"] == r["decision"]["snapshot_id"] for r in checks)
+    versions = [snap["snapshot_id"] for r in rows for snap in r.get("deltas", ())]
+    assert versions == [f"v{i + 1}" for i in range(len(versions))]
+
+
+def _check_episode(tmp_path, item, audit=False):
     bridge = _Loopback()
     steps, feedback, reviews = [], [], []
     prefix = []
@@ -105,7 +118,7 @@ def _check_episode(tmp_path, item):
         Cell(suite="arx_x5", task="local", seed=0, max_episode_steps=40), tmp_path,
         model="offline-actor", base_url="offline", api_key_env="GCWM_TEST_UNUSED",
         budget_s=30, max_turns=13, max_attempts=1, feedback="pure",
-        boot_options={"env_only": True, "bridge": bridge},
+        boot_options={"env_only": True, "bridge": bridge, "audit_dir": "." if audit else ""},
         openai_options={
             "transport": post, "execution_reviewer_model": "offline-judge", "retries": 0,
         },

@@ -239,6 +239,7 @@ class Ledger:
     ) -> None:
         self._records: list[CallRecord] = []
         self._live_hook = live_hook
+        self.audit = None
         self._context: dict[str, Any] = {}
         self.cell_endpoint: int | None = None
         self.endpoint_views: list[str] = []
