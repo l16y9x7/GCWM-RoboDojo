@@ -37,6 +37,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.observe(name: str, *, evidence: str, orientation=None, relation=None, visibility=None, changed=False, uncertain=False, step=None) -> dict`
 
+- **2026-12-16 · v122 迭代 12**　视角不明的方向标签保留在快照中，后续看清不单独构成姿态变化。仍与同一姿态周期内上一个明确方向比较。显式变化、真实方向冲突与关系改变维持原保护。见 [`test_new_wrist_direction_preserves_fresh_proxy_after_unclear_head_view`](GCWM/tests/test_orientation_refinement.py)、[`test_unknown_views_do_not_erase_the_last_concrete_direction`](GCWM/tests/test_orientation_refinement.py)。
+
 - **2026-12-16 · v122 迭代 2**　错误的相机名直接返回可选相机。要求本步已送达，拒绝自由文本。仅当本轮没有动作、复核图或其他暂停原因时省去物理纠错。见 [`test_bad_identity_after_motion_keeps_the_review`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v121 Bug 修复**　模型用里程碑里的手臂标识报告抓持关系时曾被当成未知物体。关系的另一端现在也接受 `@left`、`@right`。主体仍须是已登记实物。视觉报告不改变实测抓持、接触权限或释放保护。对应手移动、改变夹距或出现抓持异常后，原关系待复核。见 [`test_observe_arm_relation_is_visual_only`](GCWM/tests/test_visual_reports.py) 和 [`test_arm_relation_expires_only_with_affected_endpoint`](GCWM/tests/test_visual_reports.py)。
@@ -55,6 +57,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.memory`
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
+
+- **2026-12-16 · v122 迭代 12**　重新抓持时将本手上次抓持的证据检查和零步拒绝移出当前输入。历史快照和另一只手不受影响。见 [`test_new_pinch_retires_old_release_and_refusal_only_for_that_arm`](GCWM/tests/test_pickup_scope.py)。
 
 - **2026-12-16 · v122 迭代 8**　原位重闭时，`body="payload"` 指向载荷接触的外部物体。旧版会把它误写成手中物体，纠错与姿态风险也跟着错位。现在以明确交接、夹爪目标、同手连续的原位重闭证据区分抓持主体。证据失效时保留未知。抓持、操作与载荷复核记录在同一快照更新，历史快照不改。见 [`test_reclose_keeps_subject_not_payload_obstacle_and_expires_old_fit`](GCWM/tests/test_scene_graph.py)、[`test_payload_contact_cannot_create_or_revive_an_unverified_subject`](GCWM/tests/test_scene_graph.py)。
 
@@ -83,6 +87,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_transport`
 
 `robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
+
+- **2026-12-16 · v122 迭代 12**　若未显式指定预检目标而搬运对象在当前目标引用之外，保留该物体的几何结果，不归给旧目标。见 [`test_off_goal_transport_keeps_actual_subject_and_preview_result`](GCWM/tests/test_pickup_scope.py)。
 
 **2026-12-16 · v122 · 迭代 10**　试算载荷从抓取处的世界盒建立刚性关系，按八角点覆盖扫掠。桌面、另一只手、另一载荷和静态障碍均按同一姿态检查。[`test_midsegment_loaded_sweep_and_protected_box`](GCWM/tests/test_world_payload_sweep.py)、[`test_both_payload_frames_matter_for_mutual_overlap`](GCWM/tests/test_world_payload_sweep.py)。
 
@@ -449,6 +455,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-16 · v122 迭代 12**　抓取几何和接触对象明确指向当前里程碑之外的物体时，单独按物体记录预检，提示切换目标或说明辅助操作。可按 target 查询。保留显式预检焦点，不从碰撞障碍猜目标。放行条件不变。见 [`test_off_goal_pickup_does_not_diagnose_the_previous_item`](GCWM/tests/test_pickup_scope.py)、[`test_candidate_split_and_explicit_setup_focus`](GCWM/tests/test_pickup_scope.py)。
+
 - **2026-12-16 · v122 迭代 11**　部分松爪后若已有实测退距且未越过净空线，返回与实际张爪一致的退距和要求。候选预检不累计实测进度，未开始撤离时保留原地复核建议。见 [`test_preview_reports_the_same_measured_shortfall_as_opening`](GCWM/tests/test_withdrawal_feedback.py)、[`test_projected_progress_never_changes_live_backoff`](GCWM/tests/test_withdrawal_feedback.py)。
 
 - **2026-12-16 · v122 迭代 5**　主模型预检空手、定姿、水平短推拉，若目标有明确边缘但起点未接触，每轮至多为一个请求补查两个几何候选。只在三段连续预检及实际投影落点检查通过后，才在当轮动态回包中建议短退、接近、试移。保持原请求被拒的结论。备选会标明高度差，不能用作视觉接触或跟随证据。见 [`test_checked_slide_setup_is_sequential_and_does_not_step`](GCWM/tests/test_slide_motion.py)。
@@ -488,6 +496,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 12**　抓取几何和接触对象明确指向当前里程碑之外的物体时，单独按物体记录预检，提示切换目标或说明辅助操作。可按 target 查询。保留显式预检焦点，不从碰撞障碍猜目标。放行条件不变。见 [`test_off_goal_pickup_does_not_diagnose_the_previous_item`](GCWM/tests/test_pickup_scope.py)、[`test_candidate_split_and_explicit_setup_focus`](GCWM/tests/test_pickup_scope.py)。
 
 - **2026-12-16 · v122 迭代 11**　部分松爪后若已有实测退距且未越过净空线，返回与实际张爪一致的退距和要求。候选预检不累计实测进度，未开始撤离时保留原地复核建议。见 [`test_preview_reports_the_same_measured_shortfall_as_opening`](GCWM/tests/test_withdrawal_feedback.py)、[`test_projected_progress_never_changes_live_backoff`](GCWM/tests/test_withdrawal_feedback.py)。
 
@@ -556,6 +566,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_history`
 
 `robo.preview_history(target: str | None = None, purpose: str | None = None) -> list[dict]`
+
+- **2026-12-16 · v122 迭代 12**　抓取几何和接触对象明确指向当前里程碑之外的物体时，单独按物体记录预检，提示切换目标或说明辅助操作。可按 target 查询。保留显式预检焦点，不从碰撞障碍猜目标。放行条件不变。见 [`test_off_goal_pickup_does_not_diagnose_the_previous_item`](GCWM/tests/test_pickup_scope.py)、[`test_candidate_split_and_explicit_setup_focus`](GCWM/tests/test_pickup_scope.py)。
 
 - **2026-12-16 · v122 迭代 7**　原保护范围复核确实拦截时，碰撞详情提供 `prior_span_mm`。同轮汇总的 `last_prior_span_mm` 对应最近一次被命中的旧盒世界轴尺寸，仅用于核对争议。见 [`test_reduction_after_a_block_rechecks_the_old_extent_on_the_actual_path`](GCWM/tests/test_proxy_guard.py)、[`test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only`](GCWM/tests/test_preview_history.py)。
 

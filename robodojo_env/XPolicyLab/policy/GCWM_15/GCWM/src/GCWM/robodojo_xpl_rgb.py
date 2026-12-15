@@ -458,10 +458,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         start = time.monotonic()
         try:
             result = self._checked_preview("preview_transport", kwargs)
+            ledger = self._ledger
+            plan = ledger._plan_scope(ledger.preview_plan())
+            oid = ledger.memory.lookup(name, part=True)
+            scope = ledger._current_preview_scope(plan, pickup=oid)
             if search:
                 search.count_collisions([result], layout=True)
-                search.note_scope(self._ledger._current_preview_scope(), [result])
-            self._ledger.memory.transport_result(kwargs, result)
+                search.note_scope(scope, [result])
+            ledger.memory.transport_result(kwargs, result, alternative=scope[0] != plan[0])
             return result
         finally:
             if search:

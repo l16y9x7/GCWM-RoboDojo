@@ -290,28 +290,40 @@ class Ledger:
         target = self.memory.focus_label(target.strip())
         self._preview_focus[self._plan_scope(self.preview_plan())] = (target, purpose.strip())
 
-    def _current_preview_scope(self) -> tuple[int | None, str, str]:
-        scope = self._plan_scope(self.preview_plan())
+    def _current_preview_scope(self, scope=None, *, pickup=None) -> tuple[int | None, str, str]:
+        if scope is None:
+            scope = self._plan_scope(self.preview_plan())
         if scope in self._preview_focus:
             target, purpose = self._preview_focus[scope]
             return scope[0], target, purpose
+        # No automatic goal change. An explicitly different pickup must not
+        # trigger a diagnosis or write a failure against the selected goal.
+        if pickup and (name := self.memory.alternative_pickup(scope[0], pickup)):
+            return None, name, "pickup"
         # The plan names an outcome, not necessarily a single object. Use its
         # own labels verbatim until the actor identifies a more specific goal.
         return scope
 
     def record_previews(self, results, routes, *, starts, skill) -> None:
-        mid, target, purpose = self._current_preview_scope()
-        if not skill and self.memory.catalog:
-            self.memory.pickup_options(mid, routes)
-        if self.preview_search is not None:
-            self.preview_search.note_scope((mid, target, purpose), results)
-        repeated = self.preview_history.record(
-            results, routes, cell=self.current_cell, target=target, purpose=purpose,
-            skill=skill, milestone_id=mid, starts=starts,
-            owner_ids=self.memory.owners, physical_epoch=self.memory.physical_epoch,
-        )
-        if repeated and (mid is not None or target):
-            self._preview_notice = (mid, target, purpose)
+        check_pickup = not skill and self.memory.catalog
+        plan = self._plan_scope(self.preview_plan())
+        if not results and self.preview_search is not None:
+            self.preview_search.note_scope(self._current_preview_scope(plan), results)
+        for result, route in zip(results, routes, strict=False):
+            oid = self.memory.pickup_subject(route) if check_pickup else None
+            scope = self._current_preview_scope(plan, pickup=oid)
+            mid, target, purpose = scope
+            if self.preview_search is not None:
+                self.preview_search.note_scope(scope, [result])
+            repeated = self.preview_history.record(
+                [result], [route], cell=self.current_cell, target=target, purpose=purpose,
+                skill=skill, milestone_id=mid, starts=starts,
+                owner_ids=self.memory.owners, physical_epoch=self.memory.physical_epoch,
+            )
+            if repeated and (mid is not None or target):
+                self._preview_notice = scope
+        if check_pickup:
+            self.memory.pickup_options(plan[0], routes)
 
     def finish_previews(self, *, eligible: bool) -> dict | None:
         """Request one diagnosis per streak of three blocked, motionless Python calls."""
@@ -332,7 +344,8 @@ class Ledger:
     def preview_feedback(self, *, stopped: bool) -> list[dict]:
         scope = self._preview_notice
         if scope is None and stopped:
-            scope = self._current_preview_scope()
+            scope = (self.preview_search and self.preview_search.scope)
+            scope = scope or self._current_preview_scope()
         if scope is None:
             return []
         mid, target, purpose = scope

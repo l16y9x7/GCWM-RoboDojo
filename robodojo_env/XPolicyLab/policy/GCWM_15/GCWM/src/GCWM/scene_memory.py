@@ -43,6 +43,23 @@ def _tag_changed(old, new):
     return a.isidentifier() and b.isidentifier() and a != b
 
 
+def _orientation_changed(key, new, snapshots):
+    # Unknown describes the view, not a direction. Keep it in the audit trail,
+    # but compare concrete tags across such views only within the same pose.
+    unknown = {"unknown", "unclear", "uncertain"}
+    if new.casefold() in unknown:
+        return False
+    for snapshot in reversed(snapshots):
+        if key not in snapshot["changes"]:
+            continue
+        prior = snapshot["changes"][key]
+        if not prior or prior["status"] == "needs_review":
+            break
+        if prior["value"].casefold() not in unknown:
+            return _tag_changed(prior["value"], new)
+    return False
+
+
 def _union(a, b):
     lo = [min(box["center"][i] - box["size"][i] / 2 for box in (a, b)) for i in range(3)]
     hi = [max(box["center"][i] + box["size"][i] / 2 for box in (a, b)) for i in range(3)]
@@ -117,6 +134,7 @@ class SceneMemory:
         self._catalog_delta = {}
         self._introduced = False
         self._pickup_hints = set()
+        self._other_pickups = set()
         self.guards = {}
 
     def enable_graph(self):
@@ -666,9 +684,14 @@ class SceneMemory:
             if old and all(old.get(k) == v for k, v in report.items()):
                 continue
             changes[key] = report
-            if field != "visibility" and old and old["status"] != "needs_review":
-                if _tag_changed(old["value"], data["value"]) or old.get("other") != data.get("other"):
-                    conflicts.append(field)
+            if not old or old["status"] == "needs_review":
+                continue
+            if field == "orientation" and _orientation_changed(key, data["value"], self._changes):
+                conflicts.append(field)
+            elif field == "relation" and (
+                _tag_changed(old["value"], data["value"]) or old["other"] != data["other"]
+            ):
+                conflicts.append(field)
         # Seeing a feature again disproves total occlusion in that camera only.
         visibility_key = f"visual/{oid}/visibility"
         last_view = self._facts.get(visibility_key, {})
@@ -938,6 +961,40 @@ class SceneMemory:
                 prior.pop("suggestion")
             return prior
 
+    def pickup_subject(self, route):
+        """A declared grasp contact identifies a subject. A blocker never does."""
+        subjects = set()
+        for segment in route:
+            contact = segment.get("contact") or {}
+            arm = contact.get("arm")
+            if (contact.get("body") != "gripper" or arm in self._holds
+                    or not segment.get(arm, {}).get("grasp")):
+                continue
+            name = contact.get("obstacle")
+            oid = self.owners.get(name)
+            if not oid or name in self._inferred or self.lookup(name, part=True) != oid:
+                return None
+            subjects.add(oid)
+        return next(iter(subjects)) if len(subjects) == 1 else None
+
+    def alternative_pickup(self, mid, oid):
+        """Keep an explicitly different pickup separate without switching the plan."""
+        goal = self._goals.get(mid)
+        if not oid or not goal or mid != self._current:
+            return
+        refs = self._nodes(goal["refs"])
+        if oid in refs or not refs.intersection(self.entities.values()):
+            return
+        key = (mid, oid, frozenset(refs))
+        if key not in self._other_pickups:
+            self._other_pickups.add(key)
+            self._notices["alternative_pickup"] = dict(
+                pickup=oid, current_milestone=mid, refs=sorted(refs),
+                next="This pickup is outside the current goal. If switching goals, use "
+                     "plan.set_next before retrying. For setup use robo.preview_focus.",
+            )
+        return self.focus_label(oid)
+
     def pickup_options(self, mid, routes):
         """Offer the chain check at a real pickup choice, never require it for motion."""
         entries = ((route, i, segment) for route in routes for i, segment in enumerate(route))
@@ -968,7 +1025,7 @@ class SceneMemory:
             self._pickup_hints.add(key)
             break
 
-    def transport_result(self, request, result):
+    def transport_result(self, request, result, *, alternative=False):
         """Keep the last alternative per outcome. Geometry never proves a grasp or release."""
         if self.catalog is None:
             return
@@ -984,9 +1041,10 @@ class SceneMemory:
         stage = result.get("failed_stage")
         status = "passed" if passed else "blocked"
         entry = request["approach"][-1][arm]
+        mid = None if alternative else self._current
         attempt = dict(
-            entity=oid, arm=arm, milestone_id=self._current, step=self.step,
-            epoch=self.physical_epoch, refs=self._goals.get(self._current, {}).get("refs", []),
+            entity=oid, arm=arm, milestone_id=mid, step=self.step,
+            epoch=self.physical_epoch, refs=self._goals.get(mid, {}).get("refs", []),
             geometry_version=self.geometry, geometry_only=True, status=status,
             scope=result.get("scope", "full"), gap_mm=request["gap_mm"],
             pickup={k: entry[k] for k in ("xyz", "pitch", "yaw", "roll") if k in entry},
@@ -1268,6 +1326,13 @@ class SceneMemory:
             )
         if "support/" + arm in self._facts:
             changes["support/" + arm] = None
+        # A new pinch retires only this arm's cycle-specific checks. The old
+        # snapshot still exposes them to an explicit historical read.
+        for key, fact in self._facts.items():
+            if (key.startswith(("strategy/", "refusal/")) and fact.get("arm") == arm
+                    and fact.get("cycle") is not None):
+                changes[key] = None
+                self._notices.pop(key, None)
 
     def _motion(self, record):
         s, k = record.summary, record.kwargs
