@@ -21,6 +21,7 @@ def test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only():
     history = PreviewHistory()
     old = blocked()
     old["collision"].update(reduced_bounds=True, requires_remeasurement=True)
+    old["collision"]["prior_span_mm"] = [150., 120., 35.]
     old["reason"] = "x" * 180 + " Recheck the object's extent."
     route = [waypoint(.06)]
     add(history, old, route)
@@ -31,6 +32,7 @@ def test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only():
     add(history, different, route)
     row, = history.summary()
     assert row["bounds_recheck"]["hits"] == 2 and row["bounds_recheck"]["last_obstacle"] == "fixture"
+    assert row["bounds_recheck"]["last_prior_span_mm"] == [150., 120., 35.]
     assert row["last_reason"] == different["reason"] and row["failed"] == 3
     add(history, different, route, cell=2)
     assert "bounds_recheck" not in history.summary()[0]

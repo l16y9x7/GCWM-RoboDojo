@@ -1272,6 +1272,8 @@ def run_openai_agent(
                     return None
                 history = ledger.preview_history.summary(stall["target"], stall["purpose"],
                                                          milestone_id=milestone_id, limit=3)
+                if scene and (geometry := ledger.memory.preview_geometry(milestone_id, history)):
+                    scene["geometry"] = geometry
                 if capture is not None:
                     try:
                         if cameras := capture.snapshot(step):

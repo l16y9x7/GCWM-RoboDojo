@@ -247,6 +247,10 @@ class PreviewHistory:
                 notice = data.setdefault("bounds_recheck", dict(
                     hits=0, next="Recheck prior extent with multi-view locate or reroute."))
                 notice.update(hits=notice["hits"] + 1, last_obstacle=blocker[2])
+                if collision.get("prior_span_mm"):
+                    notice["last_prior_span_mm"] = list(collision["prior_span_mm"])
+                else:
+                    notice.pop("last_prior_span_mm", None)
                 if not collision.get("entry"):
                     data["last_reason"] = (f"{blocker[0]} {blocker[1]} path conflicts with prior bounds of "
                                            f"{blocker[2][:32]!r}. Use multi-view locate or reroute.")

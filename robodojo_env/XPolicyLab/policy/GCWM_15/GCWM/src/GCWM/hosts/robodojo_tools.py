@@ -608,7 +608,9 @@ def _path_issue(primitives, start, target, spans, **checks):
         if hit.get("obstacle") in boxes and hit.get("arm") == arm:
             issue = kin.SceneConflict(f"{alternate} Reduced bounds after a collision. "
                                       "Recheck the object's extent with multi-view locate or reroute.")
-            issue.details = dict(hit, requires_remeasurement=True, reduced_bounds=True)
+            size = boxes[hit["obstacle"]]["size"]
+            issue.details = dict(hit, requires_remeasurement=True, reduced_bounds=True,
+                                 prior_span_mm=[round(float(v) * 1000, 1) for v in size])
             return issue
     return None
 

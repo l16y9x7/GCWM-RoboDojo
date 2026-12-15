@@ -15,6 +15,55 @@ from .test_scene_memory import box, call, close
 from .test_transport_preview import _plan, _sized_pick, station
 
 
+def _entry_history(graph, name="handle bar/edge", arm="right"):
+    return [dict(milestone_id=1, current_state=True, geometry_version=graph.memory.geometry,
+                 failed=1, allowed_contacts=[dict(arm=arm, body="gripper", obstacle=name, start=.9)])]
+
+
+def test_stalled_pickup_geometry_uses_only_current_target_envelope(graph):
+    m = graph.memory
+    box(graph, "handle bar/edge", x=-.04)
+    box(graph, "O1/opposite", x=.04)
+    box(graph, "stand", x=.46)
+    box(graph, "short item", x=.8)
+    start = deepcopy(m.archive())
+    rows = _entry_history(graph)
+    info = m.preview_geometry(1, rows)
+    assert info["max_jaw_gap_mm"] == 88
+    assert info["proxy_world_span_mm"] == {"O1": [200., 80., 50.]}
+    assert "Estimated" in info["note"] and m.archive() == start
+    disputed = [dict(rows[0], bounds_recheck={"hits": 1})]
+    assert "Remeasure" in m.preview_geometry(1, disputed)["note"]
+    assert not m.preview_geometry(2, rows)
+    assert not m.preview_geometry(1, _entry_history(graph, "short item"))
+    assert not m.preview_geometry(1, [dict(rows[0], current_state=False)])
+    assert not m.preview_geometry(1, [dict(rows[0], skill="slide")])
+    assert not m.preview_geometry(1, [dict(rows[0], allowed_contacts=[])])
+    call(graph, "scene", dict(op="unprotect", name="O1/opposite"))
+    assert not m.preview_geometry(1, rows)
+    spans = m.preview_geometry(1, _entry_history(graph))["proxy_world_span_mm"]
+    assert spans == {"O1": [120., 80., 50.]}
+
+
+def test_displaced_proxy_is_not_grasp_geometry_or_automatically_removed(graph):
+    m = graph.memory
+    box(graph, "O1")
+    box(graph, "stand")
+    assert m.preview_geometry(1, _entry_history(graph, "O1"))
+    before = deepcopy(m.boxes)
+    close(graph, arm="left", name="O1")
+    assert not m.preview_geometry(1, _entry_history(graph, "O1", "right"))
+    assert not m.preview_geometry(1, _entry_history(graph, "stand", "left"))
+    m.loss("left", 1)
+    assert m.boxes == before
+    assert not m.preview_geometry(1, _entry_history(graph, "O1"))
+    box(graph, "O1")
+    assert m.preview_geometry(1, _entry_history(graph, "O1"))
+    m.observe("O1", evidence="cam_head", orientation="tilted", changed=True)
+    assert not m.preview_geometry(1, _entry_history(graph, "O1"))
+    assert m.boxes == before
+
+
 def _activate(robot):
     memory = robot._ledger.memory
     memory.declare(["part", "stand"])

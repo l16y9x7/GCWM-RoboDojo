@@ -88,6 +88,7 @@ def test_reduction_after_a_block_rechecks_the_old_extent_on_the_actual_path(host
     assert not host.execute_tool("preview_both", TARGET)["feasible"]
     preview = host.execute_tool("preview_routes", route)["routes"][0]
     assert preview["collision"]["requires_remeasurement"] and preview["collision"]["reduced_bounds"]
+    assert preview["collision"]["prior_span_mm"] == [80., 80., 120.]
     assert "Recheck" in preview["reason"]
     dispatch = host.execute_tool("move_both", TARGET)["log"]["result"]
     assert dispatch["steps_used"] == 0 and dispatch["collision"] == preview["collision"]

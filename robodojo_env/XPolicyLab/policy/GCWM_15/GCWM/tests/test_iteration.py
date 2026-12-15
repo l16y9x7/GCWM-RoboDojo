@@ -92,6 +92,63 @@ def test_stationary_keep_gives_an_actionable_error_without_dispatch(robot, tmp_p
     assert not any(r.stateful for r in ledger.records)
 
 
+@pytest.mark.parametrize("arm,other", [("left", "right"), ("right", "left")])
+@pytest.mark.parametrize("dual", [True, False])
+def test_advertise_contact_on_actual_entry_before_same_cell_closure(graph, arm, other, dual):
+    from .test_scene_memory import box, call
+
+    name = "handle bar/edge"
+    box(graph, name)
+    graph.set_context(cell=2)
+    spec = dict(xyz=[0., .1, .8], gripper=0, grasp=dict(
+        contacts=[[0., .06, .8], [0., .14, .8]], width_mm=80., error_mm=1.))
+    args = {arm: spec, other: dict(hold=True)} if dual else dict(spec, arm=arm)
+    args["contact"] = dict(arm=arm, body="gripper", obstacle=name, start=.9)
+    call(graph, "move_both" if dual else "move_pose", args, dict(reached=True, step=2), n=10)
+    hint = graph.memory.notice()["updates"][0]
+    assert hint["arm"] == arm and hint["step"] == 2 and "grasp_check" in hint["next"]
+    assert hint["stationary_contact"] == dict(args["contact"], start=0)
+    assert args["contact"]["start"] == .9 and not graph.memory._holds
+    graph.set_context(cell=3)
+    call(graph, "grasp_check", dict(arm=arm), dict(status="ready", arm=arm, step=2))
+    failed = call(graph, "grip", dict(arm=arm, gripper=1),
+                  dict(step=3, steps_used=0, blocked=True, collision=dict(arm=arm, obstacle="stand")),
+                  n=0, ok=False)
+    graph.memory.refusal(failed)
+    notice = graph.memory.notice()["updates"][0]
+    assert notice["step"] == 3 and "grasp_check" in notice["next"]
+    assert "stationary_contact" not in notice and "stand" not in notice["next"]
+    assert not graph.memory._holds and graph.memory.physical_epoch == 1
+
+
+@pytest.mark.parametrize("case", ["zero", "missed", "other", "no_geometry", "payload",
+                                 "handoff", "slide", "replaced", "withdrawn", "truncated"])
+def test_no_entry_hint_for_unrelated_or_obsolete_contacts(graph, case):
+    from .test_scene_memory import box, call
+
+    box(graph, "O1")
+    graph.set_context(cell=2)
+    args = dict(arm="right", xyz=[0., .1, .8], gripper=0,
+                contact=dict(arm="right", body="gripper", obstacle="O1", start=.85))
+    if case != "no_geometry":
+        args["grasp"] = dict(width_mm=40.)
+    if case == "other":
+        args["contact"]["arm"] = "left"
+    if case == "payload":
+        args["contact"]["body"] = "payload"
+    if case == "handoff":
+        args["handoff"] = dict(stage="approach")
+    result = dict(step=1, reached=case != "missed", truncated=case == "truncated")
+    if case == "slide":
+        result["slide"] = dict(object="O1", status="unconfirmed")
+    call(graph, "move_pose", args, result, n=0 if case == "zero" else 4)
+    if case == "replaced":
+        box(graph, "O1", x=.4)
+    if case == "withdrawn":
+        call(graph, "move_pose", dict(arm="right", xyz=[0, .1, 1.]), dict(step=2, reached=True), n=3)
+    assert "stationary_contact" not in str(graph.memory.notice())
+
+
 def test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported(graph):
     from .test_scene_memory import box, call
 

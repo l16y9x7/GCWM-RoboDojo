@@ -56,6 +56,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-16 · v122 迭代 7**　抓持、碰撞、滑移或观测变化使物体几何失效时，关联保护盒继续参与碰撞检查，图谱中的外形估计标记为待复核。只在连续预检失败的纠错请求中提供同一目标已声明夹爪接触的保护盒合并尺寸和最大夹距，排除持物、归属不明或过期的估计。见 [`test_stalled_pickup_geometry_uses_only_current_target_envelope`](GCWM/tests/test_strategy_memory.py)、[`test_displaced_proxy_is_not_grasp_geometry_or_automatically_removed`](GCWM/tests/test_strategy_memory.py)。
+
 - **2026-12-16 · v122 迭代 6**　预检诊断在同组候选还存在其他拒绝原因时保留 `bounds_recheck`。旧策略记录只供回看，几何更新后不再将复测要求带到当前操作。见 [`test_prior_bounds_notice_survives_a_mixed_stall_but_expires_on_edit`](GCWM/tests/test_strategy_memory.py)。
 
 - **2026-12-16 · v122 迭代 4**　预检反馈含明确的 Slide 拒绝时，图谱在诊断中单独保留旧手动焦点，按实际滑动物体和操作记原因。普通候选不继承同组其他候选的技能。见 [`test_structured_slide_failure_preserves_focus_but_records_actual_operation`](GCWM/tests/test_strategy_memory.py)。
@@ -332,6 +334,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.grasp_check(arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False, grasp=None) -> dict`
 
+- **2026-12-16 · v122 迭代 7**　同一段 Python 同时确认抓点与闭爪时，原先在确认之后才收到接触提示。对已到位且显式提交抓点和目标的入位动作，提前随回包提示检查两指和静止闭爪的独立接触声明。只引用明确登记的接触部件，换盒、离位和端点改变使旧提示失效。没有自动填入接触或授予闭爪权限。见 [`test_advertise_contact_on_actual_entry_before_same_cell_closure`](GCWM/tests/test_iteration.py)、[`test_no_entry_hint_for_unrelated_or_obsolete_contacts`](GCWM/tests/test_iteration.py)。
+
 - **2026-12-16 · v122 迭代 3**　在场景有保护盒时，随 `ready` 提醒当前证据和单次动作的接触声明分别检查。入位例外不继承。闭合结果未确认夹持时，图谱提醒先检查目标和邻居。见 [`test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported`](GCWM/tests/test_iteration.py)、[`test_confirmed_closure_clears_ready_hint`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122**　记录缺少抓取证据的重复尝试，参数格式错误不计入。通过后单独结束抓取补证，不清除其他用途记录。见 [`test_repeated_check_recovery_keeps_authority_separate`](GCWM/tests/test_strategy_memory.py)。
@@ -534,6 +538,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_history`
 
 `robo.preview_history(target: str | None = None, purpose: str | None = None) -> list[dict]`
+
+- **2026-12-16 · v122 迭代 7**　原保护范围复核确实拦截时，碰撞详情提供 `prior_span_mm`。同轮汇总的 `last_prior_span_mm` 对应最近一次被命中的旧盒世界轴尺寸，仅用于核对争议。见 [`test_reduction_after_a_block_rechecks_the_old_extent_on_the_actual_path`](GCWM/tests/test_proxy_guard.py)、[`test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only`](GCWM/tests/test_preview_history.py)。
 
 - **2026-12-16 · v122 迭代 6**　保留最近一轮同一组内被旧轮廓拦截的次数、最近命中的物体名和复测建议。仅用结构化 `reduced_bounds` 判断。当前保护盒碰撞、其他测量争议和实际发生的碰撞分别处理。入位深度诊断照常保留。见 [`test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only`](GCWM/tests/test_preview_history.py)、[`test_entry_detail_remains_visible_alongside_prior_bounds`](GCWM/tests/test_preview_history.py)。
 

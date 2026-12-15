@@ -10,6 +10,7 @@ from copy import deepcopy
 from math import dist, isfinite
 from time import time
 
+from .gripper import MAX_GAP_MM
 from .scene_catalog import SceneCatalog, SceneInputError
 
 
@@ -290,6 +291,7 @@ class SceneMemory:
 
     def projected_geometry(self, version):
         """Finish the pending locate transaction before the ledger publishes it."""
+        self._clear_entry_hints()
         self.geometry = version
         self._changes[-1]["geometry_version"] = version
 
@@ -666,6 +668,7 @@ class SceneMemory:
             changes[visibility_key] = None
         if changed or conflicts:
             self._expire_reports(oid, changes, "visual change", older_only=True)
+            self._expire_extents(oid, changes)
 
         # An earlier fit can constrain collisions even after it ceases to be a
         # usable grasp target. Only physical evidence can release that protection.
@@ -797,6 +800,43 @@ class SceneMemory:
     def release_in_progress(self, arm):
         """Explain a blocked movement, never confer permission to move or release."""
         return self._holds.get(arm, {}).get("status") == "releasing"
+
+    def preview_geometry(self, mid, history):
+        """Give the stall reviewer only the active, explicitly contacted gripper target."""
+        if not self.catalog or not history or mid not in self._goals:
+            return
+        row = history[0]
+        if (not row.get("current_state") or row.get("geometry_version") != self.geometry
+                or row.get("milestone_id") != mid or not row.get("failed")
+                or row.get("skill") or row.get("stage")):
+            return
+        refs = self._nodes(self._goals[mid]["refs"])
+        held = {h.get("entity") for h in self._holds.values()}
+        spans = {}
+        for contact in row.get("allowed_contacts", ()):
+            name = contact["obstacle"]
+            oid = self.owners.get(name)
+            if (contact["body"] != "gripper" or contact["arm"] in self._holds or oid in held
+                    or not oid or oid not in refs or oid in spans or name not in self.boxes):
+                continue
+            extent = None
+            for part, box in self.boxes.items():
+                if self.owners.get(part) != oid:
+                    continue
+                # A missing or disputed part makes the union unreliable. Never
+                # present a smaller envelope assembled from the remaining parts.
+                if (part in self._inferred or part in self.guards or "recheck_offset" in box
+                        or self._facts.get("proxy/" + part, {}).get("status") not in ("estimated", "observed_motion")):
+                    break
+                extent = _union(extent, box) if extent else box
+            else:
+                if extent:
+                    spans[oid] = [round(v * 1000, 1) for v in extent["size"]]
+        if spans:
+            note = "Estimated exterior only. Check opposing contact span against jaw capacity."
+            if row.get("bounds_recheck"):
+                note += " Remeasure disputed bounds before relying on a smaller fit."
+            return dict(max_jaw_gap_mm=MAX_GAP_MM, proxy_world_span_mm=spans, note=note)
 
     def review_context(self, mid):
         """Current bindings only. Facts here never grant permission to move."""
@@ -1098,9 +1138,22 @@ class SceneMemory:
                 **({"other": fact["other"]} if "other" in fact else {}),
             )
 
+    def _expire_extents(self, oid, changes):
+        """Keep the collision boxes, withdraw their use as current grasp estimates."""
+        if not self.catalog:
+            return
+        for name, box in self.boxes.items():
+            if self.owners.get(name) != oid:
+                continue
+            key = "proxy/" + name
+            if self._facts.get(key, {}).get("status") in ("estimated", "observed_motion"):
+                changes[key] = dict(entity=oid, status="needs_review", **box)
+        self._clear_entry_hints(oid)
+
     def _invalidate(self, oid, changes, reason):
         if not oid:
             return
+        self._expire_extents(oid, changes)
         for prefix in ("position/", "candidate/", "orientation/"):
             key = prefix + oid
             if key in self._facts and (
@@ -1184,6 +1237,13 @@ class SceneMemory:
         else:
             self._notices.pop(key, None)
 
+    def _clear_entry_hints(self, oid=None):
+        for arm in ("left", "right"):
+            key = "close/" + arm
+            note = self._notices.get(key, {})
+            if "stationary_contact" in note and (oid is None or note["entity"] == oid):
+                self._notices.pop(key)
+
     def _motion(self, record):
         s, k = record.summary, record.kwargs
         self.step = s.get("step") if type(s.get("step")) is int else self.step
@@ -1191,6 +1251,18 @@ class SceneMemory:
         if no_steps and not (
             s.get("grasp_alerts") or s.get("grasp_changes") or s.get("steps_used")
         ):
+            for arm in ("left", "right"):
+                key = "close/" + arm
+                note = self._notices.get(key, {})
+                if "step" in note and note["step"] != self.step:
+                    self._notices.pop(key)
+                    spec = k.get(arm, {}) if record.tool == "move_both" else k if k.get("arm") == arm else {}
+                    if spec.get("gripper") == 1 and not s.get("truncated") and s.get("blocked"):
+                        self._notices[key] = dict(
+                            arm=arm, step=self.step,
+                            next="Closure blocked. Check the new frame and repeat grasp_check before retrying. "
+                                 "Declare only intended contact for this stroke.",
+                        )
             return
         self._end_edits()
         self.physical_epoch += 1
@@ -1233,6 +1305,22 @@ class SceneMemory:
             full = isinstance(opening, int | float) and opening >= 0.97
             previous = self._facts.get("operation/" + arm)
             interrupted = s.get("blocked") or s.get("truncated") or s.get("reached") is False
+            # The next Python cell can check and close together. Send the reminder
+            # with the completed entry, without carrying contact into any command.
+            if (self.catalog and oid and record.tool in ("move_pose", "move_both") and record.ok
+                    and record.env_steps and record.env_steps > 0 and s.get("reached") is True
+                    and type(s.get("step")) is int and not interrupted and not alerts
+                    and not out.get("blocked") and not handoff and not s.get("slide")
+                    and "xyz" in spec and spec.get("grasp") and spec.get("gripper") != 1
+                    and contact.get("body") == "gripper" and name in self.boxes
+                    and arm not in self._holds and not any(h.get("entity") == oid for h in self._holds.values())):
+                self._notices["close/" + arm] = dict(
+                    arm=arm, step=self.step, entity=oid,
+                    stationary_contact=dict(arm=arm, body="gripper", obstacle=name, start=0),
+                    next="Confirm both pads with grasp_check. Only if touching this target alone, "
+                         "pass the stationary_contact dictionary as contact when closing in place. "
+                         "Keep neighbours protected.",
+                )
             if (
                 spec.get("gripper") == 1
                 and new_close
@@ -1390,6 +1478,8 @@ class SceneMemory:
             return
         self._committed.add(record.index)
         capture = self._measurements.pop(record.index, None)
+        if self.geometry != geometry:
+            self._clear_entry_hints()
         self.geometry = geometry
         if record.stateful:
             self._motion(record)
