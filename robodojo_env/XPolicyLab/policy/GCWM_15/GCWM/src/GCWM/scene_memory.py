@@ -597,7 +597,7 @@ class SceneMemory:
         if relation is not None:
             if not isinstance(relation, (list, tuple)) or len(relation) != 2:
                 raise ValueError("Use relation=(predicate, other_object).")
-            other = self.entity(relation[1])
+            other = self.catalog.arm_anchor(relation[1]) or self.entity(relation[1])
             if oid == other:
                 raise ValueError("Use two distinct objects for a relation.")
             fields["relation"] = dict(value=_label(relation[0]), other=other)
@@ -729,7 +729,8 @@ class SceneMemory:
                 if version != "v0":
                     raise ValueError("Unknown scene snapshot.")
                 facts.clear()
-        oid = self.lookup(name, part=True)
+        anchor = self.catalog.arm_anchor(name) if self.catalog else None
+        oid = anchor or self.lookup(name, part=True)
         subset = {}
         for key, fact in facts.items():
             owner = facts.get("owner/" + key[6:]) if key.startswith("proxy/") else None
@@ -1018,6 +1019,12 @@ class SceneMemory:
                 k.get(arm, {}) if record.tool == "move_both" else k if k.get("arm") == arm else {}
             )
             out = (s.get("arms") or {}).get(arm, {})
+            repositioned = record.tool in ("insert", "home") and k.get("arm") in (arm, "both")
+            acted = "xyz" in spec or bool(spec.get("gripper")) or repositioned
+            recheck = acted or arm in alerts or not record.ok
+            # The hand can be a visual endpoint even without a confirmed grasp.
+            if self.catalog and recheck:
+                self._expire_reports("@" + arm, changes, "arm motion or grip change")
             hand_mid = owners.get(arm, mid)
             name = contact.get("obstacle") if contact.get("arm") == arm else None
             oid = self.owners.get(name) if name not in self._inferred else None
@@ -1077,16 +1084,9 @@ class SceneMemory:
                     next="Check grip and orientation before transport. Renew contact measurements.",
                 )
             if hold:
-                repositioned = record.tool in ("insert", "home") and k.get("arm") in (arm, "both")
-                if ("xyz" in spec or spec.get("gripper") or repositioned) and record.ok:
+                if acted and record.ok:
                     self._handled_object(hand_mid, hold["entity"])
-                if (
-                    "xyz" in spec
-                    or arm in alerts
-                    or spec.get("gripper")
-                    or repositioned
-                    or not record.ok
-                ):
+                if recheck:
                     self._invalidate(hold["entity"], changes, "held object moved or grip changed")
                 if (
                     spec.get("gripper") == -1

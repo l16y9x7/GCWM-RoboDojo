@@ -15,8 +15,8 @@ def layout_shifts(center, shifts_xy):
             shifts_xy += [(dx, 0.), (dx, -.10)]
         else:
             shifts_xy += [(0., -.05), (0., -.15)]
-    if not isinstance(shifts_xy, (list, tuple)) or not 1 <= len(shifts_xy) <= 3:
-        raise ValueError("shifts_xy needs 1 to 3 displacements. The current position is included automatically.")
+    if not isinstance(shifts_xy, (list, tuple)) or len(shifts_xy) > 3:
+        raise ValueError("Pass up to 3 shifts in a list or tuple. Use [] for the current position only.")
     offsets = [[0., 0.]]
     for xy in shifts_xy:
         try:
@@ -129,6 +129,8 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
     if slide:
         advice = ("Index 0 is stationary. Only passing shifts can be tested. Verify actual travel."
                   if any(usable) else "No slide passes. Check the shifted sweep, path and finger contact.")
+    elif len(layouts) == 1 and 0 in usable:
+        advice = "Route passes with the support stationary. No slide was tested."
     elif 0 in usable:
         advice = "Current route passes for the modelled scene. Check access and visibility."
     elif usable:

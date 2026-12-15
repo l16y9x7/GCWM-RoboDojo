@@ -65,13 +65,16 @@ def test_pickup_box_tracks_orientation_offset_and_padding():
     assert np.max(np.abs(local), axis=0)*2 == pytest.approx(load["size"])
 
 
-def test_exit_collision_with_payload_is_checked_before_transport(transfer):
+@pytest.mark.parametrize("shifts", [[], [[0., -.05]]])
+def test_exit_collision_with_payload_is_checked_before_transport(transfer, shifts):
     robot, env, steps, pickup = transfer
     robot.protect("part", [.23, .04, .80], [.04,.04,.18], .001)
     pickup["xyz"][2] = .86
     robot.protect("stop", [.23,-.09,.8], [.03,.03,.04], .001)
     before = robot.scene()
-    report = robot.preview_layouts("support", steps, [[0., -.05]], pickup=pickup)
+    report = robot.preview_layouts("support", steps, shifts_xy=shifts, arm="right", pickup=pickup)
+    assert len(report["layouts"]) == 1 + len(shifts)
+    assert report["coverage"]["pickup"] == "part" and not report["coverage"]["pickup_verified"]
     assert not report["passing_indices"]
     for item in report["layouts"]:
         route = item["route"]

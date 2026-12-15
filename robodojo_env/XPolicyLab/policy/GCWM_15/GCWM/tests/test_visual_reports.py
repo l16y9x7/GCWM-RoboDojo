@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 
 from .test_scene_memory import robot as _robot
-from .test_scene_memory import sight
+from .test_scene_memory import call, sight
 
 robot = _robot
 
@@ -55,6 +55,9 @@ def test_observe_invalid_update_is_atomic(scene):
     before = deepcopy(scene._ledger.memory.archive())
     for name, args in [
         ("unknown", dict(orientation="flat")),
+        ("@left", dict(orientation="flat")),
+        ("cap", dict(relation=("held_by", "@head"))),
+        ("cap", dict(relation=("held_by", "@left/pad"))),
         ("cover", {}),
         ("cap", dict(orientation="flat", relation=("on", "missing"))),
         ("cap", dict(relation=("on",))),
@@ -86,6 +89,68 @@ def test_observe_relation_uses_existing_ids(scene, uncertain):
     assert scene._release_check_summary() == checks
     assert not scene._contact_evidence
     assert scene._backend.env_steps() == 0
+
+
+@pytest.mark.parametrize("arm, predicate, camera", [
+    ("@left", "held", "cam_head"),
+    ("@right", "held_by", "cam_head"),
+    ("@right", "held_by", "cam_right_wrist"),
+])
+def test_observe_arm_relation_is_visual_only(scene, arm, predicate, camera):
+    deliver(scene, camera)
+    memory = scene._ledger.memory
+    before = memory.review_context(1)
+    scene._precision_release_arms.add(arm[1:])
+    checks = scene._release_check_summary()
+    result = scene.observe("cap", evidence=camera, relation=(predicate, arm), changed=True)
+    key = "visual/O1/relation"
+    fact = scene.memory("cover")["facts"][key]
+    assert fact["other"] == arm and fact["status"] == "reported"
+    assert fact == scene.memory(arm)["facts"][key]
+    assert memory.review_context(1)["visual_reports"][key]["other"] == arm
+    assert result["object_id"] == "O1" and scene.objects() == {"cover": "O1", "base": "O2"}
+    assert memory.review_context(1)["arms"] == before["arms"] == {}
+    assert not memory._holds and not scene._contact_evidence
+    assert scene._release_check_summary() == checks and scene._backend.env_steps() == 0
+
+
+def test_arm_relation_expires_only_with_affected_endpoint(scene):
+    deliver(scene)
+    log = scene._ledger
+    key = "visual/O1/relation"
+    old = scene.observe("cap", evidence="cam_head", relation=("near", " @LEFT "))
+    scene.observe("base", evidence="cam_head", relation=("near", "@right"))
+    assert scene.memory("O1")["facts"][key]["other"] == "@left"
+    call(log, "move_pose", dict(arm="left", xyz=[0., .2, .9]), n=0, ok=False)
+    assert scene.memory("@left")["facts"][key]["status"] == "reported"
+    call(log, "move_both", dict(left=dict(hold=True), right=dict(xyz=[0., .2, .9])),
+         dict(step=1), n=2)
+    assert scene.memory("@left")["facts"][key]["status"] == "reported"
+    assert scene.memory("@right")["facts"]["visual/O2/relation"]["status"] == "needs_review"
+    call(log, "grip", dict(arm="left", gripper=-1), dict(step=2, opening=1.), n=1)
+    assert scene.memory("cover")["facts"][key]["status"] == "needs_review"
+    assert "visual_reports" not in log.memory.review_context(1)
+    assert scene.memory("@left", snapshot_id=old["snapshot_id"])["facts"][key]["status"] == "reported"
+
+
+def test_arm_endpoint_is_read_only_and_cannot_reassign_a_grasp(scene):
+    deliver(scene)
+    log = scene._ledger
+    log.memory.sync_plan(dict(next_id=1, milestones=[
+        dict(id=1, target="hold", status="active", refs=[("O1", "held_by", "@left")])
+    ]))
+    scene.observe("cap", evidence="cam_head", relation=("held_by", "@left"))
+    assert not scene.memory("@left")["facts"]["goal/M1"]["approved"]
+    with pytest.raises(ValueError):
+        scene.memory("@left", center_xyz=[0., 0., .8], step=0, cameras=["cam_head"])
+    with pytest.raises(ValueError):
+        scene.objects(["@left"])
+    call(log, "preview_both", {}, owners={"left": 1})
+    fact = scene.memory("@left")["facts"]["visual/O1/relation"]
+    assert fact["relation_id"] in log.memory.archive()["decisions"][-1]["inputs"]
+    call(log, "wait", {}, dict(step=1, grasp_alerts={"left": "uncertain"}), n=1)
+    assert scene.memory("O1")["facts"]["visual/O1/relation"]["status"] == "needs_review"
+    assert scene.objects() == {"cover": "O1", "base": "O2"}
 
 
 def test_observe_conflict_preserves_existing_collision_guard(scene):

@@ -1112,13 +1112,14 @@ class RobodojoRobot(RobotBase):
 
     def preview_layouts(self, support: str, route: list, shifts_xy=None, *, last_n: int = 1,
                         arm: str | None = None, pickup: dict | None = None) -> dict:
-        """Compare the current position of one movable protected box with 1–3 table shifts.
+        """Check one protected box at its current position and up to three table shifts.
 
         Call protect first. Supply a single preview_routes route in the original
         layout. Only xyz and grasp contacts in its last_n segments move with the box.
         Specify arm if both arms move. Use arm='both' for a coordinated shift.
         shifts_xy is a list of (dx, dy) displacements in world metres. Omit it to
         try 10 cm nearer and centred options, or 5 and 15 cm nearer if centred.
+        Pass [] or () to check only the current position, without a slide.
 
         Before taking a part, protect it and use pickup=dict(name=part, xyz=grasp_tcp,
         gap_mm=held_width). The support sweep includes the stationary part. The first

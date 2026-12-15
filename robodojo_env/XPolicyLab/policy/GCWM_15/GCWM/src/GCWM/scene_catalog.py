@@ -90,6 +90,12 @@ class SceneCatalog:
                 return None
         return self._index().get(_key(name)) if _plain(name) else None
 
+    @staticmethod
+    def arm_anchor(name):
+        """Arm references are relation endpoints, never physical object IDs."""
+        key = name.strip().casefold() if isinstance(name, str) else None
+        return key if key in _ANCHORS else None
+
     def resolve_refs(self, refs):
         """Resolve references without adding objects or interpreting predicates."""
         if not self.entities:
@@ -99,8 +105,8 @@ class SceneCatalog:
         index = self._index()
 
         def resolve(name):
-            if isinstance(name, str) and name.strip().casefold() in _ANCHORS:
-                return name.strip().casefold()
+            if anchor := self.arm_anchor(name):
+                return anchor
             if not _plain(name) or not (oid := index.get(_key(name))):
                 raise ValueError(f"Unknown object {name!r}. Use a declared name or ID.")
             return oid

@@ -383,7 +383,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 visibility=None, changed=False, uncertain=False, step=None) -> dict:
         """Report a visible change to a registered object in the latest delivered view.
 
-        Give the camera name as evidence. A relation is (predicate, other_object).
+        Give the camera name as evidence. A relation is (predicate, endpoint).
+        Use another object, '@left' or '@right' as the endpoint.
         Use stable tags for orientations and predicates. Give visibility as
         visible/partial/hidden. Set changed=True for an observed shift or turn,
         uncertain=True for tentative observations. Omit unchanged fields.

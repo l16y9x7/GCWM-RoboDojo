@@ -30,6 +30,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.observe(name: str, *, evidence: str, orientation=None, relation=None, visibility=None, changed=False, uncertain=False, step=None) -> dict`
 
+- **2026-12-16 · v121 Bug 修复**　模型用里程碑里的手臂标识报告抓持关系时曾被当成未知物体。关系的另一端现在也接受 `@left`、`@right`。主体仍须是已登记实物。视觉报告不改变实测抓持、接触权限或释放保护。对应手移动、改变夹距或出现抓持异常后，原关系待复核。见 [`test_observe_arm_relation_is_visual_only`](GCWM/tests/test_visual_reports.py) 和 [`test_arm_relation_expires_only_with_affected_endpoint`](GCWM/tests/test_visual_reports.py)。
 - **v121**　两帧回放中，模型把变化留在工作区，图谱只记录计划。现在可用已有 ID、主名称或别名登记视觉变化。`evidence` 取当前步已送达的相机名。`step` 默认当前步。主要空间关系用 `(关系, 对方编号)`，可见性为 `visible`、`partial` 或 `hidden`。只填有变化的项，存疑时标 `uncertain=True`。
 - `visual/<ID>/<字段>` 保存来源、步号和 `reported` 或 `uncertain` 状态。主要关系可从两端查询。返回 `object_id`、`snapshot_id`、`conflicts`、`invalidated`。用稳定的单词标签表示姿态和关系。标签冲突、关系对象改变时提醒复核。观察到移动或旋转时传 `changed=True`，即便没有旧标签也会把物理动作前的几何标为待复测。同义长句不作自动语义比较，遮挡不删除物体。
 - **回归约束**　拒绝未登记对象、旧帧和未送达相机。视觉描述不得批准验收、改变抓持或撤离状态、移除碰撞保护。见 [`test_observe_requires_delivered_current_camera`](GCWM/tests/test_visual_reports.py)、[`test_observe_relation_uses_existing_ids`](GCWM/tests/test_visual_reports.py)、[`test_visual_conflict_preserves_protection_until_fresh_measurement`](GCWM/tests/test_scene_graph.py)。
@@ -45,6 +46,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.memory`
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
+
+- **2026-12-16 · v121 Bug 修复**　可用 `@left` 或 `@right` 只读查询关联的视觉关系和目标，支持历史快照。手臂标识不占物体编号，不能用于登记保护盒或候选坐标。见 [`test_arm_relation_expires_only_with_affected_endpoint`](GCWM/tests/test_visual_reports.py)。
 
 返回单物体的 `object_id`、`snapshot_id` 和关系副本 `facts`。旧快照只读。用 `proxies` 关联现存保护盒。自拟合的世界坐标以米为单位，同时传当前观测步、来源相机，可附毫米误差。自报测量标为候选，不能批准接触、验收、松爪或缩小保护。建议给视觉查询和整件保护盒使用稳定名称。
 
@@ -449,6 +452,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_layouts(support: str, route: list, shifts_xy=None, *, last_n: int = 1, arm: str | None = None, pickup: dict | None = None) -> dict`
 
+- **2026-12-16 · v121 Bug 修复**　显式传入 `shifts_xy=[]` 或 `()` 时仅预检原位，保留携物碰撞检查。原位通过不能用作平移许可。省略参数或传 `None` 仍比较原位与三个默认位移，重复、零位移和无效输入仍拒绝。见 [`test_empty_shifts_only_check_stationary_layout`](GCWM/tests/test_preview_layouts.py)、[`test_exit_collision_with_payload_is_checked_before_transport`](GCWM/tests/test_layout_pickup.py)。
 - **v114** 比较已登记底座的原位与最多三个平移候选，默认尝试靠近和居中。仅平移选定手最后 `last_n` 段的目标与抓取点。路线须可行且预计到位，移动候选还要通过桌边和障碍扫掠检查。
 - **v114** `pickup` 让零件在底座平移时保持静止，随后仅在场景副本里转为随手载荷。只检查提起后的出口姿态及后续搬运。底座搬移、抓取接近、到达出口的路径须另验，`head.px_per_cm` 只估计图像尺度。
 - **回归约束** 不改现场或产生可直接执行的搬移记录，不把同一零件重复算作静物和载荷。[`test_layout_is_read_only_and_matches_current_route`](GCWM/tests/test_preview_layouts.py)、[`test_source_is_a_sweep_blocker_but_never_a_second_static_part`](GCWM/tests/test_layout_pickup.py)。

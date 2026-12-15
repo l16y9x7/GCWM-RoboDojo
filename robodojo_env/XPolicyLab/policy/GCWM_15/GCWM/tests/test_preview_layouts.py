@@ -47,6 +47,20 @@ def test_layout_is_read_only_and_matches_current_route(setup):
     assert report["layouts"][1]["head"]["px_per_cm"][0] > report["layouts"][0]["head"]["px_per_cm"][0]
 
 
+@pytest.mark.parametrize("empty", [[], ()])
+def test_empty_shifts_only_check_stationary_layout(setup, empty):
+    robot, env = setup
+    before = deepcopy(robot.scene())
+    report = robot.preview_layouts("base", [segment()], shifts_xy=empty)
+    base, = report["layouts"]
+    assert base["shift_xy"] == [0., 0.] and report["passing_indices"] == [0]
+    assert not report["relocation_verified"] and "No slide was tested" in report["advice"]
+    assert robot._ledger.preview_search.checked == 1
+    assert robot._ledger.preview_search.feasible_route is None
+    assert robot.scene() == before and env.step_count == 0
+    assert base == robot.preview_layouts("base", [segment()])["layouts"][0]
+
+
 def test_shift_can_fix_reach_without_creating_a_live_route(setup):
     robot, env = setup
     robot.protect("base", [-.168, .052, .784], [.146, .126, .038], .003)
@@ -125,7 +139,7 @@ def test_defaults_always_include_original_and_shared_nearer_work_area():
     assert len(layout_shifts([0., .05, .78], None)) == 4
 
 
-@pytest.mark.parametrize("shifts", [[], [[0, 0]], [[0, -.1]]*2, [[0, -.1, .2]], [[False, .1]],
+@pytest.mark.parametrize("shifts", ["", {}, [[0, 0]], [[0, -.1]]*2, [[0, -.1, .2]], [[False, .1]],
                                     [[float("nan"), .2]], [[.1, float("inf")]], [[.1, 0]]*4, [{.1, 0}]])
 def test_reject_invalid_shifts(shifts):
     with pytest.raises(ValueError):
