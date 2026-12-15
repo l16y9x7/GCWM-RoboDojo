@@ -467,6 +467,23 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if search:
                 search.seconds += time.monotonic() - start
 
+    def payload_world(self, arm: str, center, size, margin: float = 0.) -> dict:
+        """Attach a current world-axis box to the measured wrist, without moving.
+
+        Use the current world centre, full XYZ lengths and padding in metres.
+        The box turns with the grasp. This does not remove static guards or
+        confirm pickup. Re-measure after slip or a change of grasp.
+        """
+        from .hosts import robodojo_kinematics as kin
+        from .hosts.layout_geometry import world_payload
+
+        arm = _arm(arm)
+        center = _floats(center, 3, "center")
+        size = _floats(size, 3, "size")
+        wrist = self.state().arm(arm)
+        box = world_payload(center, size, margin, wrist.tcp_pos, kin.rot_from_quat(wrist.eef_quat))
+        return self._readonly("scene", dict(op="payload", arm=arm, **box))
+
     def _release_check_summary(self):
         """Report outstanding checks to the reviewer. This issues no permission."""
         return {
@@ -567,7 +584,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._precision_release_arms.add(arm)
         if removed:
             withdrawal = self._withdrawals[kwargs["arm"]]
-            withdrawal.near_face = removed["offset"][0] - removed["size"][0] / 2 - removed["margin"]
+            span = removed["size"][0]
+            if "axes" in removed:
+                # Project the padded corners onto the finger axis before clearing the load.
+                span = sum(abs(u) * (d + 2 * removed["margin"])
+                           for u, d in zip(removed["axes"][0], removed["size"], strict=True))
+                withdrawal.near_face = removed["offset"][0] - span / 2
+            else:
+                withdrawal.near_face = removed["offset"][0] - span / 2 - removed["margin"]
         if tool == "scene" and kwargs.get("op") == "clear_payload":
             self._resolve_loss(kwargs["arm"])
         return result
@@ -1790,6 +1814,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         else:
             payload = self.scene()["payloads"].get(arm)
             issue = witness.check_region(state.arm(arm), anchors, payload, required=supports)
+            if issue and flat_support and payload and "axes" not in payload:
+                issue += (". Check the load frame before remarking. payload uses TCP-local size and offset. "
+                          f"For a measured current world box use robo.payload_world('{arm}', center, size, margin) "
+                          "in metres. Verify real support, not the hand or a projection")
         if issue:
             if witness.guide:
                 # New marks cannot repair an invalid seat. Show the blocking cause instead.

@@ -62,7 +62,9 @@ def test_pickup_box_tracks_orientation_offset_and_padding():
     assert load["margin"] == box["margin"] and scene["payloads"] == {}
     corners = np.array(list(np.ndindex(2, 2, 2))) - .5
     local = (corners * box["size"]) @ rotation
-    assert np.max(np.abs(local), axis=0)*2 == pytest.approx(load["size"])
+    # All eight corners must be preserved, not just their local bounding box.
+    assert (corners * load["size"]) @ np.transpose(load["axes"]) == pytest.approx(local)
+    assert np.linalg.det(load["axes"]) == pytest.approx(1.)
 
 
 @pytest.mark.parametrize("shifts", [[], [[0., -.05]]])

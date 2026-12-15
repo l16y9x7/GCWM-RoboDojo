@@ -32,6 +32,23 @@ def _box(size, margin):
     return dict(size=_vector(size, "size"), margin=margin)
 
 
+def payload_axes(value):
+    """Columns are the three unit box axes expressed in the TCP frame."""
+    message = "payload axes must be a finite 3x3 proper rotation matrix"
+    try:
+        axes = np.asarray(value)
+        if axes.shape != (3, 3) or axes.dtype.kind not in "iuf":
+            raise ValueError(message)
+        axes = axes.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if (not np.isfinite(axes).all() or np.max(np.abs(axes)) > 1.0000001
+            or not np.allclose(axes.T @ axes, np.eye(3), atol=1e-7, rtol=0)
+            or np.linalg.det(axes) <= 0):
+        raise ValueError(message)
+    return axes
+
+
 def update_scene(scene, op, **kwargs):
     """Mutate only the caller's registry. Return an independent JSON-safe snapshot."""
     obstacles = scene.setdefault("obstacles", {})
@@ -46,8 +63,11 @@ def update_scene(scene, op, **kwargs):
     elif op == "payload":
         arm = _arm(kwargs.pop("arm", None))
         offset = _vector(kwargs.pop("offset", [0, 0, 0]), "offset")
+        orientation = {}
+        if "axes" in kwargs:
+            orientation["axes"] = payload_axes(kwargs.pop("axes")).tolist()
         kwargs.setdefault("margin", 0.)
-        payloads[arm] = dict(offset=offset, **_box(**kwargs))
+        payloads[arm] = dict(offset=offset, **orientation, **_box(**kwargs))
     elif op == "unprotect" and set(kwargs) == {"name"}:
         name = _name(kwargs["name"])
         if name not in obstacles:

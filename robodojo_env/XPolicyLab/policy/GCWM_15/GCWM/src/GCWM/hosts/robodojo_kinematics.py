@@ -34,13 +34,14 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 
 from ..gripper import MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM, OFFICIAL_CLOSED_SCALE_MM, joint_gap_mm
 from ..robodojo import TCP_OFFSET as _TCP_OFFSET
+from .robodojo_scene import payload_axes, validate_contact
 from .robodojo_scene import update_scene as update_scene
-from .robodojo_scene import validate_contact
 
 ARMS = ("left", "right")
 
@@ -403,6 +404,7 @@ def _hand_hits_table(pose, boxes):
 # Upper bound on distance from each joint axis to a point on the hand.
 # Sum downstream link lengths plus the furthest padded hand corner.
 _REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1])])[::-1]
+_CORNERS = np.array(list(product((-1., 1.), repeat=3)))
 
 
 def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
@@ -488,13 +490,27 @@ class _SceneSweep:
                                     for o in boxes]))
         self.protected = protected
         self.loads = {}
+        self.load_frames = {}
         self.reach = dict.fromkeys(ARMS, _REACH)
         for arm, obj in scene.get("payloads", {}).items():
             center = np.asarray(obj["offset"]) + [TCP_OFFSET, 0, 0]
             half = np.asarray(obj["size"]) / 2 + obj["margin"]
-            self.loads[arm] = (center[None], half[None])
-            radius = np.linalg.norm(np.abs(center) + half)
+            if "axes" in obj:
+                # Rotate about the load centre, never about the wrist or the TCP.
+                axes = payload_axes(obj["axes"])
+                frame = np.eye(4)
+                frame[:3, :3], frame[:3, 3] = axes, center
+                self.load_frames[arm] = frame
+                self.loads[arm] = (np.zeros((1, 3)), half[None])
+                radius = np.linalg.norm(center + (_CORNERS * half) @ axes.T, axis=1).max()
+            else:
+                self.loads[arm] = (center[None], half[None])
+                radius = np.linalg.norm(np.abs(center) + half)
             self.reach[arm] = _REACH + max(0., radius - .19)
+
+    def load_pose(self, arm, pose):
+        """Map the corresponding self.loads box into world coordinates."""
+        return pose @ self.load_frames[arm] if arm in self.load_frames else pose
 
     def _hit(self, chain, links, travel, t):
         identity = np.eye(4)
@@ -526,7 +542,7 @@ class _SceneSweep:
         for a, boxes in self.loads.items():
             b = "right" if a == "left" else "left"
             load = padded(a, boxes)
-            pose = poses[a]
+            pose = self.load_pose(a, poses[a])
             if not allowed(a, "payload", "table") and _hand_hits_table(pose, load):
                 z = pose[2, 3] + pose[2, :3] @ load[0][0] - np.abs(pose[2, :3]) @ load[1][0]
                 return a, "payload", "table", z - TABLE_Z
@@ -548,7 +564,8 @@ class _SceneSweep:
             if gap <= 0:
                 return a, "payload", b + " gripper", gap
             if a == "left" and b in self.loads:
-                gap = _box_gaps(pose, load, poses[b], padded(b, self.loads[b])).min()
+                other_pose = self.load_pose(b, poses[b])
+                gap = _box_gaps(pose, load, other_pose, padded(b, self.loads[b])).min()
                 if gap <= 0:
                     return a, "payload", b + " payload", gap
         return None

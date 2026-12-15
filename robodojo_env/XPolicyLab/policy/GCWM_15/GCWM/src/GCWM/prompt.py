@@ -162,7 +162,7 @@ def _signatures(robot_cls: type, var: str, *, compact: bool) -> dict[str, str]:
     for name, member in _public_members(robot_cls).items():
         if name in {"handoff", "preview_home"}:
             continue  # Compatibility names used by saved cells.
-        if compact and name in {"memory", "preview_transport"}:
+        if compact and name in {"memory", "preview_transport", "payload_world"}:
             continue  # On-demand scene tools. Keep the shared system prefix stable.
         render = _render_property if isinstance(member, property) else _render_callable
         signatures[name] = render(var, name, member, compact=compact)

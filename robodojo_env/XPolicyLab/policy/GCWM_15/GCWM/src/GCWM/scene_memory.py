@@ -596,6 +596,8 @@ class SceneMemory:
             self._notices.pop(owner, None)
         elif op in ("payload", "clear_payload") and arm:
             self._end_edits()
+            if self._notices.get("close/" + arm, {}).get("world_box"):
+                self._notices.pop("close/" + arm)
             hold = self._holds.get(arm, {})
             changes["load/" + arm] = (
                 dict(
@@ -603,6 +605,7 @@ class SceneMemory:
                     cycle=hold.get("cycle"),
                     size=k.get("size"),
                     offset=k.get("offset"),
+                    **({"axes": k["axes"], "margin": k["margin"]} if "axes" in k else {}),
                     status="estimated",
                 )
                 if op == "payload"
@@ -1364,6 +1367,17 @@ class SceneMemory:
                             and holding is True and arm not in alerts and "xyz" not in spec and not full):
                         oid = prior_hold["entity"]
                 self._start_grasp(changes, arm, oid, hand_mid, holding, opening)
+                if (self.catalog and holding is True and (out.get("gap_mm") or 0) > 0
+                        and not prior_hold and not interrupted
+                        and not handoff and arm not in alerts and oid and name in self.boxes
+                        and contact.get("body") == "gripper"):
+                    self._notices["close/" + arm] = dict(
+                        arm=arm, entity=oid, step=self.step, world_box=name,
+                        next="Verify the grasp. For a current world-axis box before moving, use "
+                             f"robo.payload_world('{arm}', center, size, margin) in metres. "
+                             "Only remove the picked object's stale guard. Recheck after slip. "
+                             "If lifting off a table, declare payload/table contact from start=0 on that lift.",
+                    )
                 if self.catalog and holding is None and ("holding" in out or (k.get("arm") == arm and "holding" in s)):
                     feedback = dict(closure="unconfirmed")
                     if "gap_mm" in out:

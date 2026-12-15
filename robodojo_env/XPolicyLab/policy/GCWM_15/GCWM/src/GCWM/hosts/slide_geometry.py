@@ -112,7 +112,8 @@ def sweep_issue(arm, box, start, targets, spans, scene, *, joint_feedback, delta
             (other, "gripper"): kin._box_gaps(pose, hand, world, part).min(),
         }
         if payload:
-            gaps[other, "payload"] = kin._box_gaps(pose, payload, world, part)[0, 0]
+            load_pose = loads.load_pose(other, pose)
+            gaps[other, "payload"] = kin._box_gaps(load_pose, payload, world, part)[0, 0]
         side, body = min(gaps, key=gaps.get)
         gap = gaps[side, body]
         radius = bound / 2

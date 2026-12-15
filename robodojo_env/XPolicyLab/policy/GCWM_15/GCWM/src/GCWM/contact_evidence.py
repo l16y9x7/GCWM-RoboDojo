@@ -118,15 +118,17 @@ class ContactWitness:
         # Each finger is at most half a full span from the grip centre.
         regions = [(point, MAX_GAP_MM / 2000) for point in anchors]
         if payload:
-            rotation = kin.rot_from_quat(wrist.eef_quat)
-            centre = wrist.tcp_pos + rotation @ payload["offset"]
+            tcp_rotation = kin.rot_from_quat(wrist.eef_quat)
+            centre = wrist.tcp_pos + tcp_rotation @ payload["offset"]
+            # The offset is in TCP coordinates even when the box axes differ.
+            box_rotation = tcp_rotation @ payload["axes"] if "axes" in payload else tcp_rotation
             regions.append((centre, np.linalg.norm(payload["size"]) / 2 + payload["margin"]))
 
         def near(label):
             # The bounding sphere of a long load can fill the entire wrist image.
             if self.flat_support and payload:
                 return (any(self._matches(label, *region) for region in regions[:-1])
-                        or self._hits_payload(label, centre, rotation, payload, wrist.tcp_pos[2]))
+                        or self._hits_payload(label, centre, box_rotation, payload, wrist.tcp_pos[2]))
             return any(self._matches(label, *region) for region in regions)
 
         for label in required:

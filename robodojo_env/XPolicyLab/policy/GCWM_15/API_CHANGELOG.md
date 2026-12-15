@@ -84,6 +84,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
 
+**2026-12-16 · v122 · 迭代 10**　试算载荷从抓取处的世界盒建立刚性关系，按八角点覆盖扫掠。桌面、另一只手、另一载荷和静态障碍均按同一姿态检查。[`test_midsegment_loaded_sweep_and_protected_box`](GCWM/tests/test_world_payload_sweep.py)、[`test_both_payload_frames_matter_for_mutual_overlap`](GCWM/tests/test_world_payload_sweep.py)。
+
 - **2026-12-16 · v122 迭代 3**　原闭合预检以两个指垫中心代替实际接触位置，斜向抓薄件时会误拦。末段通过双点抓取校验后，保留两点在指垫上的深度和横向位置，按假设持物夹距投到两指面，原标点与投影点都要落在旧盒容差内。持物夹距与闭合轴上的测量跨度不一致时单独提示。无标点和面带模式沿用保守检查。起升段触桌仍拒绝，只在起点贴桌且目标升高时提示复核支撑。见 [`test_transport_uses_validated_pad_depth_without_moving_or_growing_box`](GCWM/tests/test_transport_preview.py)、[`test_transport_rejects_held_span_inconsistent_with_measured_contacts`](GCWM/tests/test_transport_preview.py)、[`test_transport_checks_both_marks_against_raw_box`](GCWM/tests/test_transport_preview.py)、[`test_table_lift_hint_is_not_a_contact_exception`](GCWM/tests/test_transport_preview.py)。
 
 - **2026-12-16 · v122**　过去试算到中间操作位也要假设释放。现在显式传 `retreat=None` 可只检查接近、假设闭爪和带载搬运。返回 `scope=through_carry`、`release_checked=False` 和 `retreat_checked=False`，没有 `predicted_box`，不可同时指定 `next_approach`。提供实际 `retreat` 则沿用完整检查。见 [`test_staging_checks_transport_without_release`](GCWM/tests/test_strategy_memory.py)、[`test_staging_retains_collision_and_rejects_implicit_release`](GCWM/tests/test_strategy_memory.py)。
@@ -157,7 +159,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 | 抓取与释放 | [`move_to`](#robo-move_to) · [`move_both`](#robo-move_both) · [`set_gripper`](#robo-set_gripper) · [`grasp_check`](#robo-grasp_check) · [`contact_check`](#robo-contact_check) · [`wait`](#robo-wait) · [`hold`](#robo-hold) · [`transfer`](#robo-transfer) · [`handoff`](#robo-handoff) |
 | 预检、布局与回零 | [`preview_both`](#robo-preview_both) · [`preview_routes`](#robo-preview_routes) · [`preview_transport`](#robo-preview_transport) · [`preview_layouts`](#robo-preview_layouts) · [`preview_focus`](#robo-preview_focus) · [`preview_history`](#robo-preview_history) · [`preview_home`](#robo-preview_home) · [`home`](#robo-home) |
 | 接触测量与插入 | [`contact_view`](#robo-contact_view) · [`approach_gap`](#robo-approach_gap) · [`held_tip`](#robo-held_tip) · [`insert`](#robo-insert) |
-| 场景与负载 | [`objects`](#robo-objects) · [`memory`](#robo-memory) · [`scene`](#robo-scene) · [`protect`](#robo-protect) · [`unprotect`](#robo-unprotect) · [`payload`](#robo-payload) · [`clear_payload`](#robo-clear_payload) |
+| 场景与负载 | [`objects`](#robo-objects) · [`memory`](#robo-memory) · [`scene`](#robo-scene) · [`protect`](#robo-protect) · [`unprotect`](#robo-unprotect) · [`payload`](#robo-payload) · [`payload_world`](#robo-payload_world) · [`clear_payload`](#robo-clear_payload) |
 | 观测与定位 | [`task`](#robo-task) · [`state`](#robo-state) · [`demo`](#robo-demo) · [`image`](#robo-image) · [`show`](#robo-show) · [`artifact`](#robo-artifact) · [`sim_frames`](#robo-sim_frames) · [`inspect_views`](#robo-inspect_views) · [`intrinsics`](#robo-intrinsics) · [`camera_meta`](#robo-camera_meta) · [`segment`](#robo-segment) · [`locate`](#robo-locate) · [`back_project`](#robo-back_project) · [`project`](#robo-project) · [`intersect_plane`](#robo-intersect_plane) · [`triangulate`](#robo-triangulate) · [`check_projection`](#robo-check_projection) |
 | 计划与验收 | [`plan.set_goal`](#plan-set_goal) · [`plan.add_milestone`](#plan-add_milestone) · [`plan.show`](#plan-show) · [`plan.set_next`](#plan-set_next) · [`plan.revise`](#plan-revise) · [`plan.recheck`](#plan-recheck) · [`plan.mark`](#plan-mark) · [`verify.check`](#verify-check) · [`verify.check_result`](#verify-check_result) · [`verify.recent`](#verify-recent) |
 | 工具调用 | [`python`](#python) · [`finish`](#finish) · [`give_up`](#give_up) |
@@ -363,6 +365,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+**2026-12-16 · v122 · 迭代 10**　平面支撑复核按现有载荷姿态求视线交点。世界盒只旋转自身的轴，偏心向量仍按 TCP 旋转。局部载荷与标点不符时提醒复查坐标系。[`test_tilted_grasp_turns_the_entire_offset_box_about_the_tcp`](GCWM/tests/test_world_payload_contact.py)。
+
 - **2026-12-16 · v122**　拒绝直接回填公开投影作可见接触边。跟踪同一只手、用途和抓持周期的缺证情况，同端点第二次或持续抓持第四次提示。真实可见入口仍可配合可信尖端继续推进。见 [`test_registered_tip_and_real_contact_can_advance`](GCWM/tests/test_projection_provenance.py)。
 
 - **2026-12-14 · v118 Bug 修复** 过去只提示重新标点。现在按实际失败的配合点提示原入口 E。只有已验证的连续单点推进才可附前端 F 和握持处支撑 S，两者需在同一图上独立标注。离位或滑移导致支撑失效时，优先反馈阻塞原因。原图、容差和通过条件不变。[`test_named_guide_refers_only_to_the_failed_pair`](GCWM/tests/test_contact_guide.py)、[`test_guide_never_changes_the_contact_decision`](GCWM/tests/test_contact_guide.py)。
@@ -518,6 +522,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_layouts`
 
 `robo.preview_layouts(support: str, route: list, shifts_xy=None, *, last_n: int = 1, arm: str | None = None, pickup: dict | None = None) -> dict`
+
+**2026-12-16 · v122 · 迭代 10**　布局试算保留抓取物原始世界盒的八个角点，避免斜腕将薄件估计过厚。[`test_pickup_box_tracks_orientation_offset_and_padding`](GCWM/tests/test_layout_pickup.py)。
 
 - **2026-12-16 · v121 Bug 修复**　显式传入 `shifts_xy=[]` 或 `()` 时仅预检原位，保留携物碰撞检查。原位通过不能用作平移许可。省略参数或传 `None` 仍比较原位与三个默认位移，重复、零位移和无效输入仍拒绝。见 [`test_empty_shifts_only_check_stationary_layout`](GCWM/tests/test_preview_layouts.py)、[`test_exit_collision_with_payload_is_checked_before_transport`](GCWM/tests/test_layout_pickup.py)。
 - **v114** 比较已登记底座的原位与最多三个平移候选，默认尝试靠近和居中。仅平移选定手最后 `last_n` 段的目标与抓取点。路线须可行且预计到位，移动候选还要通过桌边和障碍扫掠检查。
@@ -709,6 +715,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.payload(arm: str, size, offset=(0.0, 0.0, 0.0), margin: float = 0.0) -> dict`
 
+**2026-12-16 · v122 · 迭代 10**　该接口仍登记 TCP 轴对齐盒。工具支持与世界盒交替更新，后一次登记替换前一次的坐标轴。[`test_legacy_load_replaces_world_axes`](GCWM/tests/test_world_payload.py)。
+
 - **2026-12-16 · v122 迭代 8**　新夹持不继承上一次的载荷尺寸、偏移或支撑声明。已有载荷记录转为待复核，重新登记后才恢复估计，后端实体碰撞盒仍保留。见 [`test_new_gripper_target_does_not_inherit_old_support_or_load_fit`](GCWM/tests/test_scene_graph.py)、[`test_handoff_receiver_prefers_giver_over_previous_grasp`](GCWM/tests/test_scene_graph.py)。
 
 **2026-12-15 · v120**　载荷尺寸及相对偏移关联到抓持周期，握持异常后标为待复核。
@@ -717,11 +725,23 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **v106** 已登记载荷的手不参与空腕取景。
 - **回归约束** 两端清空仍须检查中途扫掠、桌面和另一负载。[`test_payload_moves_with_tcp_and_sweeps_between_clear_endpoints`](GCWM/tests/test_robodojo_scene.py)、[`test_payload_table_handoff_and_other_payload`](GCWM/tests/test_robodojo_scene.py)。
 
+<a id="robo-payload_world"></a>
+
+### `robo.payload_world`
+
+`robo.payload_world(arm: str, center, size, margin: float = 0.0) -> dict`
+
+**2026-12-16 · v122 · 迭代 10**　可选的世界坐标载荷登记。中心、三轴全长和余量均按当前世界坐标系以米传入。根据同一时刻实际腕姿保存 TCP 局部偏移和盒轴，沿途整体刚性旋转。不会移除静态障碍、确认抓住物体、确认支撑或派发动作。换手、相对转动或滑移后须重新测量。原有 `payload` 的参数仍是 TCP 局部值。
+
+- **回归约束** 世界盒八个角点、余量与图谱记录一致。仅重登记不授权释放，不修改另一只手的载荷。[`test_world_box_round_trip_and_graph`](GCWM/tests/test_world_payload.py)、[`test_pickup_box_tracks_orientation_offset_and_padding`](GCWM/tests/test_layout_pickup.py)。
+
 <a id="robo-clear_payload"></a>
 
 ### `robo.clear_payload`
 
 `robo.clear_payload(arm: str) -> dict`
+
+**2026-12-16 · v122 · 迭代 10**　部分张开后移除世界载荷时，用含余量的角点在指向轴上的最近投影计算撤离所需距离。[`test_near_face_projects_the_padded_box_on_withdrawal`](GCWM/tests/test_world_payload.py)。
 
 **2026-12-15 · v120**　撤销载荷几何不会自动证明空爪或放置成功。
 

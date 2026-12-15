@@ -62,20 +62,21 @@ def shifted_scene(scene, support, delta_xy):
     return trial, dict(clear=not blockers, blockers=blockers)
 
 
-def attach_pickup(trial, pickup, rotation):
-    """Convert one world box to a conservative TCP box on the trial copy only.
+def world_payload(center, size, margin, tcp, rotation):
+    """Fix all eight world-box corners in the gripper frame at this pose."""
+    axes = rotation.T
+    return dict(offset=(axes @ np.subtract(center, tcp)).tolist(),
+                axes=axes.tolist(), size=list(size), margin=margin)
 
-    The hand lifts and backs out without turning before the reference pose.
-    Project all world extents onto the local axes, including off-centre grasps.
-    """
+
+def attach_pickup(trial, pickup, rotation):
+    """Attach the world box on the trial copy only, before the hand turns."""
     arm = pickup["arm"]
     if arm in trial["payloads"]:
         raise ValueError("The pickup arm already has a payload")
     source = trial["obstacles"].pop(pickup["name"])
-    trial["payloads"][arm] = dict(
-        offset=(rotation.T @ np.subtract(source["center"], pickup["xyz"])).tolist(),
-        size=(np.abs(rotation.T) @ source["size"]).tolist(),
-        margin=source["margin"],
+    trial["payloads"][arm] = world_payload(
+        source["center"], source["size"], source["margin"], pickup["xyz"], rotation,
     )
 
 
