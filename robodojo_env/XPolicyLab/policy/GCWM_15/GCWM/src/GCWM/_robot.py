@@ -48,7 +48,8 @@ def motion_command(method):
             return method(self, *args, **kwargs)
         except VisualEvidenceRequired as exc:
             self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm,
-                                      evidence_issue=exc.issue, evidence_kind=exc.kind)
+                                      evidence_issue=exc.issue, evidence_kind=exc.kind,
+                                      evidence_purpose=getattr(exc, "purpose", None))
             raise
         except Exception as exc:
             if not preview:

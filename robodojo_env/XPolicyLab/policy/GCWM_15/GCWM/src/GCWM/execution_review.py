@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tokenize
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -366,7 +368,7 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None) 
             continue
         if record.tool == "approach_gap":
             m = record.summary
-            if record.kwargs.get("source") == "insert" or (step is not None and m.get("step") != step):
+            if record.kwargs.get("source") in ("insert", "projection") or (step is not None and m.get("step") != step):
                 continue
             # Read the ledger copy. The actor may have edited the returned dictionary.
             fields = ("step", "status", "cameras", "direction", "gap_m", "error_m",
@@ -404,9 +406,25 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None) 
     return list(reversed(recent))
 
 
+def actor_code_note(code):
+    """One standalone comment from this call only. It may describe a plan that never ran."""
+    if not isinstance(code, str):
+        return None
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(code).readline):
+            if token.type != tokenize.COMMENT or token.line[:token.start[1]].strip():
+                continue
+            note = token.string.lstrip("# ").strip()
+            if note and not note.startswith(("!", "noqa", "type:", "fmt:")):
+                return note[:200]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return None
+
+
 def review_messages(result: ArmResult, step: int, label: str | None, image: dict | None, intent: str,
                     plan: dict, records: list[CallRecord], prior: list[dict], *,
-                    preview_history: Sequence[dict] = (), loss_arm=None) -> list[dict[str, Any]]:
+                    preview_history: Sequence[dict] = (), loss_arm=None, actor_code=None) -> list[dict[str, Any]]:
     """Use the current plan, recent physical commands and one existing composite."""
     labels = result.result.get("images", [])
     contexts = dict(zip(labels, result.image_contexts))
@@ -429,6 +447,8 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
         "checks": checks[-2:], "motion_evidence": evidence[:1000], "preview_history": preview_history,
         **({"scene": plan["scene"]} if plan.get("scene") else {}),
     }
+    if not intent.strip() and (note := actor_code_note(actor_code)):
+        current["unverified_actor_comment"] = note
     for m in current_measurements(records, step=step):
         if m.get("tool") != "approach_gap":
             continue
@@ -448,6 +468,17 @@ def review_messages(result: ArmResult, step: int, label: str | None, image: dict
             current["visual_evidence"] = "No image for this failure. Use the returned error or request an observation."
     if prior:
         current["prior_failures"] = {entry["step"]: entry["approach"] for entry in prior}
+    scene = plan.get("scene") or {}
+    if scene.get("release_checks"):
+        current["release_constraint"] = (
+            "Placement approval cannot clear a grip check. Resolve the reported exit or support "
+            "condition before recommending wider opening."
+        )
+    if scene.get("strategy_history") or result.preview_stall:
+        current["strategy_question"] = (
+            "Compare local correction with one simpler alternative. Recommend a single next check "
+            "or action. Past suggestions are hypotheses. Preserve confirmed progress."
+        )
     if stall := result.preview_stall:
         current["preview_stall"] = {key: value[:220] if isinstance(value, str) else value
                                     for key, value in stall.items()}

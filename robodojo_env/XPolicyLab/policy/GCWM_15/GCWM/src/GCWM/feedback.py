@@ -68,13 +68,27 @@ def compact_feedback_output(reply: dict[str, Any]) -> dict[str, Any]:
     motion = reply.get("motion")
     if isinstance(motion, dict) and (key := _key(motion)) is not None:
         repeated.add(key)
+    scene = reply.get("scene_memory") or {}
+    for field in ("objects", "aliases"):
+        if scene.get(field) and (key := _key(scene[field])) is not None:
+            repeated.add(key)
     if not repeated:
         return reply
+    inventory = repr(scene["objects"]) if scene.get("objects") else None
 
     def compact(text: str) -> tuple[str, bool]:
         literal = text.strip()
         if not literal.startswith(("{", "[")) or len(literal) > 65536:
             return text, False
+        # print(ids, plan.show(...)) emits two adjacent literals on one line.
+        if inventory and literal.startswith(inventory + " "):
+            rest = literal[len(inventory):].lstrip()
+            if rest.startswith(("[", "{")):
+                try:
+                    ast.literal_eval(rest)
+                except (SyntaxError, ValueError, TypeError, RecursionError):
+                    return text, False
+                return rest + text[len(text.rstrip()):], True
         try:
             value = json.loads(literal)
         except (ValueError, RecursionError):
@@ -109,6 +123,13 @@ def compact_feedback_output(reply: dict[str, Any]) -> dict[str, Any]:
             if all(parsed or not line.lstrip().startswith(("{", "[", "#"))
                    for line, (_, parsed) in zip(lines, pieces)):
                 reduced = "".join(piece for piece, _ in pieces)
+            elif inventory:
+                # Printed task text may include Markdown headings. In that case
+                # only strip an exact, unindented inventory echo, never diagnostics.
+                reduced = "".join(
+                    piece if parsed and line.startswith(inventory) else line
+                    for line, (piece, parsed) in zip(lines, pieces)
+                )
         result["stdout"] = reduced
     value = reply.get("value")
     if isinstance(value, str):

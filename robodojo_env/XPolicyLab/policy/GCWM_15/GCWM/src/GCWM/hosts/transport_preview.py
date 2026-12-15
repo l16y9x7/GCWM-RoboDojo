@@ -71,7 +71,11 @@ def preview_transport(
     if not isinstance(object_name, str) or object_name not in scene["obstacles"]:
         raise ValueError("Protect the pickup object first")
     opening = opening_for_gap(gap_mm)
-    stages = {"approach": approach, "carry": carry, "retreat": retreat}
+    stages = {"approach": approach, "carry": carry}
+    if retreat is not None:
+        stages["retreat"] = retreat
+    elif next_approach is not None:
+        raise ValueError("next_approach needs a retreat after the hypothetical release")
     if next_approach is not None:
         stages["next_approach"] = next_approach
     occupied = tools._loads(primitives, scene, loaded_arms)
@@ -91,6 +95,8 @@ def preview_transport(
         paired_targets=0,
         stages=[],
     )
+    if retreat is None:
+        report.update(scope="through_carry", release_checked=False, retreat_checked=False)
     other = "left" if arm == "right" else "right"
 
     def stop(stage, index, reason, **details):
@@ -154,6 +160,9 @@ def preview_transport(
     attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
     projected._slides.pop(object_name, None)
     if not check("carry", carry):
+        return report
+    if retreat is None:
+        # The destination can be a staging pose. Do not simulate opening in air.
         return report
 
     release = {arm: {"gripper": -1}, other: {"hold": True}}

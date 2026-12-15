@@ -255,6 +255,8 @@ def _unresolved(reason):
 
 def alignment_diagnosis(measurement, tolerance, *, depth=None) -> dict:
     """Classify lateral clearance and, for a reference stroke, resolve depth separately."""
+    if measurement.get("provenance") == "projection":
+        return _unresolved(measurement["reason"])
     drift = measurement.get("lateral_offset_m")
     error = measurement.get("lateral_error_m", measurement.get("position_error_m"))
     if drift is None or error is None:

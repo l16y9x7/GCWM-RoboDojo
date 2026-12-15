@@ -85,6 +85,7 @@ class GraspEvidenceRequired(VisualEvidenceRequired):
     """A precision close was withheld before dispatch."""
 
     kind = "grasp_evidence_required"
+    purpose = "grasp"
 
     def __init__(self, arm: str, step: int, reason: str, *, argument_error: bool = False):
         if argument_error:
@@ -105,6 +106,7 @@ class ContactEvidenceRequired(VisualEvidenceRequired):
     def __init__(self, arm: str, purpose: str, step: int, reason: str, *,
                  argument_error: bool = False, flat_allowed: bool = False,
                  withdrawal_mm: tuple[float, float] | None = None):
+        self.purpose = purpose if withdrawal_mm is None else None
         if withdrawal_mm is not None:
             measured, minimum = withdrawal_mm
             super().__init__(arm, step, (
@@ -298,6 +300,8 @@ class Ledger:
 
     def record_previews(self, results, routes, *, starts, skill) -> None:
         mid, target, purpose = self._current_preview_scope()
+        if not skill and self.memory.catalog:
+            self.memory.pickup_options(mid, routes)
         if self.preview_search is not None:
             self.preview_search.note_scope((mid, target, purpose), results)
         repeated = self.preview_history.record(
@@ -365,11 +369,14 @@ class Ledger:
     def pause_motion(
         self, action: str, reason: str, step: int | None = None, *, evidence_arm: str | None = None,
         evidence_issue: str = "visual_evidence", evidence_kind: str = "grasp_evidence_required",
+        evidence_purpose: str | None = None,
     ) -> None:
         if self.current_cell is not None and self.motion_pause is None:
             self.motion_pause = {"action": action, "reason": reason, "step": step}
             if evidence_arm is not None:
                 self.motion_pause.update(kind=evidence_kind, arm=evidence_arm, issue=evidence_issue)
+                if evidence_issue == "visual_evidence" and evidence_purpose:
+                    self.memory.evidence_attempt(evidence_arm, evidence_purpose, step, reason)
 
     def _emit(self, phase: str, record: CallRecord) -> None:
         if self._live_hook is None:

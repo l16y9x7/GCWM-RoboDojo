@@ -84,7 +84,7 @@ def test_stalled_previews_request_one_review_before_any_motion(station, tmp_path
     steps = iter([
         [call("one", BLOCKED)],
         [call("two", BLOCKED)],
-        [call("three", BLOCKED), call("queued", MOVE)],
+        [call("three", "# Compare a different approach\n" + BLOCKED), call("queued", MOVE)],
         *[[call(f"more{i}", BLOCKED)] for i in range(3)],
         [dict(id="done", type="function", function=dict(
             name="finish", arguments=json.dumps(dict(status="success", summary="test done"))))],
@@ -115,6 +115,8 @@ def test_stalled_previews_request_one_review_before_any_motion(station, tmp_path
     assert frames == ([0] if image else [])
     assert len(reviews) == 1
     assert reviews[0]["preview_stall"]["target"] == "place"
+    assert reviews[0]["unverified_actor_comment"] == "Compare a different approach"
+    assert "actor_intent" not in reviews[0] and "strategy_question" in reviews[0]
     assert reviews[0]["preview_history"][0]["failed"] == 3
     assert reports["queued"]["skipped_after"] == "three"
     assert reports["three"]["execution_review"] == dict(

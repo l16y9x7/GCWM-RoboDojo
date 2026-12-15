@@ -1,5 +1,6 @@
 """Contact measurements from corresponding marks on the same RGB endpoint."""
 
+from collections import OrderedDict
 from itertools import combinations
 from numbers import Real
 
@@ -8,6 +9,37 @@ import numpy as np
 from . import geometry
 from .contact import alignment_diagnosis
 from .contact_identity import independently_visible
+
+
+class ProjectionHistory:
+    """Recognise pixels returned by public projection tools, even across Python cells.
+
+    An exact copy is a prior. Never infer this from a small reprojection residual
+    or proximity to a prediction: a real observation can agree arbitrarily well.
+    """
+
+    def __init__(self):
+        self._pixels = OrderedDict()
+
+    def remember(self, camera, rc):
+        for row in np.atleast_2d(rc)[-4096:]:
+            # Both normal Python lists and float32 arrays preserve provenance.
+            for pixel in (row, row.astype(np.float32)):
+                key = (camera, *map(float, pixel))
+                self._pixels[key] = None
+                self._pixels.move_to_end(key)
+                if len(self._pixels) > 8192:
+                    self._pixels.popitem(last=False)
+
+    def copied(self, camera, rc):
+        if not self._pixels:
+            return False
+        try:
+            pixels = np.atleast_2d(np.asarray(rc, dtype=float))
+        except (ValueError, TypeError, OverflowError):
+            return False  # The geometry API validates malformed inputs.
+        return pixels.shape[1:] == (2,) and any(
+            (camera, *row) in self._pixels for row in pixels)
 
 
 def check_precision(tolerance, axial_tolerance, pixel_error_px):
@@ -101,13 +133,24 @@ def _refine(views, raw, direction, tolerance, axial_tolerance, image_for):
             or np.greater(fit["position_errors_m"], raw["position_errors_m"]).any()
             or _rank(fit, tolerance, axial_tolerance) >= _rank(raw, tolerance, axial_tolerance)):
         return raw, "Refinement did not improve spatial precision"
+    # Carry actual corner matches, not the input seeds, to the evidence ledger.
+    fit["_refined_rc"] = {name: np.asarray(marks).tolist()
+                          for name, (_, marks) in refined.items()}
     return fit, None
 
 
 def measure_gap(views, direction, pixel_error_px, *, tolerance=None, axial_tolerance=None,
-                image_for=None):
+                image_for=None, projections=None):
     """Choose a consistent camera set. Refinement requires opt-in and original RGB."""
     check_precision(tolerance, axial_tolerance, pixel_error_px)
+    copied = [name for name, (_, marks) in views.items()
+              if projections is not None and projections.copied(name, marks)]
+    prediction = bool(copied) and len(views) - len(copied) < 2
+    if prediction:
+        # A round trip through project cannot justify tighter uncertainty.
+        pixel_error_px = max(2., pixel_error_px)
+    elif copied:
+        views = {name: pair for name, pair in views.items() if name not in copied}
     fit = _best(views, direction, float(pixel_error_px), tolerance, axial_tolerance)
     if image_for is not None:
         fit["refined"] = False
@@ -116,6 +159,15 @@ def measure_gap(views, direction, pixel_error_px, *, tolerance=None, axial_toler
             fit["refined"] = reason is None
             if reason:
                 fit["refinement_reason"] = reason
+    if copied:
+        fit["projected_views"] = copied
+        if prediction and not fit.get("refined"):
+            fit.update(status="predicted", provenance="projection", precision_ok=False,
+                       alignment="unknown", reason="Projected pixels are not a visual recheck.",
+                       next_action="Mark both visible features in two original images or "
+                                   "use refine=True on matching visible corners.")
+            fit.pop("lateral_delta_xyz", None)
+            return fit
     if tolerance is not None:
         diagnosis = alignment_diagnosis(fit, tolerance)
         reason = diagnosis.pop("reason", None)

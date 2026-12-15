@@ -754,7 +754,8 @@ def test_real_request_layout_and_explicit_lookup(robot, tmp_path):
     prompt, task = build_prompt_parts(card, budget_s=60, images="on-sim-step")
     assert "astra" not in prompt.lower()
     flat = " ".join(prompt.split())
-    assert "shorter independent segment" in flat
+    assert "Pair independent moves in `robo.move_both`" in flat
+    assert "Keep clear whichever hand finishes first" in flat
     assert "Once its overview arrives, read the original in a later call" in flat
     assert "move the hands out of the handoff area one at a time" not in flat
     for removed in ("max_context_images", "human debugging", "policy self-checks",

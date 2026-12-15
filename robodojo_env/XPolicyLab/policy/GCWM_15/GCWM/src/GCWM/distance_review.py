@@ -162,6 +162,8 @@ def _sign_only(m):
 
 
 def _problem(m, step, *, magnitude=False):
+    if m.get("provenance") == "projection":
+        return "Projected pixels cannot verify a distance."
     if m.get("invalidated_reason"):
         return m["invalidated_reason"]
     if m.get("step") != step:
@@ -225,6 +227,8 @@ def reconcile_measurements(measurements, limits=()):
     for i, new in enumerate(measurements):
         if new.get("status") != "measured":
             new.pop("lateral_delta_xyz", None)
+        if new.get("provenance") == "projection":
+            continue  # A prediction neither confirms nor contradicts an observation.
         for old in measurements[:i]:
             axis = _axis_order(old, new)
             if not axis or old.get("step") != new.get("step"):
@@ -286,8 +290,11 @@ class DistanceReview:
         self.count += 1
         ref = f"r{self.count}"
         result["ref"] = ref
+        marks = args.get("views") if "error" not in result else None
+        if marks and result.get("projected_views"):
+            marks = {k: v for k, v in marks.items() if k not in result["projected_views"]}
         self.sources[ref] = {"direction": args.get("direction"),
-                             "marks_rc": args.get("views") if "error" not in result else None,
+                             "marks_rc": marks,
                              "limit_index": args.get("limit_index"), **result}
 
     def validate(self, refs):

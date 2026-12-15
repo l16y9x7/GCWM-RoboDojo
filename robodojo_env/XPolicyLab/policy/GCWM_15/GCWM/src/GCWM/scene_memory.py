@@ -113,7 +113,9 @@ class SceneMemory:
         self._reads = set()
         self._historical_reads = set()
         self._notices = {}
+        self._catalog_delta = {}
         self._introduced = False
+        self._pickup_hints = set()
         self.guards = {}
 
     def enable_graph(self):
@@ -125,14 +127,15 @@ class SceneMemory:
         old = set(self.entities)
         known = set(self.catalog.aliases)
         result = self.catalog.declare(names, aliases=aliases)
-        changes = {
-            "node/" + oid: dict(entity=oid, name=name, status="declared")
-            for name, oid in result.items()
-            if name not in old
-        }
+        changes = {}
+        for name, oid in result.items():
+            if name not in old:
+                changes["node/" + oid] = dict(entity=oid, name=name, status="declared")
+                self._catalog_delta.setdefault("objects", {})[name] = oid
         for alias, oid in self.catalog.aliases.items():
             if alias not in known:
                 changes["alias/" + alias] = dict(entity=oid, status="declared")
+                self._catalog_delta.setdefault("aliases", {})[alias] = oid
         if changes:
             self._write("objects", changes)
         return result
@@ -186,10 +189,19 @@ class SceneMemory:
             for mid in sorted(self._goals.keys() | goals.keys())
             if self._goals.get(mid) != goals.get(mid)
         }
-        self._current = plan.get("next_id")
+        previous, self._current = self._current, plan.get("next_id")
         self._goals = goals
         if changes:
             self._write("plan", changes)
+        if previous != self._current and self._current in goals:
+            if goals.get(previous, {}).get("status") == "active":
+                old = goals[previous]
+                self._notices["unfinished"] = dict(
+                    deferred=previous, outstanding=(old["evidence"] or old["target"])[:110],
+                    next="Keep a return condition for this unfinished goal.",
+                )
+            if prior := self._prior_search(self._current):
+                self._notices["prior_search"] = prior
 
     def focus_label(self, target):
         if self.catalog and (oid := self.lookup(target, part=True)):
@@ -288,6 +300,7 @@ class SceneMemory:
         self._reads.clear()
         self._historical_reads.clear()
         self._notices.clear()
+        self._catalog_delta.clear()
 
     def _end_edits(self):
         self._removed.clear()
@@ -349,7 +362,7 @@ class SceneMemory:
                 )
                 or fact.get("entity") in subjects
                 or fact.get("other") in subjects
-                or (key.startswith("goal/") and fact["milestone_id"] in linked)
+                or (key.startswith(("goal/", "strategy/")) and fact["milestone_id"] in linked)
             ):
                 refs.add(fact["relation_id"])
         self._decisions.append(
@@ -396,8 +409,12 @@ class SceneMemory:
             self._risks[mid] = evidence
 
     def notice(self):
-        if self._notices:
-            return dict(snapshot_id=self.version, updates=list(self._notices.values())[:3])
+        # Publish the inventory in the declaring tool reply. Prior replies stay immutable.
+        if self._notices or self._catalog_delta:
+            report = dict(snapshot_id=self.version, **deepcopy(self._catalog_delta))
+            if self._notices:
+                report["updates"] = list(self._notices.values())[:3]
+            return report
 
     def _check_center(self, name):
         oid = self.lookup(name)
@@ -576,9 +593,11 @@ class SceneMemory:
                 self._introduced = True
                 self._notices["registration"] = (
                     "Custom fit: robo.memory(name, center_xyz=xyz, step=step, cameras=[...], "
-                    "error_mm=err). Bind box parts with proxies=[...]. For a transport chain use "
-                    "robo.preview_transport(name, arm, gap_mm=..., approach=..., carry=..., "
-                    "retreat=..., next_approach=...) with preview_routes segments. Geometry only."
+                    "error_mm=err). Bind box parts with proxies=[...]. Before a difficult pickup "
+                    "compare loaded reach and the other hand's clearance via robo.preview_transport("
+                    "name, arm, gap_mm=..., approach=..., carry=..., retreat=None) with preview_routes "
+                    "segments to a staging pose. Supply retreat and optional next_approach to test "
+                    "release and exit geometry too. Geometry only."
                 )
 
     def observe(self, name, *, evidence, orientation=None, relation=None, visibility=None,
@@ -737,7 +756,7 @@ class SceneMemory:
             if oid and (
                 (owner or fact).get("entity") == oid
                 or fact.get("other") == oid
-                or (key.startswith("goal/") and oid in self._nodes(fact["refs"]))
+                or (key.startswith(("goal/", "strategy/")) and oid in self._nodes(fact["refs"]))
             ):
                 subset[key] = deepcopy(fact)
         reads = self._reads if version is None else self._historical_reads
@@ -784,12 +803,152 @@ class SceneMemory:
             and f["epoch"] == self.physical_epoch
             and f["entity"] in ids
         ]
+        strategy = []
+        if (prior := self._prior_search(mid)) and prior["current_state"]:
+            strategy.append(prior)
+        comparisons = []
+        for key, item in self._facts.items():
+            if item.get("milestone_id") != mid:
+                continue
+            if (key.startswith("strategy/") and item.get("status") == "needs_evidence"
+                    and item["refs"] == refs and item["attempts"] > 1 and item["epoch"] == self.physical_epoch
+                    and item["cycle"] == self._holds.get(item["arm"], {}).get("cycle")):
+                strategy.append({k: item[k] for k in ("arm", "purpose", "attempts", "reason")})
+            if (key.startswith("transport/") and item["epoch"] == self.physical_epoch
+                    and item["step"] == self.step and item["refs"] == refs
+                    and item["geometry_version"] == self.geometry and item.get("entity") in ids):
+                comparisons.append(item)
+        for item in sorted(comparisons, key=lambda it: int(it["event_id"][1:]))[-2:]:
+            strategy.append({k: item[k] for k in (
+                "geometry_only", "entity", "arm", "pickup", "destination", "scope", "status",
+                "failed_stage", "reason"
+            ) if k in item})
         return dict(
             objects={v: k for k, v in self.entities.items() if v in ids},
             arms=arms,
+            **({"strategy_history": strategy[-3:]} if strategy else {}),
             **({"visual_reports": reports} if reports else {}),
             **({"recent_blocks": blocked} if blocked else {}),
         )
+
+    def remember_search(self, stall, history, advice):
+        """Preserve a planning diagnosis separately from physical failures and authorizations."""
+        mid = stall["milestone_id"]
+        if self.catalog is None or mid not in self._goals:
+            return
+        refs = self._goals[mid]["refs"]
+        entry = dict(milestone_id=mid, refs=refs, entity=self.lookup(stall["target"], part=True),
+                     epoch=self.physical_epoch, geometry_version=self.geometry,
+                     step=self.step, purpose=stall["purpose"][:80], target=stall["target"][:100],
+                     status="preview_only", suggestion=advice[:220])
+        for row in history:  # PreviewHistory.summary is newest first.
+            if row.get("current_state") and row.get("last_reason"):
+                entry["constraint"] = row["last_reason"][:120]
+                break
+        self._write("preview_diagnosis", {f"strategy/{mid}/search": entry})
+
+    def _prior_search(self, mid):
+        entry = self._facts.get(f"strategy/{mid}/search")
+        if entry and entry["refs"] == self._goals.get(mid, {}).get("refs"):
+            current = (entry["epoch"], entry["geometry_version"]) == (self.physical_epoch, self.geometry)
+            prior = {k: entry[k] for k in (
+                "status", "step", "target", "purpose", "constraint", "suggestion"
+            ) if k in entry}
+            prior["current_state"] = current
+            if not current:
+                prior.pop("constraint", None)
+                prior.pop("suggestion")
+            return prior
+
+    def pickup_options(self, mid, routes):
+        """Offer the chain check at a real pickup choice, never require it for motion."""
+        for route in routes:
+            if not route:
+                continue
+            end = route[-1]
+            contact = end.get("contact") or {}
+            name, arm = contact.get("obstacle"), contact.get("arm")
+            if (contact.get("body") != "gripper" or arm in self._holds
+                    or not end.get(arm, {}).get("grasp") or name not in self.boxes):
+                continue
+            oid = self.owners.get(name)
+            key = (self._current if mid is None else mid, oid, arm)
+            if (not oid or key in self._pickup_hints or self.lookup(name) != oid
+                    or list(self.owners.values()).count(oid) != 1):
+                continue
+            self._notices["pickup"] = dict(
+                entity=oid, arm=arm,
+                next=f"If carrying, test loaded reach before closing: robo.preview_transport("
+                     f"{name!r}, {arm!r}, gap_mm=..., approach=..., carry=..., retreat=None). "
+                     "Include the other hand's clearance. Plan support and exit separately.",
+            )
+            self._pickup_hints.add(key)
+            break
+
+    def transport_result(self, request, result):
+        """Keep the last alternative per outcome. Geometry never proves a grasp or release."""
+        if self.catalog is None:
+            return
+        name, arm = request["object_name"], request["arm"]
+        oid = self.owners.get(name) or self.lookup(name, part=True)
+        if not oid:
+            return
+        self._pickup_hints.add((self._current, oid, arm))
+        hint = self._notices.get("pickup")
+        if hint and (hint["entity"], hint["arm"]) == (oid, arm):
+            self._notices.pop("pickup")
+        passed = result.get("feasible") and result.get("predicted_reached")
+        stage = result.get("failed_stage")
+        status = "passed" if passed else "blocked"
+        entry = request["approach"][-1][arm]
+        attempt = dict(
+            entity=oid, arm=arm, milestone_id=self._current, step=self.step,
+            epoch=self.physical_epoch, refs=self._goals.get(self._current, {}).get("refs", []),
+            geometry_version=self.geometry, geometry_only=True, status=status,
+            scope=result.get("scope", "full"), gap_mm=request["gap_mm"],
+            pickup={k: entry[k] for k in ("xyz", "pitch", "yaw", "roll") if k in entry},
+            destination=request["carry"][-1][arm].get("xyz"),
+        )
+        if not passed:
+            attempt.update(failed_stage=stage, failed_segment=result.get("failed_segment"),
+                           reason=str(result.get("reason", ""))[:150])
+        key = f"transport/{oid}/{arm}/{status}"
+        self._write("transport_preview", {key: attempt})
+
+    def evidence_attempt(self, arm, purpose, step, reason=None):
+        """Group missing evidence by goal and grasp. A ready check ends only its own run."""
+        if self.catalog is None or purpose not in ("grasp", "release", "insert"):
+            return
+        hold = self._holds.get(arm, {})
+        oid, cycle = hold.get("entity"), hold.get("cycle")
+        mid = self._current
+        if oid and oid not in self._nodes(self._goals.get(mid, {}).get("refs", [])):
+            mid = hold.get("mid", mid)
+        refs = self._goals.get(mid, {}).get("refs", [])
+        key = f"strategy/{mid}/{arm}/{purpose}"
+        prior = self._facts.get(key, {})
+        scope = dict(entity=oid, cycle=cycle, arm=arm, purpose=purpose, milestone_id=mid, refs=refs)
+        retry = prior.get("status") == "needs_evidence" and all(
+            prior.get(k) == v for k, v in scope.items()
+        )
+        if reason is None:
+            if retry:
+                self._write("evidence_recovered", {key: dict(
+                    **scope, status="check_accepted", step=step, attempts=prior["attempts"]
+                )})
+            return
+        same = retry and (prior["step"], prior["epoch"]) == (step, self.physical_epoch)
+        count = prior["attempts"] + 1 if retry else 1
+        here = prior["at_endpoint"] + 1 if same else 1
+        item = dict(**scope, status="needs_evidence", step=step, epoch=self.physical_epoch,
+                    reason=reason[:150], attempts=count, at_endpoint=here)
+        self._write("evidence_missing", {key: item})
+        if here == 2 or (cycle is not None and count == 4):
+            self._notices[key] = dict(
+                arm=arm, entity=oid, purpose=purpose, repeated=count, at_endpoint=here,
+                next="Use a distinct visible feature or another clear view. Predictions are not observations. "
+                     "If still hidden, compare a different approach while preserving support.",
+            )
 
     def refusal(self, record):
         """Log a confirmed zero-motion refusal without overwriting grip progress."""
@@ -1030,6 +1189,8 @@ class SceneMemory:
             oid = self.owners.get(name) if name not in self._inferred else None
             if spec.get("gripper") == 1 and name:
                 self._disturb(name, changes)
+            if spec.get("gripper") == 1 and self._notices.get("pickup", {}).get("arm") == arm:
+                self._notices.pop("pickup")
             new_close = arm not in self._holds or record.tool == "grip" or "xyz" not in spec
             holding = out.get("holding", s.get("holding") if k.get("arm") == arm else None)
             opening = out.get("opening", s.get("opening") if k.get("arm") == arm else None)
@@ -1107,8 +1268,10 @@ class SceneMemory:
                 exited = (
                     arm in (s.get("verified_exits") or ())
                     and record.ok
-                    and not interrupted
-                    and not out.get("blocked")
+                    # A measured exit can be valid even if a tighter waypoint was missed.
+                    and isinstance(s.get("reached"), bool)
+                    and not (s.get("blocked") or s.get("truncated") or s.get("ik_error") or s.get("collision"))
+                    and not (out.get("blocked") or out.get("ik_error"))
                     and arm not in alerts
                 )
                 if hold["status"] == "releasing" and (full or exited):
@@ -1202,6 +1365,12 @@ class SceneMemory:
                 )
             elif record.tool in ("approach_gap", "contact_check", "grasp_check"):
                 data = record.summary
+                if self.catalog and data.get("provenance") == "projection":
+                    self._notices["projection"] = (
+                        "Projected marks predict where to look. Use visible image features for an independent check."
+                    )
+                if data.get("status") == "ready" and record.tool in ("contact_check", "grasp_check"):
+                    self.evidence_attempt(data.get("arm"), data.get("purpose", "grasp"), data.get("step"))
                 hold = self._holds.get(data.get("arm", record.kwargs.get("arm")))
                 subject = (
                     dict(entity=hold["entity"], cycle=hold["cycle"])
@@ -1220,6 +1389,7 @@ class SceneMemory:
                             "step",
                             "status",
                             "purpose",
+                            "provenance",
                             "gap_m",
                             "error_m",
                             "cameras",

@@ -584,7 +584,26 @@ def _path_issue(primitives, start, target, spans, **checks):
         for arm in ARMS:
             if not 0. <= _opening(obs["state"], arm, default=math.nan) <= 1.:
                 spans = {**spans, arm: (0., 1.)}
-    return kin.pair_path_issue(start, target, spans, joint_feedback=measured, **checks)
+    issue = kin.pair_path_issue(start, target, spans, joint_feedback=measured, **checks)
+    scene = checks.get("scene")
+    if issue or not scene or not scene.get("_prior_bounds"):
+        return issue
+    for arm, boxes in scene["_prior_bounds"].items():
+        # Keeping a loaded hand squeezing is not a new jaw motion, even when
+        # the object keeps its measured opening above the command.
+        held = getattr(primitives, "_holds", {}).get(arm)
+        if np.array_equal(start[arm], target[arm]) and (
+                spans[arm][0] == spans[arm][1] or (held and spans[arm][1] == held[1])):
+            continue
+        prior = dict(scene, obstacles={**scene["obstacles"], **boxes})
+        alternate = kin.pair_path_issue(start, target, spans, joint_feedback=measured, **dict(checks, scene=prior))
+        hit = getattr(alternate, "details", {})
+        if hit.get("obstacle") in boxes and hit.get("arm") == arm:
+            issue = kin.SceneConflict(f"{alternate} Reduced bounds after a collision. "
+                                      "Recheck the object's extent with multi-view locate or reroute.")
+            issue.details = dict(hit, requires_remeasurement=True, reduced_bounds=True)
+            return issue
+    return None
 
 
 def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.)):

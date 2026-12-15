@@ -1225,7 +1225,7 @@ def run_openai_agent(
         return {**decision, "approved": approved is True, "reason": advice or "No valid review decision."}
 
     def diagnose(result: ArmResult, images: list[tuple[str, bytes]], intent: str,
-                 call_id: str, before: dict, after: dict) -> tuple[str, str] | None:
+                 call_id: str, before: dict, after: dict, actor_code=None) -> tuple[str, str] | None:
         if (result.result.get("episode_finished") or getattr(arm_toolkit.robo, "_truncated", False)
                 or arm_toolkit.finish is not None or arm_toolkit.turn_budget_exhausted
                 or arm_toolkit.robo._reported_success() or over()):
@@ -1285,7 +1285,7 @@ def run_openai_agent(
                 loss_arm = loss_candidate(records, step)
             messages = review_messages(review_result, step, label, image_part(data) if data else None, intent, plan,
                                        records, failures.entries(milestone_id),
-                                       preview_history=history, loss_arm=loss_arm)
+                                       preview_history=history, loss_arm=loss_arm, actor_code=actor_code)
         except Exception as exc:
             event("execution_review_skipped", step=step, call_id=call_id, error=type(exc).__name__)
             return None
@@ -1304,6 +1304,7 @@ def run_openai_agent(
                 feedback["next"] = "Clear the dropped payload before reopening in place. Protect its new location."
         if stall:
             feedback["blocked_preview_cells"] = stall["blocked_cells"]
+            ledger.memory.remember_search(stall, history, advice)
         elif failure and type(milestone_id) is int:
             entry = failures.remember(milestone_id, step, failure)
             feedback.update(milestone_id=milestone_id, failed_approach=entry)
@@ -1579,7 +1580,8 @@ def run_openai_agent(
                         result.result = {"prior_failed_approaches": reminder, **result.result}
                     if result.review_images or result.result.get("motion_pause") or result.preview_stall:
                         intent = content if isinstance(content, str) else ""
-                        caption = diagnose(result, call_images, intent, call_id, before, active_plan)
+                        caption = diagnose(result, call_images, intent, call_id, before, active_plan,
+                                           actor_code=(arguments or {}).get("code"))
                         if caption:
                             review_captions[caption[0]] = caption[1]
                 feedback_text = _tool_result_text(result)

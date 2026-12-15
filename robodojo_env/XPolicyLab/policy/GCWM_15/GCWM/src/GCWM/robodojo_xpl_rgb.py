@@ -236,8 +236,10 @@ class _Withdrawal:
         if not retreating(xyz, rotation):
             return None
         if wrist is not None:
+            requested = rotation
             xyz, rotation = wrist.tcp_pos, kin.rot_from_quat(wrist.eef_quat)
             if (not retreating(xyz, rotation) or abs(wrist.gripper - self.origin.gripper) > .03
+                    or kin.rotation_error(requested, rotation) > spec.get("angle_tol_deg", math.inf)
                     or (self.push_axis is not None and not self.at_stop(wrist))):
                 return None
         return replace(self, previous=(tuple(xyz), rotation))
@@ -343,6 +345,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                              "length_m", "height_m", "slide_proxy")
 
     def __init__(self, backend, *, ledger=None):
+        from .measurements import ProjectionHistory
         from .observation_history import ObservationHistory
 
         super().__init__(backend, ledger=ledger)
@@ -354,6 +357,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._insert_corridors = {}
         self._pair_references = {}
         self._observation_history = ObservationHistory()
+        self._projections = ProjectionHistory()
         self._slipped_grasps = set()
         self._supporting = set()
         self._grasp_checks = {}
@@ -431,7 +435,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                           next_approach=None) -> dict:
         """Hypothetical transport of one protected box. Use preview_routes segments per phase.
 
-        Approach the measured grasp. Assume closure to gap_mm, carry with KEEP to
+        Pass retreat=None to check only through carry to a staging pose, without
+        assuming support or release. Otherwise assume closure to gap_mm, carry with KEEP to
         placement and assume a full opening there. Retreat, optionally approaching
         with the other hand next. Supply contact exceptions on the relevant segments.
         For a sized first waypoint supply grasp on the next KEEP entry. A passing
@@ -441,14 +446,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         opening_for_gap(gap_mm)
         kwargs = dict(object_name=name, arm=_arm(arm), gap_mm=float(gap_mm),
                       approach=self._parse_route(approach)[0], carry=self._parse_route(carry)[0],
-                      retreat=self._parse_route(retreat)[0],
+                      retreat=None if retreat is None else self._parse_route(retreat)[0],
                       next_approach=None if next_approach is None else self._parse_route(next_approach)[0])
         search = self._ledger.preview_search
         if search:
             search.before(1, layout=True)
         start = time.monotonic()
         try:
-            return self._readonly("preview_transport", kwargs)
+            result = self._readonly("preview_transport", kwargs)
+            if search:
+                search.count_collisions([result], layout=True)
+                search.note_scope(self._ledger._current_preview_scope(), [result])
+            self._ledger.memory.transport_result(kwargs, result)
+            return result
         finally:
             if search:
                 search.seconds += time.monotonic() - start
@@ -1071,7 +1081,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if (exit_check and exit_check.near_face is not None and (interrupted or "xyz" in spec)
                 and arm in self._grasp_checks):
             self._grasp_checks[arm].releasing = False
-        if (payload.get("blocked") or payload.get("truncated") or payload.get("ik_error")
+        if (payload.get("blocked") or payload.get("truncated") or self._truncated or payload.get("ik_error")
+                or payload.get("collision") or arm in (payload.get("grasp_alerts") or ())
                 or interrupted or (arm in self._supporting and not pushing)
                 or (arm in self._slipped_grasps and (not seat or seat.needs_tip))):
             self._withdrawals.pop(arm, None)
@@ -1086,9 +1097,21 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if exit_check is None or "xyz" not in spec:
             return
         self._withdrawals.pop(arm)
-        if not payload.get("reached") or arm in self._pending_open or (pushing and not self._joint_feedback):
+        if arm in self._pending_open or (pushing and not self._joint_feedback):
             return
         measured = self._latest_state().arm(arm)
+        if not payload.get("reached"):
+            # A tight waypoint tolerance can fail after the fingers have cleared.
+            # Keep the command failure and pause. Only a measured position miss
+            # inside the ordinary arrival envelope may still prove separation.
+            feedback = payload.get("arms", {}).get(arm, {})
+            distance = 1000 * math.dist(spec["xyz"], measured.tcp_pos)
+            if (pushing or payload.get("reached") is not False or payload.get("reason")
+                    or payload.get("step") is None or feedback.get("holding") is True
+                    or "tcp_xyz" not in feedback or "opening" not in feedback
+                    or feedback.get("blocked") or feedback.get("ik_error")
+                    or not spec.get("position_tol_mm", MOVE_TOL_MM) < distance <= MOVE_TOL_MM):
+                return
         progress = exit_check.advance(spec, measured)
         if progress is None:
             return
@@ -1337,7 +1360,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if payload.get("steps_used") and (arm in self._withdrawals or arm in approved):
                     # Home and insert can move this wrist without an xyz field.
                     repositioned = tool in ("home", "insert") and (arm in specs or "both" in specs)
-                    if self._track_withdrawal(arm, spec, payload, approved, repositioned or "handoff" in kwargs):
+                    summary = motion_record().summary
+                    if self._track_withdrawal(arm, spec, summary, approved, repositioned or "handoff" in kwargs):
                         verified_exits.append(arm)
             result = build(payload)
             if payload.get("steps_used", 0) and payload.get("reached", True):
@@ -1513,6 +1537,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._invalidate_tip(arm)
             return dict(status="unknown", reason="Jaw opening changed; confirm and remeasure the tip")
         if views is not None:
+            if isinstance(views, dict):
+                observed = {k: v for k, v in views.items() if not self._projections.copied(k, v)}
+                if len(observed) < len(views) and len(observed) < 2:
+                    return dict(status="unknown", provenance="projection",
+                                reason="A projected tip cannot verify a grasp. Register a visible "
+                                       "tip in two images, or query held_tip without views. "
+                                       "For a single inferred point, use tip_offset for direct "
+                                       "preview and contact_check the visible entry before motion.")
+                views = observed
             self._require_tip_recheck(arm)
             if (not isinstance(views, dict) or type(step) is not int
                     or step != state.step or len(views) < 2):
@@ -1697,6 +1730,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if any(sources[other] == cam and np.max(np.abs(point - pixel)) <= 4.
                    for other, pixel in marks.items()):
                 refuse("Mark the distinct contacts separately")
+            if self._projections.copied(cam, point):
+                refuse("Use a visible contact edge in the image, not a copied projection")
             marks[label] = tuple(float(v) for v in point)
         by_label = {label: views[cam] for label, cam in sources.items()}
         witness = ContactWitness(step, self._grasp_epoch(), by_label, marks, flat_support=flat_support,
@@ -1884,7 +1919,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """
         from . import geometry
 
-        return geometry.project(self._view(camera, step), xyz)
+        rc = geometry.project(self._view(camera, step), xyz)
+        if self._ledger.current_cell is not None:
+            self._projections.remember(camera, rc)
+        return rc
 
     def intersect_plane(self, rc, z=None, camera="cam_head", *, step=-1, point=None, normal=None) -> np.ndarray:
         """Original pixel(s) to world xyz on an assumed plane. Supply z in metres or
@@ -1903,10 +1941,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """
         from . import geometry
 
+        copied = []
+
         def observation(camera, rc, step=-1):
+            if self._projections.copied(camera, rc):
+                copied.append(camera)
             return self._view(camera, step), rc
 
-        return geometry.triangulate([observation(*item) for item in observations])
+        fit = geometry.triangulate([observation(*item) for item in observations])
+        if copied:
+            fit.update(provenance="projection", projected_views=copied)
+        return fit
 
     def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0,
                      previous=None, tolerance=None, axial_tolerance=None, refine=False) -> dict:
@@ -1927,7 +1972,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         result = self._measure_gap(views, direction, step=step, pixel_error_px=pixel_error_px,
                                    previous=previous, tolerance=tolerance,
                                    axial_tolerance=axial_tolerance, refine=refine, for_review=True)
-        if "precision_ok" in result and (
+        if result.get("provenance") != "projection" and "precision_ok" in result and (
                 not result["precision_ok"] or result["alignment"] in ("unknown", "uncertain")):
             for observer in self.ARMS:
                 if f"cam_{observer}_wrist" in views and observer not in self._loaded_arms():
@@ -1952,9 +1997,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         observations = {name: (self._view(name, step), marks) for name, marks in views.items()}
         result = measure_gap(
             observations, direction, pixel_error_px, tolerance=tolerance,
-            axial_tolerance=axial_tolerance,
+            axial_tolerance=axial_tolerance, projections=self._projections,
             image_for=(lambda name: self.image(name, step=step)) if refine else None,
         )
+        refined_rc = result.pop("_refined_rc", {})
         result["step"] = current
         if previous is not None:
             # Resolve the earlier measurement from this episode, even if the actor edited its copy.
@@ -1973,8 +2019,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 evidence["direction"] = (axis / np.linalg.norm(axis)).tolist()
             # A new camera may contradict the original pair before a joint fit
             # exists. Preserve every valid input mark, even on unknown results.
-            evidence["marks_rc"] = {}
+            evidence["marks_rc"] = refined_rc
             for name, (view, marks) in observations.items():
+                if name in refined_rc or name in result.get("projected_views", ()):
+                    continue
                 try:
                     rc = np.asarray(marks, dtype=float)
                 except (TypeError, ValueError, OverflowError):
@@ -1983,6 +2031,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     evidence["marks_rc"][name] = rc.tolist()
         else:
             evidence["source"] = "insert"
+        if result.get("provenance") == "projection":
+            evidence["source"] = "projection"
         record = self._ledger.open("approach_gap", evidence, stateful=False)
         record.summary = deepcopy(result)
         record.ok = True
@@ -2006,7 +2056,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         view = self._view(camera, step)
         image = self.image(camera, step=step) if overlay else None
-        return geometry.check_projection(view, xyz, observed, image)
+        result = geometry.check_projection(view, xyz, observed, image)
+        if self._ledger.current_cell is not None:
+            self._projections.remember(camera, result["rc"])
+        return result
 
     def inspect_views(self, panels: list[dict]) -> dict:
         """Attach one sheet of 1–6 previously shown views. Each dict takes camera,
@@ -2324,7 +2377,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         check = pair_alignment(measurements, args["tolerance"])
         for label, pair, measurement in zip(labels, check["pairs"], measurements, strict=True):
             pair["label"] = label
-            for key in ("cameras", "pixel_error_px", "refined", "refinement_reason"):
+            for key in ("cameras", "pixel_error_px", "refined", "refinement_reason", "provenance"):
                 if key in measurement:
                     pair[key] = measurement[key]
         result = self._measured_insert(args, measurements[0], held, preview, cameras=cameras,
@@ -2341,6 +2394,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         arm, axis = args["arm"], np.asarray(args["direction"])
         measurements = pairs or [m]
+        for measurement in measurements:
+            if measurement.get("provenance") == "projection":
+                hint = measurement["next_action"]
+                if (pair_check is None and arm not in self._alignment
+                        and not self._held_points[arm].recheck):
+                    hint += (" For a hidden, stable registered tip, preview with use_held_tip=True "
+                             "without views, then contact_check the visible entry before motion.")
+                return dict(self._insert_stop(measurement["reason"], preview), alignment="unknown",
+                            measurement=measurement, provenance="projection", next_action=hint)
         diagnosis = alignment_diagnosis(m, args["tolerance"], depth=args["depth"])
 
         def stop(reason, issue=None):

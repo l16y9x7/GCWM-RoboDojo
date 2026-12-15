@@ -807,7 +807,7 @@ class ArmToolkit:
         if history:
             extra["preview_history"] = history
         if notice := self.robo._ledger.memory.notice():
-            extra["scene_memory"] = notice
+            extra = {"scene_memory": notice, **extra}
         extra["stdout"] = _trim(stdout.getvalue())
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause
@@ -874,12 +874,17 @@ clearance or a required pose. Match preview and execution tolerances.
 
 ## Arm coordination
 
-Before each motion, check ready milestones. Before taking two loads, plan
-both releases. If precision needs an observer, stagger independent pickups.
+Before each motion, check ready milestones and give both hands a role.
+Pair independent moves in `robo.move_both`, such as a retreat with the next
+approach. If paths conflict, try moving one hand just far enough to clear
+the other as it advances. Return home only if needed. Keep clear whichever
+hand finishes first. With no other work, use the free wrist to watch the
+working hand from its current view or during an already planned move.
+
+Before taking two loads, plan both releases. If precision needs an observer,
+stagger independent pickups.
 Stay with each load through local correction and release unless unsafe.
-Secure it before switching. Pair independent moves in `robo.move_both`, e.g.
-a retreat with the next approach. Keep clear whichever hand finishes first.
-For converging paths use a shorter independent segment or alternate.
+Secure it before switching. Alternate when simultaneous motion is unsafe.
 Check both results and preserve the other grip on failure.
 
 When the hands advance different milestones, use

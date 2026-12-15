@@ -89,6 +89,25 @@ def test_no_automatic_feedback_means_output_stays_untouched():
     assert compact_feedback_output(reply) is reply
 
 
+def test_inventory_echo_preserves_plan_and_other_output():
+    ids = {"far part": "O1", "near part": "O2"}
+    aliases = {"base": "O1"}
+    plan = [{"id": 1, "refs": ["O1", "O2"]}]
+    notice = {"snapshot_id": "v4", "objects": ids, "aliases": aliases}
+    for printed in [repr(ids), json.dumps(ids), repr(aliases)]:
+        payload = dict(scene_memory=notice, value=printed, stdout=printed + "\n")
+        assert compact_feedback_output(payload) == dict(scene_memory=notice, stdout="")
+        assert payload["value"] == printed
+    for header in ("scene\n", "## Goal\n\nKeep both parts visible.\n"):
+        out = f"{header}{ids} {plan}\n"
+        assert compact_feedback_output(dict(scene_memory=notice, stdout=out))["stdout"] == header + f"{plan}\n"
+        out = f"{header}{ids}\n{plan}\n"
+        assert compact_feedback_output(dict(scene_memory=notice, stdout=out))["stdout"] == header + f"{plan}\n"
+    for out in (f"labels: {ids}\n", f"{ids} [truncated", f"{ids} from last step", str({**ids, "new": "O3"})):
+        assert compact_feedback_output(dict(scene_memory=notice, stdout=out))["stdout"] == out
+    assert compact_feedback_output(dict(scene_memory={"aliases": aliases}, value=repr(ids)))["value"] == repr(ids)
+
+
 def test_nested_custom_and_mixed_multiline_output_is_not_partially_removed():
     motion = {"action": "move_to", "reached": True}
     printed = json.dumps({"my_history": [motion]}, indent=2) + "\n"

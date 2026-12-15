@@ -29,6 +29,33 @@ def graph():
     return log
 
 
+def test_catalog_feedback_accumulates_new_names_without_consuming_alerts(graph):
+    m = graph.memory
+    initial = m.notice()
+    assert initial["objects"] == {"long item": "O1", "stand": "O2", "short item": "O3"}
+    assert initial["aliases"] == {"handle bar": "O1"}
+    m.declare(["spare"], aliases={"piece": "O4"})
+    assert "spare" not in initial["objects"] and "piece" not in initial["aliases"]
+    graph.set_context(cell=2)
+    m.declare(["long_item", "short-item"])
+    m.declare(aliases={"piece": "O4"})
+    assert m.notice() is None
+    m.declare("another")
+    m.declare(["last"], aliases={"other": "O5"})
+    with pytest.raises(ValueError):
+        m.declare("extra", aliases={"piece": "extra"})
+    m._notices.update({str(i): {"test": i} for i in range(4)})
+    note = m.notice()
+    assert note["objects"] == {"another": "O5", "last": "O6"}
+    assert note["aliases"] == {"other": "O5"}
+    assert note["updates"] == [{"test": i} for i in range(3)]
+    graph.set_context(cell=3)
+    assert m.notice() is None and "extra" not in m.entities
+    assert m.declare()["last"] == "O6" and m.notice() is None
+    m.declare(aliases={"bar": "O1"})
+    assert m.notice() == {"snapshot_id": m.version, "aliases": {"bar": "O1"}}
+
+
 def test_names_are_bound_before_host_dispatch(robot):
     labels = robot.objects(["long item", "stand"])
     labels.clear()

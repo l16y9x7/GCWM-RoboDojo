@@ -40,6 +40,7 @@ from ..grasp_review import openings
 from ..gripper import measured_joints
 from . import robodojo_tools as tools
 from . import slide_guard
+from .proxy_guard import BlockedBounds
 from .robodojo_scene import update_scene
 from .transport_preview import preview_transport
 
@@ -339,6 +340,7 @@ class NativeToolkit:
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
         # One toolkit per episode. Never share visual estimates across stations.
         self._scene = {"obstacles": {}, "payloads": {}}
+        self._bounds = BlockedBounds()
         self._memory = None
         self._tools: dict[str, Callable[..., dict[str, Any]]] = {
             "scene": partial(update_scene, self._scene),
@@ -432,7 +434,7 @@ class NativeToolkit:
                 if name in {"move_pose", "move_both", "preview_both", "preview_routes", "preview_transport", "grip", "wait",
                             "insert", "preview_insert", "home", "preview_home"}:
                     # Preview and execution must use the same host-owned geometry.
-                    kwargs["scene"] = self._scene
+                    kwargs["scene"] = self._bounds.compare(self._scene, self._memory)
                     if self._memory is not None:
                         obstacles = self._scene["obstacles"]
                         for source, box in self._memory.boxes.items():
@@ -446,6 +448,7 @@ class NativeToolkit:
                             obstacles[key] = dict(box, memory_guard=True)
                             supplemental.append(key)
                 payload = handler(**kwargs)
+                self._bounds.record(name, kwargs, payload, self._scene, self._memory)
                 if self._primitives._slides:
                     if name == "locate":
                         updated = slide_guard.observe_location(self._primitives, self._scene, payload)

@@ -151,6 +151,7 @@ def execute(robo, name, args, step, *, remaining=None):
             raise ValueError(f"No calibrated current view for {camera}")
         return result
 
+    projections = getattr(robo, "_projections", None)
     if name == "locate":
         if not 0 <= args.get("min_score", .2) <= 1:
             raise ValueError("min_score must be between zero and one")
@@ -167,6 +168,8 @@ def execute(robo, name, args, step, *, remaining=None):
             raise ValueError(result["error"])
     elif name == "project":
         result = geometry.check_projection(view(cam), args["xyz"], None, None)
+        if projections is not None:
+            projections.remember(cam, result["rc"])
     elif name == "intersect_plane":
         result = dict(xyz=geometry.intersect_plane(view(cam), args["rc"], args["z"], None, None))
     else:
@@ -175,10 +178,15 @@ def execute(robo, name, args, step, *, remaining=None):
             raise ValueError("Supply at least two current camera views")
         if name == "triangulate":
             result = geometry.triangulate(list(observations.values()))
+            copied = [k for k, (_, rc) in observations.items()
+                      if projections is not None and projections.copied(k, rc)]
+            if copied:
+                result.update(provenance="projection", projected_views=copied)
         else:
             from .measurements import measure_gap
 
-            result = measure_gap(observations, args["direction"], args.get("pixel_error_px", 2.))
+            result = measure_gap(observations, args["direction"], args.get("pixel_error_px", 2.),
+                                 projections=projections)
             if "expected_gap_m" in args and "gap_m" in result:
                 # The raw gap's status describes separation from zero, not fit.
                 residual = result["gap_m"] - args["expected_gap_m"]

@@ -345,6 +345,11 @@ def test_the_contract_includes_planning_motion_and_image_context_rules():
     assert "next action" in flat and "A milestone may require several skills" in flat
     coordination = flat.split("## Arm coordination", 1)[1].split("## Contact views", 1)[0]
     assert "Before each motion, check ready milestones" in coordination
+    assert "give both hands a role" in coordination
+    assert "just far enough to clear the other as it advances" in coordination
+    assert "Return home only if needed" in coordination
+    assert "With no other work, use the free wrist to watch the working hand" in coordination
+    assert "from its current view or during an already planned move" in coordination
     assert "repositioning a movable support or target" in flat
     assert "Start with default shifts and `pickup`" in flat
     assert "Protect the support, part and neighbours first" in flat and "fixed pickup exit" in flat

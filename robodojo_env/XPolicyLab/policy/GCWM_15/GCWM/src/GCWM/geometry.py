@@ -167,6 +167,8 @@ def approach_gap(observations, direction, pixel_error_px):
 
 def landmark_travel(previous, current):
     """Signed travel of the same two marked features across a short translation."""
+    if any(m and m.get("provenance") == "projection" for m in (previous, current)):
+        return {"status": "unknown", "reason": "Travel requires two observed endpoints."}
     if previous is None or previous["step"] >= current["step"]:
         return {"status": "unknown",
                 "reason": "Use an earlier numbered measurement of the same pair"}
