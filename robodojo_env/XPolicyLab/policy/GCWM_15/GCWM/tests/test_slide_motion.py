@@ -1,0 +1,287 @@
+"""Slide contact and clearance in the kinematic fixture, without object dynamics."""
+
+import pytest
+
+from GCWM.arms import ArmToolkit, _motion_outcome
+from GCWM.hosts import robodojo_native as native
+from GCWM.hosts import slide_guard
+from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
+
+from .test_robodojo_colour import Scene, Segmenter
+
+
+@pytest.fixture
+def slide_rig(tmp_path):
+    scene = Scene([])
+    toolkit = native.NativeToolkit(scene, Segmenter(scene), tmp_path)
+    return RobodojoOfficialColourRobot(native.NativeBackend(toolkit)), scene
+
+
+@pytest.mark.parametrize("direction", [1, -1], ids=["push", "pull"])
+def test_slide_only_allows_contact_with_the_chosen_object(slide_rig, direction):
+    robot, scene = slide_rig
+    assert robot.move_to([.25, -.15, .795], arm="right", pitch=90, yaw=0, roll=0).reached
+    # Put one open finger behind the near edge or beyond the far edge.
+    robot.protect("part", [.297, -.15 + direction * .034, .785], [.04] * 3, margin=0)
+    goal = [.25, -.15 + direction * .015, .795]
+    move = dict(left=dict(hold=True), right=dict(xyz=goal, path="line", gripper=robot.KEEP))
+    before = scene.step_count
+    assert robot.preview_both(**move)["collision"]["obstacle"] == "part"
+    move["contact"] = dict(arm="right", body="gripper", obstacle="part", start=0)
+
+    # The other finger must still clear its neighbour over the whole stroke.
+    robot.protect("neighbour", [.203, -.15 + direction * .028, .785], [.015, .01, .04], margin=0)
+    collision = robot.preview_both(**move)["collision"]
+    assert collision["obstacle"] == "neighbour" and 0 < collision["path_progress"] < 1
+    blocked = robot.move_both(**move)
+    assert blocked.blocked and blocked.collision == collision
+    assert scene.step_count == before
+
+    robot.unprotect("neighbour")
+    # A short wall beyond the part blocks its travel even when the hand clears it.
+    pose = dict(move, right=dict(move["right"], xyz=robot.state().right.tcp_pos))
+    delta = [0, direction * .015]
+    robot.protect("wall", [.297, -.15 + direction * .067, .785], [.04, .01, .04], margin=0)
+    result = robot.preview_layouts("part", [pose], shifts_xy=[delta])
+    assert result["layouts"][1]["sweep"]["blockers"] == ["wall"]
+    assert 1 not in result["passing_indices"]
+    assert "Index 0" not in result["advice"] and "No slide passes" in result["advice"]
+    hand = robot.preview_both(**move)
+    assert not hand["feasible"] and "wall" in hand["reason"]
+    assert robot.move_both(**move).steps_used == 0
+    assert robot.move_to(**move["right"], arm="right", contact=move["contact"]).steps_used == 0
+    assert scene.step_count == before
+
+    robot.unprotect("wall")
+    result = robot.preview_layouts("part", [pose], shifts_xy=[delta])
+    assert 1 in result["passing_indices"]
+    preview = robot.preview_both(**move)
+    assert preview["feasible"] and preview["predicted_reached"]
+    assert robot.move_both(**move).reached and scene.step_count > before
+    assert robot.state().right.tcp_pos == pytest.approx(goal, abs=.002)
+    assert scene.grip["right"] == pytest.approx(1.)
+
+
+def _segment(y):
+    return dict(left=dict(hold=True), right=dict(xyz=[.2, y, .795], path="line"),
+                contact=dict(arm="right", body="gripper", obstacle="panel", start=0))
+
+
+def _panel(robot, y=-.231, margin=0):
+    robot.protect("panel", [.2, y, .785], [.64, .04, .04], margin=margin)
+
+
+def _setup(robot, height=.92):
+    assert robot.move_to([-.15, -.168, height], arm="left", pitch=90, yaw=0, roll=0).reached
+    assert robot.move_to([.2, -.265, .795], arm="right", pitch=90, yaw=0, roll=0).reached
+    _panel(robot)
+
+
+@pytest.mark.parametrize("height,load", [(.795, False), (.92, True), (.92, False)])
+def test_slide_sweep_agrees_in_layout_preview_and_dispatch(slide_rig, height, load, monkeypatch):
+    robot, scene = slide_rig
+    _setup(robot, height)
+    # This test isolates sweep geometry with a measured follow-through.
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="followed", measured_xy=[0., .015], yaw_deg=0.))
+    if load:
+        robot.payload("left", [.144, .084, .025], [.072, 0, 0])
+    assert robot.move_both(**_segment(-.25)).reached
+    _panel(robot, -.216)
+    safe = height > .8 and not load
+    layout = robot.preview_layouts("panel", [_segment(-.25)], shifts_xy=[[0, .096]])
+    assert layout["layouts"][1]["sweep"]["clear"] is safe
+    assert (1 in layout["passing_indices"]) is safe
+    move = _segment(-.154)
+    before = scene.step_count
+    preview = robot.preview_both(**move)
+    assert preview["predicted_reached"] is safe
+    if not safe:
+        hit = preview["collision"]
+        assert hit["arm"] == "left" and hit["body"] == ("payload" if load else "gripper")
+        assert 0 < hit["path_progress"] < 1
+    assert robot.preview_routes([[move]])["routes"][0]["predicted_reached"] is safe
+    assert robot.move_both(**move).reached is safe
+    assert (scene.step_count > before) is safe
+
+
+def test_slide_requires_an_edge_even_with_a_generous_obstacle_margin(slide_rig):
+    robot, scene = slide_rig
+    _setup(robot)
+    _panel(robot, -.211, margin=.020)
+    before = scene.step_count
+    move = _segment(-.25)
+    assert "clear of the box" in robot.preview_both(**move)["reason"]
+    assert not robot.preview_routes([[move]])["routes"][0]["feasible"]
+    assert not robot.move_both(**move).reached and scene.step_count == before
+
+
+def _locate_fit(robot, monkeypatch, **changes):
+    # Stub the camera fit at the host boundary. The agent cannot supply these fields.
+    result = dict(found=True, views=2, center_xyz=[.2, -.216, .785], height_m=.04,
+                  length_m=.64, width_m=.04, long_axis_deg=0., score=.97)
+    result.update(changes)
+    monkeypatch.setitem(robot._backend.toolkit._tools, "locate",
+                        lambda text_prompt, **kw: dict(result, text_prompt=text_prompt))
+
+
+def test_slide_trial_must_be_observed_before_a_continuation(slide_rig, monkeypatch):
+    robot, scene = slide_rig
+    _setup(robot)
+    trial, continuation = _segment(-.25), _segment(-.20)
+    assert "short stroke" in robot.preview_both(**continuation)["reason"]
+    combined = robot.preview_routes([[trial, continuation], [trial]])["routes"]
+    assert combined[0]["failed_segment"] == 1 and combined[1]["feasible"]
+    assert robot.move_to(**trial["right"], arm="right", contact=trial["contact"]).reached
+    before = scene.step_count
+    robot.protect("other", [-.34, -.2, .79], [.025]*3)
+    for y in (-.231, -.246, -.230):
+        _panel(robot, y)
+        assert "not verified" in robot.preview_both(**continuation)["reason"]
+        assert robot.move_both(**continuation).steps_used == 0
+        blocked = robot.move_to(**continuation["right"], arm="right", contact=trial["contact"])
+        assert blocked.steps_used == 0
+        assert scene.step_count == before
+    _panel(robot, -.216)
+    # The exact expected centre alone is still just a prediction.
+    assert not robot.preview_both(**continuation)["predicted_reached"]
+    assert robot.move_both(**continuation).steps_used == 0
+    _locate_fit(robot, monkeypatch)
+    assert robot.locate("panel").views == 2
+    assert robot.preview_both(**continuation)["predicted_reached"]
+    assert robot.move_both(**continuation).reached
+    # A fresh trial cannot borrow the preceding stroke's evidence.
+    _panel(robot, -.166)
+    assert robot.move_both(**_segment(-.18)).steps_used == 0
+
+
+@pytest.mark.parametrize("fields", [
+    dict(found=False), dict(views=1), dict(height_guess="rough"), dict(geometry_error="hidden"),
+    dict(center_xyz=[.2, -.231, .785]), dict(long_axis_deg=8.), dict(length_m=.1),
+])
+def test_predicted_box_never_replaces_current_slide_evidence(slide_rig, monkeypatch, fields):
+    robot, scene = slide_rig
+    _setup(robot)
+    _locate_fit(robot, monkeypatch)
+    robot.locate("panel")  # Prior observation.
+    assert robot.move_both(**_segment(-.25)).reached
+    before = scene.step_count
+    robot.locate("another panel")
+    _locate_fit(robot, monkeypatch, **fields)
+    robot.locate("panel")
+    _panel(robot, -.216)
+    assert robot.move_both(**_segment(-.20)).steps_used == 0
+    assert scene.step_count == before
+
+
+def test_live_locate_reuses_center_without_a_second_protect(slide_rig, monkeypatch):
+    robot, _ = slide_rig
+    _setup(robot)
+    assert robot.move_both(**_segment(-.25)).reached
+    _locate_fit(robot, monkeypatch, center_xyz=[.2, -.2164, .785])
+    robot.locate("panel")
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.2164)
+    assert robot.move_both(**_segment(-.20)).reached
+
+
+@pytest.mark.parametrize("travel", [0., .015])
+def test_two_view_masks_distinguish_stall_from_slide(slide_rig, travel):
+    # Exercise the real pose fit with the rig's ray-cast masks. In both cases
+    # the hand arrives and the requested registry edit is identical.
+    robot, scene = slide_rig
+    assert robot.move_to([.25, -.15, .795], arm="right", pitch=90, yaw=0, roll=0).reached
+    size = [.06, .04, .04]
+    scene.shapes.append(dict(center=[.297, -.116], size=size))
+    robot.protect("the cube", [.297, -.116, .785], size, margin=0)
+
+    def move(y):
+        return robot.move_both(left=dict(hold=True), right=dict(xyz=[.25, y, .795], path="line"),
+                               contact=dict(arm="right", obstacle="the cube", body="gripper", start=0))
+
+    assert move(-.135).reached
+    scene.shapes[0]["center"][1] += travel
+    robot.protect("the cube", [.297, -.101, .785], size, margin=0)
+    fit = robot.locate("the cube")
+    assert fit.views >= 2 and not fit.note
+    assert bool(move(-.085).steps_used) is bool(travel)
+
+
+def test_contradictory_remeasurement_revokes_previous_follow(slide_rig, monkeypatch):
+    robot, _ = slide_rig
+    _setup(robot)
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="followed", measured_xy=[0., .015], yaw_deg=0.))
+    assert robot.move_both(**_segment(-.25)).reached
+    _locate_fit(robot, monkeypatch, center_xyz=[.2, -.231, .785])
+    robot.locate("panel")
+    _panel(robot, -.216)
+    assert robot.move_both(**_segment(-.20)).steps_used == 0
+
+
+def test_same_cell_forecast_is_not_visual_evidence(slide_rig, tmp_path):
+    robot, scene = slide_rig
+    _setup(robot)
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", feedback="pure", images="none")
+    before = scene.step_count
+    reply = tools.execute_tool("python", {"code": """
+def slide(y):
+    return robo.move_both(dict(hold=True), dict(xyz=[.2,y,.795], path='line'),
+                          contact=dict(arm='right', body='gripper', obstacle='panel', start=0))
+a = slide(-.25)
+print(robo.locate('panel').found)
+robo.protect('panel', [.2,-.216,.785], [.64,.04,.04], margin=0)
+b = slide(-.20)
+"""})
+    assert "False" in reply.result["stdout"]
+    assert reply.result["motion"]["blocked"]
+    assert scene.step_count - before == 1
+
+
+def test_wait_preserves_slide_feedback(slide_rig, tmp_path):
+    robot, _ = slide_rig
+    _setup(robot)
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", feedback="pure", images="none")
+    reply = tools.execute_tool("python", {"code": """
+a = robo.move_both(dict(hold=True), dict(xyz=[.2,-.25,.795], path='line'),
+                   contact=dict(arm='right', body='gripper', obstacle='panel', start=0))
+robo.wait(1)
+"""})
+    motion = reply.result["motion"]
+    assert motion["action"] == "wait"
+    assert motion["previous_slide"]["object"] == "panel"
+    assert motion["previous_slide"]["status"] == "uncertain"
+
+
+@pytest.mark.parametrize("status", ["followed", "stalled", "drift"])
+def test_slide_uses_current_frames_and_reports_measured_travel(slide_rig, monkeypatch, status):
+    robot, scene = slide_rig
+    _setup(robot)
+    observations = []
+
+    def observe(before, after, box, delta, *, states):
+        observations.append((before[0, 0, 1], after[0, 0, 1]))
+        assert delta == pytest.approx([0, .015], abs=.002)
+        return dict(status=status, measured_xy=[0, .014 if status == "followed" else 0], yaw_deg=0)
+
+    monkeypatch.setattr(slide_guard, "observe_slide", observe)
+    initial = scene.step_count
+    assert robot.preview_both(**_segment(-.25))["predicted_reached"]
+    assert not observations
+    assert robot.move_both(**_segment(-.25)).reached
+    assert observations == [(initial, scene.step_count)]
+    record = robot._ledger.records[-1]
+    report = _motion_outcome(record, measurements=True)["slide"]
+    assert report["status"] == status
+    if status == "followed":
+        assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.217)
+        assert robot.preview_both(**_segment(-.20))["predicted_reached"]
+    else:
+        assert "next" in report
+        _panel(robot, -.216)
+        assert robot.move_both(**_segment(-.20)).steps_used == 0
+    assert robot.move_both(**_segment(-.29)).reached  # withdrawal stays possible
+    approach = _segment(-.25)
+    approach["contact"]["start"] = .4
+    assert robot.move_both(**approach).reached
+    assert "short stroke" in robot.preview_both(**_segment(-.20))["reason"]
+    assert robot.preview_both(**_segment(-.235))["predicted_reached"]

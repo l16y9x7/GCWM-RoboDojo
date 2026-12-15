@@ -118,14 +118,18 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
         coverage.update(pickup=name, pickup_verified=False,
                         carry_obstacles=[n for n in obstacles if n != name],
                         payload_arms=[*payloads, arm], starts_at="pickup_exit")
-    if not obstacles:
+    slide = any(row["sweep"].get("slide") for row in layouts)
+    if not obstacles and not slide:
         for row in layouts:
             row["sweep"]["scope"] = "table edges only"
     # The current position needs no relocation. Adjacent padded boxes can overlap.
     usable = [i for i, row in enumerate(layouts)
               if (i == 0 or row["sweep"]["clear"])
               and row["route"]["feasible"] and row["route"]["predicted_reached"]]
-    if 0 in usable:
+    if slide:
+        advice = ("Index 0 is stationary. Only passing shifts can be tested. Verify actual travel."
+                  if any(usable) else "No slide passes. Check the shifted sweep, path and finger contact.")
+    elif 0 in usable:
         advice = "Current route passes for the modelled scene. Check access and visibility."
     elif usable:
         advice = ("Only shifted work routes pass. Check relocation before adding a transfer. "
@@ -137,7 +141,7 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
         advice = "Same obstacle on all routes. Change pickup clearance or retreat before crossing the workspace."
     else:
         advice = "No tested layout cleared both checks. Inspect blockers or change the grasp or route."
-    if not pickup and not fixed_segments and not payloads:
+    if not slide and not pickup and not fixed_segments and not payloads:
         advice += " From current hands without a payload box. Include the pickup exit to compare transport."
     if pickup:
         advice += " Transport starts at the exit. Verify pickup and clearance to that pose separately."

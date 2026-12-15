@@ -38,6 +38,7 @@ from ..robodojo import (
 )
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
+from . import slide_guard
 
 ARMS = kin.ARMS
 #: Extra native actions at the end of a motion while the joints settle on the target.
@@ -934,9 +935,16 @@ def move_pose(
         return {a: grip if a == arm and grip is not None else _keep(primitives, state, a)
                 for a in ARMS}
 
+    stroke = None
+
     def check(way, i):
         joints = _joint_targets(primitives, state, acting=(arm,))
         joints[arm] = way
+        if stroke:
+            observed = {a: _joints(state, a) for a in ARMS}
+            current = {a: (_opening(state, a), g) for a, g in commands().items()}
+            if issue := stroke.live_issue(observed, joints, current, scene):
+                return issue
         return _observed_issue(primitives, state, joints, commands(), scene, contact, _segment(i, len(ways)))
 
     guarded = _has_scene(scene) or contact is not None
@@ -946,11 +954,16 @@ def move_pose(
         paths[arm] = ways
         details = {arm: result}
         spans = {a: (_opening(state, a), command) for a, command in commands().items()}
-        _, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact)
+        targets, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact)
         if block:
             return refused(*block)
         ways, result = paths[arm], details[arm]
         final_q = ways[-1]
+        spec = dict(xyz=xyz, gripper=gripper, grasp=grasp, path=path)
+        stroke, issue = slide_guard.prepare(primitives, primitives, scene, contact, {arm: spec},
+                                            loads, start, targets, spans)
+        if issue:
+            return refused(issue)
     issue = _entry_refusal or _entry_issue(primitives, state, arm, final_q, grip, grasp, _approach_grasp)
     if issue:
         return refused(issue)
@@ -960,6 +973,8 @@ def move_pose(
             issue = check(way, i)
             if issue:
                 return refused(issue)
+        if stroke and not steps:
+            snapshot = stroke.begin(primitives)
         state, status = _act(primitives, state, {arm: way}, {arm: grip})
         steps += 1
         if _spent(status):
@@ -977,7 +992,11 @@ def move_pose(
                 return refused(issue)
         state, status = _act(primitives, state, {arm: final_q}, {arm: grip})
         steps += 1
-    return _finish_move(state, result, goal, final_q, steps, limits, check_lag=not _spent(status))
+    result = _finish_move(state, result, goal, final_q, steps, limits, check_lag=not _spent(status))
+    if not stroke and contact:
+        actual = {a: _joints(state, a) for a in ARMS}
+        slide_guard.clear_departed(primitives, scene, contact, actual, spans)
+    return stroke.finish(primitives, scene, result, snapshot) if stroke else result
 
 
 def _prepare_move(
@@ -1174,6 +1193,7 @@ class _RouteProjection:
     def __init__(self, primitives, state):
         # Only replace these fields; scene estimates and camera frames are never copied.
         self.state = dict(state)
+        self._slides = dict(getattr(primitives, "_slides", {}))
         self._holds = dict(getattr(primitives, "_holds", {}))
         self._grip_commands = dict(getattr(primitives, "_grip_commands", {}) or {})
         self._grip_readback = dict(getattr(primitives, "_grip_readback", {}) or {})
@@ -1241,7 +1261,7 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
                   contact=None, projection=None, loaded_arms=()):
     checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact, loaded_arms=loaded_arms)
     result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
-    if result["feasible"] and result["predicted_reached"]:
+    if (result["feasible"] and result["predicted_reached"]) or result.get("slide"):
         return result
 
     # Diagnose from the same route segment. A suggested pose must pass the paired
@@ -1374,6 +1394,11 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             geometry.append(dict(shift_xy=delta, center=box["center"], sweep=sweep,
                                  head=head_resolution(box)))
         projected = _RouteProjection(primitives, state)
+        if layout is not None:
+            # A generic layout compares endpoint work poses. A Slide with a
+            # named contact additionally translates the part from the real scene.
+            projected.slide_layout = (scene, dict(geometry[-1], support=support)
+                                      if not pickup and len(route) == 1 else None)
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         for index, segment in enumerate(route):
             if index and _corridor_arms:
@@ -1465,6 +1490,10 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     planned_spans = spans(state)
     targets, block = _checked_segment(
         primitives, start, paths, details, fallbacks, planned_spans, scene, contact)
+    stroke, issue = slide_guard.prepare(primitives, grip_state, scene, contact, specs,
+                                        loads, start, targets, planned_spans)
+    if issue and not block:
+        return {**refused(issue), "slide": {"status": "blocked", "object": contact["obstacle"]}}
     if block:
         result = refused(*block)
         if preview:
@@ -1478,8 +1507,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         planned_tcp = np.asarray(_tcp(arm, targets[-1][arm]))
         if np.linalg.norm(planned_tcp - specs[arm]["xyz"]) > .002:
             return refused("receiver IK misses the requested handoff position by more than 2 mm")
-        stroke = {**planned_spans, arm: (0., max(planned_spans[arm]))}
-        issue = _path_issue(primitives, targets[-1], targets[-1], stroke, scene=scene,
+        closure = {**planned_spans, arm: (0., max(planned_spans[arm]))}
+        issue = _path_issue(primitives, targets[-1], targets[-1], closure, scene=scene,
                             contact=contact, progress=(1., 1.))
         if issue:
             return refused(issue, "receiver closure at target: ")
@@ -1510,6 +1539,10 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             result["final_joints"] = {a: [float(v) for v in targets[-1][a]] for a in ARMS}
         elif not misses:
             projection.advance(targets[-1], grips, acting)
+            if stroke:
+                projection._slides[stroke.name] = stroke
+            elif contact:
+                slide_guard.clear_departed(projection, scene, contact, targets[-1], planned_spans)
         return result
     if misses:
         return {**refused(" | ".join(misses)), "predicted_reached": False}
@@ -1527,10 +1560,14 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         # A loaded or obstructed arm can lag behind the preflight trajectory.
         issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
                             progress=_segment(index, len(targets)))
+        if stroke and not issue:
+            issue = stroke.live_issue(actual, target, spans(state), scene)
         if issue:
             reason = issue
             break
         before = state
+        if stroke and not steps:
+            snapshot = stroke.begin(primitives)
         state, status = _act(primitives, state, target, grips, acting=acting)
         steps += 1
         if _spent(status) or status.get("over"):
@@ -1590,7 +1627,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 reason = f"{a} gripper stopped away from the requested opening"
     blocked = not ended and (reason is not None or any(r.get("blocked") for r in results.values()))
     reached = not ended and not blocked and all(r.get("reached", True) for r in results.values())
-    return {
+    result = {
         **{a: results.get(a) for a in ARMS},
         "steps_used": steps,
         "blocked": blocked,
@@ -1598,6 +1635,10 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         "reason": str(reason) if reason else None,
         **_collision(reason),
     }
+    if not stroke and contact and steps:
+        actual = {a: _joints(state, a) for a in ARMS}
+        slide_guard.clear_departed(primitives, scene, contact, actual, spans(state))
+    return stroke.finish(primitives, scene, result, snapshot) if stroke and steps else result
 
 
 def _home_path(primitives, start, initial, arms, tol, lift):

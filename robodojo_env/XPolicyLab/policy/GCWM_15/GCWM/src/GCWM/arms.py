@@ -172,7 +172,7 @@ def _motion_outcome(record, *, measurements: bool) -> dict:
     outcome = {"action": record.tool}
     if arm := record.kwargs.get("arm"):
         outcome["arm"] = arm
-    for key in ("step", "reached", "blocked"):
+    for key in ("step", "reached", "blocked", "slide"):
         if summary.get(key) is not None:
             outcome[key] = summary[key]
     if measurements and summary.get("arms"):
@@ -493,6 +493,12 @@ class ArmToolkit:
             actions = [r for r in records if r.stateful]
             if actions:
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
+                # The hand can reach its target even if the object stalls. Keep
+                # the latest slide observation when another action ends the cell.
+                previous_slide = next((r for r in reversed(actions[:-1]) if r.summary.get("slide")), None)
+                if previous_slide and not actions[-1].summary.get("slide"):
+                    result["motion"]["previous_slide"] = {
+                        "step": previous_slide.summary.get("step"), **previous_slide.summary["slide"]}
                 earlier = [_motion_outcome(r, measurements=False) for r in actions[:-1] if _motion_issue(r)]
                 if earlier:
                     result["motion"]["earlier_issues"] = earlier[-3:]
@@ -823,8 +829,9 @@ placement on a movable base or near reach limits, use `robo.preview_layouts`
 before pickup. Protect the support, part and neighbours first. Start with
 default shifts and `pickup`. Compare from a fixed pickup exit. Fix any
 shared blocker where it occurs. Prefer a safe relocation if it simplifies
-work without disturbing fixed targets, supports or completed work. Preview
-relocation first, then remeasure moved features, update boxes and replan.
+work without disturbing fixed targets, supports or completed work. For a clear
+shift on one flat surface, prefer Slide over Pick if the task allows it.
+Preview relocation first, then remeasure moved features, update boxes and replan.
 
 - Choose a skill for the next action. A milestone may require several skills.
   Report only a changed decision, milestone status or new evidence.
@@ -847,6 +854,7 @@ Use variables for measurements. A phase may span calls.
 
 | Skill | Example args | Check | Phases |
 | --- | --- | --- | --- |
+| Slide | `{"arm":"left","object":"part","mode":"pull","contact_xyz":"p","delta_xy":"d"}` | Supported motion without drift | contact → test → check → slide → withdraw |
 | Grasp | `{"arm":"left","object":"part","gap_mm":"g"}` | Opposing pads | open → enter → align → close |
 | Pick | `{"arm":"left","gap_mm":"g","grasp_xyz":"p","grasp_depth_m":"d"}` | Part follows pads | grasp → test → lift |
 | Place | `{"target":"support","orientation":"level"}` | Stable pose | transport → lower → check → release → retreat |
@@ -913,6 +921,19 @@ visually. For Transfer, Insert and Home use `preview=True`.
 Plan contact, support and when to stop. Omit `speed` in clear space.
 Slow down for precision work, brief contact or an unstable load.
 Use `robo.wait` for settling or external response. Check the trigger before repeating.
+
+### Slide
+
+Push from the near side (`push`) or reach past the far edge and pull back
+(`pull`). Aim through the centre with an empty hand clear of the surface.
+Keep the object protected. Pass the contact segment to
+`robo.preview_layouts(name, [segment], shifts_xy=[delta_xy])` (world metres).
+Require a clear object sweep. Preview the hand separately. Allow only
+`body="gripper"` contact with that object.
+Test a short, level stroke with `path="line"`, fixed wrist and `robo.KEEP`.
+Stop and check object travel and rotation in the new view. Update `robo.protect`
+after each stroke. On lost contact, stall, tip or drift, replan before continuing.
+Withdraw and verify the settled pose.
 
 ### Grasp
 

@@ -683,6 +683,7 @@ class RobodojoRobot(RobotBase):
         "ik_error",
         "reason",
         "collision",
+        "slide",
         "found",
         "score",
         "centroid_rc",

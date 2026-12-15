@@ -44,6 +44,50 @@ Each arm's XYZ command can tighten `position_tol_mm` (default 10) and
 `angle_tol_deg` (default 5). Keep these limits when executing. A nearby IK
 solution (`approximate`) is usable within both limits. Inspect actual arrival.
 
+### Slide on a flat support
+
+Choose Slide when the task allows a shift on the same surface and the whole
+object can stay supported. Choose Pick if the object must clear an obstacle
+or neither side provides a secure contact.
+
+```json
+{"milestone":2,"skill":"Slide","phase":"test","args":{"arm":"left","object":"part","mode":"pull","contact_xyz":"p","delta_xy":"d"},"check":"The part follows the stroke without yaw or tilt."}
+```
+
+Use world metres. `contact_xyz` is the point on the object. Offset the TCP
+for the chosen finger. `delta_xy` is the desired displacement of the object.
+For `push`, bear against the near side. For `pull`, reach beyond the far
+side and draw it back by pressing against that edge. Keep the force line
+near the centre and check clearance for both fingers.
+
+1. Protect the object and its neighbours. Leave the object in the world
+   model throughout the slide. Use a two-arm segment at the original contact
+   pose in `robo.preview_layouts(name, [segment], shifts_xy=[delta_xy])`.
+   Check `layouts[1]["sweep"]["clear"]` for table edges and registered
+   obstacles. Check the actual support boundary and any unseen hazards separately.
+2. Preview the real hand motion with `robo.preview_both` and use the same
+   segment in `robo.move_both`. Allow contact only between the working
+   fingers and the named object
+   with `contact=dict(arm=arm, obstacle=name, body="gripper", start=fraction)`.
+   Allow contact only near the end of entry. Use `start=0` only when already
+   touching. Keep clear of the table.
+3. Test a short level line (at most 20 mm) at fixed wrist orientation and
+   gap with `robo.KEEP`. For a supported stroke, name the registered object
+   and use `body="gripper", start=0` once at its edge. The host checks the
+   finger gap and the moving box against both arms, including the other
+   hand's load. An already open hand gets the same checks with `OPEN`.
+   Index 0 in a layout report only describes staying in place.
+4. Check `motion.slide` in the action feedback. The host compares the two
+   head views. Read `travel_mm` and `yaw_deg` when available. A returned
+   `center` and `size` mean the box was updated using measured travel and
+   cumulative rotation. If another action ends the call, see `motion.previous_slide`.
+   For an uncertain trial, use `robo.locate(name)` with the same registered
+   name. Two agreeing live views can confirm travel and refresh the box.
+   A `protect` edit alone cannot establish follow-through. Recompute the remaining
+   shift from the observed position. On drift, stall or unresolved uncertainty, back away and
+   establish new contact before a fresh trial. Check the settled pose and
+   measure any required edge distances separately.
+
 ### Carry with both hands
 
 Choose Carry when both hands must share one load through the move. Choose Hold

@@ -1,0 +1,85 @@
+"""Resolve pushes and withdrawals from finger motion, not a command spelling."""
+
+import pytest
+
+from .test_slide_motion import slide_rig  # noqa: F401
+
+
+def _command(arm, point, gripper=0):
+    other = "left" if arm == "right" else "right"
+    return {arm: dict(xyz=point, path="line", gripper=gripper), other: dict(hold=True),
+            "contact": dict(arm=arm, obstacle="part", body="gripper", start=0)}
+
+
+def _blocked(robot, scene, arm, command, reason):
+    before = scene.step_count
+    preview = robot.preview_both(**command)
+    assert not preview["feasible"] and reason in preview["reason"]
+    assert not robot.preview_routes([[command]])["routes"][0]["feasible"]
+    assert robot.move_both(**command).steps_used == 0
+    assert robot.move_to(**command[arm], arm=arm, contact=command["contact"]).steps_used == 0
+    assert scene.step_count == before
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("direction", [1, -1])
+def test_inside_finger_cannot_cross_a_narrow_part_as_a_retreat(slide_rig, arm, direction):
+    robot, scene = slide_rig
+    x, y, z = (.25 if arm == "right" else -.25), -.18, .788
+    assert robot.move_to([x, y, z], arm=arm, pitch=90, yaw=0, roll=0).reached
+    # Full gap 88 mm. A 10 mm strip touches the inside face of one finger.
+    # The TCP is beyond the strip, but the working finger pushes toward it.
+    center = x - direction * .039
+    robot.protect("part", [center, y, .775], [.01, .14, .02], margin=0)
+    robot.protect("wall", [center + direction * .018, y + .055, .785], [.01, .01, .04], margin=0)
+    for distance in (.012, .020, .060):
+        cmd = _command(arm, [x + direction * distance, y, z])
+        _blocked(robot, scene, arm, cmd, "wall")
+    back = _command(arm, [x - direction * .020, y, z])
+    assert robot.preview_both(**back)["predicted_reached"]
+    assert robot.move_both(**back).reached
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_repeat_open_and_small_height_change_cannot_hide_a_slide(slide_rig, direction):
+    robot, scene = slide_rig
+    assert robot.move_to([.25, -.18, .795], arm="right", pitch=90, yaw=0, roll=0).reached
+    robot.protect("part", [.297, -.18 + direction * .034, .785], [.04] * 3, margin=0)
+    robot.protect("wall", [.297, -.18 + direction * .067, .785], [.04, .01, .04], margin=0)
+
+    def move(distance, dz=0., grip=robot.KEEP):
+        return _command("right", [.25, -.18 + direction * distance, .795 + dz], grip)
+
+    for distance, reason in ((.015, "wall"), (.065, "not verified")):
+        for dz, grip in ((0., robot.KEEP), (0., robot.OPEN), (.003, robot.KEEP), (-.003, robot.KEEP)):
+            _blocked(robot, scene, "right", move(distance, dz, grip), reason)
+        if reason == "wall":
+            robot.unprotect("wall")
+            assert robot.move_both(**move(.015, grip=robot.OPEN)).reached
+            assert scene.grip["right"] == pytest.approx(1.)
+    # A true lift with a minor lateral offset does not request a second slide.
+    assert robot.move_both(**move(.014, .06)).reached
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_short_retreat_preserves_unverified_slide_until_clear(slide_rig, direction):
+    robot, scene = slide_rig
+    assert robot.move_to([.25, -.18, .795], arm="right", pitch=90, yaw=0, roll=0).reached
+    robot.protect("part", [.297, -.18 + direction * .034, .785], [.04] * 3, margin=0)
+
+    def move(distance):
+        return _command("right", [.25, -.18 + direction * distance, .795])
+
+    assert robot.move_both(**move(.015)).reached
+    # The test images carry no motion evidence. Moving out is permitted in
+    # several steps, but reversing after a partial departure is not a new trial.
+    steps = [move(.010), move(0.), move(-.020)]
+    assert robot.preview_routes([steps])["routes"][0]["predicted_reached"]
+    assert not robot.preview_routes([[steps[0], move(.015)]])["routes"][0]["feasible"]
+    for step in steps[:2]:
+        assert robot.move_both(**step).reached
+        _blocked(robot, scene, "right", move(.015), "not verified")
+    assert robot.move_both(**steps[-1]).reached
+    assert robot.move_both(**move(-.035)).reached
+    assert robot.move_both(**move(-.045)).reached
+    _blocked(robot, scene, "right", move(-.030), "clear of the box")

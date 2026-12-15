@@ -282,17 +282,34 @@ def test_skill_table_pairs_examples_and_atomic_phases_with_motion_rules():
     assert skills.lstrip().startswith("A skill is a high-level guide")
     rows = [[field.strip() for field in row.strip("|").split("|")]
             for row in skills.splitlines() if row.startswith("| ")][2:]
-    names = ["Grasp", "Pick", "Place", "Carry", "Hold", "Transfer", "Insert", "Home"]
+    names = ["Slide", "Grasp", "Pick", "Place", "Carry", "Hold", "Transfer", "Insert", "Home"]
     assert [row[0] for row in rows] == names
     examples = {}
     for name, example, check, phases in rows:
         examples[name] = json.loads(example.strip("`"))
         assert examples[name] and check and "→" in phases
         assert rules.count(f"### {name}\n") == 1
+    assert set(examples["Slide"]) == {"arm", "object", "mode", "contact_xyz", "delta_xy"}
+    assert examples["Slide"]["mode"] in {"push", "pull"}
     assert {"grasp_depth_m", "grasp_xyz", "gap_mm"} <= examples["Pick"].keys()
     assert set(examples["Carry"]) == {
         "object", "left_contact", "right_contact", "target_pose", "support",
     }
+
+
+def test_slide_guides_supported_push_and_pull_with_a_visual_trial():
+    from GCWM.play import build_prompt_parts
+
+    fixed, _ = build_prompt_parts(SimpleNamespace(render=lambda: "Task only."), images="on-sim-step")
+    plan, skills = fixed.split("## Skills\n", 1)
+    assert "prefer Slide over Pick if the task allows it" in " ".join(plan.split())
+    slide = " ".join(skills.split("### Slide\n", 1)[1].split("### ", 1)[0].split())
+    assert "robo.slide(" not in fixed
+    assert "near side" in slide and "far edge" in slide and "`push`" in slide and "`pull`" in slide
+    assert "robo.preview_layouts" in slide and 'body="gripper"' in slide
+    assert 'path="line"' in slide and "robo.KEEP" in slide
+    assert slide.index("short, level stroke") < slide.index("object travel and rotation") < slide.index("robo.protect")
+    assert "replan before continuing" in slide and "settled pose" in slide
 
 
 def test_carry_guides_shared_load_moves_and_seating_checks():

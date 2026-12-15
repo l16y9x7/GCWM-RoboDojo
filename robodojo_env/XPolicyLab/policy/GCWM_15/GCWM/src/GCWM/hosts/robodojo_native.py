@@ -39,6 +39,7 @@ from ..robodojo import STATEFUL_TOOLS as STATEFUL
 from ..grasp_review import openings
 from ..gripper import measured_joints
 from . import robodojo_tools as tools
+from . import slide_guard
 from .robodojo_scene import update_scene
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
@@ -57,6 +58,7 @@ class _Primitives:
         self._last_obs: dict[str, Any] | None = None
         self.endpoint_pending = False
         self._holds: dict[str, tuple[list[float], float]] = {}
+        self._slides = {}
         self.cancelled = threading.Event()
 
     def _check_cancelled(self) -> None:
@@ -427,6 +429,12 @@ class NativeToolkit:
                     # Preview and execution must use the same host-owned geometry.
                     kwargs["scene"] = self._scene
                 payload = handler(**kwargs)
+                if self._primitives._slides:
+                    if name == "locate":
+                        slide_guard.observe_location(self._primitives, self._scene, payload)
+                    elif name == "scene" and kwargs.get("op") == "protect":
+                        slide_guard.retain_extent(self._primitives, self._scene, kwargs["name"])
+                        payload = update_scene(self._scene, "scene")
             except Cancelled:
                 payload = {"interrupted": True, "code": "tool_cancelled"}
             except (TypeError, ValueError) as exc:
