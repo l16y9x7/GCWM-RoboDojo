@@ -17,6 +17,40 @@ def add(history, result, route, cell=1, **changes):
     return history.record([result], [route], cell=cell, **scope)
 
 
+def test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only():
+    history = PreviewHistory()
+    old = blocked()
+    old["collision"].update(reduced_bounds=True, requires_remeasurement=True)
+    old["reason"] = "x" * 180 + " Recheck the object's extent."
+    route = [waypoint(.06)]
+    add(history, old, route)
+    assert "multi-view" in history.summary()[0]["last_reason"][:120]
+    add(history, old, route)
+    different = blocked()
+    different["collision"].update(obstacle="fixture/side", requires_remeasurement=True)
+    add(history, different, route)
+    row, = history.summary()
+    assert row["bounds_recheck"]["hits"] == 2 and row["bounds_recheck"]["last_obstacle"] == "fixture"
+    assert row["last_reason"] == different["reason"] and row["failed"] == 3
+    add(history, different, route, cell=2)
+    assert "bounds_recheck" not in history.summary()[0]
+    add(history, old, route, cell=3)
+    history.geometry_changed()
+    assert "bounds_recheck" not in history.summary()[0]
+    assert history.summary(limit=None)[0]["bounds_recheck"]["hits"] == 1
+
+
+def test_entry_detail_remains_visible_alongside_prior_bounds():
+    history = PreviewHistory()
+    old = blocked()
+    old["collision"].update(reduced_bounds=True, requires_remeasurement=True,
+                            entry=dict(status="insufficient_gap"))
+    old["reason"] = "d" * 200 + " Need 41.20 mm gap."
+    add(history, old, [waypoint(.06)])
+    row, = history.summary()
+    assert row["last_reason"] == old["reason"] and row["bounds_recheck"]["hits"] == 1
+
+
 def test_pass_and_block_are_distinct_and_only_one_cross_cell_reminder():
     history = PreviewHistory()
     assert not add(history, {"feasible": True}, [waypoint(.06)])

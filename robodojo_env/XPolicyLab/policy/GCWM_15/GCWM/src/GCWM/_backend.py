@@ -465,7 +465,8 @@ class Ledger:
                 self.pause_motion(record.tool, reason, record.summary.get("step"))
         guards = self.memory.projection_key() if record.tool == "locate" else None
         self.memory.commit(record, self.preview_history.geometry_version)
-        if guards is not None and (guards != self.memory.projection_key() or record.summary.get("slide_proxy")):
+        if guards is not None and (guards != self.memory.projection_key() or record.summary.get("slide_proxy")
+                                   or record.summary.get("prior_bounds_changed")):
             self.projection_changed()
         self._emit("end", record)
 

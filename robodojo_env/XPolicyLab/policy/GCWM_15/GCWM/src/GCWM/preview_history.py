@@ -214,6 +214,8 @@ class PreviewHistory:
                 self._groups[key] = (data, Counter(), {}, set())
             data, blockers, first_seen, reported = self._groups[key]
             self._groups.move_to_end(key)
+            if data["last_cell"] != cell:
+                data.pop("bounds_recheck", None)
             data["last_cell"] = cell
             data.pop("recurring_obstacle", None)
             if passed:
@@ -239,6 +241,15 @@ class PreviewHistory:
             blocker = tuple(collision.get(k) for k in ("arm", "body", "obstacle"))
             if not all(isinstance(v, str) and v for v in blocker):
                 continue
+            if collision.get("reduced_bounds"):
+                # This candidate passed the current boxes but hit an older extent.
+                # Keep that distinction even if the next candidate fails elsewhere.
+                notice = data.setdefault("bounds_recheck", dict(
+                    hits=0, next="Recheck prior extent with multi-view locate or reroute."))
+                notice.update(hits=notice["hits"] + 1, last_obstacle=blocker[2])
+                if not collision.get("entry"):
+                    data["last_reason"] = (f"{blocker[0]} {blocker[1]} path conflicts with prior bounds of "
+                                           f"{blocker[2][:32]!r}. Use multi-view locate or reroute.")
             blockers[blocker] += 1
             if owner_ids and physical_epoch is not None and cell is not None and known_failure:
                 scope = (target, owner_ids.get(target), purpose, milestone_id, operation, stage)
@@ -274,6 +285,7 @@ class PreviewHistory:
             # Keep old notices in the archive, not in compact guidance for a new pose.
             if limit is not None and not row["current_state"]:
                 row.pop("recurring_obstacle", None)
+                row.pop("bounds_recheck", None)
             if counts:
                 row["blockers"] = [dict(arm=a, body=b, obstacle=o, count=n)
                                    for (a, b, o), n in counts.most_common(3)]

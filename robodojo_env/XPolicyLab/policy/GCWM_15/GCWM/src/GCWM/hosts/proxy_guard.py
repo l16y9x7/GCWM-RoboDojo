@@ -21,9 +21,20 @@ class BlockedBounds:
 
     blocked: dict = field(default_factory=dict)
 
+    def _active_extents(self, scene, memory):
+        # A corrected dormant box has no effect on the planner. Ignore numerical
+        # noise from rebuilding the same intersection in centre/size form.
+        active = self.compare(scene, memory).get("_prior_bounds", {})
+        return {(arm, name): tuple(np.round(np.concatenate(_bounds(box)), 12))
+                for arm, boxes in active.items() for name, box in boxes.items()}
+
     def record(self, tool, args, result, scene, memory):
+        """Report a changed planning extent when a new sight corrects blocked bounds."""
         if tool == "locate":
-            self._observe(args.get("text_prompt"), result, memory)
+            if self.blocked and result.get("found"):
+                previous = self._active_extents(scene, memory)
+                self._observe(args.get("text_prompt"), result, memory)
+                return previous != self._active_extents(scene, memory)
             return
         if not self.blocked and not result.get("collision") and not result.get("routes"):
             return

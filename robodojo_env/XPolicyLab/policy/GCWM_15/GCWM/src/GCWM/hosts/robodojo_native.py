@@ -455,7 +455,8 @@ class NativeToolkit:
                             obstacles[key] = dict(box, memory_guard=True)
                             supplemental.append(key)
                 payload = handler(**kwargs)
-                self._bounds.record(name, kwargs, payload, self._scene, self._memory)
+                if self._bounds.record(name, kwargs, payload, self._scene, self._memory):
+                    payload = dict(payload, prior_bounds_changed=True)
                 if self._primitives._slides:
                     if name == "locate":
                         updated = slide_guard.observe_location(self._primitives, self._scene, payload)

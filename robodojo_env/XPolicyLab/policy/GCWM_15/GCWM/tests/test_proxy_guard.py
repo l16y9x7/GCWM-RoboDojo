@@ -5,8 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from GCWM.hosts.proxy_guard import BlockedBounds
-from GCWM.hosts.robodojo_native import NativeToolkit
+from GCWM.hosts.robodojo_native import NativeBackend, NativeToolkit
 from GCWM.hosts.robodojo_scene import update_scene
+from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 from GCWM.scene_memory import SceneMemory
 
 
@@ -24,6 +25,50 @@ def protect(host, height, name="part", **changes):
 
 
 TARGET = dict(left=dict(hold=True), right=dict(xyz=[.25, 0., .95], pitch=45))
+
+
+def test_only_a_change_to_the_effective_prior_revises_the_plan(host):
+    robot = RobodojoOfficialColourRobot(NativeBackend(host))
+    ledger = robot._ledger
+    ledger.set_context(cell=1)
+    robot.preview_focus("part", "approach")
+    for h in (.12, .02):
+        robot.protect("part", [.25, 0., .91], [.08, .08, h], 0.)
+        assert not robot.preview_both(**TARGET)["feasible"]
+    version = ledger.preview_history.geometry_version
+    sight = dict(found=True, center_xyz=[.25, 0., .91], length_m=.08, width_m=.08,
+                 height_m=.02, long_axis_deg=0., views=1)
+    host._tools["locate"] = lambda **_: sight
+    robot.locate("part")
+    assert ledger.preview_history.geometry_version == version
+    assert robot.preview_both(**TARGET)["collision"]["reduced_bounds"]
+    sight["views"] = 2
+    robot.locate("part")
+    assert ledger.preview_history.geometry_version == ledger.memory.geometry == version + 1
+    assert "prior_bounds_changed" not in sight
+    assert not any(row["current_state"] for row in robot.preview_history())
+    assert robot.preview_both(**TARGET)["feasible"]
+    robot.locate("part")
+    assert ledger.preview_history.geometry_version == version + 1
+    current = [row for row in robot.preview_history() if row["current_state"]]
+    assert len(current) == 1 and current[0]["passed"] == 1 and not current[0]["failed"]
+    assert all("bounds_recheck" not in row for row in robot.preview_history())
+
+
+def test_prior_extent_update_compares_active_geometry_and_ignores_identical_fit(host):
+    protect(host, .12)
+    assert not host.execute_tool("preview_both", TARGET)["feasible"]
+    fit = dict(found=True, center_xyz=[.25, 0., .91], length_m=.08, width_m=.08,
+               height_m=.10, long_axis_deg=0., views=2)
+    host._tools["locate"] = lambda **_: fit
+    # Still covered by the registered box. There is no second sweep yet.
+    assert "prior_bounds_changed" not in host.execute_tool("locate", dict(text_prompt="part"))
+    protect(host, .02)
+    assert host.execute_tool("preview_both", TARGET)["collision"]["reduced_bounds"]
+    fit["height_m"] = .08
+    assert "prior_bounds_changed" not in host.execute_tool("locate", dict(text_prompt="other"))
+    assert host.execute_tool("locate", dict(text_prompt="part"))["prior_bounds_changed"]
+    assert "prior_bounds_changed" not in host.execute_tool("locate", dict(text_prompt="part"))
 
 
 @pytest.mark.parametrize("mode", ["same", "reregister", "rename", "parts"])

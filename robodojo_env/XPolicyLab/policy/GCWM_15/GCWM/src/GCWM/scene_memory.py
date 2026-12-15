@@ -866,6 +866,8 @@ class SceneMemory:
         for row in history:  # PreviewHistory.summary is newest first.
             if row.get("current_state") and row.get("last_reason"):
                 entry["constraint"] = row["last_reason"][:120]
+                if row.get("bounds_recheck"):
+                    entry["bounds_recheck"] = dict(row["bounds_recheck"])
                 if row.get("skill") == "slide" and row.get("skill_target"):
                     name = row["skill_target"]
                     entry.update(focus=dict(target=entry["target"], purpose=entry["purpose"]),
@@ -877,12 +879,13 @@ class SceneMemory:
         entry = self._facts.get(f"strategy/{mid}/search")
         if entry and entry["refs"] == self._goals.get(mid, {}).get("refs"):
             current = (entry["epoch"], entry["geometry_version"]) == (self.physical_epoch, self.geometry)
-            prior = {k: entry[k] for k in (
-                "status", "step", "target", "purpose", "constraint", "suggestion"
+            prior = {k: deepcopy(entry[k]) for k in (
+                "status", "step", "target", "purpose", "constraint", "suggestion", "bounds_recheck"
             ) if k in entry}
             prior["current_state"] = current
             if not current:
                 prior.pop("constraint", None)
+                prior.pop("bounds_recheck", None)
                 prior.pop("suggestion")
             return prior
 

@@ -56,6 +56,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-16 · v122 迭代 6**　预检诊断在同组候选还存在其他拒绝原因时保留 `bounds_recheck`。旧策略记录只供回看，几何更新后不再将复测要求带到当前操作。见 [`test_prior_bounds_notice_survives_a_mixed_stall_but_expires_on_edit`](GCWM/tests/test_strategy_memory.py)。
+
 - **2026-12-16 · v122 迭代 4**　预检反馈含明确的 Slide 拒绝时，图谱在诊断中单独保留旧手动焦点，按实际滑动物体和操作记原因。普通候选不继承同组其他候选的技能。见 [`test_structured_slide_failure_preserves_focus_but_records_actual_operation`](GCWM/tests/test_strategy_memory.py)。
 
 - **2026-12-16 · v122**　将同一抓持中的待补证、通过复核、搬运方案和预检受阻建议写进快照。按实物、目标引用、手和抓持周期区分。重测通过只结束对应的补证记录。历史建议不授予动作权限。见 [`test_repeated_check_recovery_keeps_authority_separate`](GCWM/tests/test_strategy_memory.py)、[`test_transport_alternatives_follow_event_order`](GCWM/tests/test_strategy_memory.py)。
@@ -533,6 +535,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_history(target: str | None = None, purpose: str | None = None) -> list[dict]`
 
+- **2026-12-16 · v122 迭代 6**　保留最近一轮同一组内被旧轮廓拦截的次数、最近命中的物体名和复测建议。仅用结构化 `reduced_bounds` 判断。当前保护盒碰撞、其他测量争议和实际发生的碰撞分别处理。入位深度诊断照常保留。见 [`test_prior_bounds_diagnosis_survives_other_blocks_in_the_same_cell_only`](GCWM/tests/test_preview_history.py)、[`test_entry_detail_remains_visible_alongside_prior_bounds`](GCWM/tests/test_preview_history.py)。
+
 - **v107–v108** 跨轮查询本局预测通过的端点、受阻段及障碍。主控和审核均可读取。运动或场景更新后旧结果仅供参考，预测不能作为实际接触或验收证据。
 - **v109** 记录止于首个预计超差段，不推断后续段。
 - **v115 · 2026-12-13** 对带有入位诊断的失败记录，`last_reason` 最多保留 360 个字符，供下一轮查看受阻深度、所需行程及经预检的横向修正。普通原因仍上限 180。
@@ -830,6 +834,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.locate`
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
+
+- **2026-12-16 · v122 迭代 6**　多视角复测改变当前沿程复核的旧轮廓时，同步更新预检和图谱几何版本。仅改变未启用的旧盒、重复同一结果或测量无关物体均不因该项重置。公开签名和原有测量要求不变。见 [`test_only_a_change_to_the_effective_prior_revises_the_plan`](GCWM/tests/test_proxy_guard.py)、[`test_prior_extent_update_compares_active_geometry_and_ignores_identical_fit`](GCWM/tests/test_proxy_guard.py)。
 
 - **2026-12-16 · v122 迭代 2**　未知名称曾触发无图动作诊断。现在只在纯输入错误时直接提示已登记编号或别名写法。已绑定的搜索词仍原样传给分割器，空结果不计作定位成功。见 [`test_identity_and_camera_input_errors_stop_without_motion_diagnosis`](GCWM/tests/test_iteration.py)。
 

@@ -343,7 +343,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     )
     SUMMARY_KEYS: ClassVar[tuple[str, ...]] = (*RobodojoRobot.SUMMARY_KEYS, "views", "surface",
                                              "geometry_error", "height_guess", "long_axis_deg",
-                                             "length_m", "height_m", "slide_proxy")
+                                             "length_m", "height_m", "slide_proxy", "prior_bounds_changed")
 
     def __init__(self, backend, *, ledger=None):
         from .measurements import ProjectionHistory

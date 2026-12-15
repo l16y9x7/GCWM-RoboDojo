@@ -160,6 +160,23 @@ def test_structured_slide_failure_preserves_focus_but_records_actual_operation(g
             assert fact["purpose"] == stall["purpose"] and "focus" not in fact
 
 
+def test_prior_bounds_notice_survives_a_mixed_stall_but_expires_on_edit(graph):
+    memory = graph.memory
+    graph.set_context(cell=2)
+    stall = dict(milestone_id=1, target="handle bar", purpose="carry", blocked_cells=3)
+    notice = dict(hits=2, last_obstacle="handle bar", next="Recheck outer extent.")
+    memory.remember_search(stall, [dict(current_state=True, last_reason="gap too small",
+                                       bounds_recheck=notice)], "retry")
+    row = memory.review_context(1)["strategy_history"][0]
+    assert row["bounds_recheck"] == notice and row["constraint"] == "gap too small"
+    row["bounds_recheck"]["hits"] = 0
+    assert memory._prior_search(1)["bounds_recheck"]["hits"] == 2
+    assert "strategy_history" not in memory.review_context(2)
+    box(graph, "O1")
+    assert "bounds_recheck" not in memory._prior_search(1)
+    assert "strategy_history" not in memory.review_context(1)
+
+
 def test_search_diagnosis_is_scoped_and_only_advisory(graph):
     memory = graph.memory
     graph.set_context(cell=2)
