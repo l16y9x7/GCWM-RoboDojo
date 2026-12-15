@@ -141,6 +141,25 @@ def test_new_view_keeps_unresolved_strategy_but_new_grasp_starts_over(graph):
     assert not _deny(graph, 7)
 
 
+def test_structured_slide_failure_preserves_focus_but_records_actual_operation(graph):
+    stall = dict(milestone_id=1, target="handle bar", purpose="try another grasp")
+    route = [dict(left=dict(hold=True), right=dict(xyz=[.2, .1, .8]),
+                  contact=dict(arm="right", body="gripper", obstacle="O1", start=0))]
+    failed = dict(feasible=False, predicted_reached=False, reason="edge too far")
+    slide = dict(failed, slide=dict(status="blocked", object="O1"))
+    for first, second in [(failed, slide), (slide, failed)]:
+        graph.preview_history.record([first, second], [route, route], cell=4, **stall)
+        history = graph.preview_history.summary(**stall)
+        assert len(history) == 2
+        graph.memory.remember_search(stall, history, "check the edge")
+        fact = graph.memory.read("O1")["facts"]["strategy/1/search"]
+        assert fact["entity"] == "O1" and fact["status"] == "preview_only"
+        if second is slide:
+            assert fact["purpose"] == "slide" and fact["focus"]["purpose"] == stall["purpose"]
+        else:
+            assert fact["purpose"] == stall["purpose"] and "focus" not in fact
+
+
 def test_search_diagnosis_is_scoped_and_only_advisory(graph):
     memory = graph.memory
     graph.set_context(cell=2)

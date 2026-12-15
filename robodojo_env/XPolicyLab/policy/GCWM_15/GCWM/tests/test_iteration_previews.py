@@ -35,6 +35,60 @@ def _check(ledger, row, expected):
             assert logged.get(key) == actual.get(key)
 
 
+@pytest.mark.parametrize("arm,other", [("left", "right"), ("right", "left")])
+def test_current_close_preview_requires_same_evidence_as_motion(station, tmp_path, arm, other, monkeypatch):
+    from copy import deepcopy
+    from GCWM._backend import GraspEvidenceRequired
+
+    robot, _, env = station
+    ledger = _enable(robot, tmp_path)
+    close = {arm: dict(gripper=robot.CLOSE), other: dict(hold=True)}
+    opening = {arm: dict(gripper=robot.OPEN), other: dict(hold=True)}
+    assert robot.preview_both(**close)["predicted_reached"]
+    robot.grasp_check(arm)
+    original = deepcopy(robot._grasp_checks)
+    blocked = robot.preview_both(**close)
+    candidates = robot.preview_routes([[close], [opening]])
+    assert not blocked["feasible"] and "pads" in blocked["reason"]
+    assert candidates["selected_index"] == 1 and candidates["next_move"] == opening
+    _check(ledger, _rows(ledger)[-1], candidates["routes"])
+    assert robot._grasp_checks == original and not env.step_count and not ledger.motion_pause
+    with pytest.raises(GraspEvidenceRequired):
+        robot.move_both(**close)
+    assert not env.step_count
+    ledger.set_context(cell=8)
+    monkeypatch.setattr(robot, "_shown_camera", lambda *args: None)
+    robot.grasp_check(arm, step=0, camera="cam_head", aligned=True,
+                      pads=("first flank", "second flank"), depth="both pads straddle the feature")
+    assert robot.preview_both(**close)["predicted_reached"]
+    assert robot.preview_routes([[close]])["selected_index"] == 0
+    assert not env.step_count
+    robot.move_both(**close)
+    assert env.step_count > 0
+
+
+def test_partial_release_previews_ask_for_support_instead_of_another_grasp(station):
+    from GCWM.robodojo_xpl_rgb import _PrecisionGrasp
+    from .test_scene_memory import close, call
+
+    robot, _, env = station
+    ledger = robot._ledger
+    ledger.memory.declare(["part"])
+    ledger.memory.sync_plan(dict(next_id=1, milestones=[dict(id=1, status="active", target="place", refs=["O1"])]))
+    close(ledger, mid=1, name="O1")
+    call(ledger, "grip", dict(arm="right", gripper=-1),
+         dict(step=2, arms=dict(right=dict(opening=.782))), n=2)
+    assert ledger.memory.release_in_progress("right")
+    robot._grasp_checks["right"] = _PrecisionGrasp(opening_target=.782)
+    pair = dict(left=dict(hold=True), right=dict(xyz=[.24, -.14, .9], pitch=90, yaw=0))
+    reply = robot.preview_both(**pair)
+    assert not reply["feasible"] and "partially open" in reply["reason"]
+    call(ledger, "grip", dict(arm="right", gripper=-1), dict(step=3, arms=dict(right=dict(opening=1.))), n=3)
+    assert not ledger.memory.release_in_progress("right")
+    assert "Supply grasp" in robot.preview_both(**pair)["reason"]
+    assert env.step_count == 0
+
+
 def test_release_refusal_overrides_passed_geometry_before_journaling(placement, tmp_path):
     robot, env, _ = placement
     ledger = _enable(robot, tmp_path)

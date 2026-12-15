@@ -56,6 +56,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-16 · v122 迭代 4**　预检反馈含明确的 Slide 拒绝时，图谱在诊断中单独保留旧手动焦点，按实际滑动物体和操作记原因。普通候选不继承同组其他候选的技能。见 [`test_structured_slide_failure_preserves_focus_but_records_actual_operation`](GCWM/tests/test_strategy_memory.py)。
+
 - **2026-12-16 · v122**　将同一抓持中的待补证、通过复核、搬运方案和预检受阻建议写进快照。按实物、目标引用、手和抓持周期区分。重测通过只结束对应的补证记录。历史建议不授予动作权限。见 [`test_repeated_check_recovery_keeps_authority_separate`](GCWM/tests/test_strategy_memory.py)、[`test_transport_alternatives_follow_event_order`](GCWM/tests/test_strategy_memory.py)。
 
 - **2026-12-16 · v121 Bug 修复**　可用 `@left` 或 `@right` 只读查询关联的视觉关系和目标，支持历史快照。手臂标识不占物体编号，不能用于登记保护盒或候选坐标。见 [`test_arm_relation_expires_only_with_affected_endpoint`](GCWM/tests/test_visual_reports.py)。
@@ -255,6 +257,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-16 · v122 迭代 4**　修正迭代 3 的双臂遗漏。保留实际闭爪返回的 `holding=None`，向图谱与纠错专家提供未确认状态。仅关节反馈可报告实测夹距，静止手缺字段维持原义。见 [`test_no_closure_stop_survives_actual_motion_summary`](GCWM/tests/test_iteration.py)、[`test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported`](GCWM/tests/test_iteration.py)。
+
 - **2026-12-16 · v122 迭代 3**　单独传 `gripper=KEEP` 且不移动时提示 `hold=True`，两臂仍需提交有效动作。纯格式错误不派发。闭爪未确认夹持时图谱提示检查两侧接触。见 [`test_stationary_keep_gives_an_actionable_error_without_dispatch`](GCWM/tests/test_iteration.py)。
 
 - **2026-12-16 · v122**　逐手按实际反馈复核直线退离，原动作结果不变。工作手未动时，观察手可独立换位，先前碰撞后缩小的保护范围仍需检查。见 [`test_stationary_squeeze_allows_observer_motion_but_new_path_keeps_checking`](GCWM/tests/test_proxy_guard.py)。
@@ -427,6 +431,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-16 · v122 迭代 4**　首段精确闭爪复用实际执行的证据检查，预检不消耗授权。部分松爪后因夹距受阻时，提示核实支撑、完成释放，停留和正常撤离仍走原流程。见 [`test_current_close_preview_requires_same_evidence_as_motion`](GCWM/tests/test_iteration_previews.py)、[`test_partial_release_previews_ask_for_support_instead_of_another_grasp`](GCWM/tests/test_iteration_previews.py)。
+
 - **2026-12-16 · v122 迭代 3**　抓取深度不合格时，仅在两侧共同存在可行区间时反馈沿手指方向的有符号位移区间，包含测量误差，区间向内取整。路径仍须另行复核。见 [`test_depth_feedback_reports_only_a_jointly_feasible_interval`](GCWM/tests/test_grasp_surface.py)。
 
 - **2026-12-16 · v122**　和分段预检共用抓取入口提示及碰撞复核。仅在明确整件、受保护、给出接触和抓取几何时推荐搬运预检。见 [`test_pickup_hint_before_first_success_once_and_never_for_partial_box`](GCWM/tests/test_strategy_memory.py)。
@@ -460,6 +466,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · v122 迭代 4**　推拉的贴边接近同时检查手指沿途是否深入原盒后继续长距离横移。非零接触起点不再跳过这一检查，保留长距离空行程后贴边、试移和正常升降。预检和执行共用。见 [`test_delayed_contact_must_not_traverse_an_obstacle`](GCWM/tests/test_slide_motion.py)、[`test_slide_requires_an_edge_even_with_a_generous_obstacle_margin`](GCWM/tests/test_slide_motion.py)、[`test_current_close_preview_requires_same_evidence_as_motion`](GCWM/tests/test_iteration_previews.py)。
 
 - **2026-12-16 · v122 迭代 2**　日志使用末端接触、释放、插入检查后的结果。保留候选顺序，纯本地拒绝不借用上次后端调用编号。见 [`test_release_refusal_overrides_passed_geometry_before_journaling`](GCWM/tests/test_iteration_previews.py)、[`test_insert_candidate_order_and_following_dispatch`](GCWM/tests/test_iteration_previews.py)、[`test_local_skill_refusals_do_not_borrow_previous_host_call`](GCWM/tests/test_iteration_previews.py)。
 

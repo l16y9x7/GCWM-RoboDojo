@@ -902,7 +902,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 moving = "xyz" in spec
                 reason = None
                 guarded = check and check.at_approach
-                if preview and opening is not None and (guarded or (positioned and not moving)):
+                # The first command would execute at the current camera endpoint.
+                # Later, hypothetical closures cannot rely on today's view.
+                if preview and index == 0 and self._precision_close(spec, check):
+                    try:
+                        self._require_precision_stroke(arm, check, spec)
+                    except GraspEvidenceRequired as exc:
+                        reason = str(exc)
+                elif preview and opening is not None and (guarded or (positioned and not moving)):
                     if measured is None:
                         measured = self._latest_state().arm(arm).gripper
                     if opening < measured and (target is None or opening < target):
@@ -943,6 +950,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                           and self._withdrawals[arm].advance({**spec, "path": "line"})):
                         reason = (f"For the verified {arm} withdrawal use path='line', KEEP and unchanged "
                                   "orientation. Auto or a new grasp ends this withdrawal.")
+                    elif index == 0 and opening is None and self._ledger.memory.release_in_progress(arm):
+                        reason = (f"The {arm} hand is partially open. Check support and separation, then "
+                                  "finish the release in place before previewing retreat.")
                     else:
                         reason = (f"Supply grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) for "
                                   f"the {arm} sized entry. For a free waypoint preview it together "
@@ -980,6 +990,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                         f"Check both {arm} pads on the current view before closing")
         self._check_grasp_fit(arm, check, spec.get("opening"))
 
+    def _precision_close(self, spec, check):
+        return check is not None and spec.get("gripper") == self.CLOSE and not check.retry_on_open
+
     def _check_precision_strokes(self, specs):
         guarded = []
         for arm in self.ARMS:
@@ -994,7 +1007,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 check.at_approach = check.geometry_required = True
             if check is None:
                 continue
-            closing = spec.get("gripper") == self.CLOSE and not check.retry_on_open
+            closing = self._precision_close(spec, check)
             if "opening" in spec and check.at_approach:
                 # A positive setpoint can still squeeze. Repeating the previous
                 # setpoint while the fingers travel is not a new squeeze.

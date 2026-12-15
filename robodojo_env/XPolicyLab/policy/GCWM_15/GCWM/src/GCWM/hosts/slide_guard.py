@@ -9,8 +9,10 @@ from ..slide_observation import matches_stroke, observe_slide
 from . import robodojo_kinematics as kin
 from .layout_geometry import shifted_scene
 from .slide_contact import withdrawing
-from .slide_geometry import finger_gap, sweep_issue
+from .slide_geometry import finger_gap, finger_gaps, long_contact_entry, sweep_issue
 from .slide_pose import SlidePose, merge_pose, update_pose
+
+_TRIAL_LIMIT = .020 + kin.IK_POS_TOL_M
 
 
 def _head(obs):
@@ -216,7 +218,8 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     if length < 1e-6:
         return None, None
     measured = measured_joints(primitives._last_obs)
-    gap = finger_gap(arm, start[arm], spans[arm], box, joint_feedback=measured)
+    gaps = finger_gaps(arm, start[arm], spans[arm], box, joint_feedback=measured)
+    gap = float(gaps.min())
     at_endpoint = (prior is not None and prior.arm == arm and
                    np.linalg.norm(initial[:2] - prior.origin[:2] - prior.delta) <= kin.IK_POS_TOL_M)
     # Short steps back through the old box do not establish a new contact.
@@ -224,10 +227,15 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     continuing = at_endpoint and prior.delta @ delta > 0
     # A predominantly vertical lift or descent remains an ordinary movement.
     # Small height changes during a horizontal stroke must still pass the checks.
-    if abs(requested[2]) > kin.IK_POS_TOL_M and (abs(requested[2]) >= length
-                                                 or (not same_edge and gap > kin.IK_POS_TOL_M)):
+    vertical = abs(requested[2])
+    if vertical > kin.IK_POS_TOL_M and vertical >= length:
         return None, None
-    if float(contact["start"]) > 0 and (not continuing or layout is not None):
+    approaching = vertical > kin.IK_POS_TOL_M and not same_edge and gap > kin.IK_POS_TOL_M
+    if approaching or (float(contact["start"]) > 0 and (not continuing or layout is not None)):
+        if layout is None and length > _TRIAL_LIMIT and long_contact_entry(
+                arm, start, targets, spans[arm], box, _TRIAL_LIMIT, joint_feedback=measured):
+            return None, (f"Slide of {name!r}: extended travel after finger contact. Stop at the edge, "
+                          "confirm contact, then trial up to 20 mm with start=0.")
         return None, None
     if layout is None and not continuing and withdrawing(
             arm, start, targets, spans[arm], box, joint_feedback=measured,
@@ -245,7 +253,9 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
         return None, _blocked(name, sweep)
     if gap > kin.IK_POS_TOL_M:
         return None, (f"Slide of {name!r}: fingers start {gap * 1000:.2f} mm clear of the box. "
-                      "Approach the edge separately and confirm contact first.")
+                      f"Raw finger gaps {gaps[0]*1000:.2f}/{gaps[1]*1000:.2f} mm. "
+                      "If the margin blocks entry, preview a short retreat and re-approach the edge "
+                      "with late contact. Confirm contact before a separate start=0 trial.")
     issue = sweep_issue(arm, box, start, targets, spans, scene, joint_feedback=measured,
                         delta_xy=delta if layout is not None else None)
     if issue:
@@ -260,7 +270,7 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     # Start a new trial when changing contact side or direction. One
     # ordinary Cartesian waypoint is enough to test for follow-through.
     straight = continuing and prior.delta @ delta >= .98 * length * np.linalg.norm(prior.delta)
-    if not straight and length > .020 + kin.IK_POS_TOL_M:
+    if not straight and length > _TRIAL_LIMIT:
         return None, "Slide: test one short stroke (up to 20 mm) and verify object travel first."
     motion = _tcp(arm, targets[-1]) - initial
     initial_rotation = kin.fk(arm, start[arm])[:3, :3]

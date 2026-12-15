@@ -111,9 +111,35 @@ def test_slide_requires_an_edge_even_with_a_generous_obstacle_margin(slide_rig):
     _panel(robot, -.211, margin=.020)
     before = scene.step_count
     move = _segment(-.25)
-    assert "clear of the box" in robot.preview_both(**move)["reason"]
+    reason = robot.preview_both(**move)["reason"]
+    assert "clear of the box" in reason and "re-approach" in reason
     assert not robot.preview_routes([[move]])["routes"][0]["feasible"]
     assert not robot.move_both(**move).reached and scene.step_count == before
+
+
+@pytest.mark.parametrize("arm,sign", [("right", 1), ("left", -1)])
+def test_delayed_contact_must_not_traverse_an_obstacle(slide_rig, arm, sign):
+    robot, env = slide_rig
+    x, y = sign * .22, -.18
+    assert robot.move_to([x, y, .795], arm=arm, pitch=90, yaw=0, roll=0).reached
+    robot.protect("part", [x, y + sign * .064, .785], [.15, .04, .04], margin=.001)
+
+    def command(distance):
+        move = dict(left=dict(hold=True), right=dict(hold=True),
+                    contact=dict(arm=arm, body="gripper", obstacle="part", start=.05))
+        move[arm] = dict(xyz=[x, y + sign * distance, .795], path="line")
+        return move
+
+    before = env.step_count
+    direct, approach = command(.105), command(.031)
+    assert robot.preview_both(**approach)["predicted_reached"]
+    assert "Slide" in robot.preview_both(**direct).get("reason", "")
+    diagonal = command(.105)
+    diagonal[arm]["xyz"][2] += .003
+    assert "Slide" in robot.preview_both(**diagonal).get("reason", "")
+    assert robot.preview_routes([[direct], [approach]])["selected_index"] == 1
+    assert not robot.move_both(**direct).reached and env.step_count == before
+    assert robot.move_both(**approach).reached
 
 
 def _locate_fit(robot, monkeypatch, **changes):

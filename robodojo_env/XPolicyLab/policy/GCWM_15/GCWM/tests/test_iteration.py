@@ -103,11 +103,35 @@ def test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported(gra
     assert not graph.memory._holds
     args = dict(left=dict(hold=True), right=dict(gripper=1),
                 contact=dict(arm="right", body="gripper", obstacle="O1", start=0))
-    call(graph, "move_both", args, dict(step=1, arms={"right": dict(holding=None, opening=.185)}), n=5)
+    call(graph, "move_both", args, dict(step=1, arms={"right": dict(holding=None, opening=.185, gap_mm=0.)}), n=5)
     notice = graph.memory.notice()["updates"]
     assert len(notice) == 1 and notice[0]["closure"] == "unconfirmed"
     assert graph.memory._holds["right"]["closure_stop"] is False
+    review = graph.memory.review_context(1)["arms"]["right"]
+    assert review["closure"] == "unconfirmed" and review["measured_gap_mm"] == 0
     assert not graph.memory._holds.get("left")
+    graph.memory._notices = {"registration": "registered", "projection": "check view",
+                             "object": dict(entity="O1"), **graph.memory._notices}
+    assert graph.memory.notice()["updates"] == [notice[0], "registered", "check view"]
+
+
+@pytest.mark.parametrize("arm,other", [("left", "right"), ("right", "left")])
+@pytest.mark.parametrize("dual", [True, False])
+def test_no_closure_stop_survives_actual_motion_summary(robot, tmp_path, arm, other, dual):
+    ledger = _audit_robot(robot, tmp_path)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False)
+    code = (f"robo.move_both({arm}=dict(gripper=robo.CLOSE), {other}=dict(hold=True))"
+            if dual else f"robo.set_gripper('{arm}', robo.CLOSE)")
+    answer = tools.execute_tool("python", {"code": code})
+    assert answer.ok, answer.result
+    motion = next(r for r in ledger.records if r.stateful)
+    result = motion.summary["arms"][arm] if dual else motion.summary
+    assert motion.env_steps > 0 and result["holding"] is None
+    assert "holding" not in motion.summary["arms"][other]
+    notices = answer.result["scene_memory"]["updates"]
+    assert [(n["arm"], n["closure"]) for n in notices] == [(arm, "unconfirmed")]
+    assert "measured_gap_mm" not in notices[0]  # Controller setpoint is not joint feedback.
+    assert not ledger.memory.watched_arms()
 
 
 def test_confirmed_closure_clears_ready_hint(graph):

@@ -184,10 +184,16 @@ class PreviewHistory:
             )
             # A planner that stopped at the entrance checked none of the later waypoints.
             checked_route = route[:failed_segment + 1] if known_failure else route
-            approach = _approach(checked_route, starts or {}, skill)
+            # Manual focus can span different operations. Preserve the native
+            # operation on this candidate only, without parsing model prose.
+            slide = outcome.get("slide") or {}
+            detected = (slide.get("object") if isinstance(slide, dict)
+                        and slide.get("status") == "blocked" and not passed and not skill else None)
+            operation = "slide" if detected else skill
+            approach = _approach(checked_route, starts or {}, operation)
             contacts = _contact_key(checked_route)
             stage = (checked_route[-1].get("handoff") or {}).get("stage")
-            key = (self.geometry_version, target, purpose, milestone_id, skill, stage,
+            key = (self.geometry_version, target, purpose, milestone_id, operation, stage,
                    tuple(approach.items()), contacts)
             across = _entry_coordinates(checked_route, approach)
             key = (*key, _entry_index(self._entries, key, across))
@@ -199,8 +205,10 @@ class PreviewHistory:
                     data["allowed_contacts"] = [
                         dict(zip(("arm", "body", "obstacle", "start"), contact)) for contact in contacts
                     ]
-                if skill:
-                    data["skill"] = skill
+                if operation:
+                    data["skill"] = operation
+                if detected:
+                    data["skill_target"] = detected
                 if stage:
                     data["stage"] = stage
                 self._groups[key] = (data, Counter(), {}, set())
@@ -233,7 +241,7 @@ class PreviewHistory:
                 continue
             blockers[blocker] += 1
             if owner_ids and physical_epoch is not None and cell is not None and known_failure:
-                scope = (target, owner_ids.get(target), purpose, milestone_id, skill, stage)
+                scope = (target, owner_ids.get(target), purpose, milestone_id, operation, stage)
                 if self._obstructions.observe(
                     owners=owner_ids, cell=cell, version=self.geometry_version, scope=scope,
                     approach=approach, contacts=contacts, across=across, segment=failed_segment,

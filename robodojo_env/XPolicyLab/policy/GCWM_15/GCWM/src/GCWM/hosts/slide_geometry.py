@@ -18,6 +18,40 @@ def finger_gap(arm, q, span, box, *, joint_feedback):
     return float(finger_gaps(arm, q, span, box, joint_feedback=joint_feedback).min())
 
 
+def long_contact_entry(arm, start, targets, span, box, limit, *, joint_feedback):
+    """Detect an extended push hidden in the contact portion of a level approach.
+
+    The declared contact fraction says when contact is allowed, not when the
+    fingers actually reach the box. Check the remaining travel at the latter.
+    """
+    if not targets:
+        return False
+    initial = kin.fk(arm, start[arm])
+    finish = kin.tcp(kin.fk(arm, targets[-1][arm]))
+    direction = finish[:2] - kin.tcp(initial)[:2]
+    length = np.linalg.norm(direction)
+    if length <= limit:
+        return False
+    direction /= length
+    fingers = tuple(v[4:] for v in kin._hand_boxes(span, joint_feedback=joint_feedback))
+    target = (np.array([box["center"]]), np.array([box["size"]]) / 2)
+    q = np.asarray(start[arm])
+    previous = kin._box_gaps(initial, fingers, np.eye(4), target)
+    for step in targets:
+        end = np.asarray(step[arm])
+        for sample in ((q + end) / 2, end):
+            pose = kin.fk(arm, sample)
+            remaining = (finish[:2] - kin.tcp(pose)[:2]) @ direction
+            gaps = kin._box_gaps(pose, fingers, np.eye(4), target)
+            # Exiting an existing contact or skimming along a face is not
+            # penetration. Ignore tiny changes around a tangent.
+            if remaining > limit and np.any((gaps < -kin.IK_POS_TOL_M) & (gaps < previous - 1e-6)):
+                return True
+            previous = gaps
+        q = end
+    return False
+
+
 def _protected_hand(arm, q, span, box, joint_feedback):
     """Keep the palm, camera, wrist and any finger not already at the edge."""
     boxes = kin._hand_boxes(span, joint_feedback=joint_feedback)

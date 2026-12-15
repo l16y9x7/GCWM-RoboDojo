@@ -425,7 +425,11 @@ class SceneMemory:
         if self._notices or self._catalog_delta:
             report = dict(snapshot_id=self.version, **deepcopy(self._catalog_delta))
             if self._notices:
-                report["updates"] = list(self._notices.values())[:3]
+                # Surface unresolved closures even when several objects changed.
+                notes = sorted(self._notices.values(), key=lambda note: not (
+                    isinstance(note, dict) and note.get("closure") == "unconfirmed"
+                ))
+                report["updates"] = notes[:3]
             return report
 
     def _check_center(self, name):
@@ -790,13 +794,19 @@ class SceneMemory:
                 result["operations"] = recent[:6][::-1]
         return result
 
+    def release_in_progress(self, arm):
+        """Explain a blocked movement, never confer permission to move or release."""
+        return self._holds.get(arm, {}).get("status") == "releasing"
+
     def review_context(self, mid):
         """Current bindings only. Facts here never grant permission to move."""
         if not self.catalog:
             return {}
         refs = self._goals.get(mid, {}).get("refs", [])
         arms = {
-            f["arm"]: {k: f[k] for k in ("entity", "cycle", "status", "step", "opening") if k in f}
+            f["arm"]: {k: f[k] for k in (
+                "entity", "cycle", "status", "step", "opening", "closure", "measured_gap_mm"
+            ) if k in f}
             for key, f in self._facts.items()
             if key.startswith("operation/")
         }
@@ -856,6 +866,10 @@ class SceneMemory:
         for row in history:  # PreviewHistory.summary is newest first.
             if row.get("current_state") and row.get("last_reason"):
                 entry["constraint"] = row["last_reason"][:120]
+                if row.get("skill") == "slide" and row.get("skill_target"):
+                    name = row["skill_target"]
+                    entry.update(focus=dict(target=entry["target"], purpose=entry["purpose"]),
+                                 purpose="slide", target=name, entity=self.lookup(name, part=True))
                 break
         self._write("preview_diagnosis", {f"strategy/{mid}/search": entry})
 
@@ -1240,9 +1254,13 @@ class SceneMemory:
                 self._operation(
                     changes, arm, self._holds[arm], "grasp", opening=opening, holding=holding
                 )
-                if self.catalog and holding is None and ("holding" in out or "holding" in s):
+                if self.catalog and holding is None and ("holding" in out or (k.get("arm") == arm and "holding" in s)):
+                    feedback = dict(closure="unconfirmed")
+                    if "gap_mm" in out:
+                        feedback["measured_gap_mm"] = out["gap_mm"]
+                    changes["operation/" + arm].update(feedback)
                     self._notices["close/" + arm] = dict(
-                        arm=arm, entity=oid, closure="unconfirmed",
+                        arm=arm, entity=oid, **feedback,
                         next="No closure stop confirmed. Check both pads and the object before lifting "
                              "or removing its protection. Keep neighbours protected.",
                     )

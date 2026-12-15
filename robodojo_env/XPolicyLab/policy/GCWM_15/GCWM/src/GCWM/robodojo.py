@@ -1594,8 +1594,12 @@ class RobodojoRobot(RobotBase):
                     measured["gap_mm"] = round(joint_gap_mm(opening), 1)
             if tool == "move_both" and isinstance(payload.get(side), dict):
                 measured.update({k: payload[side][k] for k in (
-                    "reached", "blocked", "dist_to_target_m", "ik_error", "holding", "opening_before", "width_m"
+                    "reached", "blocked", "dist_to_target_m", "ik_error", "opening_before", "width_m"
                 ) if payload[side].get(k) is not None})
+                # An explicit None means closure stopped without a measurable
+                # span. A passive hand or a pose-only result has no report.
+                if "holding" in payload[side]:
+                    measured["holding"] = payload[side]["holding"]
             if measured:
                 arms[side] = measured
         if arms:
