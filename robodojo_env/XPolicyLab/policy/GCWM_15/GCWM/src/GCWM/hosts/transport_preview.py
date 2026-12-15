@@ -61,6 +61,27 @@ def _pick_issue(state, arm, pose, box, opening, grasp=None):
         return "The assumed pad contacts lie outside the protected pickup box."
 
 
+def _pickup_overlap(name, source, obstacles, hit):
+    """Diagnose existing box overlap only. This cannot establish physical contact."""
+    other = hit.get("obstacle")
+    if other not in obstacles or other == name:
+        return ""
+    boxes = (source, obstacles[other])
+    centers = np.array([b["center"] for b in boxes])
+    half = np.array([b["size"] for b in boxes]) / 2
+
+    def overlap(h):
+        return (centers + h).min(axis=0) - (centers - h).max(axis=0)
+
+    common = overlap(half)
+    if common.min() > 1e-9:
+        dims = (common * 1000).round(2).tolist()
+        return f"Pickup boxes {name!r} and {other!r} already overlap by {dims} mm XYZ before padding. Recheck both bounds. "
+    if overlap(half + np.array([b["margin"] for b in boxes])[:, None]).min() > 1e-9:
+        return f"Pickup boxes {name!r} and {other!r} overlap only with padding. Verify clearance at pickup. "
+    return ""
+
+
 def _placed_box(source, load, start_rotation, end_pose):
     rotation = end_pose[:3, :3]
     center = kin.tcp(end_pose) + rotation @ load["offset"]
@@ -153,6 +174,10 @@ def preview_transport(
                 detail = {k: row[k] for k in ("collision", "left", "right") if k in row}
                 reason = row["reason"]
                 hit = row.get("collision") or {}
+                if (stage == "carry" and i == 0 and hit.get("path_progress") == 0
+                        and hit.get("arm") == arm and hit.get("body") == "payload"
+                        and hit.get("obstacle") != "table"):
+                    reason = _pickup_overlap(object_name, source, trial["obstacles"], hit) + reason
                 if (stage == "carry" and i == 0 and not segment.get("contact")
                         and hit.get("arm") == arm and hit.get("body") == "payload"
                         and hit.get("obstacle") == "table" and hit.get("path_progress") == 0

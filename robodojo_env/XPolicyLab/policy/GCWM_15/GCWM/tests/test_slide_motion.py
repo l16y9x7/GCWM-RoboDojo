@@ -134,6 +134,40 @@ def test_checked_slide_setup_is_sequential_and_does_not_step(slide_rig, tmp_path
     assert env.step_count == before
 
 
+@pytest.mark.parametrize("arm,sign", [("right", 1), ("left", -1)])
+@pytest.mark.parametrize("operation", ["preview_both", "move_both"])
+def test_explicit_slide_setup_after_short_approach(slide_rig, tmp_path, arm, sign, operation):
+    robot, env = slide_rig
+    x, y = sign * .22, -.18
+    assert robot.move_to([x, y, .795], arm=arm, pitch=90, yaw=0, roll=0).reached
+    robot.protect("part", [x, y + sign * .042, .785], [.15, .04, .04], margin=.002)
+    before = env.step_count
+    move = dict(left=dict(hold=True), right=dict(hold=True),
+                contact=dict(arm=arm, body="gripper", obstacle="part", start=0))
+    move[arm] = dict(xyz=[x, y + sign * .017, .795], path="line", pitch=90, yaw=0, roll=0)
+    tools = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    code = f"v=robo.{operation}(**{move!r}); print(v)"
+    out = tools.execute_tool("python", {"code": code})
+    assert "clear of the box" in str(out.result) and "_edge_routes" not in str(out.result)
+    if operation == "move_both":
+        assert out.result["motion_pause"]["action"] == "move_both"
+        assert out.result["motion"]["blocked"]
+    setup = out.result["scene_memory"]["updates"][-1]["slide_setup"]
+    legs = [setup["next_move"], *setup["then"]]
+    assert setup["geometry_only"] and len(legs) == 3
+    assert all([s[arm][k] for k in ("pitch", "yaw", "roll")] == [90, 0, 0] for s in legs)
+    assert robot.preview_routes([legs])["routes"][0]["slide_segments"] == [2]
+    assert env.step_count == before
+
+    # A new scene invalidates even an otherwise valid zero-motion recovery.
+    changed = tools.execute_tool("python", {"code": code + "\nrobo.protect('extra', [0., 0., .79], [.03]*3)"})
+    assert "slide_setup" not in str(changed.result)
+    move[arm]["pitch"] = 85
+    turned = tools.execute_tool("python", {"code": f"print(robo.preview_both(**{move!r}))"})
+    assert "slide_setup" not in str(turned.result)
+    assert env.step_count == before
+
+
 def test_slide_requires_an_edge_even_with_a_generous_obstacle_margin(slide_rig):
     robot, scene = slide_rig
     _setup(robot)

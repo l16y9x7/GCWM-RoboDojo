@@ -88,6 +88,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
 
+- **2026-12-16 · v122 迭代 13**　若首次携物即在起点碰到另一保护盒，核对原始两盒，区分登记尺寸已重叠和仅安全余量相交。前者报告三轴实际交集。保留原始碰撞、失败阶段和拒绝结果，不对途中受阻给出起点建议。见 [`test_transport_diagnoses_existing_box_overlap_at_pickup`](GCWM/tests/test_transport_preview.py)、[`test_transport_reports_first_blocked_sweep`](GCWM/tests/test_transport_preview.py)。
+
 - **2026-12-16 · v122 迭代 12**　若未显式指定预检目标而搬运对象在当前目标引用之外，保留该物体的几何结果，不归给旧目标。见 [`test_off_goal_transport_keeps_actual_subject_and_preview_result`](GCWM/tests/test_pickup_scope.py)。
 
 **2026-12-16 · v122 · 迭代 10**　试算载荷从抓取处的世界盒建立刚性关系，按八角点覆盖扫掠。桌面、另一只手、另一载荷和静态障碍均按同一姿态检查。[`test_midsegment_loaded_sweep_and_protected_box`](GCWM/tests/test_world_payload_sweep.py)、[`test_both_payload_frames_matter_for_mutual_overlap`](GCWM/tests/test_world_payload_sweep.py)。
@@ -273,6 +275,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-16 · v122 迭代 13**　接近到位仍可能离物体太远。首次 Slide 遇到这种零步拒绝时，沿用原有三段预检，通过后在当轮反馈中提供 `slide_setup`。保留暂停和零派发，实际接触和跟随须分别确认。变更场景会撤销建议。见 [`test_explicit_slide_setup_after_short_approach`](GCWM/tests/test_slide_motion.py)。
+
 - **2026-12-16 · v122 迭代 11**　分段接近的前置点实际到位后，用同一步腕图检查预期夹持中心是否落在可疑边缘。命中时在动作摘要和图谱提示复测，缺图或歧义时不提示，不新增闭爪许可或运动拦截。见 [`test_staged_view_hint_expires_without_granting_closure`](GCWM/tests/test_entry_view.py)、[`test_wrist_edge_across_entry_centre_is_advisory`](GCWM/tests/test_entry_view.py)。
 
 - **2026-12-16 · v122 迭代 4**　修正迭代 3 的双臂遗漏。保留实际闭爪返回的 `holding=None`，向图谱与纠错专家提供未确认状态。仅关节反馈可报告实测夹距，静止手缺字段维持原义。见 [`test_no_closure_stop_survives_actual_motion_summary`](GCWM/tests/test_iteration.py)、[`test_ready_is_not_contact_permission_and_unconfirmed_closure_is_reported`](GCWM/tests/test_iteration.py)。
@@ -454,6 +458,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_both`
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
+
+- **2026-12-16 · v122 迭代 13**　用当前实测旋转和请求旋转比较是否保持腕姿。显式保持姿态也可获得三段 Slide 建议，各段保留显式角度。转腕、改夹距或更换接触条件不可沿用建议。回报的手指距离明确为包络间隙。见 [`test_explicit_slide_setup_after_short_approach`](GCWM/tests/test_slide_motion.py)。
 
 - **2026-12-16 · v122 迭代 12**　抓取几何和接触对象明确指向当前里程碑之外的物体时，单独按物体记录预检，提示切换目标或说明辅助操作。可按 target 查询。保留显式预检焦点，不从碰撞障碍猜目标。放行条件不变。见 [`test_off_goal_pickup_does_not_diagnose_the_previous_item`](GCWM/tests/test_pickup_scope.py)、[`test_candidate_split_and_explicit_setup_focus`](GCWM/tests/test_pickup_scope.py)。
 

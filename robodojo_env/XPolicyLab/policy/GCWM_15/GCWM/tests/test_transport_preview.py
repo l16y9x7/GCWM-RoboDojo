@@ -95,6 +95,7 @@ def test_transport_reports_first_blocked_sweep(station, point, stage, index, bod
     assert not result["feasible"] and not result["predicted_reached"]
     assert (result["failed_stage"], result["failed_segment"]) == (stage, index), result
     assert result["collision"]["body"] == body and result["collision"]["obstacle"] == "block"
+    assert "Pickup boxes" not in result["reason"]
     assert host._scene == saved and env.step_count == 0
 
 
@@ -131,6 +132,25 @@ def test_transport_rejects_floating_pickup_and_occupied_arms(station):
             robot.preview_transport(**plan)
         robot._supporting.remove(arm)
     assert env.step_count == 0
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("offset,description", [
+    (.018, "[8.0, 6.0, 6.0] mm XYZ before padding"),
+    (.024, "only with padding"),
+])
+def test_transport_diagnoses_existing_box_overlap_at_pickup(station, arm, offset, description):
+    robot, host, env = station
+    plan = _plan(robot, arm)
+    x = (-1 if arm == "left" else 1) * .23
+    robot.protect("near", [x, -.14 + offset, .772], [.008, .008, .006], .002)
+    saved = deepcopy(host._scene)
+    result = robot.preview_transport(**plan)
+    assert result["failed_stage"] == "carry" and result["failed_segment"] == 0, result
+    assert result["collision"]["path_progress"] == 0
+    assert "Pickup boxes 'part' and 'near'" in result["reason"] and description in result["reason"]
+    assert not result["predicted_reached"] and not result["feasible"]
+    assert host._scene == saved and env.step_count == 0
 
 
 def test_transport_rejects_release_while_carrying(station):

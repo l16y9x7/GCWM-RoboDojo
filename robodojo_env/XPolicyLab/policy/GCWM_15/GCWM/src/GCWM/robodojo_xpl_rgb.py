@@ -602,12 +602,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         report = super()._preview_paths(tool, kwargs, submitted, skill=skill, search_candidates=search_candidates)
-        if tool == "preview_both" and (options := report.pop("_edge_routes", None)):
-            search = self._ledger.preview_search
-            if (search and not search.slide_checked and search_candidates and not skill
-                    and "layout" not in kwargs and not self._withdrawals and not self._pending_open
-                    and not search.feasible_route and not search.feasible_skill):
-                self._preview_edge_setup(kwargs, options, search)
+        if (tool == "preview_both" and (options := report.pop("_edge_routes", None))
+                and search_candidates and not skill and "layout" not in kwargs):
+            self._preview_edge_setup(kwargs, options)
         if (not self._withdrawals or skill or not search_candidates or "layout" in kwargs
                 or tool not in ("preview_both", "preview_routes")):
             return report
@@ -651,8 +648,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 return report
         return report
 
-    def _preview_edge_setup(self, request, options, search):
+    def _preview_edge_setup(self, request, options, *, pause=None):
         """Offer only a checked alternative. Preserve the submitted route's refusal."""
+        search = self._ledger.preview_search
+        if (not search or search.slide_checked or search.feasible_route or search.feasible_skill
+                or self._withdrawals or self._pending_open or self._ledger.motion_pause is not pause):
+            return
         search.slide_checked = True
         arm = request["contact"]["arm"]
         goal = request[arm]["xyz"]
@@ -670,6 +671,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                             "Inspect actual edge contact before trial and object following afterwards.",
                 )
                 search.slide_goal = self._ledger.memory._current
+                search.slide_pause = pause
                 return
 
     def _withdrawal_recommendation(self, search, output, namespace):
@@ -1358,9 +1360,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             return next((r for r in self._ledger.records[call_index:]
                          if r.stateful and r.tool == tool), None)
 
+        edge_options = []
+
         def update(payload):
             if payload.get("steps_used") == 0:
                 # Measurements were reconciled before dispatch. No motion to record.
+                if tool == "move_both" and payload.get("blocked"):
+                    edge_options.extend(payload.pop("_edge_routes", ()))
                 return build(payload)
             verified_exits = []
             if payload.get("steps_used", 0):
@@ -1490,7 +1496,6 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._alignment.pop(arm, None)
                 if arm in self._grasp_checks:
                     self._grasp_checks[arm].evidence_epoch = None
-            return result
         except BaseException as exc:
             if (self._ledger.motion_pause or {}).get("action") == "milestone_assignment":
                 raise  # Input rejected before dispatch. The current evidence is still valid.
@@ -1547,6 +1552,20 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             for check in self._grasp_checks.values():
                 check.evidence_epoch = None
             raise
+
+        # A preceding approach can finish inside motion tolerance yet stop
+        # short of the edge. Probe only after committing that exact refusal.
+        if (edge_options and (pause := self._ledger.motion_pause)
+                and pause["action"] == tool and pause["step"] == summary.get("step")
+                and pause["reason"] == summary.get("reason") and motion_record().env_steps == 0
+                and not self._truncated and not summary.get("grasp_alerts") and not summary.get("grasp_changes")):
+            try:
+                self._preview_edge_setup(kwargs, edge_options, pause=pause)
+            except ToolError:
+                # The failed optional preview has its own ledger entry. Keep
+                # the original zero-step result and its motion pause intact.
+                pass
+        return result
 
     def _check_insert_views(self, cameras, step):
         if type(step) is not int or step != self.state().step:

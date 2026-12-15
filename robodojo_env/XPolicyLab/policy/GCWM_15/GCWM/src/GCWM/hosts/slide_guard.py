@@ -34,11 +34,17 @@ def edge_routes(primitives, scene, contact, specs, start, spans):
     spec = specs[arm]
     if (name in getattr(primitives, "_slides", {}) or not specs[other].get("hold")
             or spec.get("gripper") or spec.get("path") != "line"
-            or any(k in spec for k in ("pitch", "yaw", "roll", "_entry_refusal", "_approach_grasp"))
+            or any(k in spec for k in ("_entry_refusal", "_approach_grasp"))
             or abs(spans[arm][1] - spans[arm][0]) > .001):
         return
     measured = measured_joints(primitives._last_obs)
     pose = kin.fk(arm, start[arm])
+    # A caller may spell out the current orientation. Keep those angles on
+    # every proposed leg. A real wrist change requires a new approach plan.
+    rotation = pose[:3, :3]
+    requested, _ = kin.requested_orientation(rotation, spec.get("pitch"), spec.get("yaw"), spec.get("roll"))
+    if kin.rotation_error(rotation, requested) > kin.IK_ROT_TOL_DEG:
+        return
     origin = kin.tcp(pose)
     delta = np.subtract(spec["xyz"], origin)
     length = np.linalg.norm(delta[:2])
@@ -315,8 +321,8 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     if not sweep["clear"]:
         return None, _blocked(name, sweep)
     if gap > kin.IK_POS_TOL_M:
-        return None, EdgeRequired(f"Slide of {name!r}: fingers start {gap * 1000:.2f} mm clear of the box. "
-                      f"Raw finger gaps {gaps[0]*1000:.2f}/{gaps[1]*1000:.2f} mm. "
+        return None, EdgeRequired(f"Slide of {name!r}: finger envelope starts {gap * 1000:.2f} mm clear of the box. "
+                      f"Guard gaps {gaps[0]*1000:.2f}/{gaps[1]*1000:.2f} mm. "
                       "If the margin blocks entry, preview a short retreat and re-approach the edge "
                       "with late contact. Confirm contact before a separate start=0 trial.")
     issue = sweep_issue(arm, box, start, targets, spans, scene, joint_feedback=measured,

@@ -1584,7 +1584,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     if issue and not block:
         slide = {"status": "blocked", "object": contact["obstacle"]}
         result = {**refused(issue), "slide": slide}
-        if preview and isinstance(issue, slide_guard.EdgeRequired) and not handoff and projection is None:
+        if isinstance(issue, slide_guard.EdgeRequired) and not handoff and projection is None:
             result["_edge_routes"] = list(slide_guard.edge_routes(primitives, scene, contact, specs, start, planned_spans))
         return result
     if block:
