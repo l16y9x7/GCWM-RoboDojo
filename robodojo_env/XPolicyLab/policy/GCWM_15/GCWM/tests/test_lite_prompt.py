@@ -60,6 +60,18 @@ def test_lite_skills_distinguish_compositions_from_callable_methods():
         assert hasattr(cls, method), method
 
 
+def test_lite_strategy_pairs_safe_moves_and_allows_local_recovery():
+    card = TaskCard("rgb", "sample", 0, "Position the objects.", [])
+    guide, _ = build_prompt_parts(card, lite_mode=True)
+    strategy = " ".join(guide.split("# Strategy\n")[1].split("\n# ")[0].split())
+    assert "move_both" in strategy and "either hand can finish first safely" in strategy
+    assert "take turns" in strategy and "stable support" in strategy
+    assert "evidence rules out options" in strategy and "Correct small errors locally" in strategy
+    assert "stall or undo progress" in strategy
+    assert "before=mid, critical=False" in guide
+    assert "with the other hand clear" not in guide
+
+
 def test_lite_distinguishes_geometry_from_grasp_and_stationary_commands():
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
     assert "widest span" in guide and "per side" in guide
@@ -81,6 +93,7 @@ def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
         prompts.append(first)
         if len(prompts) == 1:
             example = re.search(r"```python\n(.*?)\n```", first, re.S).group(1)
+            prerequisite = re.search(r"`(before=.*?)` to plan.add_milestone", first).group(1)
             report = re.search(r'robo\.observe\(.*?e\.g\. (evidence=.*?)\.$', first, re.M).group(1)
             views = re.search(r"robo\.triangulate\(.*?(\[\(.*?\)\])", first).group(1)
             name, args = "python", {"code": (
@@ -89,13 +102,22 @@ def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
                 "point = [-.18, 0., .80]\n"
                 "rc1, rc2 = robo.project(point, cam1), robo.project(point, cam2)\n"
                 f"assert np.allclose(robo.triangulate({views})['xyz'], point)\n"
-                "print('geometry matched')"
+                "print('geometry matched')\n"
+                f"prep = plan.add_milestone(target='Support stable', refs=[obj], {prerequisite})['id']\n"
+                "assert plan.show()['next_id'] == prep\n"
+                "verify.check(prep, ok=True, evidence='Object resting on the surface')\n"
+                "assert plan.show()['next_id'] == mid\n"
+                "sub, goal = plan.show()['milestones']\n"
+                "assert not sub['critical'] and sub['status'] == 'completed'\n"
+                "assert goal['critical'] and goal['status'] == 'active'\n"
+                "print('original goal resumed')"
             )}
         else:
             result = json.loads(body["messages"][-1]["content"])
             assert not result.get("error"), result
             assert "visual/O1/relation" in result["stdout"] and "cam_head" in result["stdout"]
             assert "geometry matched" in result["stdout"], result
+            assert "original goal resumed" in result["stdout"], result
             name, args = "give_up", {"reason": "Offline sample complete"}
         message = {"content": "", "tool_calls": [{
             "id": str(len(prompts)), "type": "function",

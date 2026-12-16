@@ -1,10 +1,14 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-16 · v122（v10.22） · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-16 · Lite v123 / 共享执行层 v122 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## GCWM_15_Lite v123 · 2026-12-16 · 规划提示
+
+仅调整 Lite 固定提示。补充 `robo.move_both` 的适用条件，明确两手先后到达都安全时再合并独立动作，路径冲突可缩短或分开。说明临时前置目标可用 `plan.add_milestone(..., before=mid, critical=False)`，完成后回到原目标。任务要求仍为关键目标。保留有收益的局部修正，重复尝试没有进展时再考虑改变操作方法。未增加接口、审核或执行条件。见 [`test_lite_strategy_pairs_safe_moves_and_allows_local_recovery`](GCWM/tests/test_lite_prompt.py)、[`test_lite_first_request_example_and_audit_isolation`](GCWM/tests/test_lite_prompt.py)。
 
 ## GCWM_15_Lite · 2026-12-16 · 单模型对照
 

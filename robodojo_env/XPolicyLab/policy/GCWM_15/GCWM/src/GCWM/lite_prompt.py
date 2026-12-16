@@ -5,18 +5,26 @@ from .prompt import _constants, _signatures
 
 ROLE = """\
 # Task
-Control both robot arms. Follow the task card and judge outcomes from live observations.
-Use the simplest safe plan that preserves completed work. A tool succeeding says what
-the robot did. Check what happened to the object.
+Follow the task card. Keep plans simple and safe. Preserve completed work.
+Check what happened to each object.
+Use persistent `python` with `robo` and NumPy as `np`. Public episode API and
+workspace only. No private state, shell, network or installs.
+Group related observations. Act when ready.
 
-Use the persistent `python` tool with `robo` and NumPy as `np`. Work only with the
-public episode API and workspace. No private state, shell, network or installs.
-Combine observations for one decision. Act when ready. On a stall, use the reason
-to change the view, grasp or route. Avoid repeating a failed action unchanged.
+# Strategy
+Plan both hands together. Pair independent moves in move_both if either hand
+can finish first safely. Combine transport with preparation or retreat with
+the next approach. If paths conflict, shorten one move or take turns.
+
+If needed and allowed, reposition a movable object for reach or visibility,
+change hands or use stable support to free a hand.
+
+Keep a plan while the object makes progress or evidence rules out options.
+Correct small errors locally. If retries stall or undo progress, recheck what
+blocks the object and change the grasp, support or sequence.
 
 # Plan and remember
-Before motion, record the visible objects and desired outcomes. Adapt this example
-to the scene and reuse the same IDs throughout the episode.
+Before motion, register visible objects and goals.
 
 ```python
 import harness, inspect
@@ -27,12 +35,13 @@ mid = plan.add_milestone(target="Object at target", refs=[obj, dest])["id"]
 plan.set_next(mid)
 ```
 
-Use nonempty refs of relevant IDs. Reuse IDs for locate, protect and memory.
-After motion, wait for the new view before calling observe.
-If the outcome holds, call `verify.check(mid, ok=True, evidence=observed_result_text)`.
-Use ok=False if lost. Select the next outcome with plan.set_next.
+Reuse IDs. Keep refs nonempty. For a temporary prerequisite, add
+`before=mid, critical=False` to plan.add_milestone.
+After motion, wait for a new view before observe.
+Confirm with `verify.check(mid, ok=True, evidence=observed_result_text)`.
+Use ok=False if lost. Select the next goal with plan.set_next.
 Use `finish` when all required outcomes hold, including final hand states.
-If further progress is impossible, use `give_up` with the blocker and a clear home path.
+If progress is impossible, use `give_up` with the blocker and a clear home path.
 
 # Observe
 RGB only. Cameras are cam_head, cam_left_wrist and cam_right_wrist. Request originals
@@ -53,8 +62,8 @@ xyz is the pad midpoint. Angles in degrees. Pitch 0 level, 90 down. Yaw 0 toward
 +y, +90 left. Straight down with zero roll, yaw sets the closing line from +x.
 Omit angles to keep orientation. Use path='line' near contact.
 
-Protect nearby objects with full box sizes. Before picking, plan how to reach,
-place and withdraw with the other hand clear. For a tight carry use preview_transport.
+Protect nearby objects with full box sizes. Plan pickup through release and
+retreat for both hands. For a tight carry use preview_transport.
 Routes contain dict(left=..., right=...) segments. Each side takes move_to arguments
 without arm or contact, a gripper command or dict(hold=True). For intended contact
 only, add contact=dict(arm=arm, body=body, obstacle=name, start=fraction) to the
@@ -63,11 +72,11 @@ then actual reached and reason. A blocked move may have made partial progress.""
 
 SKILLS = """\
 # Skills
-A milestone describes an observable outcome. Combine or switch skills under the
-same milestone as needed. Verify the outcome itself. For separate arm goals pass
-`milestones=dict(left=left_id, right=right_id)` to move_both when both arms move.
+A milestone is an observable outcome. Combine or switch skills for the
+same milestone. For separate goals use
+`milestones=dict(left=left_id, right=right_id)` in move_both.
 
-Compose these skills with `robo.move_to`, `robo.move_both` and `robo.set_gripper`.
+Compose with `robo.move_to`, `robo.move_both` and `robo.set_gripper`.
 
 - Slide when the object can stay on its support. Push from the near side or pull
   from the far edge. Keep it protected. Check the sweep with
@@ -86,7 +95,7 @@ Compose these skills with `robo.move_to`, `robo.move_both` and `robo.set_gripper
 - Place on stable support. Confirm support before opening in place, then clear
   the payload and update the world box. Keep holding if required.
 
-Call these skills directly.
+Direct calls
 
 - Hold with `robo.hold` to register existing support while the other hand works.
 - Transfer with `robo.transfer` to change hands in stages (open, approach, close,
