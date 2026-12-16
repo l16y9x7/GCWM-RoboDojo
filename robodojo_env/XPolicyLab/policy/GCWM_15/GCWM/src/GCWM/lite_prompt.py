@@ -22,13 +22,15 @@ to the scene and reuse the same IDs throughout the episode.
 import harness, inspect
 plan, verify = harness.Plan(), harness.Verify()
 ids = robo.objects(["object", "target"])
-mid = plan.add_milestone(target="Object at target", refs=list(ids.values()))["id"]
+obj, dest = ids["object"], ids["target"]
+mid = plan.add_milestone(target="Object at target", refs=[obj, dest])["id"]
 plan.set_next(mid)
 ```
 
-Use the IDs for locate, protect and memory. Record changed facts with observe.
-Check the live result yourself. Call `verify.check(mid, ok=True, evidence=observation)`
-when it holds, or use ok=False if lost. Select the next outcome with plan.set_next.
+Use nonempty refs of relevant IDs. Reuse IDs for locate, protect and memory.
+After motion, wait for the new view before calling observe.
+If the outcome holds, call `verify.check(mid, ok=True, evidence=observed_result_text)`.
+Use ok=False if lost. Select the next outcome with plan.set_next.
 Use `finish` when all required outcomes hold, including final hand states.
 If further progress is impossible, use `give_up` with the blocker and a clear home path.
 
@@ -49,10 +51,11 @@ Omit angles to keep orientation. Use path='line' near contact.
 
 Protect nearby objects with full box sizes. Before picking, plan how to reach,
 place and withdraw with the other hand clear. For a tight carry use preview_transport.
-Each route is a list of dict(left=..., right=...) segments. Each side takes move_to
-arguments without arm or contact, or dict(hold=True). Use matching contact exceptions
-only for intended contact. Check feasible and predicted_reached, then actual reached
-and reason. A blocked move may have made partial progress."""
+Routes contain dict(left=..., right=...) segments. Each side takes move_to arguments
+without arm or contact, a gripper command or dict(hold=True). For intended contact
+only, add contact=dict(arm=arm, body=body, obstacle=name, start=fraction) to the
+segment. body is "gripper" or "payload". Check feasible and predicted_reached,
+then actual reached and reason. A blocked move may have made partial progress."""
 
 SKILLS = """\
 # Skills
@@ -69,8 +72,10 @@ Compose these skills with `robo.move_to`, `robo.move_both` and `robo.set_gripper
   body="gripper", start=0). Test up to 20 mm level with path="line", fixed wrist
   and robo.KEEP. Check motion.slide for travel and rotation before continuing.
 - Grasp with clearance on both sides. For a sized grasp, give the final approach
-  grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) using opposing world points.
-  Check that both pads straddle the object at grasp depth, then close in place.
+  grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) with opposing world points.
+  w covers the widest span the jaws must clear along the closing axis. e includes
+  centring error per side. If blocked, change approach without shrinking w.
+  Check both pads straddle the object at grasp depth, then close in place.
 - Pick when lifting is needed. Test a short lift and confirm the object follows.
   Replace its world box with a TCP-local payload.
 - Carry a shared load with move_both and robo.KEEP. Preserve relative hand poses.
@@ -116,25 +121,26 @@ API_COMMENTS = {
     "preview_focus": "Label upcoming previews by target and purpose.",
     "preview_history": "Recall prior route checks and blockers.",
     "preview_layouts": "Compare reach before and after moving a support.",
-    "preview_routes": "Compare alternative paths without moving.",
-    "move_both": "Execute paired commands with optional per-arm milestones.",
+    "preview_routes": "Compare 1–4 routes of 1–4 segments each without moving.",
+    "move_both": "Pair arm commands. Use dict(hold=True) to stay still. KEEP needs xyz.",
     "transfer": "Perform one stage of a handoff.",
-    "set_gripper": "Open or close one gripper in place.",
+    "set_gripper": "Open or close in place. With gap_mm or opening, set gripper=robo.OPEN.",
     "wait": "Maintain both arms and grips while time advances.",
     "home": "Return arms to initial joints while maintaining grips.",
     "objects": "Register objects or look up their IDs.",
-    "observe": "Record an observed change to an object.",
+    "observe": ('Record changes with a delivered camera name and optional pair, '
+                'e.g. evidence="cam_head", relation=("near", dest).'),
     "memory": "Read object history or register a measured position.",
-    "preview_transport": "Check pickup, loaded travel, retreat and optional next approach.",
+    "preview_transport": "Check pickup through retreat and optional next approach. Geometry only.",
     "payload_world": "Attach a load box given in world coordinates.",
-    "grasp_check": "Check pad placement before closing.",
+    "grasp_check": "Check pads before closure. Confirm the grip after closing.",
     "held_tip": "Register, predict or clear a held tip.",
     "contact_check": "Check visible contact before insertion or release.",
     "contact_view": "Plan a free wrist’s viewpoint without moving.",
     "intrinsics": "Read image dimensions and camera intrinsics.",
     "project": "Map world points to image pixels.",
     "intersect_plane": "Intersect pixel rays with a known plane.",
-    "triangulate": "Recover world points from matched views.",
+    "triangulate": "Match a stationary point with [(cam1, rc1, step), (cam2, rc2, step)].",
     "approach_gap": "Measure axial gap, lateral offset and uncertainty.",
     "check_projection": "Compare projected and observed pixels.",
     "inspect_views": "Combine delivered views into a single sheet.",

@@ -60,6 +60,17 @@ def test_lite_skills_distinguish_compositions_from_callable_methods():
         assert hasattr(cls, method), method
 
 
+def test_lite_distinguishes_geometry_from_grasp_and_stationary_commands():
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    assert "widest span" in guide and "per side" in guide
+    assert "Geometry only" in API_COMMENTS["preview_transport"]
+    assert "Confirm the grip after closing" in API_COMMENTS["grasp_check"]
+    assert "dict(hold=True)" in API_COMMENTS["move_both"]
+    assert "gripper=robo.OPEN" in API_COMMENTS["set_gripper"]
+    assert "1–4 routes of 1–4 segments" in API_COMMENTS["preview_routes"]
+    assert "contact=dict(arm=arm, body=body, obstacle=name, start=fraction)" in guide
+
+
 def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("GCWM_AUDIT_DIR", str(tmp_path / "inherited"))
     prompts = []
@@ -70,11 +81,21 @@ def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
         prompts.append(first)
         if len(prompts) == 1:
             example = re.search(r"```python\n(.*?)\n```", first, re.S).group(1)
-            name, args = "python", {"code": example + "\nprint(robo.memory(ids['object']))"}
+            report = re.search(r'robo\.observe\(.*?e\.g\. (evidence=.*?)\.$', first, re.M).group(1)
+            views = re.search(r"robo\.triangulate\(.*?(\[\(.*?\)\])", first).group(1)
+            name, args = "python", {"code": (
+                f"{example}\nrobo.observe(obj, {report})\nprint(robo.memory(dest)['facts'])\n"
+                "cam1, cam2, step = 'cam_head', 'cam_left_wrist', robo.state().step\n"
+                "point = [-.18, 0., .80]\n"
+                "rc1, rc2 = robo.project(point, cam1), robo.project(point, cam2)\n"
+                f"assert np.allclose(robo.triangulate({views})['xyz'], point)\n"
+                "print('geometry matched')"
+            )}
         else:
             result = json.loads(body["messages"][-1]["content"])
             assert not result.get("error"), result
-            assert "O1" in result["stdout"]
+            assert "visual/O1/relation" in result["stdout"] and "cam_head" in result["stdout"]
+            assert "geometry matched" in result["stdout"], result
             name, args = "give_up", {"reason": "Offline sample complete"}
         message = {"content": "", "tool_calls": [{
             "id": str(len(prompts)), "type": "function",

@@ -10,6 +10,10 @@
 
 新增独立策略入口，复用 v122 的公开接口。下列标有 Lite 的行为只对该入口生效，默认 GCWM_15 继续执行原版逻辑。目标登记、图谱与实际运动结果保留。自评不能保证物体已经达到目标。
 
+**参数说明补充**　首批六局均混用了两种 `evidence`，并给 `observe` 传入字符串关系。保留公开参数名和检查逻辑。示例将 `plan.add_milestone` 的 `refs` 写成非空对象列表，区分 `verify.check` 的结果描述和 `observe` 的当前相机名、可选关系二元组，给出 `triangulate` 的多视角元组列表。原相机名和配对方式仍可用，旧帧或无效格式仍拒绝。
+
+**运动参数补充**　注明 `preview_routes` 的候选和分段上限、段级 `contact`、`move_both` 的静止命令，以及 `set_gripper` 指定开度的条件。抓取说明区分入位所需最大宽度、单侧误差和接触点。提醒 `preview_transport` 只预检几何，`grasp_check` 后仍需核实实际夹持。本次不改变碰撞、夹距或闭爪授权。见 [`test_lite_first_request_example_and_audit_isolation`](GCWM/tests/test_lite_prompt.py)、[`test_lite_distinguishes_geometry_from_grasp_and_stationary_commands`](GCWM/tests/test_lite_prompt.py)。
+
 **接口说明与技能选择**　43 个方法、2 个只读属性各增加一句用途注释。签名从机器人类读取，注释按成员名匹配。新增或删除接口时，测试会检查漏注和过期条目。5 项组合技能由现有运动命令实现，4 项技能可直接调用。里程碑无需填写技能名，动作归属和双臂分配规则不变。见 [`test_lite_comments_match_every_live_method_and_property`](GCWM/tests/test_lite_prompt.py)、[`test_lite_skills_distinguish_compositions_from_callable_methods`](GCWM/tests/test_lite_prompt.py)。
 
 ## v122 · 2026-12-16 · 抓前规划与纠错反馈
