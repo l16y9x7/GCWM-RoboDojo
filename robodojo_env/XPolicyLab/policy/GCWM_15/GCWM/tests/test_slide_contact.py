@@ -2,6 +2,8 @@
 
 import pytest
 
+from GCWM.hosts import slide_guard
+
 from .test_slide_motion import slide_rig  # noqa: F401
 
 
@@ -83,3 +85,54 @@ def test_short_retreat_preserves_unverified_slide_until_clear(slide_rig, directi
     assert robot.move_both(**move(-.035)).reached
     assert robot.move_both(**move(-.045)).reached
     _blocked(robot, scene, "right", move(-.030), "clear of the box")
+
+
+def _closed_contact(slide_rig, arm, direction, offset=.035):
+    robot, scene = slide_rig
+    scene.grip[arm] = 0.
+    x, y, z = (.22 if arm == "right" else -.22), -.18, .814
+    assert robot.move_to([x, y, z], arm=arm, pitch=90, yaw=0, roll=0).reached
+    assert scene.grip[arm] == 0.
+    robot.protect("part", [x, y - direction * offset, .798], [.13, .12, .066], margin=.002)
+
+    def move(distance, dz=0.):
+        return _command(arm, [x, y + direction * distance, z + dz])
+
+    return move
+
+
+@pytest.mark.parametrize("arm,direction", [("left", -1), ("right", 1)])
+def test_inner_pull_needs_trial_and_follow_evidence(slide_rig, arm, direction):
+    robot, scene = slide_rig
+    move = _closed_contact(slide_rig, arm, direction)
+    _blocked(robot, scene, arm, move(.04), "short stroke")
+    route = robot.preview_routes([[move(.015), move(.030)]])["routes"][0]
+    assert not route["feasible"]
+    assert robot.move_both(**move(.015)).reached
+    assert robot._ledger.records[-1].summary["slide"]["status"] == "uncertain"
+    _blocked(robot, scene, arm, move(.030), "not verified")
+    # Retrace the trial without crossing its origin or authorizing a retry.
+    assert robot.move_both(**move(.008)).reached
+    _blocked(robot, scene, arm, move(.015), "not verified")
+    _blocked(robot, scene, arm, move(-.010), "not verified")
+    assert robot.move_both(**move(0.)).reached
+    assert robot.move_both(**move(0., .07)).reached
+
+
+def test_verified_inner_pull_can_continue(slide_rig, monkeypatch):
+    robot, scene = slide_rig
+    move = _closed_contact(slide_rig, "right", 1)
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda a, b, box, delta, **kw:
+                        dict(status="followed", measured_xy=delta, yaw_deg=0.))
+    for distance in (.015, .130):
+        assert robot.move_both(**move(distance)).reached
+        assert robot._ledger.records[-1].summary["slide"]["status"] == "followed"
+    # Retracing the full long stroke could now push through the opposite wall.
+    _blocked(robot, scene, "right", move(.015), "short stroke")
+
+
+def test_closed_outer_edge_withdrawal_needs_no_trial(slide_rig):
+    robot, _ = slide_rig
+    move = _closed_contact(slide_rig, "left", 1, offset=.068)
+    assert robot.move_both(**move(.040)).reached
+    assert "slide" not in robot._ledger.records[-1].summary

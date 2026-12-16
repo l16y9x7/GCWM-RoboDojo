@@ -358,6 +358,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._alignment = {}
         self._insert_pairs = {}
         self._insert_corridors = {}
+        self._changed_insert = {}
+        self._seat_probes = {}
+        self._seat_disputes = {}
         self._pair_references = {}
         self._observation_history = ObservationHistory()
         self._projections = ProjectionHistory()
@@ -372,6 +375,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._preapproaches = []  # Exact first segments of checked, two-stage entries.
         self._contact_evidence = {}
         self._lite_mode = False
+        self._release_views = {}
         self._explicit_contacts = set()  # A failed optional review must still block the stroke.
         self._precision_release_arms = set()
         self._fit_grasps = set()  # A partial opening can erase the registered tip.
@@ -410,8 +414,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if (capture is None or capture.index(-1) != memory.step
                 or camera not in capture.delivered_endpoint_cameras(memory.step)):
             raise ValueError("Use a camera delivered at the current endpoint. Wait for the view before reporting.")
-        return memory.observe(name, evidence=camera, orientation=orientation, relation=relation,
-                              visibility=visibility, changed=changed, uncertain=uncertain)
+        report = memory.observe(name, evidence=camera, orientation=orientation, relation=relation,
+                                visibility=visibility, changed=changed, uncertain=uncertain)
+        if (self._lite_mode and relation and relation[0] == "separate_from"
+                and relation[1] in ("@left", "@right")):
+            arm = relation[1][1:]
+            if (changed and visibility == "visible" and not uncertain
+                    and self._confirm_empty_stop(arm, report["object_id"])):
+                report.update(confirmed_empty=arm, snapshot_id=memory.version,
+                              next="Protect the dropped object. Clear its payload if still registered. "
+                                   "Check clearance before opening in place.")
+            else:
+                report.update(recovery="uncertain", next="Check the object, grip and support before opening.")
+        return report
 
     def memory(self, name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(),
                step=None, snapshot_id=None) -> dict:
@@ -1122,8 +1137,29 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 and self._flat_support_allowed(arm, state.step) and not self._explicit_hold(arm)
                 and abs(state.arm(arm).gripper * STROKE_MM - OVERTRAVEL_MM) <= .05)
 
+    def _confirm_empty_stop(self, arm, oid):
+        """Corroborate a fresh Lite separation report with a measured hold and collapse."""
+        from .grasp_review import measured_stop_after_grasp
+
+        memory = self._ledger.memory
+        hold = memory._holds.get(arm, {})
+        if (not getattr(self, "_joint_feedback", False) or self._truncated or hold.get("entity") != oid
+                or hold.get("status") != "needs_review" or not hold.get("closure_stop")):
+            return False
+        records = (r for r in reversed(self._ledger.records) if r.stateful)
+        motion = next(records, None)
+        if not motion or motion.summary.get("step") != memory.step:
+            return False
+        alert = (motion.summary.get("grasp_alerts") or {}).get(arm, {})
+        if (alert.get("kind") != "gap_collapse" or alert.get("gap_mm") != 0
+                or alert.get("initial_gap_mm", 0) <= 3):
+            return False
+        close = next((r for r in records if r.summary.get("step") == hold["start"]), None)
+        return (close is not None and measured_stop_after_grasp(arm, close, motion)
+                and self._record_loss(arm, memory.step))
+
     def _record_loss(self, arm, step):
-        """An independent visual review agreed with the measured change in grip."""
+        """Visual separation agrees with an unloaded mechanical stop."""
         state = self._latest_state()
         if state.step != step or not self._loss_at_stop(arm, state):
             return False
@@ -1159,6 +1195,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._release_supports.pop(arm, None)
         self._insert_pairs.pop(arm, None)
         self._insert_corridors.pop(arm, None)
+        self._changed_insert.pop(arm, None)
+        self._seat_probes.pop(arm, None)
+        self._seat_disputes.pop(arm, None)
         self._precision_release_arms.discard(arm)
         self._fit_grasps.discard(arm)
         self._explicit_contacts.discard((arm, "release"))
@@ -1516,6 +1555,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         check.retry_on_open = True
             if verified_exits and (record := motion_record()) is not None:
                 record.summary["verified_exits"] = verified_exits
+            if self._lite_mode and before and (self._release_views or any(
+                    specs.get(a, {}).get("gripper") == self.OPEN for a in self.ARMS)):
+                from .placement import watch_release
+
+                watch_release(self, before, motion_record(), specs)
             return result
 
         call_index = len(self._ledger)
@@ -1618,6 +1662,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def _require_tip_recheck(self, arm):
         self._withdrawals.pop(arm, None)
+        self._changed_insert.pop(arm, None)
+        self._seat_probes.pop(arm, None)
         self._forget_contact_evidence(arm)
         if arm in self._held_points:
             self._held_points[arm].recheck = True
@@ -1808,7 +1854,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._explicit_contacts.add((arm, purpose))
         if purpose == "release":
             self._precision_release_arms.add(arm)
-        self._withdrawals.pop(arm, None)
+        withdrawal = self._withdrawals.pop(arm, None)
         self._contact_evidence[arm, purpose] = None
         state = self.state()
         flat_allowed = purpose == "release" and self._flat_support_allowed(arm, state.step)
@@ -1856,11 +1902,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             tip = self.held_tip(arm)
             if "xyz" in tip:
                 anchors.append(tip["xyz"])
-        views, shapes = {}, {}
+        views, shapes, images = {}, {}, {}
         for cam in dict.fromkeys(sources.values()):
             try:
                 # Only pixels delivered for this endpoint may authorize contact.
-                height, width = shapes[cam] = self.image(cam, step=step).shape[:2]
+                images[cam] = self.image(cam, step=step)
+                height, width = shapes[cam] = images[cam].shape[:2]
             except (ValueError, OSError) as exc:
                 refuse(str(exc))
             view = views[cam] = self._view(cam, step)
@@ -1913,7 +1960,36 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._ledger.contact_guide = (step, arm, witness.guide, anchors)
             refuse(issue)
         witness.guide = None
-        self._contact_evidence[arm, purpose] = witness
+        seat = None
+        if purpose == "insert":
+            self._changed_insert.pop(arm, None)
+            self._seat_probes.pop(arm, None)
+        elif (self._lite_mode and not flat_support and (seated or corridor or arm in self._fit_grasps)
+              and not any(marker and marker[1] == step for marker in (
+                  getattr(self, "_handoff_contact", None), getattr(self, "_handoff_release", None)))):
+            from .seat_review import review_seat
+
+            # Compare frames only across an approved in-place partial opening.
+            previous = self._seat_probes.pop(arm, None)
+            unloaded = (withdrawal and not withdrawal.previous and withdrawal.push_axis is None
+                        and arm not in self._pending_open)
+            if seated:
+                payload = self.scene()["payloads"].get(arm) if "load" in sources else None
+            seat, probe = review_seat(witness, state.arm(arm), sources, images, seated, corridor,
+                                      previous if unloaded else None, measured=self._joint_feedback,
+                                      anchors=anchors, payload=payload)
+            # Re-labelling an unchanged image cannot undo an observed shift.
+            dispute = self._seat_disputes.pop(arm, None)
+            if dispute and dispute[0] == witness.epoch:
+                seat = dispute[1]
+            if seat["status"] == "contradicted":
+                self._seat_disputes[arm] = (witness.epoch, seat.copy())
+                self._pause_open(arm)
+                self._ledger.pause_motion("contact_check", seat["reason"], step)
+            elif probe is not None:
+                self._seat_probes[arm] = probe
+        if not seat or seat["status"] != "contradicted":
+            self._contact_evidence[arm, purpose] = witness
         args = dict(arm=arm, purpose=purpose, step=step,
                     camera=sources if isinstance(camera, dict) else camera, edges=marks)
         if flat_support:
@@ -1921,8 +1997,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         record = self._ledger.open("contact_check", args, stateful=False)
         record.ok = True
         record.summary = dict(status="ready", arm=arm, purpose=purpose, step=step)
+        if seat:
+            record.summary["seat"] = seat
+            if seat["status"] == "contradicted":
+                record.summary.update(status="needs_verification", reason=seat["reason"])
         self._ledger.commit(record)
-        return dict(record.summary)
+        return deepcopy(record.summary)
 
     def _require_contact_check(self, arm, purpose, *, plain_open=True, preview=False, required_action=None):
         state = self._latest_state() if preview else self.state()
@@ -1935,6 +2015,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if (not evidence or (evidence.step, evidence.epoch) != (step, self._grasp_epoch())
                 or not set(labels).issubset(evidence.marks)):
             issue = "Current contact evidence required"
+            if purpose == "insert" and (change := self._changed_insert.get(arm)):
+                if change[:2] == (step, self._grasp_epoch()):
+                    issue += ". " + change[2]
             # A fresh contact_check would abandon an ongoing verified exit.
             if purpose == "release" and plain_open:
                 withdrawal_mm = self._withdrawal_progress_mm(arm, state)
@@ -2170,6 +2253,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         # standalone measurements may be reused for independent verification.
         evidence = {"step": step}
         if for_review:
+            if self._lite_mode:
+                evidence["goal_id"] = self._ledger.memory.active_goal
             evidence["requested_pixel_error_px"] = float(pixel_error_px)
             if "direction" not in result:
                 axis = np.asarray(direction, dtype=float)
@@ -2452,6 +2537,20 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             rotation.T @ args["tip_offset"], args["depth"], args["tolerance"],
         )
         corridor = self._insert_corridors.get(arm)
+
+        def expire(old):
+            if getattr(self, "_lite_mode", False):
+                from .seat_review import changed_plan
+
+                witness = self._contact_evidence.get((arm, "insert"))
+                previous = self._changed_insert.get(arm)
+                now = state.step, self._grasp_epoch()
+                if ((witness and (witness.step, witness.epoch) == now)
+                        or (previous and previous[:2] == now)):
+                    self._changed_insert[arm] = (*now, changed_plan(old, path, measured=measurements is not None))
+                self._seat_probes.pop(arm, None)
+            self._forget_contact_evidence(arm)
+
         if measurements is not None:
             # The first accepted fit refines the request. Compare a repeat only
             # with the previous fit at this endpoint, never with nominal inputs.
@@ -2462,13 +2561,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                          or len(corridor.entrances or ()) != len(entrances)
                          or not np.allclose([p for p, _ in corridor.entrances],
                                             [p for p, _ in entrances], atol=1e-6, rtol=0))):
-                self._forget_contact_evidence(arm)
+                expire(corridor.measured)
             corridor.measured, corridor.step, corridor.entrances = path, state.step, entrances
             return
         if corridor is not None:
             if corridor.request.same_geometry(path):
                 return
-            self._forget_contact_evidence(arm)
+            expire(corridor.request)
         self._insert_corridors[arm] = InsertionCorridor(path)
 
     def _insertion_requirement(self, arm):

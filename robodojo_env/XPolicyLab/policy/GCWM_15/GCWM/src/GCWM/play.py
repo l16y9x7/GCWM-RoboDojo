@@ -303,6 +303,7 @@ def play_episode(
         robo = adapter.robot_cls(backend, ledger=ledger)
         if lite_mode:
             robo._lite_mode = True
+            ledger.memory.lite_mode = True
             result["policy_mode"] = "lite"
         robo._demonstrations = demonstrations
         # The contract tells the agent its working directory is the scratch workspace; make

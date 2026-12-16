@@ -117,6 +117,7 @@ class _Reference:
     gap_only: bool = False
     elapsed: int = 0
     previous: np.ndarray | None = None
+    growing: bool = False
     outline: tuple | None = None
     anchor_step: int = 0
 
@@ -132,8 +133,10 @@ class _Reference:
         if self.gap_only or self.elapsed % 4:
             return None
         current = _frame(obs, arm)
+        previous, self.previous = self.previous, None
+        growing, self.growing = self.growing, False
         if current is None or self.first is None:
-            self.first, self.previous, self.outline = current, None, None
+            self.first, self.outline = current, None
             self.anchor_step = self.elapsed
             return None
         if self.outline is None:
@@ -147,17 +150,22 @@ class _Reference:
                 self.anchor_step = self.elapsed
                 return None
         delta = _displacement(self.first, current, self.width, self.outline)
-        previous, self.previous = self.previous, None
-        if delta is None or np.linalg.norm(delta) < 8.0:
+        if delta is None or (distance := np.linalg.norm(delta)) < 4.0:
             return None
         self.previous = delta
-        if previous is not None and delta @ previous >= 0.8 * np.linalg.norm(
-            delta
-        ) * np.linalg.norm(previous):
+        if previous is None:
+            return None
+        old = np.linalg.norm(previous)
+        if delta @ previous < 0.8 * distance * old:
+            return None
+        # A gradual slip can already have three consecutive observations
+        # when it first crosses the same threshold as a sudden shift.
+        self.growing = distance >= old + 2.0
+        if distance >= 8.0 and (old >= 8.0 or (growing and self.growing)):
             return dict(
                 kind="visual_shift",
                 reference_age_steps=self.elapsed - self.anchor_step,
-                shift_px=round(float(np.linalg.norm(delta)), 1),
+                shift_px=round(float(distance), 1),
                 delta_xy_px=delta.round(1).tolist(),
             )
         return None

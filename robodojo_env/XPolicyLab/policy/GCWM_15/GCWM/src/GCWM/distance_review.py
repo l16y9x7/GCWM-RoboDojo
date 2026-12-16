@@ -36,7 +36,7 @@ _CHAIN = re.compile(
 )
 _RELATION = re.compile(
     r"\b(gaps?|clearances?|spac(?:ing|ed)|distances?|separat(?:ed|ion)|apart|offsets?|"
-    r"behind|beside|between|above|below|away|within|to (?:the )?(?:left|right)|in front of)\b"
+    r"behind|beside|between|above|below|away|within|to (?:the )?(?:left|right)|(?:left|right) of|in front of)\b"
     r"|间距|间隙|距离|相隔|净空|偏移", re.I,
 )
 _MAGNITUDE = re.compile(

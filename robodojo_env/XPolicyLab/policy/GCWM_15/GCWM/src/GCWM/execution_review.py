@@ -398,7 +398,8 @@ def visual_request(prompt: str, context: dict, image: dict | None) -> list[dict]
     ]
 
 
-def current_measurements(records: list[CallRecord], *, step: int | None = None) -> list[dict]:
+def current_measurements(records: list[CallRecord], *, step: int | None = None,
+                         max_gaps: int = 3) -> list[dict]:
     """Share recent actor evidence at this endpoint, including unresolved measurements."""
     found = []
     locations = 0
@@ -437,7 +438,7 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None) 
     seen = []
     for m in found:
         if m.get("tool") == "approach_gap":
-            if len(seen) == 3:
+            if len(seen) == max_gaps:
                 continue
             evidence = {k: v for k, v in m.items() if k != "measurement_id"}
             if evidence in seen:

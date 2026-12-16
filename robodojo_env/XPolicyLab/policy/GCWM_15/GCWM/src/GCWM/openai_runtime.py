@@ -214,7 +214,7 @@ def _milestone_caption(context: dict[str, Any], reported_reviews: Sequence[dict[
         lines.append(f"Check — {issue}")
     verification = milestone.get("verification") or {}
     decision = verification.get("acceptance") or {}
-    if decision.get("source") == "policy_self_check":
+    if decision.get("source") == "policy_self_check" and decision.get("verdict") == "approved":
         # The actor's own claim is already the evidence. Never label it as an expert review.
         decision = {}
     evidence_label = "Claim" if decision else ("Evidence" if verification else "Criterion")
@@ -1127,6 +1127,16 @@ def run_openai_agent(
                     "source": "policy_self_check"}
         if state.get("truncated") or over() or remaining() <= 0:
             return {**decision, "verdict": "insufficient_evidence", "reason": "Episode ended."}
+        from .placement import check_spacing
+
+        robo = arm_toolkit.robo
+        item = payload["milestone"]
+        task = current_plan().get("task_instruction") or robo.task
+        spacing = check_spacing(robo._ledger, item, task, state["step"])
+        if spacing and "reason" in spacing:
+            return {**decision, "verdict": "insufficient_evidence", **spacing}
+        if spacing:
+            decision.update(spacing)
         return {**decision, "verdict": "approved", "reason": payload.get("claim", "")}
 
     def actor_give_up(reason: str, avoid: list | None) -> dict:

@@ -108,6 +108,7 @@ def _partition(parts, old):
 class SceneMemory:
     def __init__(self):
         self.physical_epoch = self.step = self.geometry = 0
+        self.lite_mode = False
         self.entities = {}
         self.catalog = None  # Legacy tool traces have no opening inventory.
         self._goals = {}
@@ -197,6 +198,19 @@ class SceneMemory:
     @staticmethod
     def _nodes(refs):
         return {oid for ref in refs for oid in ([ref] if isinstance(ref, str) else ref[::2])}
+
+    @property
+    def active_goal(self):
+        """Bind measurements when made, even if the actor later changes goals."""
+        if self._current is not None:
+            return self._current
+        active = [mid for mid, goal in self._goals.items() if goal["status"] == "active"]
+        return active[0] if len(active) == 1 else None
+
+    def pending_placement(self, mid):
+        refs = self._nodes(self._goals.get(mid, {}).get("refs", ()))
+        return any(hold.get("entity") in refs and hold.get("closure_stop")
+                   and hold["status"] == "assumed" for hold in self._holds.values())
 
     def sync_plan(self, plan):
         """Goals are intentions. Only retain the review verdict as evidence of approval."""
@@ -453,7 +467,9 @@ class SceneMemory:
             if self._notices:
                 # Surface unresolved closures even when several objects changed.
                 notes = sorted(self._notices.values(), key=lambda note: not (
-                    isinstance(note, dict) and note.get("closure") == "unconfirmed"
+                    isinstance(note, dict) and (note.get("closure") == "unconfirmed"
+                                                or note.get("status") == "contradicted"
+                                                or "recovery" in note)
                 ))
                 report["updates"] = notes[:3]
             return report
@@ -1272,6 +1288,9 @@ class SceneMemory:
         if not oid:
             return
         self._expire_extents(oid, changes)
+        for key in self._facts:
+            if key.startswith(f"outcome/{oid}/"):
+                changes.setdefault(key, None)
         for prefix in ("position/", "candidate/", "orientation/"):
             key = prefix + oid
             if key in self._facts and (
@@ -1361,6 +1380,18 @@ class SceneMemory:
             note = self._notices.get(key, {})
             if "stationary_contact" in note and (oid is None or note["entity"] == oid):
                 self._notices.pop(key)
+
+    def _outcome(self, changes, oid, effect, result, **context):
+        """An observed effect belongs to one object and endpoint. It grants no motion."""
+        if not oid or not self.lite_mode:
+            return
+        fact = dict(result, entity=oid, effect=effect, step=self.step, **context)
+        key = f"outcome/{oid}/{effect}"
+        changes[key] = fact
+        if fact.get("next") and fact["status"] != "confirmed":
+            self._notices[key] = fact
+        else:
+            self._notices.pop(key, None)
 
     def _start_grasp(self, changes, arm, oid, mid, holding, opening):
         """Publish one grasp cycle. Physical payload geometry is managed by the host."""
@@ -1533,6 +1564,21 @@ class SceneMemory:
                     arm=arm,
                     next="Check grip and orientation before transport. Renew contact measurements.",
                 )
+                alert = (s.get("grasp_alerts") or {}).get(arm) or {}
+                if self.lite_mode and hold and hold.get("entity"):
+                    lost = (alert.get("kind") == "gap_collapse" and alert.get("gap_mm") == 0
+                            and alert.get("initial_gap_mm", 0) > 3 and hold.get("closure_stop"))
+                    self._outcome(changes, hold["entity"], "retained",
+                                  dict(status="contradicted" if lost else "uncertain",
+                                       reason=alert.get("kind") or cause),
+                                  arm=arm, cycle=hold["cycle"])
+                    if lost:
+                        self._notices[arm]["recovery"] = (
+                            "Only if a current delivered view shows empty jaws and the separate object, "
+                            f"report robo.observe({hold['entity']!r}, evidence=cam, visibility='visible', "
+                            f"relation=('separate_from','@{arm}'), changed=True). On confirmed_empty, "
+                            f"robo.clear_payload({arm!r}) and protect the dropped object before reopening in place."
+                        )
             if hold:
                 if acted and record.ok:
                     self._handled_object(hand_mid, hold["entity"])
@@ -1584,6 +1630,13 @@ class SceneMemory:
             ):
                 self._invalidate(oid, changes, "obstructed approach")
                 risks.append((hand_mid, "obstructed motion", hold.get("entity") if hold else oid))
+        for arm, observation in (s.get("release_observation") or {}).items():
+            oid = observation["entity"]
+            if observation["status"] == "contradicted":
+                self._invalidate(oid, changes, "visible motion during release")
+                risks.append((owners.get(arm, mid), "visible motion during release", oid))
+            self._outcome(changes, oid, "release_footprint_stable", observation, arm=arm,
+                          next="Check the released object after retreat. Remeasure any required edge gap.")
         if handoff.get("stage") in ("close", "release"):
             receiver = handoff.get("receiver")
             subject = self._holds.get(receiver, {}).get("entity")
@@ -1600,6 +1653,10 @@ class SceneMemory:
             )
             self._invalidate(oid, changes, "slide")
             self._handled_object(mid, oid)
+            status = {"followed": "confirmed", "drift": "contradicted",
+                      "stalled": "contradicted"}.get(slide.get("status"), "uncertain")
+            self._outcome(changes, oid, "slide_followed", dict(status=status, reason=slide.get("status")),
+                          next="Check motion and upright support before continuing the stroke.")
             if slide.get("status") == "followed" and _vec(slide.get("center")):
                 if self.catalog is None or self.lookup(name) == oid:
                     changes["position/" + oid] = dict(
@@ -1675,15 +1732,31 @@ class SceneMemory:
                                  f"contact=dict(arm={arm!r}, body='gripper', obstacle=target, start=0). "
                                  "Keep all other obstacles protected.",
                         )
+                        other = "right" if arm == "left" else "left"
+                        load = self._holds.get(other)
+                        if self.lite_mode and load and load["status"] == "assumed":
+                            self._notices["close/" + arm]["other_hand"] = (
+                                f"{other} already carries {load['entity'] or 'a load'}. Before closing, "
+                                "check the loaded route and exit with both hands occupied. "
+                                "If blocked, consider staging the first load or a handoff."
+                            )
                 hold = self._holds.get(data.get("arm", record.kwargs.get("arm")))
                 subject = (
                     dict(entity=hold["entity"], cycle=hold["cycle"])
                     if self.catalog and hold and record.tool == "contact_check"
                     else {}
                 )
+                changes = {}
+                if data.get("seat") and subject.get("entity"):
+                    self._outcome(changes, subject["entity"], "seated", data["seat"],
+                                  arm=data.get("arm"), cycle=subject["cycle"])
+                elif self.lite_mode and data.get("seat"):
+                    self._notices["seat/" + data["arm"]] = dict(arm=data["arm"], seat=data["seat"])
+                if self.lite_mode and record.tool == "approach_gap":
+                    subject["milestone_id"] = record.kwargs.get("goal_id")
                 self._write(
                     record.tool,
-                    {},
+                    changes,
                     call=record.index,
                     **subject,
                     measurement={
