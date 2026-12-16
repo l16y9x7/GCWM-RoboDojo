@@ -2275,13 +2275,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         are held. With preview=True, require both feasible and predicted_reached
         for the proposed correction or inward stroke. If misaligned,
         first move to align_xyz on a clear path. use_held_tip=True uses a registered
-        rigid tip. Actual advance requires contact_check at the current endpoint.
+        rigid tip. Standard mode requires contact_check at the current endpoint.
+        Lite can use the stroke's accepted measurements for all pairs instead.
+        A requested contact_check must still pass. This applies only to advance.
         For measured correction also supply views={camera: [tip_rc,
         entrance_rc]} and their current step. One call may withdraw, centre, or
         advance. Re-mark after each correction. Allow at most two correction motions.
         For successive measured strokes, keep the entrance and axis fixed. After a
         successful advance remeasure progress at the new endpoint. Preview a deeper
-        absolute depth, submit fresh insert evidence, then execute the same request.
+        absolute depth with fresh evidence, then execute the same request.
         For multiple mating features register required_pairs with held_tip and pass
         paired_views={label: {camera: [tip_rc, entrance_rc], ...}, ...} for every
         pair at this step after the final pose adjustment. Use the first pair's

@@ -52,29 +52,106 @@ place and withdraw with the other hand clear. For a tight carry use preview_tran
 Each route is a list of dict(left=..., right=...) segments. Each side takes move_to
 arguments without arm or contact, or dict(hold=True). Use matching contact exceptions
 only for intended contact. Check feasible and predicted_reached, then actual reached
-and reason. A blocked move may have made partial progress.
+and reason. A blocked move may have made partial progress."""
 
-Open with clearance on both sides. For a sized grasp, give the final approach
-grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) using opposing world points.
-Check the pads visually and close in place. Confirm the load follows on a short lift.
-Replace its world box with a TCP-local payload. Check support before opening in place,
-then clear the payload and update the world box. Keep holding when the task requires it.
+SKILLS = """\
+# Skills
+A milestone describes an observable outcome. Combine or switch skills under the
+same milestone as needed. Verify the outcome itself. For separate arm goals pass
+`milestones=dict(left=left_id, right=right_id)` to move_both when both arms move.
 
-For precision insertion register held_tip, then use insert with current views for
-each tip and entrance. Direction points inward. Depth is total from the entrance.
-Remeasure after corrections. Use contact_check when requested.
+Compose these skills with `robo.move_to`, `robo.move_both` and `robo.set_gripper`.
 
+- Slide when the object can stay on its support. Push from the near side or pull
+  from the far edge. Keep it protected. Check the sweep with
+  `robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])` and the hand
+  with preview_both. Once touching, use contact=dict(arm=arm, obstacle=name,
+  body="gripper", start=0). Test up to 20 mm level with path="line", fixed wrist
+  and robo.KEEP. Check motion.slide for travel and rotation before continuing.
+- Grasp with clearance on both sides. For a sized grasp, give the final approach
+  grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) using opposing world points.
+  Check that both pads straddle the object at grasp depth, then close in place.
+- Pick when lifting is needed. Test a short lift and confirm the object follows.
+  Replace its world box with a TCP-local payload.
+- Carry a shared load with move_both and robo.KEEP. Preserve relative hand poses.
+- Place on stable support. Confirm support before opening in place, then clear
+  the payload and update the world box. Keep holding if required.
+
+Call these skills directly.
+
+- Hold with `robo.hold` to register existing support while the other hand works.
+- Transfer with `robo.transfer` to change hands in stages (open, approach, close,
+  release, withdraw). Inspect after close. Give evidence of receiver support at release.
+- Insert with `robo.insert` for an axial fit. Register held_tip and match each tip
+  to its entrance in two current views after every adjustment. Use views for one
+  pair or paired_views for several. Direction points inward. Depth is total from
+  the entrance. Fresh aligned measurements suffice unless contact_check is requested.
+- Home with `robo.home` to return to initial joints while keeping grip commands."""
+
+API_HELP = """\
 # Python API
 For details use `print(inspect.getdoc(robo.insert))` or inspect.signature on any method."""
+
+# Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
+API_COMMENTS = {
+    "task": "Read the task instruction.",
+    "state": "Read both arms at an endpoint.",
+    "image": "Load a delivered RGB image into Python.",
+    "sim_frames": "Read delivered frames within an action.",
+    "show": "Send an original camera view to the model.",
+    "artifact": "Read a delivered endpoint image as PNG bytes.",
+    "camera_meta": "Read camera calibration at a given step.",
+    "demo": "View an official example from another episode.",
+    "segment": "Find a 2D mask by description.",
+    "back_project": "Estimate a world point from one pixel.",
+    "locate": "Estimate 3D object geometry from RGB views.",
+    "scene": "List registered obstacles and loads.",
+    "protect": "Add or update a world collision box.",
+    "unprotect": "Remove a registered world box.",
+    "payload": "Attach a load box in gripper coordinates.",
+    "clear_payload": "Remove the load model after release.",
+    "move_to": "Move one arm to a world pose.",
+    "hold": "Assign or end a supporting grip.",
+    "preview_both": "Check one paired move without executing it.",
+    "preview_focus": "Label upcoming previews by target and purpose.",
+    "preview_history": "Recall prior route checks and blockers.",
+    "preview_layouts": "Compare reach before and after moving a support.",
+    "preview_routes": "Compare alternative paths without moving.",
+    "move_both": "Execute paired commands with optional per-arm milestones.",
+    "transfer": "Perform one stage of a handoff.",
+    "set_gripper": "Open or close one gripper in place.",
+    "wait": "Maintain both arms and grips while time advances.",
+    "home": "Return arms to initial joints while maintaining grips.",
+    "objects": "Register objects or look up their IDs.",
+    "observe": "Record an observed change to an object.",
+    "memory": "Read object history or register a measured position.",
+    "preview_transport": "Check pickup, loaded travel, retreat and optional next approach.",
+    "payload_world": "Attach a load box given in world coordinates.",
+    "grasp_check": "Check pad placement before closing.",
+    "held_tip": "Register, predict or clear a held tip.",
+    "contact_check": "Check visible contact before insertion or release.",
+    "contact_view": "Plan a free wrist’s viewpoint without moving.",
+    "intrinsics": "Read image dimensions and camera intrinsics.",
+    "project": "Map world points to image pixels.",
+    "intersect_plane": "Intersect pixel rays with a known plane.",
+    "triangulate": "Recover world points from matched views.",
+    "approach_gap": "Measure axial gap, lateral offset and uncertainty.",
+    "check_projection": "Compare projected and observed pixels.",
+    "inspect_views": "Combine delivered views into a single sheet.",
+    "insert": "Preview or execute an insertion stroke or alignment correction.",
+}
 
 
 def lite_guide(robot_cls: type, *, images: str, feedback: str) -> str:
     signatures = _signatures(robot_cls, "robo", compact=True, include_on_demand=True)
-    api = "\n".join([*_constants(robot_cls, "robo"), *signatures.values()])
+    methods = [f"{sig}  # {API_COMMENTS[name]}" for name, sig in signatures.items()]
+    api = "\n".join([*_constants(robot_cls, "robo"), *methods])
     return "\n\n".join((
         ROLE,
         IMAGE_NOTES[images].format(show_examples="robo.show('cam_head')"),
         FEEDBACK_NOTES[feedback],
         MOTION,
+        SKILLS,
+        API_HELP,
         f"```text\n{api}\n```",
     ))

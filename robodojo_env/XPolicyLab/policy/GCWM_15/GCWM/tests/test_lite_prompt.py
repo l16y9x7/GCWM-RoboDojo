@@ -4,8 +4,10 @@ import json
 import re
 
 from GCWM.hosts.robodojo_cell import Cell
+from GCWM.lite_prompt import API_COMMENTS, SKILLS
 from GCWM.play import build_prompt_parts, play_episode
-from GCWM.prompt import TaskCard
+from GCWM.prompt import TaskCard, _signatures
+from GCWM.robots import get_adapter
 
 from .test_scene_play import _Loopback
 
@@ -29,6 +31,33 @@ def test_lite_only_changes_guide_and_keeps_live_signatures():
         assert build_prompt_parts(card, **opts) == (full, task)
         prefixes.add(guide)
     assert len(prefixes) == 1
+
+
+def test_lite_comments_match_every_live_method_and_property():
+    cls = get_adapter("robodojo_xpl_rgb").robot_cls
+    signatures = _signatures(cls, "robo", compact=True, include_on_demand=True)
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    api = guide.split("```text\n", 1)[1].splitlines()
+    assert signatures.keys() == API_COMMENTS.keys()
+    for name, sig in signatures.items():
+        comment = API_COMMENTS[name]
+        assert comment.strip() and "\n" not in comment
+        assert api.count(f"{sig}  # {comment}") == 1
+    assert sum("  # " in line for line in api) == len(signatures)
+
+
+def test_lite_skills_distinguish_compositions_from_callable_methods():
+    cls = get_adapter("robodojo_xpl_rgb").robot_cls
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    assert guide.count(SKILLS) == 1
+    assert "same milestone" in SKILLS
+    for skill in ("Slide", "Grasp", "Pick", "Carry", "Place"):
+        assert f"- {skill} " in SKILLS
+        assert f"robo.{skill.lower()}(" not in guide
+    for skill in ("Hold", "Transfer", "Insert", "Home"):
+        assert f"- {skill} " in SKILLS and f"`robo.{skill.lower()}`" in SKILLS
+    for method in re.findall(r"\brobo\.(\w+)", SKILLS):
+        assert hasattr(cls, method), method
 
 
 def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):

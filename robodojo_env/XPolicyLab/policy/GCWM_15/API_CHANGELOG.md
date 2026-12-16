@@ -10,6 +10,8 @@
 
 新增独立策略入口，复用 v122 的公开接口。下列标有 Lite 的行为只对该入口生效，默认 GCWM_15 继续执行原版逻辑。目标登记、图谱与实际运动结果保留。自评不能保证物体已经达到目标。
 
+**接口说明与技能选择**　43 个方法、2 个只读属性各增加一句用途注释。签名从机器人类读取，注释按成员名匹配。新增或删除接口时，测试会检查漏注和过期条目。5 项组合技能由现有运动命令实现，4 项技能可直接调用。里程碑无需填写技能名，动作归属和双臂分配规则不变。见 [`test_lite_comments_match_every_live_method_and_property`](GCWM/tests/test_lite_prompt.py)、[`test_lite_skills_distinguish_compositions_from_callable_methods`](GCWM/tests/test_lite_prompt.py)。
+
 ## v122 · 2026-12-16 · 抓前规划与纠错反馈
 
 本次沿用公开签名。动态反馈只取本局计划、工具回包、公开图像和动作反馈。未引入剩余步数、额外倒计时或评分输入。接口下分别记录变动和对照。
@@ -697,6 +699,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-16 · Lite 帮助文档**　补充两种模式的接触证据要求。标准版要求当前接触检查，Lite 的推进可复用所有配对均合格的当前测量。显式发起的检查仍须通过。仅修正文档。见 [`test_lite_requested_review_cannot_be_bypassed_by_measured_insert`](GCWM/tests/test_lite_motion.py)。
 
 - **2026-12-16 · Lite**　当前视角下所有配对已通过测量时省去额外标点。无测量推进会在预检提示缺少接触证据，途中掉件仍暂停。见 [`test_lite_measured_insert_still_stops_on_drop`](GCWM/tests/test_lite_motion.py)、[`test_lite_unmeasured_insert_requires_contact_in_preview_and_dispatch`](GCWM/tests/test_lite_motion.py)。
 
