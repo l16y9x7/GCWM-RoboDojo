@@ -349,6 +349,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def __init__(self, backend, *, ledger=None):
         from .measurements import ProjectionHistory
         from .observation_history import ObservationHistory
+        from .vision_candidates import VisionCandidates
 
         super().__init__(backend, ledger=ledger)
         if hasattr(type(backend), "bind_scene_memory"):
@@ -360,6 +361,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._pair_references = {}
         self._observation_history = ObservationHistory()
         self._projections = ProjectionHistory()
+        self._features = VisionCandidates()
         self._slipped_grasps = set()
         self._supporting = set()
         self._grasp_checks = {}
@@ -2215,6 +2217,46 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if self._ledger.current_cell is not None:
             self._projections.remember(camera, result["rc"])
         return result
+
+    def edges(self, roi=None, camera="cam_head", *, step=-1, direction="any",
+              limit=8, overlay=True) -> dict:
+        """Find numbered straight edges on a delivered RGB endpoint. No scene changes.
+
+        Use roi=(x0,y0,x1,y1), end exclusive, or the full image. direction is
+        any, vertical or horizontal in the image. Returns up to 12 candidates
+        with id, original (row,col) endpoints rc, length_px, support, fit residual
+        and polarity across increasing column (vertical) or row (horizontal).
+        Inspect the overlay before choosing inner vs outer edges or rejecting
+        shadows. IDs are valid for the last 16 nonempty detections at most.
+        """
+        return self._features.detect(self, "edge", roi, camera, step, limit, overlay,
+                                     direction=direction)
+
+    def contours(self, roi=None, camera="cam_head", *, step=-1, shape="auto",
+                 limit=8, overlay=True) -> dict:
+        """Find numbered visible outlines in a delivered RGB image, with the same roi as edges.
+
+        shape is auto, contour, rectangle or ellipse. Each candidate includes
+        id, outline rc and center_rc in original pixels. Inspect for occlusion,
+        nested outlines or an apparent center that is not a physical landmark.
+        """
+        return self._features.detect(self, "contour", roi, camera, step, limit, overlay,
+                                     shape=shape)
+
+    def measure(self, pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict:
+        """Check edge spacing or apparent contour-center distance in mm at the current step.
+
+        Give matching IDs in the same order across cameras, e.g. [('E1','E2'),('E9','E10')].
+        To compare alternatives use {'inner': pairs, 'outer': other_pairs}. Each result
+        stands alone. overlay=True highlights the selected IDs. One camera needs a
+        world plane, e.g. ('E1','E2') with plane=dict(point=[0,0,z],normal=[0,0,1]).
+        Plane and center results are conditional. error_mm estimates only pixel and
+        fit error. Check identity, calibration and plane yourself. Unknown means recheck.
+
+        After choosing, repeat a single proposal with record=(object_id, 'width')
+        to retain advisory evidence in memory until motion. No box or grip is changed.
+        """
+        return self._features.measure(self, pairs, plane, pixel_error_px, overlay, record)
 
     def inspect_views(self, panels: list[dict]) -> dict:
         """Attach one sheet of 1–6 previously shown views. Each dict takes camera,

@@ -39,7 +39,11 @@ RGB only. Cameras are cam_head, cam_left_wrist and cam_right_wrist. Request orig
 with show. Use delivered originals for measurements, with top-left (row, col) pixels
 and the matching endpoint step from robo.state().step. Recheck after motion or slip.
 For a gap, match the same pair in two views with views[camera]=[tip_rc, surface_rc].
-An unknown measurement cannot establish a fit."""
+An unknown measurement cannot establish a fit.
+Inspect numbered edges or contours in roi=(x0,y0,x1,y1). Compare alternatives with
+`robo.measure({"A":[("E1","E2"),("E5","E6")], "B":[("E1","E3"),("E5","E7")]})["alternatives"]`.
+Match the same ordered pair across current cameras. Verify identity on RGB. A single
+view needs a world plane=dict(point=xyz,normal=n). Estimates are advisory."""
 
 
 MOTION = """\
@@ -108,6 +112,9 @@ API_COMMENTS = {
     "camera_meta": "Read camera calibration at a given step.",
     "demo": "View an official example from another episode.",
     "segment": "Find a 2D mask by description.",
+    "edges": "Number straight edges. Filter vertical or horizontal.",
+    "contours": "Number outlines. Try ellipse or rectangle.",
+    "measure": "Check edge or center spacing in mm. Save one with record=(obj,label).",
     "back_project": "Estimate a world point from one pixel.",
     "locate": "Estimate 3D object geometry from RGB views.",
     "scene": "List registered obstacles and loads.",

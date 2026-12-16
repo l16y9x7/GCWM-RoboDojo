@@ -781,6 +781,26 @@ class SceneMemory:
             self._check_center(proxy)
         return self.read(name)
 
+    def record_feature(self, name, label, evidence):
+        """Store an explicit choice separately from geometry, observations and contact evidence."""
+        oid = self.lookup(name) if isinstance(name, str) else None
+        if not oid or not isinstance(label, str) or not 0 < len(label.strip()) <= 64 or "/" in label:
+            raise ValueError("Use a registered object ID and a short measurement label without '/'.")
+        key = f"feature/{oid}/{label.strip()}"
+        old = self._facts.get(key)
+        item = dict(entity=oid, step=evidence["step"], advisory=True,
+                    status="selected", evidence=evidence)
+        if old and old["step"] == item["step"]:
+            prior = old["evidence"]
+            if old["status"] == "conflict":
+                return dict(status="conflict", key=key, snapshot_id=self.version)
+            if (prior["metric"] != evidence["metric"]
+                    or abs(prior["distance_mm"] - evidence["distance_mm"])
+                    > prior["error_mm"] + evidence["error_mm"]):
+                item.update(status="conflict", prior=prior)
+        self._write("feature", {key: item})
+        return dict(status=item["status"], key=key, snapshot_id=self.version)
+
     def read(self, name, version=None):
         if not isinstance(name, str) or not name.strip() or name != name.strip():
             raise ValueError("Supply one stable nonempty object name.")
@@ -1398,7 +1418,9 @@ class SceneMemory:
         handoff = k.get("handoff") or {}
         if not isinstance(contact, dict):
             contact = {}
-        changes, risks = {}, []
+        # Pixel selections are tied to a particular view and physical state.
+        changes = {key: None for key in self._facts if key.startswith("feature/")}
+        risks = []
         alerts = set(s.get("grasp_alerts") or {}) | set(s.get("grasp_changes") or {})
         for arm in ("left", "right"):
             spec = (

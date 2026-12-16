@@ -68,6 +68,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-16 · Lite**　可读取显式选中的 `feature/对象ID/标签`。同一时刻、同一标签下指标不同或误差区间不相交，保留两份证据并标记 `conflict`。物理运动后仅在历史快照中保留。与保护盒、接触和验收证据分开存储。见 [`test_feature_memory_retains_conflict_without_granting_geometry`](GCWM/tests/test_vision_api.py)。
+
 - **2026-12-16 · v122 迭代 12**　重新抓持时将本手上次抓持的证据检查和零步拒绝移出当前输入。历史快照和另一只手不受影响。见 [`test_new_pinch_retires_old_release_and_refusal_only_for_that_arm`](GCWM/tests/test_pickup_scope.py)。
 
 - **2026-12-16 · v122 迭代 8**　原位重闭时，`body="payload"` 指向载荷接触的外部物体。旧版会把它误写成手中物体，纠错与姿态风险也跟着错位。现在以明确交接、夹爪目标、同手连续的原位重闭证据区分抓持主体。证据失效时保留未知。抓持、操作与载荷复核记录在同一快照更新，历史快照不改。见 [`test_reclose_keeps_subject_not_payload_obstacle_and_expires_old_fit`](GCWM/tests/test_scene_graph.py)、[`test_payload_contact_cannot_create_or_revive_an_unverified_subject`](GCWM/tests/test_scene_graph.py)。
@@ -900,6 +902,27 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **回归约束** 归档存在的帧仍需已送达才能读取，返回图像保留原始尺寸。[`test_the_tools_step_roboDojos_client_through_the_bridge`](GCWM/tests/test_robodojo_colour.py)、[`test_lookup_and_failure_review`](GCWM/tests/test_views.py)。
 
 <a id="robo-inspect_views"></a>
+
+### `robo.edges`
+
+`robo.edges(roi=None, camera='cam_head', *, step=-1, direction='any', limit=8, overlay=True) -> dict`
+
+- **2026-12-16 · Lite**　原先需要手工选点。现在可在已交付的 RGB 端点上按方向检测线段，返回编号、原图行列坐标、长度、支持点数、拟合残差和明暗变化方向。默认提供编号图。裁剪框为左上到右下的像素坐标，右下边界不含在内。
+- **回归约束**　修改返回值不应改写原始坐标。跨轮可选择同一帧的不同边，不能读取尚未交付的原图。见 [`test_edge_selection_keeps_original_pixels_and_alternatives_independent`](GCWM/tests/test_vision_api.py)、[`test_candidate_scope_rejects_stale_mixed_evicted_and_undelivered_sources`](GCWM/tests/test_vision_api.py)。
+
+### `robo.contours`
+
+`robo.contours(roi=None, camera='cam_head', *, step=-1, shape='auto', limit=8, overlay=True) -> dict`
+
+- **2026-12-16 · Lite**　可提取多个轮廓并查看编号，保留各自的轮廓点、表观中心与面积。支持通用轮廓、矩形、椭圆和自动分类。
+- **回归约束**　轮廓中心有投影偏差，中心距必须标明条件，禁止与直线混合测量。见 [`test_contour_selection_uses_conditional_centers_only`](GCWM/tests/test_vision_api.py)。
+
+### `robo.measure`
+
+`robo.measure(pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict`
+
+- **2026-12-16 · Lite**　增加按编号比较候选的能力。每个相机选一对同类特征，用同序配对列表跨视角验证，用字典并列比较不同方案。支持高亮复看。仅保留最近 16 组非空检测，旧端点不可用于当前测量。单视角需给出世界坐标平面。误差只计像素与拟合影响。
+- **回归约束**　默认不选优、不写图谱。仅单个有效方案可显式登记为参考。证据冲突不得自动更新保护盒或授权运动。见 [`test_lite_actor_selects_features_across_python_calls`](GCWM/tests/test_vision_api.py)、[`test_feature_memory_retains_conflict_without_granting_geometry`](GCWM/tests/test_vision_api.py)。
 
 ### `robo.inspect_views`
 
