@@ -13,6 +13,7 @@ policy_server_port=${9}
 policy_server_host=${10:-"localhost"}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+policy_name="$(basename "${11:-${SCRIPT_DIR}}")"
 XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 UTILS_DIR="${XPL_ROOT}/utils"
@@ -57,6 +58,10 @@ while IFS='=' read -r old_name _; do
 done < <(compgen -e)
 
 export GCWM_MODEL="${GCWM_MODEL:-}"
+if [[ "${policy_name}" == GCWM_15_Lite ]]; then
+    export GCWM_MODEL="${GCWM_MODEL:-gpt-6-sol}"
+    unset GCWM_AUDIT_DIR ROBODOJO_AUDIT_DIR
+fi
 export GCWM_MODEL="${GCWM_MODEL:-${ROBODOJOGO_MODEL_API_MODEL:-}}"
 export GCWM_BASE_URL="${GCWM_BASE_URL:-${ROBODOJOGO_MODEL_API_BASE_URL:-${OPENAI_BASE_URL:-}}}"
 if [[ -z "${OPENAI_API_KEY:-}" && -n "${ROBODOJOGO_MODEL_API_KEY:-}" ]]; then
@@ -80,7 +85,6 @@ if ! curl -fsS --max-time 3 "${GCWM_SAM3_API_URL}/health" >/dev/null; then
     exit 1
 fi
 
-policy_name="$(basename "${SCRIPT_DIR}")"
 yaml_file="${XPL_ROOT}/policy/${policy_name}/deploy.yml"
 
 echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}"

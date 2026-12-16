@@ -113,19 +113,13 @@ def _conclude(backend: Any) -> None:
         conclude()
 
 
-def build_prompt_parts(
-    card: Any,
+def _full_guide(
+    adapter: RobotAdapter,
     *,
-    budget_s: int | None = None,
-    images: str = "on-motion",
-    feedback: str = "rich",
-    budget_mode: str = "wall",
-    adapter: RobotAdapter | None = None,
-    demo_status: Literal["attached", "unavailable", "on_demand"] | None = None,
-) -> tuple[str, str]:
-    """Keep the actor's fixed instructions separate from all episode inputs."""
-
-    adapter = adapter or get_adapter(getattr(card, "robot", "robodojo_xpl_rgb"))
+    images: str,
+    feedback: str,
+    budget_mode: str,
+) -> str:
     definitions, guidelines = arm_contract_parts(
         images=images,
         feedback=feedback,
@@ -152,6 +146,28 @@ def build_prompt_parts(
         )
     controls.append("## Measuring a scene")
     guide = build_harness_prompt(guidelines.rstrip(), definitions="\n\n".join(controls))
+    return with_robot_details(guide, adapter.robot_cls, knowledge_text(adapter.knowledge))
+
+
+def build_prompt_parts(
+    card: Any,
+    *,
+    budget_s: int | None = None,
+    images: str = "on-motion",
+    feedback: str = "rich",
+    budget_mode: str = "wall",
+    adapter: RobotAdapter | None = None,
+    demo_status: Literal["attached", "unavailable", "on_demand"] | None = None,
+    lite_mode: bool = False,
+) -> tuple[str, str]:
+    """Keep the actor's fixed instructions separate from all episode inputs."""
+    adapter = adapter or get_adapter(getattr(card, "robot", "robodojo_xpl_rgb"))
+    if lite_mode:
+        from .lite_prompt import lite_guide
+
+        guide = lite_guide(adapter.robot_cls, images=images, feedback=feedback)
+    else:
+        guide = _full_guide(adapter, images=images, feedback=feedback, budget_mode=budget_mode)
     task = card.render()
     if demo_status is not None:
         note = {
@@ -164,7 +180,7 @@ def build_prompt_parts(
             task = f"{header}- {note}\n" + task.removeprefix(header)
         else:
             task = f"{note}\n\n{task}"
-    return with_robot_details(guide, adapter.robot_cls, knowledge_text(adapter.knowledge)), task
+    return guide, task
 
 
 def build_prompt(card: Any, **options: Any) -> str:
@@ -204,6 +220,10 @@ def play_episode(
     adapter = get_adapter(robot)
     host = adapter.host_module()
     boot_options = dict(boot_options or {})
+    lite_mode = bool((openai_options or {}).get("lite_mode", False))
+    if lite_mode:
+        # Do not inherit a dispatch gate from a previous experiment on this host.
+        boot_options["audit_dir"] = ""
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
@@ -281,6 +301,9 @@ def play_episode(
         card = host.dump_card(toolkit, cell, out_dir)
         result["task_language"] = card.task_language
         robo = adapter.robot_cls(backend, ledger=ledger)
+        if lite_mode:
+            robo._lite_mode = True
+            result["policy_mode"] = "lite"
         robo._demonstrations = demonstrations
         # The contract tells the agent its working directory is the scratch workspace; make
         # that true for code run by the `python` tool.  Everything the host touches from here
@@ -321,6 +344,7 @@ def play_episode(
             feedback=feedback,
             adapter=adapter,
             demo_status=demo_status,
+            lite_mode=lite_mode,
         )
         (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         result["prompt"] = {

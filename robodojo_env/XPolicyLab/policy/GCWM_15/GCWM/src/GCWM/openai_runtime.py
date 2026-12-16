@@ -214,6 +214,9 @@ def _milestone_caption(context: dict[str, Any], reported_reviews: Sequence[dict[
         lines.append(f"Check — {issue}")
     verification = milestone.get("verification") or {}
     decision = verification.get("acceptance") or {}
+    if decision.get("source") == "policy_self_check":
+        # The actor's own claim is already the evidence. Never label it as an expert review.
+        decision = {}
     evidence_label = "Claim" if decision else ("Evidence" if verification else "Criterion")
     fields = [
         ("Target", milestone.get("target")),
@@ -768,6 +771,7 @@ def run_openai_agent(
     max_context_images: int = 40,
     history_image_cameras: list[str] | tuple[str, ...] | None = None,
     history_milestones_only: bool = False,
+    lite_mode: bool = False,
     execution_reviewer: bool = False,
     execution_reviewer_model: str | None = None,
     execution_reviewer_reasoning_effort: str | None = None,
@@ -800,6 +804,8 @@ def run_openai_agent(
     ``max_context_images`` bounds images retained in each request. In milestone
     mode, append within a stage and prune on completion or capacity overflow.
     Near the end of a known plan, preserve the existing prefix up to the limit.
+    ``lite_mode`` leaves milestone and abandonment decisions to the actor and
+    disables execution reviews even when the full policy's options are inherited.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
@@ -818,13 +824,17 @@ def run_openai_agent(
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     post = transport or httpx_transport(api_key)
+    if lite_mode:
+        execution_reviewer = False
     reviewer_model = execution_reviewer_model or model
     extra = extra_body or {}
     reviewer_effort = execution_reviewer_reasoning_effort or extra.get("reasoning_effort")
     reviewer_token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
     reviewer_tokens = (extra.get(reviewer_token_field, max_tokens) if execution_reviewer_max_tokens is None
                        else execution_reviewer_max_tokens)
-    if execution_reviewer_timeout_s <= 0 or (reviewer_tokens is not None and reviewer_tokens < 0):
+    if not lite_mode and (
+        execution_reviewer_timeout_s <= 0 or (reviewer_tokens is not None and reviewer_tokens < 0)
+    ):
         raise ValueError("Review timeout must be positive and token limit non-negative.")
     # The deadline can be noticed by the tool timer and again by the loop; the robot is stopped
     # once either way, so make the hook itself fire once.
@@ -839,6 +849,12 @@ def run_openai_agent(
 
     tools = openai_tools(arm_toolkit.get_tools_spec())
     has_give_up = any(tool["function"]["name"] == "give_up" for tool in tools)
+    if lite_mode:
+        for tool in tools:
+            if tool["function"]["name"] == "give_up":
+                tool["function"]["description"] = (
+                    "Stop early when the task is unattainable. Both arms must return home safely."
+                )
     transcript = _Transcript(
         out_dir, history_image_cameras=history_image_cameras,
         history_milestones_only=history_milestones_only,
@@ -1102,6 +1118,20 @@ def run_openai_agent(
                 return "", None
             body["messages"] = [*body["messages"], *followup]
         return "", None
+
+    def self_check(payload: dict) -> dict:
+        # Only explicit completion claims reach this callback. A successful primitive
+        # alone never completes a milestone, and plan.recheck still revokes it.
+        state = arm_toolkit.robo._summary_dict()
+        decision = {"milestone_id": payload["milestone"]["id"], "step": state["step"],
+                    "source": "policy_self_check"}
+        if state.get("truncated") or over() or remaining() <= 0:
+            return {**decision, "verdict": "insufficient_evidence", "reason": "Episode ended."}
+        return {**decision, "verdict": "approved", "reason": payload.get("claim", "")}
+
+    def actor_give_up(reason: str, avoid: list | None) -> dict:
+        # ArmToolkit still runs the checked home motion and requires measured arrival.
+        return {"approved": True, "reason": reason, "source": "policy_self_check"}
 
     def assess_milestone(payload: dict, *, call_id: str, reports: list) -> dict:
         from .views import snapshot
@@ -1515,7 +1545,9 @@ def run_openai_agent(
                     require_action = True
                 else:
                     nudges_left -= 1
-                transcript.add({"role": "user", "content": NUDGE_TEXT})
+                nudge = ("Continue with `python`, report observed success with `finish`, "
+                         "or stop with `give_up`." if lite_mode else NUDGE_TEXT)
+                transcript.add({"role": "user", "content": nudge})
                 event("nudge", left=nudges_left)
                 continue
             # Images cannot ride in a `tool` message, and a `tool` message may not be separated
@@ -1542,7 +1574,9 @@ def run_openai_agent(
                 t0 = time.perf_counter()
                 if mixed_give_up:
                     malformed += 1
-                    result = ArmResult({"error": "Send the give_up request alone for review of the current scene."})
+                    message = ("Send the give_up request alone." if lite_mode else
+                               "Send the give_up request alone for review of the current scene.")
+                    result = ArmResult({"error": message})
                 elif stopped_call is not None:
                     result = ArmResult({"skipped_after": stopped_call, "reason": "Read that tool result before continuing."})
                 elif problem:
@@ -1550,10 +1584,14 @@ def run_openai_agent(
                     result = ArmResult({"error": problem})
                 else:
                     if has_give_up:
-                        arm_toolkit.review_give_up = partial(assess_give_up, call_id=call_id, explicit=name == "give_up")
+                        arm_toolkit.review_give_up = actor_give_up if lite_mode else partial(
+                            assess_give_up, call_id=call_id, explicit=name == "give_up"
+                        )
                     reports, notices = [], []
                     if recorder is not None:
-                        recorder.review_completion = partial(assess_milestone, call_id=call_id, reports=reports)
+                        recorder.review_completion = self_check if lite_mode else partial(
+                            assess_milestone, call_id=call_id, reports=reports
+                        )
                         recorder.review_notice = notices.append
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
@@ -1732,11 +1770,12 @@ def run_openai_agent(
             "max_tokens": max_tokens,
             "extra_body": extra_body or {},
             "tool_choice": tool_choice,
+            "lite_mode": lite_mode,
             "execution_reviewer": execution_reviewer,
-            "execution_reviewer_model": reviewer_model,
-            "execution_reviewer_reasoning_effort": reviewer_effort,
-            "execution_reviewer_max_tokens": reviewer_tokens,
-            "execution_reviewer_timeout_s": execution_reviewer_timeout_s,
+            "execution_reviewer_model": None if lite_mode else reviewer_model,
+            "execution_reviewer_reasoning_effort": None if lite_mode else reviewer_effort,
+            "execution_reviewer_max_tokens": None if lite_mode else reviewer_tokens,
+            "execution_reviewer_timeout_s": None if lite_mode else execution_reviewer_timeout_s,
             "image_max_side": image_max_side,
             "max_context_images": max_context_images,
             "history_image_cameras": (

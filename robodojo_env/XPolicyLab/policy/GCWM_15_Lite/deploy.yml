@@ -1,0 +1,30 @@
+policy_name: GCWM_15_Lite
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+
+robot: robodojo_xpl_rgb
+demo_directory: null
+model: null
+max_turns: 300
+budget_s: 5400
+images: on-sim-step
+feedback: pure
+openai_options:
+  max_tokens: 8192
+  max_context_images: 40
+  history_milestones_only: true
+  nudges: 20
+  extra_body:
+    reasoning_effort: high
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: ./results

@@ -1,0 +1,22 @@
+# GCWM_15_Lite
+
+这是 GCWM_15 v122 的单模型对照入口。选择 `GCWM_15_Lite` 启动，保留同一版本的相邻目录 [GCWM_15](../GCWM_15/)。两个入口共享机器人实现和图谱，模式按每局实例设置。原入口保持原行为。
+
+## 决策与执行
+
+- 主模型通过 `verify.check` 或 `plan.mark` 确认目标，决定是否 `give_up`。没有独立验收、执行纠错、放弃审批模型或实验派发审计。首次运动仍需登记物体和目标。未完成目标会阻止 `finish`，放弃仍需实际归位。
+- 入位且几何一致时可原地闭爪。普通原地松爪由主模型判断支撑。已完成当帧全部配对测量的插入省去重复接触标记。保留矛盾、失稳、精细放置、碰撞和关节限制等检查。
+- 主模型可能误判姿态、支撑和最终状态。自评记录使用 `policy_self_check`，只能证明主模型做出了判断。
+
+## 配置和复核
+
+模型优先取 [deploy.yml](deploy.yml) 的 `model`，其次取 `GCWM_MODEL`，缺省使用 `gpt-6-sol`。网关与 SAM3 沿用 GCWM_15 的启动配置。启动脚本读取 Lite 目录下的可选 `.env` 或原版配置。勿提交凭据。
+
+固定提示见 [lite_prompt.py](../GCWM_15/GCWM/src/GCWM/lite_prompt.py)，接口签名按运行时代码生成。查看离线组装结果时可在 GCWM_15/GCWM 目录使用已安装依赖的 Python 运行下列命令。
+
+```bash
+PYTHONPATH=src python -c 'from GCWM.play import build_prompt_parts; from GCWM.prompt import TaskCard; print(build_prompt_parts(TaskCard("arx_x5","example",0,"",[]), lite_mode=True, images="on-sim-step", feedback="pure")[0])'
+PYTHONPATH=src python -m pytest -q tests/test_lite_prompt.py tests/test_lite_review.py tests/test_lite_motion.py
+```
+
+实际首轮消息由固定提示、任务卡、开场图及可用的示范组成。工具定义单独发送。每局的 `prompt.txt` 可用来核对该局文本。

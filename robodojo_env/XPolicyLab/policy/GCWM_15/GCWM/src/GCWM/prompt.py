@@ -157,12 +157,14 @@ def _constants(robot_cls: type, var: str) -> list[str]:
     ]
 
 
-def _signatures(robot_cls: type, var: str, *, compact: bool) -> dict[str, str]:
+def _signatures(
+    robot_cls: type, var: str, *, compact: bool, include_on_demand: bool = False
+) -> dict[str, str]:
     signatures = {}
     for name, member in _public_members(robot_cls).items():
         if name in {"handoff", "preview_home"}:
             continue  # Compatibility names used by saved cells.
-        if compact and name in {"memory", "preview_transport", "payload_world"}:
+        if compact and not include_on_demand and name in {"memory", "preview_transport", "payload_world"}:
             continue  # On-demand scene tools. Keep the shared system prefix stable.
         render = _render_property if isinstance(member, property) else _render_callable
         signatures[name] = render(var, name, member, compact=compact)

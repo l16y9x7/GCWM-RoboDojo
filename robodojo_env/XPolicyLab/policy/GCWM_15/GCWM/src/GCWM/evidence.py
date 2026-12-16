@@ -200,6 +200,8 @@ class MilestoneRecorder:
             issue = review_reason({"status": raw, "issue": payload.get("issue")})
             if status == "completed" and item.get("acceptance"):
                 verification = {"ok": True, "evidence": payload.get("note", ""), "acceptance": item["acceptance"]}
+        decision = (verification or {}).get("acceptance")
+        independent = decision and decision.get("source") != "policy_self_check"
         return {
             "id": item.get("id") or (record or {}).get("milestone_id"),
             **({"refs": item["refs"]} if item.get("refs") else {}),
@@ -212,7 +214,7 @@ class MilestoneRecorder:
             "issue": issue,
             "note": str(payload.get("note") or item.get("last_note") or ""),
             "verification": verification,
-            "source": "independent_verification" if (verification or {}).get("acceptance") else "policy_self_check",
+            "source": "independent_verification" if independent else "policy_self_check",
         }
 
     def __call__(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:

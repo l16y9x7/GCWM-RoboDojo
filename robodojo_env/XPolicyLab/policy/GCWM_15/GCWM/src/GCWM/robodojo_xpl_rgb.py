@@ -135,6 +135,7 @@ class _HeldTip:
 @dataclass
 class _PrecisionGrasp:
     evidence_epoch: tuple | None = None
+    review_requested: bool = False
     at_approach: bool = False
     opening_target: float | None = None
     retry_on_open: bool = False
@@ -368,6 +369,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._positioned = {}
         self._preapproaches = []  # Exact first segments of checked, two-stage entries.
         self._contact_evidence = {}
+        self._lite_mode = False
+        self._explicit_contacts = set()  # A failed optional review must still block the stroke.
         self._precision_release_arms = set()
         self._fit_grasps = set()  # A partial opening can erase the registered tip.
         self._release_supports = {}  # Fixed entrances survive tip changes and staged opening.
@@ -510,6 +513,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def _readonly(self, tool, kwargs, **options):
         staged = []
         removed = None
+        check_contact = tool == "preview_insert" and kwargs.pop("_check_contact", False)
         transport = tool == "preview_transport"
         path_preview = tool in ("preview_both", "preview_routes", "preview_transport")
         if tool == "scene" and kwargs.get("op") == "clear_payload" and kwargs["arm"] in self._withdrawals:
@@ -532,6 +536,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
         revision = self._ledger.preview_history.geometry_version
         result = super()._readonly(tool, kwargs, **options)
+        # Resolve readiness before recording the route for memory or the audit.
+        if check_contact and preview_passed(result):
+            if issue := self._require_contact_check(kwargs["arm"], "insert", preview=True):
+                result.update(geometry_feasible=True, insert_ready=False, feasible=False,
+                              predicted_reached=False, approximate=False, reason=issue)
         if tool == "locate" and revision != self._ledger.preview_history.geometry_version:
             self._preapproaches.clear()
         if tool in ("hold", "pause_open") or (tool == "scene" and kwargs.get("op") != "scene"):
@@ -862,6 +871,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._preapproaches.clear()
             return {"status": "cancelled", "arm": arm}
         check = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
+        check.review_requested = True
         check.evidence_epoch = None
         check.retry_on_open = False
         if not has_evidence:
@@ -1061,7 +1071,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if "xyz" in spec:
             raise GraspEvidenceRequired(arm, self._latest_state().step,
                                         f"Finish the {arm} approach, check both pads, then close in place")
-        if not check or check.evidence_epoch != self._grasp_epoch():
+        # Only an executed, reached approach can supply the live pad geometry.
+        # A hypothetical waypoint or a negative visual review cannot.
+        endpoint = self._positioned.get(arm)
+        measured = (self._lite_mode and endpoint and check
+                    and check.grasp and check.geometry_required and check.at_approach
+                    and not check.review_requested and check.disputed_at is None
+                    and self._at_grasp_endpoint(self._latest_state().arm(arm), endpoint[1]))
+        if not measured and (not check or check.evidence_epoch != self._grasp_epoch()):
             raise GraspEvidenceRequired(arm, self._latest_state().step,
                                         f"Check both {arm} pads on the current view before closing")
         self._check_grasp_fit(arm, check, spec.get("opening"))
@@ -1142,6 +1159,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._insert_corridors.pop(arm, None)
         self._precision_release_arms.discard(arm)
         self._fit_grasps.discard(arm)
+        self._explicit_contacts.discard((arm, "release"))
+        self._explicit_contacts.discard((arm, "insert"))
         self._slipped_grasps.discard(arm)
         self._held_points.pop(arm, None)
         self._alignment.pop(arm, None)
@@ -1297,11 +1316,21 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             checks[arm] = "xyz" not in spec and "handoff" not in kwargs and not cross_arm
         return widening, checks
 
+    def _actor_release(self, arm, plain_open):
+        """Only the actor judges support for a plain, stationary placement in lite mode."""
+        return (self._lite_mode and plain_open
+                and (arm, "release") not in self._explicit_contacts
+                and arm not in self._withdrawals and arm not in self._pending_open
+                and (arm not in self._positioned or self._positioned[arm] is not None)
+                and self._flat_support_allowed(arm, self._latest_state().step))
+
     def _preview_release_issue(self, route, index):
         """A future support check cannot borrow evidence from the current endpoint."""
         segment = route[index]
         _, checks = self._release_requests("move_both", segment, segment)
         for arm, plain_open in checks.items():
+            if self._actor_release(arm, plain_open):
+                continue
             if index:
                 # A verified exit can end protection before the final opening.
                 # Only execution may retire the live seat from measured progress.
@@ -1353,7 +1382,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         widening, checks = self._release_requests(tool, specs, kwargs)
         approved = {}
         for arm, plain_open in checks.items():
-            self._require_contact_check(arm, "release", plain_open=plain_open)
+            if not self._actor_release(arm, plain_open):
+                self._require_contact_check(arm, "release", plain_open=plain_open)
             approved[arm] = self._latest_state().arm(arm).gripper
 
         def motion_record():
@@ -1428,6 +1458,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     if "grasp" in spec:
                         entry = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
                         entry.grasp = deepcopy(spec["grasp"])
+                        entry.review_requested = False
                         entry.retry_on_open = False
                         entry.local_only = False
                         entry.evidence_epoch = None
@@ -1494,6 +1525,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             summary = motion_record().summary
             for arm in set(summary.get("grasp_alerts") or ()) | set(summary.get("grasp_changes") or ()):
                 self._require_tip_recheck(arm)
+                self._explicit_contacts.add((arm, "release"))
                 self._alignment.pop(arm, None)
                 if arm in self._grasp_checks:
                     self._grasp_checks[arm].evidence_epoch = None
@@ -1771,6 +1803,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         arm = _arm(arm)
         if purpose not in ("release", "insert"):
             raise ValueError("purpose must be 'release' or 'insert'")
+        self._explicit_contacts.add((arm, purpose))
         if purpose == "release":
             self._precision_release_arms.add(arm)
         self._withdrawals.pop(arm, None)
@@ -2436,15 +2469,21 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return advancing
 
     def _insert_stroke(self, args, preview, *, measurements=None):
+        arm = args["arm"]
+        # _measured_insert has checked every registered pair in the current views.
+        measured = (self._lite_mode and bool(measurements)
+                    and (arm, "insert") not in self._explicit_contacts)
         if preview:
+            if self._lite_mode and not measured:
+                args = dict(args, _check_contact=True)
             result = self._preview_paths("preview_insert", args, skill="insert")
             # Earlier hosts included both corridor and depth checks in feasible.
             result.setdefault("predicted_reached", result["feasible"])
             return result
         from .contact_evidence import SeatedContacts
 
-        arm = args["arm"]
-        self._require_contact_check(arm, "insert")
+        if not measured:
+            self._require_contact_check(arm, "insert")
         before = self._latest_state().arm(arm)
         closed = self._joint_feedback and _Withdrawal.at_stop(before)
         corridor = self._insert_corridors[arm]
