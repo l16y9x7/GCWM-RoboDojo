@@ -1596,8 +1596,17 @@ def run_openai_agent(
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
-                    if name == "give_up" and (result.result.get("give_up_review") or {}).get("stop_in_place") is True:
-                        blocked_reason = result.result["give_up_review"]["reason"]
+                    decision = result.result.get("give_up_review") or {}
+                    if name == "give_up" and decision.get("stop_in_place") is True:
+                        blocked_reason = decision["reason"]
+                    elif lite_mode and _requests_give_up(call) and decision.get("approved") is True:
+                        # End the actor loop after a failed checked return. Only measured
+                        # arrival lets ArmToolkit record an abandoned finish.
+                        home = result.result.get("home")
+                        if (home and not home["truncated"] and (home["blocked"] or not home["reached"])
+                                and remaining() > 0 and not over()):
+                            obstacle = home.get("reason") or "both arms did not reach home"
+                            blocked_reason = f"{decision['reason']} Home failed ({obstacle})."
                     if reports:
                         result.result = {"milestone_reviews": reports, **result.result}
                     if notices:

@@ -1,10 +1,14 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-16 · Lite v123 / 共享执行层 v122 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-16 · Lite v124 / 共享执行层 v122 及后续修复 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## GCWM_15_Lite v124 · 2026-12-16 · 同轮条件执行提示
+
+此前提示要求检查预计到位和实际到位，未说明如何在一次 Python 调用中决定继续或停止。新版引导主模型在夹距不变的自由空间中对等价动作提前排序，并在运动后逐段读取实际结果。需要新图时结束本轮。试提后确认物体跟随，释放后确认稳定再撤手。公开签名、预检返回、实际运动保护和图谱不变。以下分接口记录提示约定，不增加强制执行流程。
 
 ## GCWM_15_Lite v123 · 2026-12-16 · 规划提示
 
@@ -228,6 +232,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 #### `run_openai_agent`
 
+- **2026-12-16 · v123 Bug 修复**　Lite 主动放弃并尝试归位后如实返回受阻，停止主模型循环。普通归位失败、参数错误和外部结束仍走原分支。见 [`test_lite_blocked_home_ends_only_a_valid_give_up`](GCWM/tests/test_lite_review.py)。
+
 - **2026-12-16 · Lite**　按实例启用 `lite_mode`，覆盖继承的专家配置。主模型自行裁决里程碑和放弃，停用执行纠错及实验派发审计。原版固定前缀与工具定义保持原样。见 [`test_lite_first_request_example_and_audit_isolation`](GCWM/tests/test_lite_prompt.py)、[`test_lite_only_changes_guide_and_keeps_live_signatures`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-16 · v122 迭代 2**　审计由底层几何返回移到 RGB 复核之后。隐式目标必须匹配图谱，显式双臂分配继续按各自目标检查。派发前拒绝记零步，获批放弃的自动归位仍须经过运动检查，收尾暂停返回给模型。见 [`test_unassigned_stale_goal_never_closes_or_advances_the_graph`](GCWM/tests/test_iteration.py)、[`test_only_approved_cleanup_can_home_without_unfinished_goal_selection`](GCWM/tests/test_iteration.py)、[`test_paused_final_hold_stays_a_tool_error`](GCWM/tests/test_iteration.py)。
@@ -259,6 +265,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_to`
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+
+- **2026-12-16 · v123 Bug 修复**　原地处在指尖余量内时，允许保持夹爪目标向上直撤。新开合、横移以及下探仍受限。见 [`test_table_margin_single_arm_requires_keep_even_without_scene`](GCWM/tests/test_robodojo_motion.py)。
 
 - **2026-12-16 · Lite**　到达实测抓点后保存当前几何，用于下一次原地闭爪。仅预检通过或尚未到位不能授权。见 [`test_lite_close_requires_consistent_geometry`](GCWM/tests/test_lite_motion.py)。
 
@@ -300,6 +308,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_both`
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
+
+- **2026-12-16 · Lite v124 提示**　同轮串联时每段都用本次实际结果 `r.reached and not (r.blocked or r.truncated)`。允许正常到位后继续。部分到位、受阻或截断均停止，报告实际进展。接触前或出现滑移、需要新图时结束连续动作。见 [`test_lite_conditional_moves_use_actual_feedback`](GCWM/tests/test_lite_prompt.py)。
+
+- **2026-12-16 · v123 Bug 修复**　只允许从实测起点、保持原夹爪指令的手恢复。首个插值区间的整个手部保护包络须持续升高，后续采样恢复原限制。见 [`test_table_margin_allows_only_checked_lift_from_feedback`](GCWM/tests/test_robodojo_motion.py)。
 
 - **2026-12-16 · Lite**　原地开合沿用单手条件，换手或移动仍检查实际交接和支撑。见 [`test_measured_approach_and_flat_release`](GCWM/tests/test_lite_motion.py)。
 
@@ -349,6 +361,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.set_gripper`
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
+
+- **2026-12-16 · v123 Bug 修复**　没有登记障碍时也检查起点的桌面余量。指尖已在限制内时，原地开合不属于直撤。见 [`test_table_margin_single_arm_requires_keep_even_without_scene`](GCWM/tests/test_robodojo_motion.py)。
 
 - **2026-12-16 · Lite**　原地闭爪可复用当前有效抓点。普通原地放置由主模型确认支撑，失败的支撑复核继续阻止张开。见 [`test_lite_failed_support_recheck_stays_paused`](GCWM/tests/test_lite_motion.py)。
 
@@ -443,6 +457,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.wait(steps: int = 1) -> dict`
 
+- **2026-12-16 · v123 Bug 修复**　清空登记盒后，原地等待仍检查实测桌面余量。见 [`test_table_margin_single_arm_requires_keep_even_without_scene`](GCWM/tests/test_robodojo_motion.py)。
+
 **2026-12-15 · v120**　等待时逐步检查已知持物手。视觉复核跨短调用保留参照，遮挡或单帧异常不会判为掉落。
 
 - **2026-12-14 · v116** 等待期间若已验收的必要手部终态发生变化，会要求重新验收，沿用原动作归属。[`test_wait_reopens_only_final_state_and_preserves_action_owner`](GCWM/tests/test_maintained_outcomes.py)。
@@ -498,6 +514,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-16 · Lite v124 提示**　先给等价的自由空间动作排序，使用本接口时可在同轮执行首个满足目标且两项预检标志均通过的动作。仅 `feasible` 为真时继续检查下一候选。没有新增预检要求或自动派发。见 [`test_lite_conditional_moves_use_actual_feedback`](GCWM/tests/test_lite_prompt.py)。
+
+- **2026-12-16 · v123 Bug 修复**　与双臂执行共用起点直撤判定，向下、横移、原地保持或新开合继续拦截。倾斜指垫的上升证明在 2 mm 阈值两侧均适用。见 [`test_table_margin_keeps_stationary_descent_sideways_and_jaw_guards`](GCWM/tests/test_robodojo_motion.py)、[`test_table_margin_tilted_pad_can_lift_on_both_sides_of_threshold`](GCWM/tests/test_robodojo_motion.py)。
+
 - **2026-12-16 · Lite**　普通原地松爪与执行使用相同判断，几何和碰撞检查不变。见 [`test_measured_approach_and_flat_release`](GCWM/tests/test_lite_motion.py)。
 
 - **2026-12-16 · v122 迭代 14**　与执行端共用 Slide 备选生成。闭合命令包含过行程，判断是否仍在改变夹距时核对两指实测止点和既有指令。仅三段均通过时返回几何建议，不能用截断的零夹距代替实测止点。见 [`test_slide_setup_holds_a_confirmed_end_stop`](GCWM/tests/test_slide_motion.py)。
@@ -544,6 +564,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-16 · Lite v124 提示**　补充 `selected_index` 和 `next_move` 的含义。批量检查后返回首条通过路线的下标和第一段，全部失败时两者均为 `None`。后续段仍取决于实际运动结果。见 [`test_lite_chains_only_interchangeable_free_space_moves`](GCWM/tests/test_lite_prompt.py)、[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-16 · Lite**　多段预检沿用普通原地释放的判断，支持变化或交接仍按对应条件复核。见 [`test_measured_approach_and_flat_release`](GCWM/tests/test_lite_motion.py)。
 
@@ -635,6 +657,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_home(arm: str = 'both', *, avoid=None) -> dict`
 
+- **2026-12-16 · v123 Bug 修复**　与归位执行共用实测低位直撤判定，障碍仍能阻止归位。见 [`test_table_margin_home_can_lift_but_not_through_obstacle`](GCWM/tests/test_robodojo_motion.py)。
+
 - **v114 兼容入口** 等价于 `robo.home(..., preview=True)`，复用回零碰撞检查。
 - **回归约束** 不下发动作，受保护盒应改变预检结果。[`test_home_preview_and_execution_protect_a_box_on_the_swing`](GCWM/tests/test_robodojo_colour.py)。
 
@@ -643,6 +667,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.home`
 
 `robo.home(arm: str = 'both', *, avoid=None, preview: bool = False) -> Home | dict`
+
+- **2026-12-16 · v123 Bug 修复**　指尖单独触及 2 mm 余量时可先安全抬升。已含余量的手部包络触桌、从桌外扫入桌边或扫过障碍等情况仍禁止运动。见 [`test_table_margin_home_can_lift_but_not_through_obstacle`](GCWM/tests/test_robodojo_motion.py)、[`test_table_margin_lift_cannot_clip_the_side_of_the_table`](GCWM/tests/test_robodojo_motion.py)。
 
 **2026-12-15 · v120**　有载荷时监测夹持。实际归位后让对应手的旧位置证据失效。
 
@@ -1204,6 +1230,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `finish(status: success, summary: string)`
 
+- **2026-12-16 · v123 Bug 修复**　兼容的 failure、stuck 与 give_up 一样，Lite 归位受阻时返回 blocked，不写入放弃或成功。见 [`test_lite_give_up_still_requires_safe_home`](GCWM/tests/test_lite_review.py)。
+
 - **2026-12-16 · Lite**　检查必需目标的自评状态及最终保持。主动重开的目标需要主模型再次确认。见 [`test_lite_claims_update_graph_and_recheck_still_blocks_finish`](GCWM/tests/test_lite_review.py)。
 
 - **2026-12-14 · v116** 保持结束后再次核对终态。若等待时条件失效，返回 `pending_milestones` 与 `final_hold`，不记录成功。保持原有环境终止处理。[`test_finish_rechecks_opening_after_physics_settles`](GCWM/tests/test_maintained_outcomes.py)。
@@ -1218,6 +1246,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `give_up`
 
 `give_up(reason: string, avoid?: array)`
+
+- **2026-12-16 · v123 Bug 修复**　取代早期 Lite 归位失败后继续请求模型的处理。有效请求只尝试一次安全归位。归位受阻或未到位以 blocked 停止，保留放弃原因与归位反馈，finish 留空。只有实测双臂到位才记录 abandoned。完整版的审批未变。见 [`test_lite_give_up_still_requires_safe_home`](GCWM/tests/test_lite_review.py)。
 
 - **2026-12-16 · Lite**　主模型说明原因后直接进入归位，路径受阻时返回执行反馈。见 [`test_lite_give_up_still_requires_safe_home`](GCWM/tests/test_lite_review.py)。
 

@@ -407,7 +407,32 @@ _REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1
 _CORNERS = np.array(list(product((-1., 1.), repeat=3)))
 
 
-def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
+def _rising_from_table(arm, pose, q, step, boxes, travel):
+    """Prove a near-vertical lift increases clearance over the first joint interval."""
+    if not travel or pose[2, 3] > TABLE_Z + _REACH[-1]:
+        return False  # Stationary or the entire hand is already clear.
+    # A low finger just outside the table can sweep across its edge before
+    # clearing it. Require the entire stroke above the infinite plane.
+    centers, half = boxes
+    low = centers @ pose[2, :3] + pose[2, 3] - half @ np.abs(pose[2, :3])
+    if np.min(low) <= TABLE_Z:
+        return False
+    end = fk(arm, q + step)
+    shift = tcp(end) - tcp(pose)
+    if (shift[2] <= 0 or np.linalg.norm(shift[:2]) > min(IK_POS_TOL_M, shift[2])
+            or rotation_error(pose[:3, :3], end[:3, :3]) > IK_ROT_TOL_DEG):
+        return False
+    # Along q + u*step each downstream link contributes at most its length
+    # times the squared sum of upstream angular speeds to acceleration.
+    # Hence |z''| <= travel * sum(|step|), and the minimum z' is at least
+    # the mean rise minus half that bound. Test every corner of the full
+    # padded jaw stroke, not just the TCP or the two endpoint heights.
+    dz = end[2] - pose[2]
+    rise = centers @ dz[:3] + dz[3] - half @ np.abs(dz[:3])
+    return np.min(rise) > .5 * travel * np.abs(step).sum()
+
+
+def _hand_path_issue(poses, boxes, q, delta, travel, protected=None, rising=()):
     # Bound all motion from the start of this interval. Subdivide only
     # where a swept box might hit, down to sub-millimetre uncertainty.
     padded = {a: (boxes[a][0], boxes[a][1] + travel[a]) for a in ARMS}
@@ -417,7 +442,9 @@ def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
             reason = f"{a} hand may intersect a protected object"
             if _hands_overlap(poses[a], boxes[a], np.eye(4), protected):
                 return reason
-        if _hand_hits_table(poses[a], padded[a]):
+        # For a proven lift the initial padded hand is the lowest envelope.
+        # Still use the full travel bound against every other obstacle.
+        if a not in rising and _hand_hits_table(poses[a], padded[a]):
             reason = f"{a} hand may intersect the table"
             if _hand_hits_table(poses[a], boxes[a]):
                 return reason
@@ -430,11 +457,11 @@ def _hand_path_issue(poses, boxes, q, delta, travel, protected=None):
         return reason
     half = {a: travel[a] / 2 for a in ARMS}
     step = {a: delta[a] / 2 for a in ARMS}
-    issue = _hand_path_issue(poses, boxes, q, step, half, protected)
+    issue = _hand_path_issue(poses, boxes, q, step, half, protected, rising)
     if issue:
         return issue
     mid = {a: q[a] + step[a] for a in ARMS}
-    return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half, protected)
+    return _hand_path_issue({a: fk(a, mid[a]) for a in ARMS}, boxes, mid, step, half, protected, rising)
 
 
 def _box_projections(left, lb, right, rb):
@@ -653,7 +680,7 @@ class _SceneSweep:
 
 
 def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
-                    contact=None, progress=(0., 1.), joint_feedback=False) -> str | None:
+                    contact=None, progress=(0., 1.), joint_feedback=False, retained=()) -> str | None:
     """Check both arms along a joint segment, including the swept jaw openings."""
     protected = None
     if avoid:
@@ -674,8 +701,18 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
     for i, t in enumerate(np.linspace(0., 1., n + 1)):
         q = {a: start[a] + t * delta[a] for a in ARMS}
         chain = {a: frames(a, q[a]) for a in ARMS}
+        rising = []
         for a in ARMS:
-            if _table_violations(chain[a], TCP_OFFSET):
+            bad = _table_violations(chain[a], TCP_OFFSET)
+            # A tilted pad may need the same proof even a little above
+            # the tip-centre threshold, due to the swept-box resolution.
+            if i == 0 and t0 == 0 and (not bad or bad == ["fingertips"]):
+                if a in retained and _rising_from_table(a, chain[a][-1], q[a], step[a], boxes[a], travel[a]):
+                    rising.append(a)
+                    continue
+                if bad:
+                    return f"{a} arm may intersect the table. Preview a straight lift with KEEP before other moves."
+            if bad:
                 return f"{a} arm may intersect the table"
         left, right = (chain[a][-1] for a in ARMS)
         la, ra = (_arm_envelope(a, chain[a]) for a in ARMS)
@@ -694,7 +731,7 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
                                     t0 + t * (t1 - t0), t0 + (i + 1) / n * (t1 - t0))
                 if issue:
                     return issue
-            issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel, protected)
+            issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel, protected, rising)
             if issue:
                 return issue
     return None

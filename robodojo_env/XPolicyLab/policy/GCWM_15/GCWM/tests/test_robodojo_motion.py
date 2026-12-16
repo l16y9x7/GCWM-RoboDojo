@@ -187,6 +187,121 @@ def _now(env: _SimArms, arm: str) -> np.ndarray:
     return kin.fk(arm, env.joints[arm])
 
 
+def _at_table_edge(sim, arm="left", clearance=.00199):
+    env, prims, _ = sim
+    z = kin.TABLE_Z + kin.TIP_OFFSET - kin.TCP_OFFSET + clearance
+    target = _pose([-.214 if arm == "left" else .214, -.079, z], 90, 82)
+    seed = kin.best_solution(arm, target, [0.] * 6)
+    result = kin.solve(arm, target, seed.q, pos_tol=1e-8, rot_tol_deg=1e-6)
+    assert result.ok and kin.clearance_violations(arm, result.q) == ["fingertips"]
+    env.joints[arm] = result.q
+    env.grip[arm] = .429
+    prims._grip_commands = {arm: .398}
+    prims._grip_readback = {arm: .429}
+    prims._last_obs = env.get_obs()
+    return target[:3, 3]
+
+
+@pytest.mark.parametrize("arm", kin.ARMS)
+@pytest.mark.parametrize("clearance", [.00199, .0016])
+def test_table_margin_allows_only_checked_lift_from_feedback(sim, arm, clearance):
+    env, prims, home = sim
+    xyz = _at_table_edge(sim, arm, clearance)
+    spec = dict(xyz=xyz + [0, 0, .055], path="line", gripper=0)
+    pair = {a: spec if a == arm else dict(hold=True) for a in kin.ARMS}
+    assert tools.preview_both(prims, home, **pair)["feasible"]
+    assert not env.actions
+    assert tools.move_both(prims, home, **pair)["reached"]
+    assert all(step[f"{arm}_ee_joint_state"] == [.398] for step in env.actions)
+    assert not kin.clearance_violations(arm, env.joints[arm])
+
+
+def test_table_margin_home_can_lift_but_not_through_obstacle(sim):
+    env, prims, home = sim
+    _at_table_edge(sim)
+    assert tools.home(prims, home, preview=True)["feasible"]
+    scene = {}
+    pose = _now(env, "left")
+    kin.update_scene(scene, "protect", name="fixture", size=[.005] * 3, margin=0,
+                     center=pose[:3, 3] + [0, 0, .04])
+    refused = tools.home(prims, home, scene=scene)
+    assert "fixture" in refused["reason"] and not env.actions
+    assert tools.home(prims, home)["reached"] and env.actions
+
+
+@pytest.mark.parametrize("offset,grip", [
+    ([0, 0, 0], 0), ([0, 0, -.01], 0), ([.02, 0, .005], 0),
+    ([0, 0, .055], 1), ([0, 0, .055], -1),
+])
+def test_table_margin_keeps_stationary_descent_sideways_and_jaw_guards(sim, offset, grip):
+    env, prims, home = sim
+    xyz = _at_table_edge(sim)
+    pair = dict(left=dict(xyz=xyz + offset, gripper=grip, path="line"), right=dict(hold=True))
+    assert not tools.preview_both(prims, home, **pair)["feasible"]
+    assert not tools.move_both(prims, home, **pair)["reached"]
+    assert not env.actions
+
+
+def test_table_margin_lift_rejects_intersecting_hand_and_new_low_target(sim):
+    env, prims, home = sim
+    xyz = _at_table_edge(sim, clearance=.0014)
+    assert not tools.home(prims, home)["reached"] and not env.actions
+    xyz = _at_table_edge(sim)
+    low = env.joints.copy()
+    ways, why = kin.line_path("left", low["left"], _pose(xyz + [0, 0, .02], 90, 82))
+    assert why is None
+    high = dict(low, left=ways[-1])
+    assert "table" in kin.pair_path_issue(high, low)
+
+
+def test_table_margin_lift_cannot_clip_the_side_of_the_table(sim):
+    _, _, home = sim
+    start = kin.solve("left", _pose([0, -.60955, .776], 90, 0),
+                      [-2.06, 2.05, 1.5, -1, 0, -2.06], pos_tol=1e-8, rot_tol_deg=1e-6)
+    end = kin.solve("left", _pose([0, -.60805, .786], 90, 0), start.q,
+                    pos_tol=1e-8, rot_tol_deg=1e-6)
+    assert start.ok and end.ok
+    spans = dict(left=(.429, .429), right=(1., 1.))
+    boxes = kin._hand_boxes(spans["left"])
+    assert not kin._hand_hits_table(kin.fk("left", start.q), boxes)
+    assert not kin._hand_hits_table(kin.fk("left", end.q), boxes)
+    mid = np.array(start.q) + .1 * np.subtract(end.q, start.q)
+    assert kin._hand_hits_table(kin.fk("left", mid), boxes)
+    issue = kin.pair_path_issue(dict(home, left=start.q), dict(home, left=end.q), spans, retained=("left",))
+    assert "table" in issue
+
+
+@pytest.mark.parametrize("clearance", [.00199, .00201, .0021, .0023])
+def test_table_margin_tilted_pad_can_lift_on_both_sides_of_threshold(sim, clearance):
+    env, prims, home = sim
+    z = kin.TABLE_Z + (kin.TIP_OFFSET - kin.TCP_OFFSET) * math.sin(math.radians(88)) + clearance
+    pose = _pose([-.214, -.079, z], 88, 82)
+    result = kin.solve("left", pose, [-.2267, 2.05, 1.5, -1.02, 0, -1.66],
+                       pos_tol=1e-8, rot_tol_deg=1e-5)
+    assert result.ok
+    env.joints["left"] = result.q
+    env.grip["left"] = .429
+    pair = dict(left=dict(xyz=pose[:3, 3] + [0, 0, .055], path="line"), right=dict(hold=True))
+    assert tools.preview_both(prims, home, **pair)["feasible"]
+    assert tools.move_both(prims, home, **pair)["reached"]
+
+
+@pytest.mark.parametrize("register", [False, True])
+def test_table_margin_single_arm_requires_keep_even_without_scene(sim, register):
+    env, prims, home = sim
+    xyz = _at_table_edge(sim)
+    scene = {}
+    if register:
+        kin.update_scene(scene, "protect", name="part", size=[.01] * 3, margin=0, center=xyz)
+    contact = dict(arm="left", obstacle="part", body="gripper", start=0) if register else None
+    assert tools.grip(prims, arm="left", scene=scene, contact=contact)["blocked"]
+    assert tools.wait(prims, scene=scene)["blocked"]
+    args = dict(xyz=xyz + [0, 0, .055], arm="left", path="line", scene=scene, contact=contact)
+    assert tools.move_pose(prims, home, gripper=-1, **args)["blocked"]
+    assert not env.actions
+    assert tools.move_pose(prims, home, gripper=0, **args)["reached"]
+
+
 @pytest.mark.parametrize("path", ["line", "joint"])
 def test_speed_preserves_waypoints_and_partial_opening(sim, path):
     env, prims, start = sim

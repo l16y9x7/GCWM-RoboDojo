@@ -88,8 +88,14 @@ def test_lite_claims_update_graph_and_recheck_still_blocks_finish(tmp_path):
     assert [d["step"] for d in decisions] == [c["source"]["native_step"] for c in checks[1:]]
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_lite_give_up_still_requires_safe_home(robot, tmp_path, monkeypatch, blocked):  # noqa: F811
+@pytest.mark.parametrize("entry,blocked,reached,steps", [
+    ("give_up", False, True, 0),
+    ("give_up", True, False, 0),
+    ("give_up", False, False, 3),
+    ("finish:failure", True, False, 0),
+    ("finish:stuck", True, True, 1),
+])
+def test_lite_give_up_still_requires_safe_home(robot, tmp_path, monkeypatch, entry, blocked, reached, steps):  # noqa: F811
     tools = ArmToolkit(robot, workspace=tmp_path / "work", feedback="pure")
     homes, feedback = [], []
     reason = "No further accessible targets."
@@ -97,21 +103,81 @@ def test_lite_give_up_still_requires_safe_home(robot, tmp_path, monkeypatch, blo
 
     def home(*, arm, avoid):
         homes.append((arm, avoid))
-        return SimpleNamespace(reached=not blocked, blocked=blocked, truncated=False,
-                               reason="Blocked" if blocked else None, steps_used=0)
+        return SimpleNamespace(reached=reached, blocked=blocked, truncated=False,
+                               reason="Path obstructed" if blocked else None, steps_used=steps)
 
     monkeypatch.setattr(robot, "home", home)
-    turns = [("give_up", {"reason": reason, "avoid": avoid})]
+    name, _, status = entry.partition(":")
+    args = {"summary": reason, "status": status} if status else {"reason": reason}
+    turns = [(name, {**args, "avoid": avoid})]
     stats = run_openai_agent(
         "task", [], tools, model="actor", base_url="offline", api_key=None,
         budget_s=30, max_turns=3, out_dir=tmp_path / "run",
-        should_stop=lambda: bool(homes) and blocked, **_actor(turns, feedback),
+        **_actor(turns, feedback),
     )
     _only_actor(stats, 1)
     assert tools.review_give_up is None and homes == [("both", avoid)]
-    if blocked:
+    if blocked or not reached:
         assert tools.finish is None
+        assert stats["status"] == "blocked" and reason in stats["blocked_reason"]
+        if blocked:
+            assert "Path obstructed" in stats["blocked_reason"]
     else:
+        assert stats["status"] == "completed" and "blocked_reason" not in stats
         assert tools.finish["status"] == "abandoned"
         assert tools.finish["give_up_review"]["source"] == "policy_self_check"
         assert tools.finish["summary"] == reason
+
+
+def test_lite_blocked_home_ends_only_a_valid_give_up(tmp_path, monkeypatch):
+    bridge, feedback = _Loopback(), []
+    obstacle = "Return obstructed"
+    monkeypatch.setattr("GCWM.hosts.robodojo_tools._home_path", lambda *args: ([], {}, obstacle))
+    turns = [
+        ("python", {"code": (
+            "import harness\np = harness.Plan()\n"
+            "obj = robo.objects(['block'])['block']\n"
+            "p.add_milestone(target='Lift block', refs=[obj])\np.set_next(1)\n"
+            "print(robo.home().blocked)"
+        )}),
+        ("give_up", {"reason": "Blocked", "avoid": [[]]}),
+        ("give_up", {"reason": "No accessible target"}),
+    ]
+    result = play_episode(
+        Cell(suite="arx_x5", task="local", seed=0, max_episode_steps=40), tmp_path,
+        model="actor", base_url="offline", api_key_env="GCWM_TEST_UNUSED",
+        budget_s=30, max_turns=6, max_attempts=1, feedback="pure",
+        boot_options={"env_only": True, "bridge": bridge, "audit_dir": ""},
+        openai_options=_actor(turns, feedback),
+    )
+    assert result["error"] is None, result["error"]
+    _only_actor(result["generation"], len(turns))
+    assert "True" in feedback[0]["stdout"] and "avoid" in feedback[1]["error"]
+    assert result["status"] == "blocked" and obstacle in result["reason"]
+    assert result["finish"] is None and not result["environment_success"]
+    assert not bridge.actions
+
+
+@pytest.mark.parametrize("ended", ["timeout", "external"])
+def test_lite_failed_return_preserves_episode_end(robot, tmp_path, monkeypatch, ended):  # noqa: F811
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", feedback="pure")
+    attempted = False
+
+    def home(**kwargs):
+        nonlocal attempted
+        attempted = True
+        return SimpleNamespace(reached=False, blocked=True, truncated=False, reason="Blocked", steps_used=0)
+
+    monkeypatch.setattr(robot, "home", home)
+    clock = SimpleNamespace(time=lambda: 1., perf_counter=lambda: 31. if attempted and ended == "timeout" else 0.)
+    monkeypatch.setattr("GCWM.openai_runtime.time", clock)
+    stats = run_openai_agent(
+        "task", [], tools, model="actor", base_url="offline", api_key=None,
+        budget_s=30, max_turns=3, out_dir=tmp_path / "run",
+        should_stop=lambda: attempted and ended == "external",
+        **_actor([("give_up", {"reason": "Blocked"})], []),
+    )
+    _only_actor(stats, 1)
+    assert attempted and tools.finish is None
+    assert stats["status"] == ("timeout" if ended == "timeout" else "completed")
+    assert "blocked_reason" not in stats

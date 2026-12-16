@@ -3,12 +3,16 @@
 import json
 import re
 
+import pytest
+
+from GCWM.arms import ArmToolkit
 from GCWM.hosts.robodojo_cell import Cell
 from GCWM.lite_prompt import API_COMMENTS, SKILLS
 from GCWM.play import build_prompt_parts, play_episode
 from GCWM.prompt import TaskCard, _signatures
 from GCWM.robots import get_adapter
 
+from .test_preview_search import PreviewBackend
 from .test_scene_play import _Loopback
 
 
@@ -83,6 +87,60 @@ def test_lite_distinguishes_geometry_from_grasp_and_stationary_commands():
     assert "contact=dict(arm=arm, body=body, obstacle=name, start=fraction)" in guide
 
 
+@pytest.mark.parametrize("outcome,expected", [
+    ("reached", 2), ("short", 1), ("blocked", 1), ("truncated", 1),
+])
+def test_lite_conditional_moves_use_actual_feedback(tmp_path, outcome, expected):
+    """Run the continuation expression from the delivered guide on real DualMove values."""
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    condition = re.search(r"Chain only while `([^`]+)`", guide).group(1)
+
+    class Backend(PreviewBackend):
+        def execute_tool(self, name, args):
+            reply = super().execute_tool(name, args)
+            if name == "preview_both":
+                reply["predicted_reached"] = self.candidates > 1
+            if name == "move_both" and len(self.moves) == 1:
+                reply["log"]["result"].update(
+                    reached=outcome != "short", blocked=outcome == "blocked"
+                )
+                reply["truncated"] = outcome == "truncated"
+            return reply
+
+    backend = Backend()
+    robot = get_adapter("robodojo_xpl_rgb").robot_cls(backend)
+    robot._lite_mode = True
+    tools = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    result = tools.execute_tool("python", {"code": f"""
+hold = dict(hold=True)
+for x in [-.1, -.2, -.3]:
+    target = dict(xyz=[x, 0, .9])
+    p = robo.preview_both(hold, target)
+    if p["feasible"] and p["predicted_reached"]:
+        r = robo.move_both(hold, target)
+        print("continue", {condition})
+        if {condition}:
+            robo.move_both(hold, dict(xyz=[x, 0, .95]))
+        break
+"""}).result
+    assert not result.get("exception"), result
+    assert backend.candidates == 2 and backend.moves[0]["right"]["xyz"][0] == -.2
+    assert f"continue {expected == 2}" in result["stdout"]
+    assert len(backend.moves) == expected
+
+
+def test_lite_chains_only_interchangeable_free_space_moves():
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    motion = " ".join(guide.split("# Move\n")[1].split("\n# ")[0].split())
+    assert "equivalent free-space moves with unchanged grip" in motion
+    assert "feasible and predicted_reached in the same cell" in motion
+    assert "Stop before contact" in motion and "slip" in motion
+    assert "End the cell when you need new images" in motion
+    assert "selected_index" in API_COMMENTS["preview_routes"]
+    assert "next_move" in API_COMMENTS["preview_routes"]
+    assert "fresh RGB" in SKILLS and "stability before retreat" in SKILLS
+
+
 def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("GCWM_AUDIT_DIR", str(tmp_path / "inherited"))
     prompts = []
@@ -103,7 +161,8 @@ def test_lite_first_request_example_and_audit_isolation(tmp_path, monkeypatch):
                 "rc1, rc2 = robo.project(point, cam1), robo.project(point, cam2)\n"
                 f"assert np.allclose(robo.triangulate({views})['xyz'], point)\n"
                 "print('geometry matched')\n"
-                f"prep = plan.add_milestone(target='Support stable', refs=[obj], {prerequisite})['id']\n"
+                "prep = plan.add_milestone(target='Support stable', refs=[obj], "
+                f"{prerequisite})['id']\n"
                 "assert plan.show()['next_id'] == prep\n"
                 "verify.check(prep, ok=True, evidence='Object resting on the surface')\n"
                 "assert plan.show()['next_id'] == mid\n"

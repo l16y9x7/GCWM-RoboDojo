@@ -5,11 +5,10 @@ from .prompt import _constants, _signatures
 
 ROLE = """\
 # Task
-Follow the task card. Keep plans simple and safe. Preserve completed work.
-Check what happened to each object.
+Follow the task card safely. Check object outcomes. Preserve completed work.
 Use persistent `python` with `robo` and NumPy as `np`. Public episode API and
 workspace only. No private state, shell, network or installs.
-Group related observations. Act when ready.
+Group observations.
 
 # Strategy
 Plan both hands together. Pair independent moves in move_both if either hand
@@ -35,7 +34,7 @@ mid = plan.add_milestone(target="Object at target", refs=[obj, dest])["id"]
 plan.set_next(mid)
 ```
 
-Reuse IDs. Keep refs nonempty. For a temporary prerequisite, add
+Reuse IDs and nonempty refs. For prerequisites add
 `before=mid, critical=False` to plan.add_milestone.
 After motion, wait for a new view before observe.
 Confirm with `verify.check(mid, ok=True, evidence=observed_result_text)`.
@@ -44,9 +43,9 @@ Use `finish` when all required outcomes hold, including final hand states.
 If progress is impossible, use `give_up` with the blocker and a clear home path.
 
 # Observe
-RGB only. Cameras are cam_head, cam_left_wrist and cam_right_wrist. Request originals
-with show. Use delivered originals for measurements, with top-left (row, col) pixels
-and the matching endpoint step from robo.state().step. Recheck after motion or slip.
+RGB only. show queues cam_head, cam_left_wrist or cam_right_wrist.
+Measure on delivered originals at robo.state().step using top-left (row, col).
+Recheck affected geometry after motion or slip.
 For a gap, match the same pair in two views with views[camera]=[tip_rc, surface_rc].
 An unknown measurement cannot establish a fit.
 Inspect numbered edges or contours in roi=(x0,y0,x1,y1). Compare alternatives with
@@ -62,21 +61,24 @@ xyz is the pad midpoint. Angles in degrees. Pitch 0 level, 90 down. Yaw 0 toward
 +y, +90 left. Straight down with zero roll, yaw sets the closing line from +x.
 Omit angles to keep orientation. Use path='line' near contact.
 
-Protect nearby objects with full box sizes. Plan pickup through release and
-retreat for both hands. For a tight carry use preview_transport.
+Protect full object extents. Plan both hands through release and retreat.
+For tight carries use preview_transport before grasping.
 Routes contain dict(left=..., right=...) segments. Each side takes move_to arguments
 without arm or contact, a gripper command or dict(hold=True). For intended contact
 only, add contact=dict(arm=arm, body=body, obstacle=name, start=fraction) to the
-segment. body is "gripper" or "payload". Check feasible and predicted_reached,
-then actual reached and reason. A blocked move may have made partial progress."""
+segment. body is "gripper" or "payload".
+
+Rank equivalent free-space moves with unchanged grip. If using preview_both,
+run the first acceptable move with feasible and predicted_reached in the
+same cell. Chain only while `r.reached and not (r.blocked or r.truncated)`.
+Stop before contact, on slip or doubt. Report partial progress and failures.
+End the cell when you need new images."""
 
 SKILLS = """\
 # Skills
-A milestone is an observable outcome. Combine or switch skills for the
-same milestone. For separate goals use
+Set observable milestones. Combine or switch skills for the same milestone.
+For separate goals use
 `milestones=dict(left=left_id, right=right_id)` in move_both.
-
-Compose with `robo.move_to`, `robo.move_both` and `robo.set_gripper`.
 
 - Slide when the object can stay on its support. Push from the near side or pull
   from the far edge. Keep it protected. Check the sweep with
@@ -89,14 +91,11 @@ Compose with `robo.move_to`, `robo.move_both` and `robo.set_gripper`.
   w covers the widest span the jaws must clear along the closing axis. e includes
   centring error per side. If blocked, change approach without shrinking w.
   Check both pads straddle the object at grasp depth, then close in place.
-- Pick when lifting is needed. Test a short lift and confirm the object follows.
+- Pick with a short test lift. Check on fresh RGB that the object follows.
   Replace its world box with a TCP-local payload.
 - Carry a shared load with move_both and robo.KEEP. Preserve relative hand poses.
-- Place on stable support. Confirm support before opening in place, then clear
-  the payload and update the world box. Keep holding if required.
-
-Direct calls
-
+- Place on confirmed support. Keep holding if required. Else open in place,
+  clear the payload and update the box. Check stability before retreat.
 - Hold with `robo.hold` to register existing support while the other hand works.
 - Transfer with `robo.transfer` to change hands in stages (open, approach, close,
   release, withdraw). Inspect after close. Give evidence of receiver support at release.
@@ -108,7 +107,7 @@ Direct calls
 
 API_HELP = """\
 # Python API
-For details use `print(inspect.getdoc(robo.insert))` or inspect.signature on any method."""
+Use inspect.getdoc or inspect.signature for details."""
 
 # Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
 API_COMMENTS = {
@@ -137,7 +136,8 @@ API_COMMENTS = {
     "preview_focus": "Label upcoming previews by target and purpose.",
     "preview_history": "Recall prior route checks and blockers.",
     "preview_layouts": "Compare reach before and after moving a support.",
-    "preview_routes": "Compare 1–4 routes of 1–4 segments each without moving.",
+    "preview_routes": ("Check 1–4 routes of 1–4 segments. First pass sets selected_index and "
+                       "next_move (first segment), else None."),
     "move_both": "Pair arm commands. Use dict(hold=True) to stay still. KEEP needs xyz.",
     "transfer": "Perform one stage of a handoff.",
     "set_gripper": "Open or close in place. With gap_mm or opening, set gripper=robo.OPEN.",

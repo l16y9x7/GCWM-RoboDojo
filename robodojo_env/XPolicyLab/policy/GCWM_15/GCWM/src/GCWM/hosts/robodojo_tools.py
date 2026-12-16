@@ -574,6 +574,12 @@ def _has_scene(scene):
     return bool(scene and (scene.get("obstacles") or scene.get("payloads")))
 
 
+def _needs_sweep(state, scene, contact=None):
+    # Removing the last scene box does not remove the physical table.
+    return (_has_scene(scene) or contact is not None
+            or any(kin.clearance_violations(a, _joints(state, a)) for a in ARMS))
+
+
 def _collision(issue):
     details = getattr(issue, "details", None)
     return {"collision": details} if details else {}
@@ -638,6 +644,17 @@ def _path_issue(primitives, start, target, spans, **checks):
         for arm in ARMS:
             if not 0. <= _opening(obs["state"], arm, default=math.nan) <= 1.:
                 spans = {**spans, arm: (0., 1.)}
+    # Only an observed start with the retained jaw setpoint can recover
+    # from the table margin. Projected waypoints and new strokes cannot.
+    if checks.get("progress", (0., 1.))[0] == 0:
+        state = obs["state"]
+        checks["retained"] = tuple(
+            a for a in ARMS
+            if a not in getattr(primitives, "_uncertain_grips", {})
+            and np.array_equal(start[a], _joints(state, a))
+            and 0. <= _opening(state, a, default=math.nan) == spans[a][0] <= 1.
+            and spans[a][1] == _keep(primitives, state, a)
+        )
     issue = kin.pair_path_issue(start, target, spans, joint_feedback=measured, **checks)
     scene = checks.get("scene")
     if issue or not scene or not scene.get("_prior_bounds"):
@@ -664,8 +681,6 @@ def _path_issue(primitives, start, target, spans, **checks):
 
 def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.)):
     """Check the commanded segment, including retained support and jaw targets."""
-    if not _has_scene(scene) and contact is None:
-        return None
     actual = {a: _joints(state, a) for a in ARMS}
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
     return _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
@@ -722,10 +737,11 @@ def wait(primitives, steps=1, *, scene=None, loaded_arms=()):
     watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms))
     while used < steps and not _spent(status):
         primitives._check_cancelled()
-        issue = _observed_issue(primitives, state, joints, grips, scene)
-        if issue:
-            return dict(error=str(issue), reason=str(issue), blocked=True, steps_used=used,
-                        **_collision(issue))
+        if _needs_sweep(state, scene):
+            issue = _observed_issue(primitives, state, joints, grips, scene)
+            if issue:
+                return dict(error=str(issue), reason=str(issue), blocked=True, steps_used=used,
+                            **_collision(issue))
         state, status = _act(primitives, state, joints, grips, acting=())
         used += 1
         if not _spent(status) and (reason := _retention_issue(watch, state, used)):
@@ -1066,7 +1082,7 @@ def move_pose(
         window = _settle_progress(_segment(i, len(ways)), contact, origin, state, joints)
         return _observed_issue(primitives, state, joints, commands(), scene, contact, window)
 
-    guarded = _has_scene(scene) or contact is not None
+    guarded = _needs_sweep(state, scene, contact)
     if guarded:
         start = {a: _joints(state, a) for a in ARMS}
         paths = {a: [q] for a, q in _joint_targets(primitives, state, acting=(arm,)).items()}
@@ -1261,7 +1277,7 @@ def grip(
     watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms), exclude={arm})
     for _ in range(GRIP_MAX_ACTIONS):
         primitives._check_cancelled()
-        if _has_scene(scene) or contact is not None:
+        if _needs_sweep(state, scene, contact):
             targets = {a: command if a == arm else _keep(primitives, state, a) for a in ARMS}
             issue = _observed_issue(primitives, state, joints, targets, scene, contact)
             if issue:
