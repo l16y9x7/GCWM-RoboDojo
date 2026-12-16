@@ -176,7 +176,8 @@ def test_core_api_notes_follow_the_live_signatures():
     assert 'result["feasible"] and result["predicted_reached"]' in blocks["preview_both"]
     assert 'result["routes"][i]' in blocks["preview_routes"] and "zero-based" in blocks["preview_routes"]
     assert all(key in blocks["preview_layouts"] for key in (
-        "First omit `shifts_xy`", "pickup=dict(name=part, xyz=grasp_tcp, gap_mm=held_width)",
+        "First omit `shifts_xy`", "pickup=dict(name=part, xyz=grasp_tcp, held_span_mm=held_width)",
+        "baseline_feasible", "passing_shift_indices",
         "last_n", "layouts[0]", "passing_indices", "coverage", "head.px_per_cm", "relocation"))
     assert "result.reason or result.ik_error" in blocks["move_to"]
     assert "also_frame=[far_edge_xyz]" in blocks["contact_view"]

@@ -50,9 +50,10 @@ def _pick_issue(state, arm, pose, box, opening, grasp=None):
         span = abs(along[1] - along[0]) * 1000
         error = 2 * grasp["error_mm"]
         if abs(span - gap_mm) > error + 1e-8:
-            return (f"Held gap_mm={gap_mm:.2f} conflicts with pad contacts spanning "
+            return (f"held_span_mm={gap_mm:.2f} conflicts with pad contacts spanning "
                     f"{span:.2f} ± {error:.2f} mm along the closing axis. "
-                    "Use the expected held span. Keep the larger entry gap on the approach.")
+                    "Use the expected held span. Set the wider entry gap via "
+                    "entry_gap_mm on the approach.")
         if np.any(abs(marks - box["center"]) > limit):
             return "Measured pad contacts lie outside the protected pickup box. Recheck the marks and box."
         pads = marks + (np.sign(along) * (gap_mm / 2000) - along)[:, None] * axis

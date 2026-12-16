@@ -153,9 +153,11 @@ class PreviewSearch:
                     # Keep the model's mm unit while using validated, serializable poses.
                     for segment, source in zip(self.feasible_route, submitted[index]):
                         for arm in ("left", "right"):
-                            if source[arm].get("gap_mm") is not None:
-                                segment[arm].pop("opening", None)
-                                segment[arm]["gap_mm"] = float(source[arm]["gap_mm"])
+                            for field in ("entry_gap_mm", "gap_mm"):
+                                if source[arm].get(field) is not None:
+                                    segment[arm].pop("opening", None)
+                                    segment[arm][field] = float(source[arm][field])
+                                    break
                 continue
             self.last_failure = {
                 k: deepcopy(result[k]) for k in ("failed_segment", "reason", "collision") if k in result

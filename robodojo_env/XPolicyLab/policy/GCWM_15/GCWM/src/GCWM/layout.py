@@ -69,11 +69,12 @@ def layout_routes(route, offsets, last_n, arm):
 
 def layout_pickup(pickup, support, scene, steps, last_n, arm):
     """Normalize an optional transport hypothesis without changing live load state."""
-    from .gripper import opening_for_gap
+    from .gripper import held_width_mm, opening_for_gap
     from .robodojo import _floats
 
-    if not isinstance(pickup, dict) or set(pickup) != {"name", "xyz", "gap_mm"}:
-        raise ValueError("Use pickup=dict(name=protected_part, xyz=grasp_tcp, gap_mm=held_width)")
+    if not isinstance(pickup, dict) or set(pickup) - {"held_span_mm", "gap_mm"} != {"name", "xyz"}:
+        raise ValueError("Use pickup=dict(name=part, xyz=grasp_tcp, held_span_mm=held_width)")
+    width = held_width_mm(held_span_mm=pickup.get("held_span_mm"), gap_mm=pickup.get("gap_mm"))
     name = pickup["name"]
     if not isinstance(name, str) or name == support or name not in scene["obstacles"]:
         raise ValueError("Protect the pickup object separately from the support first")
@@ -103,7 +104,7 @@ def layout_pickup(pickup, support, scene, steps, last_n, arm):
     if any(abs(x - c) > length / 2 + box["margin"] + .01
            for x, c, length in zip(xyz, box["center"], box["size"], strict=True)):
         raise ValueError("The pickup grasp point is outside the protected object's grasp region")
-    return dict(name=name, xyz=xyz, arm=side, opening=opening_for_gap(pickup["gap_mm"]))
+    return dict(name=name, xyz=xyz, arm=side, opening=opening_for_gap(width))
 
 
 def layout_report(support, result, scene, fixed_segments, pickup=None):
@@ -123,15 +124,27 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
         for row in layouts:
             row["sweep"]["scope"] = "table edges only"
     # The current position needs no relocation. Adjacent padded boxes can overlap.
-    usable = [i for i, row in enumerate(layouts)
-              if (i == 0 or row["sweep"]["clear"])
-              and row["route"]["feasible"] and row["route"]["predicted_reached"]]
+    # Report the combined geometric result on the row, without changing the
+    # individual route and sweep diagnostics or authorizing a physical move.
+    usable = []
+    for i, row in enumerate(layouts):
+        path = row["route"]
+        passed = bool((i == 0 or row["sweep"]["clear"])
+                      and path["feasible"] and path["predicted_reached"])
+        row["candidate_feasible"] = passed
+        row["shift_feasible"] = i != 0 and passed
+        if passed:
+            usable.append(i)
+    shifts = [i for i in usable if i != 0]
+    baseline = 0 in usable
     if slide:
         advice = ("Index 0 is stationary. Only passing shifts can be tested. Verify actual travel."
-                  if any(usable) else "No slide passes. Check the shifted sweep, path and finger contact.")
-    elif len(layouts) == 1 and 0 in usable:
+                  if shifts else "No slide passes. Check the shifted sweep, path and finger contact.")
+    elif len(layouts) == 1 and baseline:
         advice = "Route passes with the support stationary. No slide was tested."
-    elif 0 in usable:
+    elif baseline and not shifts:
+        advice = "Only the stationary route passes. No tested shift clears both sweep and route."
+    elif baseline:
         advice = "Current route passes for the modelled scene. Check access and visibility."
     elif usable:
         advice = ("Only shifted work routes pass. Check relocation before adding a transfer. "
@@ -147,5 +160,6 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
         advice += " From current hands without a payload box. Include the pickup exit to compare transport."
     if pickup:
         advice += " Transport starts at the exit. Verify pickup and clearance to that pose separately."
-    return dict(support=support, coverage=coverage, layouts=layouts, passing_indices=usable,
-                relocation_verified=False, advice=advice)
+    return dict(support=support, baseline_feasible=baseline, any_shift_feasible=bool(shifts),
+                passing_shift_indices=shifts, passing_indices=usable, relocation_verified=False,
+                coverage=coverage, layouts=layouts, advice=advice)

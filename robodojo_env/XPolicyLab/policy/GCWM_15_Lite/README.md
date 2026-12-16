@@ -1,6 +1,8 @@
 # GCWM_15_Lite
 
-Lite v125 沿用 v124 的固定提示和单模型规划，补充物体运动、支撑和松爪后的位置反馈。选择 `GCWM_15_Lite` 启动，保留同一提交的 [GCWM_15](../GCWM_15/) 与 Lite 两个相邻目录。两者共享内壁试移判断和腕图滑移监测，Lite 的自验和恢复流程按每局实例启用。
+Lite v125 保留单模型规划，补充物体运动、支撑和松爪后的位置反馈。选择 `GCWM_15_Lite` 启动，保留同一提交的 [GCWM_15](../GCWM_15/) 与 Lite 两个相邻目录。两者共享内壁试移判断和腕图滑移监测，Lite 的自验和恢复流程按每局实例启用。
+
+12 月 17 日的 v125 修复更新了提示与回包。入位用 `entry_gap_mm`，搬运预检用 `held_span_mm`。布局按 `passing_shift_indices` 判断具体位移，0 只指原位。插入用 `total_depth_m`，更改方案后按 `recovery` 重新核对。原有参数名仍可用。当前动作到位、接触核验、试松稳定与本次目标验收分别看 `tcp_reached`、`contact_verified`、`seating_confirmed` 和 `verify.check` 返回的 `accepted`。最后一项表示计划已接受本次结果，物体的实际状态仍需观测。
 
 ## 决策与执行
 

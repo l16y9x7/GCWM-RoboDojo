@@ -37,8 +37,17 @@ plan.set_next(mid)
 Reuse IDs and nonempty refs. For prerequisites add
 `before=mid, critical=False` to plan.add_milestone.
 After motion, wait for a new view before observe.
-Confirm with `verify.check(mid, ok=True, evidence=observed_result_text)`.
-Use ok=False if lost. Select the next goal with plan.set_next.
+Check the object after release and retreat. For specified gaps, use current
+measurements with uncertainty. Report loss with ok=False.
+
+```python
+v = verify.check(mid, ok=observed_success, evidence=observed_result_text)
+if v["accepted"]:
+    plan.set_next(next_id)  # if another goal remains
+else:
+    print(v)  # stop here and resolve the failed check
+```
+
 Use `finish` when all required outcomes hold, including final hand states.
 If progress is impossible, use `give_up` with the blocker and a clear home path.
 
@@ -71,6 +80,7 @@ segment. body is "gripper" or "payload".
 Rank equivalent free-space moves with unchanged grip. If using preview_both,
 run the first acceptable move with feasible and predicted_reached in the
 same cell. Chain only while `r.reached and not (r.blocked or r.truncated)`.
+reached covers arm execution only. Check the object's motion separately.
 Stop before contact, on slip or doubt. Report partial progress and failures.
 End the cell when you need new images."""
 
@@ -82,8 +92,9 @@ For separate goals use
 
 - Slide when the object can stay on its support. Push from the near side or pull
   from the far edge. Keep it protected. Check the sweep with
-  `robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])` and the hand
-  with preview_both. Once touching, use contact=dict(arm=arm, obstacle=name,
+  `s=robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])`. Require
+  `1 in s["passing_shift_indices"]` for that shift and preview_both for the hand.
+  Once touching, use contact=dict(arm=arm, obstacle=name,
   body="gripper", start=0). Test up to 20 mm level with path="line", fixed wrist
   and robo.KEEP. Check motion.slide for travel and rotation before continuing.
 - Grasp with clearance on both sides. For a sized grasp, give the final approach
@@ -101,8 +112,9 @@ For separate goals use
   release, withdraw). Inspect after close. Give evidence of receiver support at release.
 - Insert with `robo.insert` for an axial fit. Register held_tip and match each tip
   to its entrance in two current views after every adjustment. Use views for one
-  pair or paired_views for several. Direction points inward. Depth is total from
-  the entrance. Fresh aligned measurements suffice unless contact_check is requested.
+  pair or paired_views for several. Direction points inward. Follow recovery
+  if blocked. Keep the checked plan unchanged. Before full release, verify
+  seating under reduced grip. Contact alone cannot prove support.
 - Home with `robo.home` to return to initial joints while keeping grip commands."""
 
 API_HELP = """\
@@ -130,12 +142,12 @@ API_COMMENTS = {
     "unprotect": "Remove a registered world box.",
     "payload": "Attach a load box in gripper coordinates.",
     "clear_payload": "Remove the load model after release.",
-    "move_to": "Move one arm to a world pose.",
+    "move_to": "Move the pad midpoint. OPEN with entry_gap_mm sets approach clearance.",
     "hold": "Assign or end a supporting grip.",
     "preview_both": "Check one paired move without executing it.",
     "preview_focus": "Label upcoming previews by target and purpose.",
     "preview_history": "Recall prior route checks and blockers.",
-    "preview_layouts": "Compare reach before and after moving a support.",
+    "preview_layouts": "Index 0 is baseline. passing_shift_indices lists feasible shifts from 1.",
     "preview_routes": ("Check 1–4 routes of 1–4 segments. First pass sets selected_index and "
                        "next_move (first segment), else None."),
     "move_both": "Pair arm commands. Use dict(hold=True) to stay still. KEEP needs xyz.",
@@ -147,11 +159,11 @@ API_COMMENTS = {
     "observe": ('Record changes with a delivered camera name and optional pair, '
                 'e.g. evidence="cam_head", relation=("near", dest).'),
     "memory": "Read object history or register a measured position.",
-    "preview_transport": "Check pickup through retreat and optional next approach. Geometry only.",
+    "preview_transport": "Geometry only. held_span_mm is width after closure. Use wider entry_gap_mm on approach.",
     "payload_world": "Attach a load box given in world coordinates.",
     "grasp_check": "Check pads before closure. Confirm the grip after closing.",
     "held_tip": "Register, predict or clear a held tip.",
-    "contact_check": "Check visible contact before insertion or release.",
+    "contact_check": "ready checks marks. seating_confirmed is True, False or None (unknown).",
     "contact_view": "Plan a free wrist’s viewpoint without moving.",
     "intrinsics": "Read image dimensions and camera intrinsics.",
     "project": "Map world points to image pixels.",
@@ -160,7 +172,7 @@ API_COMMENTS = {
     "approach_gap": "Measure axial gap, lateral offset and uncertainty.",
     "check_projection": "Compare projected and observed pixels.",
     "inspect_views": "Combine delivered views into a single sheet.",
-    "insert": "Preview or execute an insertion stroke or alignment correction.",
+    "insert": "Preview or insert. total_depth_m is measured from the entrance, never an increment.",
 }
 
 

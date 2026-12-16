@@ -656,7 +656,7 @@ class SceneMemory:
                     "Custom fit: robo.memory(name, center_xyz=xyz, step=step, cameras=[...], "
                     "error_mm=err). Bind box parts with proxies=[...]. Before a difficult pickup "
                     "compare loaded reach and the other hand's clearance via robo.preview_transport("
-                    "name, arm, gap_mm=..., approach=..., carry=..., retreat=None) with preview_routes "
+                    "name, arm, held_span_mm=..., approach=..., carry=..., retreat=None) with preview_routes "
                     "segments to a staging pose. Supply retreat to test release and exit. When "
                     "clearing a path, include next_approach for either hand. Geometry only."
                 )
@@ -1048,8 +1048,8 @@ class SceneMemory:
             self._notices["pickup"] = dict(
                 entity=oid, arm=arm,
                 next=f"If carrying, test loaded reach before closing: robo.preview_transport("
-                     f"{name!r}, {arm!r}, gap_mm=held_span_mm, approach=..., carry=..., retreat=None). "
-                     "Set the wider entry gap on approach. "
+                     f"{name!r}, {arm!r}, held_span_mm=width_mm, approach=..., carry=..., retreat=None). "
+                     "Set a wider entry_gap_mm on approach. "
                      "Include the other hand's clearance. Plan support and exit separately.",
             )
             if any("xyz" in follow.get(arm, {}) for follow in route[i + 1:]):

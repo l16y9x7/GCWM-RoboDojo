@@ -328,10 +328,14 @@ HARNESS_FILES = {
             # Both methods still accept the old observation keyword for saved scripts.
             # Evidence is the only verification text returned to the model.
             def check(self, milestone, *, ok, evidence, panels=None, observation=""):
-                """Submit observed evidence for milestone approval, or report a regression with ok=False."""
+                """Submit object evidence. Only accepted=True confirms a new completion.
+
+                On refusal read acceptance.reason and acceptance.next_check. ok=False reports loss.
+                A duplicate check leaves the completed plan alone without a new verdict.
+                """
                 if not isinstance(ok, bool):
                     raise TypeError("ok must be a verified bool")
-                record = {"milestone": milestone, "ok": ok,
+                record = {"milestone": milestone, "ok": ok, "accepted": False,
                           "plan_status": "completed" if ok else "active",
                           "evidence": str(evidence)}
                 return self._append(record, capture=True, panels=panels)
@@ -444,7 +448,7 @@ HARNESS_FILES = {
                     if record.get("plan_status") == "completed" and item["status"] == "completed":
                         # Never attach an old approval to a new claim or a new image.
                         notice = {"milestone_id": item["id"], "status": "already_completed",
-                                  "plan_status": "completed", "ok": None,
+                                  "plan_status": "completed", "ok": None, "accepted": False,
                                   "reason": "No new review. Call plan.recheck first to reassess this outcome."}
                         previous = item.get("acceptance") or {}
                         if previous.get("step") is not None:
@@ -468,6 +472,12 @@ HARNESS_FILES = {
                             decision = record["acceptance"] = item["acceptance"]
                             record["ok"] = {"approved": True, "not_met": False,
                                             "insufficient_evidence": None}[decision["verdict"]]
+                            # Independent reviews are already returned once in milestone_reviews.
+                            if (record["ok"] is not True and decision.get("reason")
+                                    and decision.get("source") == "policy_self_check"):
+                                record["reason"] = decision["reason"]
+                        if "accepted" in record:
+                            record["accepted"] = record["ok"] is True and item["status"] == "completed"
                 elif isinstance(ref, int) or plan.get("milestones") or record.get("plan_status") == "completed":
                     raise KeyError(
                         f"Unknown milestone {ref!r}. Read plan.show(compact=True) and "
@@ -587,7 +597,9 @@ Changing target, evidence criteria or refs reopens the outcome for review.
 - `verify.check(mid, ok=True, evidence=claim, panels=panels)`
   Describe observations in `claim`. Panels are optional. `ok=True` requests review,
   `ok=False` reports failure or loss. Check `result["plan_status"] == "completed"`.
-  `result["ok"]` can be None.
+  `result["ok"]` can be None. Branch on `result["accepted"]` for a fresh success.
+  If refused, read the reason in `acceptance` before continuing. An already completed
+  target requires no new work unless disturbed.
 - `verify.recent(n=5)` returns recent checks.
 - `plan.recheck(ids, reason=reason)` selects the first reopened ID.
 - `plan.revise(mid, reason=reason, target=target, evidence=evidence, refs=refs)`

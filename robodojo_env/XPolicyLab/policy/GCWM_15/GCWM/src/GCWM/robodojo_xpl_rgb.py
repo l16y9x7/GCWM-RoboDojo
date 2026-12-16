@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
 from ._robot import motion_command
 from .grasp_geometry import grasp_issue, normalize_grasp
-from .gripper import OVERTRAVEL_MM, STROKE_MM, at_closed_stop, joint_gap_mm, opening_for_gap
+from .gripper import OVERTRAVEL_MM, STROKE_MM, at_closed_stop, held_width_mm, joint_gap_mm
 from .preview_search import preview_passed
 from .robodojo import (
     MOVE_TOL_MM,
@@ -454,22 +454,22 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._preapproaches.clear()
         return result
 
-    def preview_transport(self, name: str, arm: str, *, gap_mm, approach, carry, retreat,
-                          next_approach=None) -> dict:
+    def preview_transport(self, name: str, arm: str, *, held_span_mm=None, approach, carry, retreat,
+                          next_approach=None, gap_mm=None) -> dict:
         """Hypothetical transport of one protected box. Use preview_routes segments per phase.
 
         Pass retreat=None to check only through carry to a staging pose, without
-        assuming support or release. gap_mm is the expected held span between
-        contacts. Set any wider entry gap on the approach. Carry with KEEP to
-        placement and assume a full opening there. After retreat, next_approach
+        assuming support or release. Specify the expected held_span_mm between
+        contacts (legacy gap_mm). Set wider entry_gap_mm on the approach with OPEN.
+        Carry with KEEP to placement and assume a full opening there. After retreat, next_approach
         checks either hand's approach against the placed box, not a second pickup.
         Supply contact exceptions on the relevant segments.
         For a sized first waypoint supply grasp on the next KEEP entry. A passing
         chain shares its fit check with that exact waypoint only. Recheck the
         real grasp, support, release and contacts as you go.
         """
-        opening_for_gap(gap_mm)
-        kwargs = dict(object_name=name, arm=_arm(arm), gap_mm=float(gap_mm),
+        span = held_width_mm(held_span_mm=held_span_mm, gap_mm=gap_mm)
+        kwargs = dict(object_name=name, arm=_arm(arm), gap_mm=span,
                       approach=self._parse_route(approach)[0], carry=self._parse_route(carry)[0],
                       retreat=None if retreat is None else self._parse_route(retreat)[0],
                       next_approach=None if next_approach is None else self._parse_route(next_approach)[0])
@@ -527,10 +527,31 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._precision_release_arms,
         )
 
+    def _summary(self, tool, payload):
+        summary = super()._summary(tool, payload)
+        if tool == "preview_insert":
+            for key in ("geometry_feasible", "insert_ready", "action_allowed", "recovery"):
+                if key in payload:
+                    summary[key] = deepcopy(payload[key])
+        return summary
+
     def _readonly(self, tool, kwargs, **options):
         staged = []
         removed = None
-        check_contact = tool == "preview_insert" and kwargs.pop("_check_contact", False)
+        if tool == "preview_insert":
+            check_contact = kwargs.pop("_check_contact", False)
+
+            def review_insert(result):
+                if not preview_passed(result):
+                    result["action_allowed"] = False
+                elif check_contact:
+                    issue = self._require_contact_check(
+                        kwargs["arm"], "insert", preview=True, insert_feedback=result)
+                    if issue:
+                        result.update(geometry_feasible=True, insert_ready=False, feasible=False,
+                                      predicted_reached=False, approximate=False, reason=issue)
+
+            options["refine_result"] = review_insert
         transport = tool == "preview_transport"
         path_preview = tool in ("preview_both", "preview_routes", "preview_transport")
         if tool == "scene" and kwargs.get("op") == "clear_payload" and kwargs["arm"] in self._withdrawals:
@@ -553,11 +574,6 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
         revision = self._ledger.preview_history.geometry_version
         result = super()._readonly(tool, kwargs, **options)
-        # Resolve readiness before recording the route for memory or the audit.
-        if check_contact and preview_passed(result):
-            if issue := self._require_contact_check(kwargs["arm"], "insert", preview=True):
-                result.update(geometry_feasible=True, insert_ready=False, feasible=False,
-                              predicted_reached=False, approximate=False, reason=issue)
         if tool == "locate" and revision != self._ledger.preview_history.geometry_version:
             self._preapproaches.clear()
         if tool in ("hold", "pause_open") or (tool == "scene" and kwargs.get("op") != "scene"):
@@ -582,7 +598,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         issue = self._preview_release_issue(route, index)
                         if not issue and self._insert_corridors:
                             readiness = "insert_ready"
-                            issue = self._preview_insertion_issue(segment, index, starts)
+                            issue = self._preview_insertion_issue(segment, index, starts, preview)
                     if issue:
                         if preview_passed(preview):
                             preview["geometry_feasible"] = True
@@ -1874,7 +1890,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if step is None and camera is None and edges is None and not flat_support:
             if purpose == "release":
                 self._pause_open(arm)
-            return dict(status="awaiting_evidence", arm=arm, purpose=purpose, step=state.step)
+            return dict(status="awaiting_evidence", arm=arm, purpose=purpose, step=state.step,
+                        contact_verified=False, seating_confirmed=None,
+                        next="Mark the visible contact edges in current views and repeat contact_check.")
         if type(step) is not int or step != state.step:
             refuse("Use the current numbered action step")
         if (not isinstance(edges, dict) or not edges
@@ -1996,15 +2014,24 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             args["flat_support"] = True
         record = self._ledger.open("contact_check", args, stateful=False)
         record.ok = True
-        record.summary = dict(status="ready", arm=arm, purpose=purpose, step=step)
+        # Marks can match the contact region even if the fit moves under load.
+        # Only the seat review can resolve stability during partial unloading.
+        record.summary = dict(status="ready", arm=arm, purpose=purpose, step=step,
+                              contact_verified=True, seating_confirmed=None)
         if seat:
             record.summary["seat"] = seat
             if seat["status"] == "contradicted":
-                record.summary.update(status="needs_verification", reason=seat["reason"])
+                record.summary.update(status="needs_verification", seating_confirmed=False,
+                                      reason=seat["reason"])
+            elif seat["status"] == "confirmed":
+                record.summary["seating_confirmed"] = True
+        elif flat_support:
+            record.summary["next"] = "For a fit, verify alignment and seating depth separately."
         self._ledger.commit(record)
         return deepcopy(record.summary)
 
-    def _require_contact_check(self, arm, purpose, *, plain_open=True, preview=False, required_action=None):
+    def _require_contact_check(self, arm, purpose, *, plain_open=True, preview=False,
+                               required_action=None, insert_feedback=None):
         state = self._latest_state() if preview else self.state()
         step = state.step
         evidence = self._contact_evidence.get((arm, purpose))
@@ -2012,12 +2039,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         flat_allowed = purpose == "release" and plain_open and self._flat_support_allowed(arm, step)
         issue = None
         withdrawal_mm = None
+        change = self._changed_insert.get(arm) if purpose == "insert" else None
+        if change and change[:2] != (step, self._grasp_epoch()):
+            change = None
         if (not evidence or (evidence.step, evidence.epoch) != (step, self._grasp_epoch())
                 or not set(labels).issubset(evidence.marks)):
             issue = "Current contact evidence required"
-            if purpose == "insert" and (change := self._changed_insert.get(arm)):
-                if change[:2] == (step, self._grasp_epoch()):
-                    issue += ". " + change[2]
+            if change:
+                issue += ". " + change[2]
             # A fresh contact_check would abandon an ongoing verified exit.
             if purpose == "release" and plain_open:
                 withdrawal_mm = self._withdrawal_progress_mm(arm, state)
@@ -2044,8 +2073,20 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 issue = f"{required_action}. {issue}"
             error = ContactEvidenceRequired(arm, purpose, step, issue, flat_allowed=flat_allowed,
                                             withdrawal_mm=withdrawal_mm)
+            if purpose == "insert" and not required_action:
+                recovery = dict(action="contact_check", arm=arm, purpose=purpose, step=step,
+                                then="If ready, keep the previewed insertion plan unchanged.")
+                if corridor := self._insert_corridors.get(arm):
+                    recovery["new_total_depth_m"] = corridor.request.depth
+                if change:
+                    recovery["previous_total_depth_m"] = change[3]
+                error.recovery = recovery
+                error.action_allowed = False
+                if insert_feedback is not None:
+                    insert_feedback.update(action_allowed=False, recovery=recovery)
             if preview:
-                seat = self._release_supports.get(arm)
+                # Leaving an old seat precludes release, not a fresh insertion.
+                seat = self._release_supports.get(arm) if purpose == "release" else None
                 if seat and withdrawal_mm is None:
                     pose_issue = seat.pose_issue(state.arm(arm), self._held_points.get(arm))
                     if pose_issue:
@@ -2383,7 +2424,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     @motion_command
     def insert(
-        self, target, direction, depth: float, *, arm: str = "right",
+        self, target, direction, depth: float | None = None, *, total_depth_m: float | None = None,
+        arm: str = "right",
         tip_offset=None, plane_point=None, camera: str = "cam_head",
         min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003,
         preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.,
@@ -2398,7 +2440,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         For a single tip the checked entry_xyz of a stationary opening may be reused.
 
         tip_offset is the current world vector from TCP to the leading tip.
-        depth is measured inward from the entrance. Both grips and wrist attitude
+        Pass exactly one of total_depth_m or legacy depth. Both specify total
+        inward depth from the entrance, not extra travel. Both grips and wrist attitude
         are held. With preview=True, require both feasible and predicted_reached
         for the proposed correction or inward stroke. If misaligned,
         first move to align_xyz on a clear path. use_held_tip=True uses a registered
@@ -2423,6 +2466,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         the object relative to the entrance before easing the grip. Verify that
         it stays seated under its own support before withdrawing.
         """
+        if (depth is None) == (total_depth_m is None):
+            raise ValueError("Pass exactly one of total_depth_m or depth from the entrance")
+        depth = total_depth_m if total_depth_m is not None else depth
         arm = _arm(arm)
         vector = _floats(direction, 3, "direction")
         length = math.hypot(*vector)
@@ -2547,7 +2593,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 now = state.step, self._grasp_epoch()
                 if ((witness and (witness.step, witness.epoch) == now)
                         or (previous and previous[:2] == now)):
-                    self._changed_insert[arm] = (*now, changed_plan(old, path, measured=measurements is not None))
+                    reason = changed_plan(old, path, measured=measurements is not None)
+                    self._changed_insert[arm] = (*now, reason, old.depth)
                 self._seat_probes.pop(arm, None)
             self._forget_contact_evidence(arm)
 
@@ -2577,7 +2624,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if arm in self._insert_pairs or arm in self._slipped_grasps or arm in self._alignment:
             return f"Use robo.insert to verify the {arm} tip and mating features before advancing"
 
-    def _preview_insertion_issue(self, segment, index, starts):
+    def _preview_insertion_issue(self, segment, index, starts, feedback):
         from .hosts import robodojo_kinematics as kin
 
         for arm, path in self._insert_corridors.items():
@@ -2596,7 +2643,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 return issue
             if index:
                 return f"Stop before advancing the {arm} hand. Use robo.contact_check at the new endpoint."
-            if issue := self._require_contact_check(arm, "insert", preview=True):
+            if issue := self._require_contact_check(
+                    arm, "insert", preview=True, insert_feedback=feedback):
                 return issue
 
     def _check_insertion_path(self, specs):
@@ -2660,7 +2708,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if not preview:
             self._ledger.pause_motion("insert", reason)
         result = dict(primitive="insert", preview=preview, status="needs_verification",
-                      feasible=False, predicted_reached=False, reached=False,
+                      feasible=False, predicted_reached=False, reached=False, action_allowed=False,
                       steps_used=0, reason=reason)
         return self._audit_preview("preview_insert", result) if preview else result
 

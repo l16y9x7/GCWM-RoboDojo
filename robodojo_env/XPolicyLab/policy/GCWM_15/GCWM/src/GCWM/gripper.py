@@ -11,14 +11,29 @@ OFFICIAL_CLOSED_OFFSET_MM = 2.3
 OFFICIAL_CLOSED_SCALE_MM = 109.1
 
 
-def opening_for_gap(gap_mm):
+def _checked_gap(gap_mm, field):
     try:
         gap = float(gap_mm)
     except (TypeError, ValueError) as exc:
-        raise ValueError("gap_mm must be a number in (0, 88]") from exc
+        raise ValueError(f"{field} must be a number in (0, 88]") from exc
     if isinstance(gap_mm, bool) or not 0 < gap <= MAX_GAP_MM:
-        raise ValueError("gap_mm must be in (0, 88]. Use CLOSE to squeeze.")
-    return (gap + OVERTRAVEL_MM) / STROKE_MM
+        raise ValueError(f"{field} must be in (0, 88]. Use CLOSE to squeeze.")
+    return gap
+
+
+def opening_for_gap(gap_mm, *, field="gap_mm"):
+    return (_checked_gap(gap_mm, field) + OVERTRAVEL_MM) / STROKE_MM
+
+
+def held_width_mm(*, held_span_mm=None, gap_mm=None):
+    """Resolve the width between pad contacts for a hypothetical pickup."""
+    if held_span_mm is not None and gap_mm is not None:
+        raise ValueError("Specify held_span_mm or legacy gap_mm, not both")
+    if held_span_mm is None and gap_mm is None:
+        raise ValueError("Specify held_span_mm between contacts (legacy gap_mm)")
+    if held_span_mm is not None:
+        return _checked_gap(held_span_mm, "held_span_mm")
+    return _checked_gap(gap_mm, "gap_mm")
 
 
 def joint_gap_mm(opening):

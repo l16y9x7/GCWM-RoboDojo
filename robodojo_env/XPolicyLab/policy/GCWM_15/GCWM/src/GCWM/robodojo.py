@@ -164,6 +164,11 @@ class Move:
     reason: str | None = None
     collision: dict | None = None
 
+    @property
+    def tcp_reached(self) -> bool:
+        """Pad midpoint and wrist pose reached. This says nothing about the object."""
+        return self.reached
+
 
 @dataclass(frozen=True)
 class Home:
@@ -229,6 +234,12 @@ class DualMove:
     truncated: bool
     reason: str | None
     collision: dict | None = None
+
+    @property
+    def tcp_reached(self) -> bool | None:
+        """Check only requested arm poses. None when there are no pose results."""
+        poses = [side for side in (self.left, self.right) if isinstance(side, Move)]
+        return all(side.tcp_reached for side in poses) if poses else None
 
 
 class _PreviewResult(dict):
@@ -410,7 +421,7 @@ def _move_tolerances(
 
 
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
-               speed=1.0, opening=None, gap_mm=None, grasp=None,
+               speed=1.0, opening=None, entry_gap_mm=None, gap_mm=None, grasp=None,
                position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
@@ -430,8 +441,8 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
         spec["position_tol_mm"] = position_tol_mm
     if angle_tol_deg != MOVE_TOL_DEG:
         spec["angle_tol_deg"] = angle_tol_deg
-    if opening is not None or gap_mm is not None:
-        spec.update(_grip_args(gripper, opening, gap_mm=gap_mm))
+    if opening is not None or entry_gap_mm is not None or gap_mm is not None:
+        spec.update(_grip_args(gripper, opening, entry_gap_mm=entry_gap_mm, gap_mm=gap_mm))
     for name, value in (("pitch", pitch), ("yaw", yaw), ("roll", roll)):
         angle = _angle(value, name)
         if angle is not None:
@@ -439,13 +450,16 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
     return spec
 
 
-def _grip_args(gripper, opening=None, *, gap_mm=None) -> dict:
+def _grip_args(gripper, opening=None, *, entry_gap_mm=None, gap_mm=None) -> dict:
+    if entry_gap_mm is not None and gap_mm is not None:
+        raise ValueError("Specify entry_gap_mm or legacy gap_mm, not both")
     command = _command(gripper, allow_keep=False)
     spec = {"gripper": command}
-    if gap_mm is not None:
+    if entry_gap_mm is not None or gap_mm is not None:
+        field = "entry_gap_mm" if entry_gap_mm is not None else "gap_mm"
         if opening is not None or command != -1:
-            raise ValueError("Use gap_mm with robo.OPEN and omit opening")
-        opening = opening_for_gap(gap_mm)
+            raise ValueError(f"Use {field} with robo.OPEN and omit opening")
+        opening = opening_for_gap(entry_gap_mm if entry_gap_mm is not None else gap_mm, field=field)
     if opening is not None:
         try:
             fraction = float(opening)
@@ -1024,6 +1038,7 @@ class RobodojoRobot(RobotBase):
         *,
         speed: float = 1.0,
         opening: float | None = None,
+        entry_gap_mm: float | None = None,
         gap_mm: float | None = None,
         contact: dict | None = None,
         position_tol_mm: float = MOVE_TOL_MM,
@@ -1057,7 +1072,8 @@ class RobodojoRobot(RobotBase):
                 point does not follow a line: not near objects).
             speed: 0.05 to 1 (normal). Half speed uses about twice as many
                 motion steps along the same path. Gripper timing is unchanged.
-            gap_mm: desired total finger gap in (0, 88] mm with gripper=robo.OPEN.
+            entry_gap_mm: total jaw clearance on entry in (0, 88] mm with gripper=robo.OPEN.
+            gap_mm: legacy alias for entry_gap_mm. Use only one name.
             opening: alternative raw command fraction in (0, 1].
             contact: one intentional contact pair for this path. See scene().
             grasp: on final entry, two opposing load-bearing contacts in world metres,
@@ -1072,7 +1088,8 @@ class RobodojoRobot(RobotBase):
         """
         arm = _arm(arm)
         kwargs = dict(arm=arm, **_move_args(
-            xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening, gap_mm=gap_mm,
+            xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening,
+            entry_gap_mm=entry_gap_mm, gap_mm=gap_mm,
             position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg, grasp=grasp,
         ))
         if contact is not None:
@@ -1127,8 +1144,9 @@ class RobodojoRobot(RobotBase):
         Pass [] or () to check only the current position, without a slide.
 
         Before taking a part, protect it and use pickup=dict(name=part, xyz=grasp_tcp,
-        gap_mm=held_width). The support sweep includes the stationary part. The first
-        fixed segment is then a post-lift reference pose with the grasp orientation
+        held_span_mm=held_width). Legacy gap_mm is accepted instead. The support
+        sweep includes the stationary part. The first fixed segment is then a
+        post-lift reference pose with the grasp orientation
         (explicit pitch and yaw, roll defaults to zero). Only the exit pose and the
         subsequent transport are checked. Pickup and travel to that exit are unverified.
         The world box becomes a conservative TCP-local load for this comparison only.
@@ -1262,7 +1280,7 @@ class RobodojoRobot(RobotBase):
                   milestones: dict[str, int] | None = None) -> DualMove:
         """Run two commands together. Each side takes move_to arguments (including
         its own speed, position_tol_mm and angle_tol_deg, omit arm),
-        a gripper command with optional gap_mm,
+        a gripper command with optional entry_gap_mm (legacy gap_mm),
         or dict(hold=True) to preserve joints and squeeze
         (that side returns None).
         Both start together. A gripper command on a move applies from the

@@ -68,11 +68,12 @@ refusals too. Match stationary features in order using original top-left
 ### robo.move_to
   Args  `xyz` sets pad midpoint (m). Omit `pitch`, `yaw` and `roll` (degrees) for translation at the current orientation. Use `path="line"` near contact. `"auto"` may use a joint swing. Use `"joint"` only in clear space. Lower `speed` (0.05–1) adds steps. Tolerances only tighten 10 mm and 5°.
     With both hands loaded, single turns ≥45° are blocked. For required alignment or tilt, free a hand first or verify support between stages. Never split camera turns.
-  Returns  Check `.reached`. On miss read `result.reason or result.ik_error`, `.dist_to_target_m`, `.orientation_error_deg`.
+  Returns  Check `.reached` (also `.tcp_reached`) for the requested wrist pose. On miss read `result.reason or result.ik_error`, `.dist_to_target_m`, `.orientation_error_deg`. Verify object travel against a stationary feature before inferring a successful push or carry.
 
 ### robo.move_both
   Args  Each side takes a `move_to` dict without `arm` or `contact`, `dict(hold=True)` to stay still or `dict(gripper=gripper)` for OPEN/CLOSE only. Share `contact`. Only execution takes `milestones`.
   Returns  Check `.reached`, `.left` and `.right` (Move, Gripper or None on hold or rejection), `.reason` and `.steps_used`.
+    `.tcp_reached` covers only sides with a Move result and is None without one. For a simultaneous grip change, inspect that hand's opening and object contact separately. Stop a chain on a block, truncation, slip or unexpected endpoint.
 
 ### robo.set_gripper
   Args  `robo.CLOSE` or `robo.OPEN` in place. OPEN takes `gap_mm` in (0, 88] or `opening` in (0, 1]. Omit both to open completely.
@@ -86,6 +87,7 @@ refusals too. Match stationary features in order using original top-left
   Args  At `step=s` mark each entrance (`purpose="insert"`) or support edge (`purpose="release"`) for the working arm in distinct original pixels. Use `edges={name: (row, col)}` with one camera or `{name: camera}` matching every edge.
     For ordinary flat release in place only, use `flat_support=True` and at least two visible support edges including the far edge. For fits and handoffs verify every required contact.
   Returns  Require `result["status"] == "ready"` and visual confirmation. Any motion invalidates the check.
+    `contact_verified` means the visible marks passed. For a fit, inspect `seating_confirmed` separately. True means relative contact stayed stable in the measured view during partial unloading. False means it shifted. None leaves support unresolved, including when seat review is unavailable. Keep the working wrist still and check the load against its support from the same fixed view before and after easing the grip. Recheck the final pose after release.
 
 ## Path checks
 
@@ -124,15 +126,16 @@ refusals too. Match stationary features in order using original top-left
 
 ### robo.preview_layouts
   Args  Protected support name and one original `preview_routes` route. First omit `shifts_xy` for nearer and centred options, then try 1–3 nonzero (dx,dy) shifts (m) if needed. Only the last segment follows the support unless `last_n` is set. Select `arm` if both move.
-    Before pickup use `robo.preview_layouts(base, [exit_pose, approach], pickup=dict(name=part, xyz=grasp_tcp, gap_mm=held_width))`. Give pre-lift world TCP and held gap (mm). The part stays protected during the sweep and becomes a temporary load for transport. Start with a clear exit at grasp orientation, other arm held. Omit grip commands. Without `pickup` start at current hands.
-  Returns  `layouts[0]` is current. `passing_indices` require a passing route and clear straight box sweep for shifts. Read `coverage`, `route`, `sweep` and `head.px_per_cm` (scale only). Verify relocation, pickup through exit, visibility and stability separately.
+    Before pickup use `robo.preview_layouts(base, [exit_pose, approach], pickup=dict(name=part, xyz=grasp_tcp, held_span_mm=held_width))`. Give pre-lift world TCP and held gap (mm). The part stays protected during the sweep and becomes a temporary load for transport. Start with a clear exit at grasp orientation, other arm held. Omit grip commands. Without `pickup` start at current hands.
+  Returns  `layouts[0]` is current. `baseline_feasible` covers only this route. `passing_indices` may contain 0 alone. For `shifts_xy[j]` require `j + 1 in result["passing_shift_indices"]` (passing route and clear straight box sweep). Read `coverage`, `route`, `sweep` and `head.px_per_cm` (scale only). Verify relocation, pickup through exit, visibility and stability separately.
 
 ### Grasp
 
-With `robo.OPEN`, set `gap_mm` ≥
+On a moving approach with `robo.OPEN`, set `entry_gap_mm` ≥
 `upper_width + 2 * (centering_error + clearance_per_side)` in millimetres.
 If it exceeds 88 mm between pads (44 mm travel per finger), change grasp.
 Raw opening depends on the controller.
+Use `held_span_mm` for the expected distance between opposing contacts after closure in a transport or layout preview. With a tapered object this can be smaller than the widest cross-section on entry. Put the wider opening on the approach waypoint. Each accepts legacy `gap_mm` in its own scope. Supply only one spelling per field.
 
 ### robo.grasp_check
   Args  At `step=s` give `pads=(first_pad_text, second_pad_text)` with distinct descriptions, `depth` as overlap text and one camera or two in pad order. Set `aligned=True` only with clear contacts. Use `cancel=True` alone to abandon.
@@ -156,11 +159,12 @@ within the tightest clearance. After slip or regrasp, clear and register the tip
   Returns  `xyz` and world `tip_offset` measured or predicted (no views). Remeasure on `unknown`.
 
 ### robo.insert
-  Args  `target` is entrance xyz or text. `direction` points inward in world axes. Text needs two views or `plane_point=[x, y, z]` on entrance plane (m, normal `direction`). `depth` is total depth from the entrance (m).
+  Args  `target` is entrance xyz or text. `direction` points inward in world axes. Text needs two views or `plane_point=[x, y, z]` on entrance plane (m, normal `direction`). Use `total_depth_m` or legacy `depth` for total depth from the entrance (m). Do not add the previous stroke.
     Give world TCP-to-tip `tip_offset` or `use_held_tip=True`. For measured strokes register the tip, omit both and use `step=s` with 2+ views per pair. `refine` follows `approach_gap`.
     Use `views[camera]=[tip_rc, entrance_rc]` or for multiple pairs `paired_views={name: {cam: [tips[name][cam], entries[name][cam]] for cam in cameras} for name in required_pairs}`. Match `contact_check` names and target the reference entrance.
     Require `lateral_offset_m + lateral_error_m <= tolerance` for each pair. Reference also needs `error_m < depth` and `error_m < gap_m + depth`.
   Returns  Check `reason` and `next_action` on refusal. For `align` or `retreat` check `correction_reached` and remeasure all pairs. For `advance` or direct strokes check `reached`.
+    If `action_allowed=False`, keep the grip. For `recovery.action="contact_check"`, compare `previous_total_depth_m` and `new_total_depth_m` when present. Preview the final parameters, confirm the requested marks for that arm and step, then reuse those exact parameters. Scanning other depths can invalidate the new evidence.
 
 ### robo.home
   Args  Select one arm or `"both"`. `avoid=[(min_xyz, max_xyz), ...]` adds boxes for this call only.

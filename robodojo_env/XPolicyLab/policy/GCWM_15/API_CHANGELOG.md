@@ -1,10 +1,14 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-16 · Lite v124 / 共享执行层 v122 及后续修复 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-17 · Lite v125 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
 历史按开发日志、仓库提交和现有测试回填。版本指可核对的行为记录，不推断首次引入日期。缺少可追溯版本的条目标注为基线。当前签名包含兼容入口，工具参数后的 `?` 表示可选。点击测试名可打开对应文件，按名称搜索可定位用例。
+
+## GCWM_15_Lite v125 · 2026-12-17 · Bug 修复
+
+明确动作参数与物体结果，保留旧脚本和单模型运行方式。按接口查看下方修复及回归用例。
 
 ## GCWM_15_Lite v125 · 2026-12-16 · 动作结果与恢复
 
@@ -114,7 +118,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.preview_transport`
 
-`robo.preview_transport(name: str, arm: str, *, gap_mm, approach, carry, retreat, next_approach=None) -> dict`
+`robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat, next_approach=None, gap_mm=None) -> dict`
+
+- **2026-12-17 · v125 修复**　旧 `gap_mm` 容易混淆入位和抓持。`held_span_mm` 指接触点间距，接近段独立指定更宽的 `entry_gap_mm`。兼容原名，禁止同层重复指定。见 [`test_transport_aliases_reuse_exact_entry_across_spellings`](GCWM/tests/test_v125_gap_aliases.py)、[`test_held_span_cannot_replace_entry_clearance_or_change_evidence`](GCWM/tests/test_v125_gap_aliases.py)。
 
 - **2026-12-16 · v122 迭代 17**　同一手在同一物理与几何状态下，若先前接近被另一活动目标挡住，之后搬运通过但没有验下一次接近，图谱在工具回包中提示一次，避免模型筛选打印字段时丢掉检查范围。只提醒，不授予动作权限。见 [`test_followup_notice_requires_current_related_blocker`](GCWM/tests/test_strategy_memory.py)。
 
@@ -274,7 +280,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.move_to`
 
-`robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+`robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+
+- **2026-12-17 · v125 修复**　入位总夹距可写 `entry_gap_mm`。保留原有开度范围和碰撞检查。`tcp_reached` 与 `reached` 同义，仅描述腕姿和位置。见 [`test_gap_aliases_reject_invalid_mm_before_preview_or_motion`](GCWM/tests/test_v125_gap_aliases.py)、[`test_conflicting_jaw_requests_never_dispatch`](GCWM/tests/test_v125_gap_aliases.py)。
 
 - **2026-12-16 · v125**　闭合双指深入保护盒时，向外水平运动可能勾住内壁，按短试移和跟随检查处理。明确的外沿撤手继续放行。见 [`test_closed_outer_edge_withdrawal_needs_no_trial`](GCWM/tests/test_slide_contact.py)。
 
@@ -320,6 +328,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_both`
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
+
+- **2026-12-17 · v125 修复**　两侧均可用 `entry_gap_mm`。`tcp_reached` 仅汇总有 Move 回包的手，无位姿回包返回 None。夹爪、物体结果与整段执行状态仍分开读。见 [`test_arm_arrival_is_separate_from_gripper_and_object_outcomes`](GCWM/tests/test_v125_decision_contract.py)。
 
 - **2026-12-16 · v125**　内壁外拉试移后需要跟随证据。可沿原路径短退，不能越过入口或穿过对面。Lite 同步跟踪另一手的持物异常与本手的释放变化。见 [`test_inner_pull_needs_trial_and_follow_evidence`](GCWM/tests/test_slide_contact.py)。
 
@@ -446,6 +456,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+- **2026-12-17 · v125 修复**　`ready` 不能证明入座。`contact_verified` 表明标记通过。Lite 试松后相对稳定、明确滑移、未定时 `seating_confirmed` 分别返回 True、False、None。平面放置不因此强制复核。见 [`test_contact_and_seating_evidence_are_reported_independently`](GCWM/tests/test_v125_outcome_fields.py)、[`test_flat_support_is_usable_without_asserting_a_seated_fit`](GCWM/tests/test_v125_outcome_fields.py)、[`test_contact_fields_reach_the_agent_with_compact_feedback`](GCWM/tests/test_v125_outcome_fields.py)。
+
 - **2026-12-16 · v125**　Lite 精细配合的 `release` 返回 `seat`。`ready` 只描述接触证据。原地分段卸力前后可用同一固定视角的 `load`、`support` 特征检查相对变化。明确漂移时暂停继续开爪，普通平放不触发。见 [`test_release_compares_distinct_features_after_partial_opening`](GCWM/tests/test_lite_seating.py)。
 
 - **2026-12-16 · Lite**　已完整测量的推进无需另填入口，主动申请后失败的复核仍有效。见 [`test_lite_requested_review_cannot_be_bypassed_by_measured_insert`](GCWM/tests/test_lite_motion.py)。
@@ -536,6 +548,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-17 · v125 修复**　预检与执行使用相同的夹距解析。切换字段名称后仍需同一动作才能复用检查。见 [`test_transport_aliases_reuse_exact_entry_across_spellings`](GCWM/tests/test_v125_gap_aliases.py)。
+
 - **2026-12-16 · Lite v124 提示**　先给等价的自由空间动作排序，使用本接口时可在同轮执行首个满足目标且两项预检标志均通过的动作。仅 `feasible` 为真时继续检查下一候选。没有新增预检要求或自动派发。见 [`test_lite_conditional_moves_use_actual_feedback`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-16 · v123 Bug 修复**　与双臂执行共用起点直撤判定，向下、横移、原地保持或新开合继续拦截。倾斜指垫的上升证明在 2 mm 阈值两侧均适用。见 [`test_table_margin_keeps_stationary_descent_sideways_and_jaw_guards`](GCWM/tests/test_robodojo_motion.py)、[`test_table_margin_tilted_pad_can_lift_on_both_sides_of_threshold`](GCWM/tests/test_robodojo_motion.py)。
@@ -587,6 +601,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_routes(candidates: list) -> dict`
 
+- **2026-12-17 · v125 修复**　入位开度在整批候选、历史复用和 `next_move` 中均可直接重放。见 [`test_entry_alias_routes_replay_exact_public_next_move`](GCWM/tests/test_v125_gap_aliases.py)、[`test_entry_alias_survives_preview_budget_replay`](GCWM/tests/test_v125_gap_aliases.py)。
+
 - **2026-12-16 · Lite v124 提示**　补充 `selected_index` 和 `next_move` 的含义。批量检查后返回首条通过路线的下标和第一段，全部失败时两者均为 `None`。后续段仍取决于实际运动结果。见 [`test_lite_chains_only_interchangeable_free_space_moves`](GCWM/tests/test_lite_prompt.py)、[`test_preview_selects_first_complete_route_in_one_cell`](GCWM/tests/test_withdrawal.py)。
 
 - **2026-12-16 · Lite**　多段预检沿用普通原地释放的判断，支持变化或交接仍按对应条件复核。见 [`test_measured_approach_and_flat_release`](GCWM/tests/test_lite_motion.py)。
@@ -634,6 +650,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_layouts`
 
 `robo.preview_layouts(support: str, route: list, shifts_xy=None, *, last_n: int = 1, arm: str | None = None, pickup: dict | None = None) -> dict`
+
+- **2026-12-17 · v125 修复**　`passing_indices` 保留原位下标 0。新增 `baseline_feasible`、`passing_shift_indices` 和 `any_shift_feasible`，位移沿用原下标，从 1 开始。另支持 `pickup.held_span_mm`。见 [`test_only_baseline_passes_without_a_feasible_shift`](GCWM/tests/test_v125_outcome_fields.py)、[`test_shift_indices_keep_original_positions_and_require_both_checks`](GCWM/tests/test_v125_outcome_fields.py)。
 
 **2026-12-16 · v122 · 迭代 10**　布局试算保留抓取物原始世界盒的八个角点，避免斜腕将薄件估计过厚。[`test_pickup_box_tracks_orientation_offset_and_padding`](GCWM/tests/test_layout_pickup.py)。
 
@@ -758,7 +776,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.insert`
 
-`robo.insert(target, direction, depth: float, *, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+`robo.insert(target, direction, depth: float | None = None, *, total_depth_m: float | None = None, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-17 · v125 修复**　`total_depth_m` 为从入口起的总深度，与 `depth` 二选一。修改后明确提示重新核对接触点，保留真实松爪限制。要求复核时 `action_allowed=False`，`recovery` 提供手、步、用途及可得的前后深度。预检、执行拒绝和事件日志一致。见 [`test_departed_seat_does_not_mask_changed_insert_plan`](GCWM/tests/test_v125_insert_feedback.py)、[`test_changed_measured_stroke_still_needs_explicit_witness`](GCWM/tests/test_v125_insert_feedback.py)、[`test_total_depth_alias_preserves_measured_insert`](GCWM/tests/test_v125_insert_feedback.py)。
 
 - **2026-12-16 · v125**　Lite 改过配合深度或几何后，指出哪些参数已变化，并提示按最终参数预检、复核接触、原参数执行。未重测时继续保留零步保护。见 [`test_insert_plan_change_reports_new_depth_and_recovers`](GCWM/tests/test_lite_seating.py)。
 
@@ -1189,6 +1209,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `verify.check`
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='')`
+
+- **2026-12-17 · v125 修复**　只有本次完成才返回 `accepted=True`。证据不足、失败、失效、重复确认均为 False。Lite 自验拒绝时在顶层列出原因，保留 `acceptance.next_check` 和原三态 `ok`。独立验收仍只返回一份详情。示例根据结果决定后续动作，允许主动重排。见 [`test_live_verify_branch_uses_returned_acceptance`](GCWM/tests/test_v125_decision_contract.py)、[`test_local_and_lost_result_never_authorize_goal_advance`](GCWM/tests/test_v125_decision_contract.py)。
 
 - **2026-12-16 · v125**　Lite 普通目标仍由主模型自验。明确数值间距目标需要当前目标、当前动作端点的有效双视角间距。依次使用最近的独立标记对，误差区间必须在边界内。支撑、朝向与标点身份仍需主模型判断。见 [`test_lite_spacing_needs_a_current_in_bounds_pair`](GCWM/tests/test_lite_placement.py)。
 

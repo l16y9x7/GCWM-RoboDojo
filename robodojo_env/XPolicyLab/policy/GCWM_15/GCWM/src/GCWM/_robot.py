@@ -47,9 +47,13 @@ def motion_command(method):
         try:
             return method(self, *args, **kwargs)
         except VisualEvidenceRequired as exc:
+            previous_pause = self._ledger.motion_pause
             self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm,
                                       evidence_issue=exc.issue, evidence_kind=exc.kind,
                                       evidence_purpose=getattr(exc, "purpose", None))
+            if (previous_pause is None and self._ledger.motion_pause is not None
+                    and (recovery := getattr(exc, "recovery", None))):
+                self._ledger.motion_pause.update(action_allowed=False, recovery=dict(recovery))
             raise
         except Exception as exc:
             if not preview:
@@ -312,7 +316,8 @@ class RobotBase:
         return summary
 
     def _readonly(
-        self, tool: str, kwargs: dict[str, Any], *, allow_error_key: str | None = None
+        self, tool: str, kwargs: dict[str, Any], *, allow_error_key: str | None = None,
+        refine_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         record = self._ledger.open(tool, kwargs, stateful=False)
         started = time.perf_counter()
@@ -328,6 +333,9 @@ class RobotBase:
                 payload = envelope
             if allow_error_key is None or allow_error_key not in payload:
                 raise_for_error(tool, payload)
+            if refine_result is not None:
+                # Publish the same verdict to the live hook and the caller.
+                refine_result(payload)
             record.ok = True
             record.summary = self._summary(tool, payload)
             if tool == "scene" and kwargs.get("op") == "protect":
