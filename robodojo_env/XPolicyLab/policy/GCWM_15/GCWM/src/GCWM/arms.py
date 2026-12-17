@@ -496,6 +496,14 @@ class ArmToolkit:
             result = {"motion_pause": self.robo._ledger.motion_pause, **result}
             self._image_return_override = None
         if self.feedback == "pure":
+            # A measured approach can be followed by a close in the same cell.
+            # Keep its advice visible even when the caller did not print it.
+            warnings = {}
+            for record in records:
+                if record.stateful or record.tool == "grasp_check":
+                    warnings.update(record.summary.get("grasp_warnings") or {})
+            if warnings:
+                result["grasp_warnings"] = warnings
             actions = [r for r in records if r.stateful]
             if actions:
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}

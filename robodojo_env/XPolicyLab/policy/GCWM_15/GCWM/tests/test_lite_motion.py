@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from GCWM._backend import ContactEvidenceRequired, GraspEvidenceRequired
+from GCWM.arms import ArmToolkit
 from GCWM.gripper import opening_for_gap
 
 from .test_flat_release import _delayed_flat_open, placement  # noqa: F401
@@ -95,6 +96,52 @@ def test_lite_geometry_replaces_only_redundant_pad_text(precision_pick):
     with pytest.raises(GraspEvidenceRequired):
         robot.grasp_check("right", aligned=True, grasp=_grasp_entry(depth=.007)["grasp"])
     assert not robot.preview_both(dict(hold=True), dict(gripper=robot.CLOSE))["feasible"]
+    with pytest.raises(GraspEvidenceRequired):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == before
+
+
+@pytest.mark.parametrize("pair", [True, False])
+def test_lite_marginal_grasp_reaches_and_closes_with_advice(precision_pick, tmp_path, pair):
+    robot, scene, _ = precision_pick
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    hold = dict(hold=True)
+    entry = _grasp_entry(depth=.0045)
+    approach = dict(left=hold, right=entry)
+    close = dict(left=hold, right=dict(gripper=robot.CLOSE))
+    routes = robot.preview_routes([[approach], [dict(left=hold, right=_grasp_entry())]])
+    assert routes["selected_index"] == 0
+    assert "grasp_warnings" not in routes["routes"][1]
+    for result in (robot.preview_both(**approach), routes["routes"][0]):
+        assert result["predicted_reached"] and "depth" in result["grasp_warnings"]["right"]
+    assert scene.step_count == 0
+    move = robot.move_both(**routes["next_move"]).right if pair else robot.move_to(arm="right", **entry)
+    assert move.reached and "depth" in move.note
+    assert robot.grasp_check("right")["status"] == "ready"
+    for report in (robot.preview_both(**close), robot.preview_routes([[close]])["routes"][0]):
+        assert report["feasible"] and "depth" in report["grasp_warnings"]["right"]
+    toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images=False, feedback="pure")
+    code = ("robo.move_both(dict(hold=True), dict(gripper=robo.CLOSE))" if pair
+            else "robo.set_gripper('right', robo.CLOSE)")
+    before = scene.step_count
+    response = toolkit.execute_tool("python", {"code": code}).result
+    assert scene.step_count > before and not response.get("motion_pause"), response
+    assert "depth" in response["grasp_warnings"]["right"]
+
+
+def test_lite_live_margin_after_entry_and_new_contradiction(precision_pick, tmp_path):
+    robot, scene, evidence = precision_pick
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    assert robot.move_to(arm="right", **_grasp_entry()).reached
+    measured = _grasp_entry(depth=.0045)["grasp"]
+    result = robot.grasp_check("right", grasp=measured, **evidence("right"))
+    assert result["status"] == "ready" and "depth" in result["grasp_warnings"]["right"]
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images=False, feedback="pure")
+    response = tools.execute_tool("python", {"code": "review = robo.grasp_check('right')"}).result
+    assert "depth" in response["grasp_warnings"]["right"] and "motion_pause" not in response
+    before = scene.step_count
+    with pytest.raises(GraspEvidenceRequired, match="depth"):
+        robot.grasp_check("right", aligned=True, grasp=_grasp_entry(depth=.0065)["grasp"])
     with pytest.raises(GraspEvidenceRequired):
         robot.set_gripper("right", robot.CLOSE)
     assert scene.step_count == before

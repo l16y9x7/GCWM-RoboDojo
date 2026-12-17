@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from GCWM.grasp_geometry import grasp_issue, normalize_grasp
+from GCWM.grasp_geometry import assess_grasp, grasp_issue, normalize_grasp
 
 np = pytest.importorskip("numpy")
 
@@ -85,3 +85,31 @@ def test_widest_measurement_governs_and_small_parts_do_not_have_a_fixed_minimum_
 def test_each_pad_must_cover_an_opposing_mark_even_with_error(first, second, issue):
     data = normalize_grasp(grasp(contacts=np.array([first, second]) / 1000))
     assert issue in grasp_issue(data, np.zeros(3), np.eye(3), 46)
+
+
+@pytest.mark.parametrize("depth,transverse,error,axis", [
+    (4.10, 0., 1., "depth"), (2.64, 0., 2.4, "depth"), (1.10, 0., 4.5, "depth"),
+    (-9.5, 0., 1., "depth"), (0., -5.82, 3., "transverse"), (0., 7., 2., "transverse"),
+])
+def test_lite_pad_margin_is_advisory_only_for_nominal_fit(depth, transverse, error, axis):
+    tcp, rot = np.array([.23, .11, .89]), kin.orientation(48, -36, 89)
+    local = np.array([[depth, -10, transverse], [0, 10, 0]])
+    for pair in (local, local[::-1]):
+        g = normalize_grasp(grasp(contacts=tcp + pair @ rot.T / 1000, error_mm=error))
+        assert axis in grasp_issue(g, tcp, rot, 45)
+        issue, note = assess_grasp(g, tcp, rot, 45, lite_mode=True)
+        assert issue is None and axis in note
+        issue, note = assess_grasp(g, tcp, rot, 20 + 2 * error - .01, lite_mode=True)
+        assert "gap" in issue and note is None
+
+
+@pytest.mark.parametrize("second,error,issue", [
+    ((5.01, 10, 0), .5, "depth"), ((-10.01, 10, 0), .5, "depth"),
+    ((0, 10, 8.01), .5, "transverse"), ((3.01, 10, 0), 3., "depth"),
+    ((0, 10, -6.01), 3., "transverse"), ((0, -11, 0), 1., "closing axis"),
+])
+def test_lite_marginal_pad_does_not_mask_conflicting_geometry(second, error, issue):
+    local = np.array([(5.5 - error, -10, 0), second])
+    g = normalize_grasp(grasp(contacts=local / 1000, error_mm=error))
+    reason, warning = assess_grasp(g, np.zeros(3), np.eye(3), 60, lite_mode=True)
+    assert issue in reason and warning is None

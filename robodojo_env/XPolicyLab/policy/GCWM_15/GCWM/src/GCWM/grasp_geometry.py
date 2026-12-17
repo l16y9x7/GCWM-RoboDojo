@@ -15,6 +15,9 @@ _EPS_MM = 1e-8  # Roundoff at an inclusive boundary after rotating world coordin
 # transverse support. Require at least the area of a reserve-sized square and
 # never trade away more than half the reserve in either dimension.
 _RESERVE_MM = _FINGERTIP_X_MM - _PAD_X_MM[1]
+# Lite may use a nominally supported point when only the uncertainty band
+# grazes a pad limit. This margin never applies to jaw clearance or span.
+_PAD_EDGE_MM = 1.0
 
 
 def _number(value, name):
@@ -100,7 +103,7 @@ def _strip_advance(x, z, error, along, half):
     return near + needed - _FINGERTIP_X_MM, None
 
 
-def _fit(grasp, tcp, rotation, gap_mm, phase):
+def _fit(grasp, tcp, rotation, gap_mm, phase, *, edge_notes=None):
     """One fit calculation for entry, live closure and axial clearance diagnostics."""
     import numpy as np
 
@@ -139,16 +142,28 @@ def _fit(grasp, tcp, rotation, gap_mm, phase):
             "Recenter, widen or choose another grasp. Never narrow to pass collision checks.")
     lo, hi = _PAD_X_MM
     depth_issue = None
+
+    def outside(pad, axis, value, low, high, *, check_upper=True):
+        margin = min(value - low, high - value) if check_upper else value - low
+        over = error - margin
+        if over <= _EPS_MM:
+            return False
+        if (edge_notes is None or strip is not None or margin < -_EPS_MM
+                or over > _PAD_EDGE_MM + _EPS_MM or 2 * error >= high - low):
+            return True
+        edge_notes.append(f"pad {pad} {axis} {value:.2f} ± {error:.2f} mm (+{over:.2f} mm)")
+        return False
+
     for i in range(2):
         # Preserve the point-check contract (depth before transverse offset
         # for each pad). Still validate both axes before offering a range.
-        shallow_point = strip is None and phase == "entry" and x[i] + error > hi + _EPS_MM
-        if depth_issue is None and (x[i] - error < lo - _EPS_MM or shallow_point):
+        if depth_issue is None and outside(i + 1, "depth", x[i], lo, hi,
+                                           check_upper=strip is None and phase == "entry"):
             depth_issue = (
                 f"Contact {i + 1} depth {x[i]:.2f} ± {error:.2f} mm from TCP "
                 f"exceeds the stable pad zone [{lo:g}, {hi:g}] mm. "
                 "Recheck entry depth and clearance before closing.")
-        if abs(z[i]) + error > _PAD_HALF_Z_MM + _EPS_MM:
+        if outside(i + 1, "transverse", z[i], -_PAD_HALF_Z_MM, _PAD_HALF_Z_MM):
             return required, None, depth_issue or (
                 f"Contact {i + 1} transverse offset {z[i]:.2f} ± {error:.2f} mm "
                 f"exceeds ±{_PAD_HALF_Z_MM:g} mm. Recenter on both pads.")
@@ -186,9 +201,12 @@ def grasp_required_gap_mm(grasp, tcp, rotation):
     return float(_fit(grasp, tcp, rotation, MAX_GAP_MM, "entry")[0])
 
 
-def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
-    """Return the first reason an entry would miss the pads, or None if it fits."""
-    _, window, issue = _fit(grasp, tcp, rotation, gap_mm, phase)
+def assess_grasp(grasp, tcp, rotation, gap_mm, *, phase="entry", lite_mode=False):
+    """Return a blocking reason or an advisory, after checking both contacts."""
+    notes = [] if lite_mode else None
+    _, window, issue = _fit(grasp, tcp, rotation, gap_mm, phase, edge_notes=notes)
+    if not issue and notes:
+        return None, "Only uncertainty crosses the limit on " + ", ".join(notes) + ". Judge visually."
     if issue and phase == "entry" and window and all(map(math.isfinite, window)):
         # Round inwards. The shared interval is a geometric constraint, not a clear route.
         low, high = math.ceil(window[0] * 100) / 100, math.floor(window[1] * 100) / 100
@@ -196,4 +214,9 @@ def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
             direction = [round(float(row[0]), 4) for row in rotation]
             issue += (f" Pad fit only: TCP shift [{low:g}, {high:g}] mm along world axis "
                       f"{direction} from the checked pose. Recheck path and clearance.")
-    return issue
+    return issue, None
+
+
+def grasp_issue(grasp, tcp, rotation, gap_mm, *, phase="entry"):
+    """Return the first reason an entry would miss the pads, or None if it fits."""
+    return assess_grasp(grasp, tcp, rotation, gap_mm, phase=phase)[0]

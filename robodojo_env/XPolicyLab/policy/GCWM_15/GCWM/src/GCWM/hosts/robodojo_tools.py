@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from ..grasp_geometry import grasp_advance_mm, grasp_issue, grasp_required_gap_mm
+from ..grasp_geometry import assess_grasp, grasp_advance_mm, grasp_required_gap_mm
 from ..gripper import MAX_GAP_MM, closure_width_m, joint_gap_mm, measured_joints
 from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
@@ -917,14 +917,28 @@ def _retention_issue(watch, state, steps):
     return watch.check({a: _opening(state, a, default=math.nan) for a in watch.refs}, steps)
 
 
-def _entry_issue(source, state, arm, final_q, command, grasp, approach=None):
+def _entry_review(source, state, arm, final_q, command, grasp, approach, *, lite_mode):
     """Evaluate the achievable endpoint and narrowest available gap on entry."""
     if grasp is None and approach is None:
-        return None
+        return None, None
     pose = kin.fk(arm, final_q)
     gap = min(_opening(state, arm), _keep(source, state, arm) if command is None else command)
     phase, reference = ("entry", grasp) if grasp is not None else approach
-    return grasp_issue(reference, kin.tcp(pose), pose[:3, :3], joint_gap_mm(gap), phase=phase)
+    return assess_grasp(reference, kin.tcp(pose), pose[:3, :3], joint_gap_mm(gap),
+                        phase=phase, lite_mode=lite_mode)
+
+
+def _grasp_note(result, arm, warning):
+    """Keep the normal Move.note and the tool outcome consistent."""
+    if warning:
+        result["note"] = " ".join(filter(None, (result.get("note"), warning)))
+        result["grasp_warnings"] = {arm: warning}
+
+
+def _segment_warnings(report, row, segment):
+    for arm, note in row.get("grasp_warnings", {}).items():
+        warnings = report.setdefault("grasp_warnings", {})
+        warnings[arm] = f"{warnings.get(arm, '')} {segment}: {note}".strip()
 
 
 def _explain_entry(result, specs, start, end, details, spans):
@@ -1103,7 +1117,10 @@ def move_pose(
                                             loads, start, targets, spans)
         if issue:
             return refused(issue)
-    issue = _entry_refusal or _entry_issue(primitives, state, arm, final_q, grip, grasp, _approach_grasp)
+    if _entry_refusal:
+        return refused(_entry_refusal)
+    issue, warning = _entry_review(primitives, state, arm, final_q, grip, grasp, _approach_grasp,
+                                   lite_mode=_lite_mode(primitives))
     if issue:
         return refused(issue)
     watch = _carry_watch(primitives, state, loads, {arm: grip})
@@ -1142,6 +1159,7 @@ def move_pose(
             out = {**refused(reason), "grasp_alerts": watch.alerts}
             return stroke.finish(primitives, scene, out, snapshot) if stroke else out
     result = _finish_move(state, result, goal, final_q, steps, limits, check_lag=not _spent(status))
+    _grasp_note(result, arm, warning)
     if not stroke and contact:
         actual = {a: _joints(state, a) for a in ARMS}
         slide_guard.clear_departed(primitives, scene, contact, actual, spans)
@@ -1444,7 +1462,7 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
             if command is None:
                 command = _keep(source, state, side)
             gap = joint_gap_mm(min(_opening(state, side), command))
-            if not grasp_issue(spec["grasp"], xyz, rotation, gap):
+            if not assess_grasp(spec["grasp"], xyz, rotation, gap, lite_mode=_lite_mode(primitives))[0]:
                 proposed = {**specs, side: {**spec, "xyz": xyz}}
                 trial = _pair(primitives, start_joints, **proposed,
                               projection=_RouteProjection(source, state), **checks)
@@ -1591,6 +1609,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             if _slide_goal is not None:
                 arm = segment["contact"]["arm"]
                 endpoints.append((_joints(projected.state, arm), _opening(projected.state, arm)))
+            _segment_warnings(summary, result, f"segment {index}")
             summary["paired_targets"] += result["paired_targets"]
             summary["approximate"] |= result["approximate"]
             for arm in ARMS:
@@ -1691,14 +1710,17 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     # Recompute from the current state even when a caller skipped or reused a preview.
     # Both sides, including gripper-only commands, wait for every pose to pass.
     errors, misses = {}, []
+    warnings = {a: spec["_entry_warning"] for a, spec in specs.items() if "_entry_warning" in spec}
     for a, goal in goals.items():
         errors[a], miss = _predict(a, targets[-1][a], goal, limits[a])
         if miss:
             misses.append(miss)
-        issue = _entry_issue(grip_state, state, a, targets[-1][a], grips[a], specs[a].get("grasp"),
-                             specs[a].get("_approach_grasp"))
+        issue, warning = _entry_review(grip_state, state, a, targets[-1][a], grips[a], specs[a].get("grasp"),
+                                       specs[a].get("_approach_grasp"), lite_mode=_lite_mode(primitives))
         if issue:
             return refused(issue, f"{a} grasp: ")
+        if warning:
+            warnings[a] = warning
     if not misses:
         for spec in specs.values():
             if spec.get("_entry_refusal"):
@@ -1708,6 +1730,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                       approximate=any(d.get("note") for d in details.values()),
                       joint_targets={a: len(paths[a]) for a in ARMS},
                       paired_targets=len(targets), **errors)
+        if warnings:
+            result["grasp_warnings"] = warnings
         if misses:
             result["reason"] = " | ".join(misses)
         if projection is None:
@@ -1798,6 +1822,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 state, details[a], goals[a], paths[a][-1], steps, limits[a],
                 check_lag=reason is None,
             )
+            _grasp_note(results[a], a, warnings.get(a))
             if a in stalled:
                 results[a]["blocked"] = True
         elif grips[a] is not None:
@@ -1819,6 +1844,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         "reason": str(reason) if reason else None,
         **_collision(reason),
     }
+    if warnings:
+        result["grasp_warnings"] = warnings
     if watch.alerts:
         result["grasp_alerts"] = watch.alerts
     if not stroke and contact and steps:

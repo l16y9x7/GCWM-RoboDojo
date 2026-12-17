@@ -192,6 +192,7 @@ def preview_transport(
                 return stop(stage, i, reason, **detail)
             if any(value is not slides.get(key) for key, value in projected._slides.items()):
                 return stop(stage, i, "A sliding object would change the assumed scene.")
+            tools._segment_warnings(report, row, f"{stage} {i}")
             report["approximate"] |= row["approximate"]
             count += row["paired_targets"]
             report["paired_targets"] += row["paired_targets"]

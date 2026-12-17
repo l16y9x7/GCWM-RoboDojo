@@ -704,6 +704,7 @@ class RobodojoRobot(RobotBase):
         "collision",
         "slide",
         "grasp_alerts",
+        "grasp_warnings",
         "found",
         "score",
         "centroid_rc",

@@ -50,6 +50,21 @@ def _plan(robot, arm="right"):
 
 
 @pytest.mark.parametrize("arm", ["right", "left"])
+def test_lite_transport_keeps_pad_advice_on_projected_approach(station, arm):
+    robot, _, scene = station
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    plan = _plan(robot, arm)
+    pose = plan["approach"][-1][arm]
+    x, y, z = pose["xyz"]
+    pose["grasp"] = dict(contacts=[[x + dx, y, z - .0045] for dx in (-.02, .02)],
+                         width_mm=40, error_mm=1)
+    result = robot.preview_transport(**plan)
+    assert result["feasible"] and result["predicted_reached"], result
+    assert "depth" in result["grasp_warnings"][arm] and not result["grasp_verified"]
+    assert scene.step_count == 0
+
+
+@pytest.mark.parametrize("arm", ["right", "left"])
 def test_transport_projects_both_support_changes_without_authorizing_motion(station, arm):
     robot, host, env = station
     plan = _plan(robot, arm)

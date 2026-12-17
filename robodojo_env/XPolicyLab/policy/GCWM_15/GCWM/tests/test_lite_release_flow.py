@@ -151,6 +151,65 @@ robo.set_gripper("right", robo.OPEN)
     assert robot.state().right.gripper == pytest.approx(1.)
 
 
+@pytest.mark.parametrize("opening,tip_first", [(.995, False), (.995, True), (1., False)])
+def test_lite_completed_release_cleanup_is_idempotent(world, tmp_path, monkeypatch, opening, tip_first):
+    robot, retreat = _trial(world, tmp_path, paired=False, clear=False)
+    scene = world[0]
+    observe = scene.get_obs
+
+    def feedback():
+        obs = observe()
+        joint = obs["state"]["right_ee_joint_state"]
+        joint[0] = min(joint[0], opening)
+        return dict(obs, additional_info={"custom_benchmark": {"benchmark_id": "custom10"}})
+
+    monkeypatch.setattr(scene, "get_obs", feedback)
+    result = robot.set_gripper("right", robot.OPEN)
+    assert result.opening == pytest.approx(opening) and result.holding is False
+    before = scene.step_count
+    if tip_first:
+        robot.held_tip("right", clear=True)
+    robot.clear_payload("right")
+    step = robot.state().step
+    for _ in range(2):
+        assert robot.held_tip("right", clear=True)["status"] == "cleared"
+        review = robot.contact_check("right", "release", step=step, camera="cam_head",
+                                     edges={"tip": (123, 245), "entry": (123, 245)})
+        assert review["status"] == "uncertain" and not review["contact_verified"]
+        assert "right" not in robot._loaded_arms()
+    _both_previews(robot, retreat, True)
+    retreat["right"]["gripper"] = robot.OPEN
+    _both_previews(robot, retreat, True)
+    assert scene.step_count == before
+    assert robot.move_both(**retreat).reached
+
+
+def test_lite_cleanup_after_measured_exit_does_not_rearm_support(world, tmp_path):
+    robot, retreat = _trial(world, tmp_path)
+    assert robot.move_both(**retreat).reached
+    assert robot.state().right.gripper < .97
+    robot.held_tip("right", clear=True)
+    review = robot.contact_check("right", "release", step=robot.state().step, edges={})
+    assert not review["contact_verified"] and "right" not in robot._loaded_arms()
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+def test_lite_cleanup_does_not_reuse_an_opening_after_a_new_grasp(placement, arm):
+    robot, scene, _ = placement
+    robot._lite_mode = True
+    assert robot.set_gripper(arm, robot.OPEN).opening == pytest.approx(1.)
+    robot.held_tip(arm, clear=True)
+    assert arm not in robot._slipped_grasps
+    robot.set_gripper(arm, robot.CLOSE)
+    robot.held_tip(arm, clear=True)
+    assert arm in robot._slipped_grasps
+    start = scene.step_count
+    with pytest.raises(ContactEvidenceRequired):
+        robot.contact_check(arm, "release", step=robot.state().step, edges={})
+    assert scene.step_count == start
+
+
 def test_lite_closed_finger_push_then_withdraw_and_open(world, tmp_path, monkeypatch):
     scene = world[0]
     observe = scene.get_obs
