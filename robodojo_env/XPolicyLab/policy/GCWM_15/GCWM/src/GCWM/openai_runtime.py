@@ -1237,7 +1237,7 @@ def run_openai_agent(
         task = current_plan().get("task_instruction") or robo.task
         spacing = check_spacing(robo._ledger, item, task, state["step"])
         if spacing and "reason" in spacing:
-            return {**decision, "verdict": "insufficient_evidence", **spacing}
+            return {**decision, "verdict": "not_met", **spacing}
         if spacing:
             decision.update(spacing)
         return {**decision, "verdict": "approved", "reason": payload.get("claim", "")}

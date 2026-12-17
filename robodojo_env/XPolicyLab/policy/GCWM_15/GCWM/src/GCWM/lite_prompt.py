@@ -115,8 +115,7 @@ For separate goals use
 - Insert with `robo.insert` for an axial fit. Register held_tip and match each tip
   to its entrance in two current views after every adjustment. Use views for one
   pair or paired_views for several. Direction points inward. Follow recovery
-  if blocked. Keep the checked plan unchanged. Before full release, verify
-  seating under reduced grip. Contact alone cannot prove support.
+  if blocked. Check that the fit supports the load before letting go.
 - Home with `robo.home` to return to initial joints while keeping grip commands."""
 
 API_HELP = """\
@@ -165,7 +164,7 @@ API_COMMENTS = {
     "payload_world": "Attach a load box given in world coordinates.",
     "grasp_check": "Check pads before closure. Confirm the grip after closing.",
     "held_tip": "Register, predict or clear a held tip.",
-    "contact_check": "ready checks marks. seating_confirmed is True, False or None (unknown).",
+    "contact_check": "Check marks. Release marks are optional. ready alone cannot prove support.",
     "contact_view": "Plan a free wrist’s viewpoint without moving.",
     "intrinsics": "Read image dimensions and camera intrinsics.",
     "project": "Map world points to image pixels.",

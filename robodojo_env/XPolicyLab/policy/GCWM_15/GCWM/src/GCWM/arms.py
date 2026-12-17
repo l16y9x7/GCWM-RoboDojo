@@ -34,6 +34,7 @@ from typing import Any
 
 from ._backend import EVIDENCE_PAUSES, EpisodeFinished, MotionPaused, VisualEvidenceRequired, motion_failure
 from ._robot import RobotBase
+from .lite_workspace import CellSources
 from .milestone_status import review_reason
 from .preview_search import PreviewSearchStopped
 from .sandbox import audit_source, blocked_names, make_builtins, module_note
@@ -262,6 +263,7 @@ class ArmToolkit:
         except ImportError:  # pragma: no cover - numpy is expected at runtime
             pass
         self._cell_index = 0
+        self._cell_sources = CellSources() if getattr(robo, "_lite_mode", False) else None
 
     def _display(self, image: Any) -> None:
         """Attach an image (numpy array, PIL image or PNG bytes) to this turn's result."""
@@ -777,17 +779,21 @@ class ArmToolkit:
         except SyntaxError as exc:
             extra["exception"] = f"SyntaxError: {exc}"
             return self._feedback(before, extra)
-        tail: ast.Expr | None = None
-        if tree.body and isinstance(tree.body[-1], ast.Expr):
-            tail = tree.body.pop()  # type: ignore[assignment]
+        sources = self._cell_sources
+        source = (sources.active(index, code, tree) if sources
+                  else contextlib.nullcontext(f"<cell {index}>"))
         try:
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with (source as filename, contextlib.redirect_stdout(stdout),
+                  contextlib.redirect_stderr(stderr)):
+                tail: ast.Expr | None = None
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    tail = tree.body.pop()  # type: ignore[assignment]
                 exec(  # noqa: S102 - the whole point of this arm
-                    compile(tree, f"<cell {index}>", "exec"), self._globals
+                    compile(tree, filename, "exec"), self._globals
                 )
                 if tail is not None:
                     value = eval(  # noqa: S307 - trailing expression echo
-                        compile(ast.Expression(tail.value), f"<cell {index}>", "eval"),
+                        compile(ast.Expression(tail.value), filename, "eval"),
                         self._globals,
                     )
                     if value is not None:
@@ -807,8 +813,11 @@ class ArmToolkit:
             if any(r.stateful for r in self.robo._ledger.records[before[0]:]):
                 self.robo._ledger.pause_motion("python", extra["exception"])
         except Exception as exc:  # noqa: BLE001 - reported to the agent
-            self.robo._ledger.pause_motion("python", f"{type(exc).__name__}: {exc}")
-            extra["exception"] = _trim(traceback.format_exc(), 4000)
+            message, trace = f"{type(exc).__name__}: {exc}", traceback.format_exc()
+            if sources:
+                message, trace = sources.display(message), sources.display(trace)
+            self.robo._ledger.pause_motion("python", message)
+            extra["exception"] = _trim(trace, 4000)
         search = self.robo._ledger.preview_search
         if search is not None and search.stopped:
             extra = {"preview_search": search.stopped, **extra}

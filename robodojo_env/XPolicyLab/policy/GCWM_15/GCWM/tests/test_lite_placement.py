@@ -1,5 +1,6 @@
 """Closed-loop Lite feedback without a model, benchmark state or motion replay."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,6 @@ from .test_distance_review import gap
 from .test_flat_release import placement  # noqa: F401
 from .test_lite_review import _actor, _only_actor
 from .test_scene_play import _Loopback
-
 
 TASK = "Place the rod and tube beside the base with 1.5-5.5 cm edge gaps. Cap behind it with a 2-6 cm edge gap."
 ITEM = dict(id=2, target="Tube centered right of base", refs=["O1", "O2"], status="active")
@@ -37,16 +37,41 @@ def _measure(ledger, goal=2, source=None, **changes):
 
 
 @pytest.mark.parametrize("bad", [
-    dict(status="unknown"), dict(error_m=.025), dict(gap_m=.00573),
+    dict(status="unknown"), dict(error_m=.025), dict(gap_m=.00573, max_reprojection_error_px=14.68),
     dict(gap_m=.020, error_m=.005), dict(max_reprojection_error_px=14.68),
     dict(goal=1), dict(step=6), dict(source="insert"), dict(source="projection"),
-    dict(direction=[0, 0, 1]),
+    dict(direction=[0, 0, 1], gap_m=.080), dict(gap_m=.060, error_m=.005),
+    dict(gap_m=.010, error_m=.005), dict(gap_m=.053, error_m=.008),
 ])
 def test_lite_spacing_needs_a_current_in_bounds_pair(bad):
     ledger = _ledger()
     _measure(ledger, **bad)
-    refusal = check_spacing(ledger, ITEM, TASK, 7)
-    assert "approach_gap" in refusal["next_check"] and "1.5-5.5 cm" in refusal["next_check"]
+    check = check_spacing(ledger, ITEM, TASK, 7)
+    assert set(check) == {"spacing_warning"} and check["spacing_warning"]
+
+
+@pytest.mark.parametrize(("target", "value"), [
+    ("Tube beside base with 1.5-5.5 cm edge gap", .00573),
+    ("Tube beside base with 1.5-5.5 cm edge gap", .075),
+    ("Edge gap no greater than 6 cm", -.075),
+    ("Edge gap at least 2 cm", .01),
+])
+def test_lite_reliable_gap_disjoint_from_requirement_still_blocks(target, value):
+    ledger = _ledger()
+    _measure(ledger, gap_m=value, error_m=.003)
+    result = check_spacing(ledger, dict(ITEM, target=target), "", 7)
+    assert "outside" in result["reason"]
+    assert result["distances"][0]["gap_m"] == value
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_lite_unreliable_pair_does_not_hide_a_separate_clear_miss(reverse):
+    ledger = _ledger()
+    item = dict(ITEM, target="Rod and tube beside base with 1.5-5.5 cm edge gaps")
+    pairs = [dict(gap_m=.080), dict(status="unknown", direction=[1, 0, 0])]
+    for pair in reversed(pairs) if reverse else pairs:
+        _measure(ledger, **pair)
+    assert "outside" in check_spacing(ledger, item, TASK, 7)["reason"]
 
 
 def test_lite_spacing_is_scoped_and_reuses_only_this_goal():
@@ -54,7 +79,7 @@ def test_lite_spacing_is_scoped_and_reuses_only_this_goal():
     assert check_spacing(ledger, dict(ITEM, target="Return hands home"), TASK, 7) is None
     assert check_spacing(ledger, dict(ITEM, target="Tube right of base before release"), TASK, 7) is None
     both = dict(ITEM, target="Tube right of base before release and after release")
-    assert "reason" in check_spacing(ledger, both, TASK, 7)
+    assert "spacing_warning" in check_spacing(ledger, both, TASK, 7)
     assert check_spacing(ledger, dict(ITEM, target="Move the 2-6 cm long rod"), TASK, 7) is None
     _measure(ledger)
     _measure(ledger, goal=1, gap_m=.09)
@@ -63,7 +88,7 @@ def test_lite_spacing_is_scoped_and_reuses_only_this_goal():
     assert (check["min_m"], check["max_m"], check["ref"]) == (.015, .055, "a0")
     assert "ref" not in ledger.records[0].summary
     _measure(ledger, status="unknown")
-    assert "reason" in check_spacing(ledger, ITEM, TASK, 7)
+    assert "spacing_warning" in check_spacing(ledger, ITEM, TASK, 7)
 
 
 def test_pre_release_or_pre_motion_gap_cannot_certify_placement():
@@ -75,31 +100,30 @@ def test_pre_release_or_pre_motion_gap_cannot_certify_placement():
     hold["entity"] = "O3"
     assert "distances" in check_spacing(ledger, ITEM, TASK, 7)
     ledger.open("wait", {}, stateful=True)
-    assert "reason" in check_spacing(ledger, ITEM, TASK, 7)
+    assert "spacing_warning" in check_spacing(ledger, ITEM, TASK, 7)
 
 
 def test_lite_spacing_requires_independent_marks_for_joint_goal():
     ledger = _ledger()
     _measure(ledger)
     item = dict(ITEM, target="Rod and tube beside base with 1.5-5.5 cm edge gaps")
-    assert "reason" in check_spacing(ledger, item, TASK, 7)
+    assert "spacing_warning" in check_spacing(ledger, item, TASK, 7)
     _measure(ledger, gap_m=.028)
     assert len(check_spacing(ledger, item, TASK, 7)["distances"]) == 2
 
 
 @pytest.mark.parametrize("claim", ["p.mark(1,'completed',note='Looks fine')",
                                    "harness.Verify().check(1,ok=True,evidence='Looks fine')"])
-def test_lite_unmeasured_spacing_keeps_goal_pending_and_guides_actor(tmp_path, claim):
+def test_lite_unmeasured_spacing_keeps_actor_claim_and_reports_uncertainty(tmp_path, claim):
     feedback = []
     turns = [
         ("python", {"code": (
             "import harness\np=harness.Plan()\n"
             "o=robo.objects(['bar','base'])\n"
             "p.add_milestone(target='Bar beside base with a 2-6 cm edge gap',refs=list(o.values()))\n"
-            "p.set_next(1)\n" + claim
+            "p.set_next(1)\nverdict = " + claim
         )}),
         ("finish", {"status": "success", "summary": "looks good"}),
-        ("give_up", {"reason": "No usable images"}),
     ]
     result = play_episode(
         Cell(suite="arx_x5", task="local", seed=0, max_episode_steps=40), tmp_path,
@@ -109,16 +133,32 @@ def test_lite_unmeasured_spacing_keeps_goal_pending_and_guides_actor(tmp_path, c
         openai_options=_actor(turns, feedback),
     )
     _only_actor(result["generation"], len(turns))
-    assert feedback[1]["pending_milestones"] == [1]
-    assert "approach_gap" in str(feedback[0])
+    assert result["finish"]["status"] == "success"
+    notice, = feedback[0]["milestone_notices"]
+    assert notice["milestone_id"] == 1 and "approach_gap" in notice["spacing_warning"]
+    row = json.loads((tmp_path / "milestones/checks.jsonl").read_text("utf8"))
+    decision = row["milestone"]["verification"]["acceptance"]
+    assert decision["source"] == "policy_self_check" and decision["reason"] == "Looks fine"
+    assert decision["spacing_warning"] == notice["spacing_warning"]
+    assert "distances" not in decision and "next_check" not in decision
+    scene = json.loads((tmp_path / "scene_memory.json").read_text("utf8"))
+    assert scene["goals"]["1"]["spacing_warning"] == notice["spacing_warning"]
 
 
-def test_lite_measurement_reuses_only_the_host_result(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("measurement", "ok", "expected"), [
+    ({}, True, "approved"),
+    (dict(gap_m=.075, error_m=.003), True, "not_met"),
+    (dict(gap_m=.075, error_m=.015), True, "warning"),
+    (dict(gap_m=.075, status="unknown"), True, "warning"),
+    ({}, False, "failed"),
+])
+def test_lite_measurement_reuses_only_the_host_result(
+        tmp_path, monkeypatch, measurement, ok, expected):
     from GCWM import measurements
     from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
     monkeypatch.setattr(RobodojoOfficialColourRobot, "_view", lambda *args: object())
-    monkeypatch.setattr(measurements, "measure_gap", lambda *a, **kw: gap(step=0))
+    monkeypatch.setattr(measurements, "measure_gap", lambda *a, **kw: gap(step=0, **measurement))
     feedback = []
     turns = [
         ("python", {"code": (
@@ -128,20 +168,35 @@ def test_lite_measurement_reuses_only_the_host_result(tmp_path, monkeypatch):
             "p.set_next(1)\n"
             "m=robo.approach_gap({'cam_head':[[120,130],[160,130]],"
             "'cam_left_wrist':[[200,300],[300,300]]},[0,1,0],step=0)\n"
-            "m['gap_m']=.5\np.mark(1,'completed',note='Released, position checked')"
+            "m['gap_m']=.04\n"
+            f"harness.Verify().check(1,ok={ok},evidence='Position checked')"
         )}),
         ("finish", {"status": "success", "summary": "Placed"}),
     ]
+    if expected in ("not_met", "failed"):
+        turns.append(("give_up", {"reason": "Target missed"}))
     result = play_episode(
         Cell(suite="arx_x5", task="local", seed=0, max_episode_steps=40), tmp_path,
         model="actor", base_url="offline", api_key_env="GCWM_TEST_UNUSED",
-        budget_s=30, max_turns=2, max_attempts=1, feedback="pure",
+        budget_s=30, max_turns=3, max_attempts=1, feedback="pure",
         boot_options={"env_only": True, "bridge": _Loopback(), "audit_dir": ""},
         openai_options=_actor(turns, feedback),
     )
-    _only_actor(result["generation"], 2)
-    assert result["finish"]["status"] == "success", feedback
-    assert '"gap_m": 0.03585' in (tmp_path / "milestones/checks.jsonl").read_text("utf8")
+    _only_actor(result["generation"], len(turns))
+    row = json.loads((tmp_path / "milestones/checks.jsonl").read_text("utf8"))
+    check = row["milestone"]["verification"]
+    if expected in ("not_met", "failed"):
+        assert feedback[1]["pending_milestones"] == [1]
+        assert check["ok"] is False
+    else:
+        assert result["finish"]["status"] == "success", feedback
+    if expected == "failed":
+        assert "acceptance" not in check
+    elif expected == "warning":
+        assert check["acceptance"]["spacing_warning"] and "distances" not in check["acceptance"]
+    else:
+        assert check["acceptance"]["verdict"] == expected
+        assert check["acceptance"]["distances"][0]["gap_m"] == gap(**measurement)["gap_m"]
 
 
 @pytest.mark.parametrize("delta,status", [((0, 0), "confirmed"), ((0, .015), "contradicted")])

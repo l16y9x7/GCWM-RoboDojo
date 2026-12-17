@@ -297,7 +297,8 @@ class DistanceReview:
                              "marks_rc": marks,
                              "limit_index": args.get("limit_index"), **result}
 
-    def validate(self, refs):
+    def validate(self, refs, *, evidence_only=False):
+        """Lite uses the same quality checks, then separates uncertainty from contradiction."""
         if (not isinstance(refs, list) or len(refs) != len(self.limits)
                 or not all(isinstance(k, str) and k in self.sources for k in refs)
                 or len(set(refs)) != len(refs)):
@@ -323,9 +324,12 @@ class DistanceReview:
                 return "Use independent landmark pairs for separate distances.", []
             problem = _problem(m, self.step, magnitude=limit.get("magnitude", False))
             if problem:
+                if evidence_only:
+                    checks.append(dict(ref=ref, problem=problem))
+                    continue
                 return problem, []
-            lo, hi = _interval(m)
-            if not _within(m, limit):
+            if not evidence_only and not _within(m, limit):
+                lo, hi = _interval(m)
                 return f"Interval [{lo:.6g}, {hi:.6g}] m touches or exceeds the limits.", []
             checks.append(dict(ref=ref, step=self.step, gap_m=m["gap_m"], error_m=m["error_m"],
                                cameras=m["cameras"], direction=m.get("direction"),

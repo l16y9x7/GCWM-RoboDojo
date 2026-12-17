@@ -45,7 +45,7 @@ def test_refused_open_preserves_geometry_but_requires_fresh_support(paired_inser
 
 
 @pytest.mark.parametrize("recheck", [False, True, "corrected"])
-def test_blocked_full_open_keeps_trial_geometry_but_requires_support(paired_insert, recheck):
+def test_lite_blocked_full_open_preserves_measured_trial_and_checks_wall(paired_insert, recheck):
     robot, _, scene, *_ = paired_insert
     robot._lite_mode = True
     observe = scene.get_obs
@@ -63,21 +63,16 @@ def test_blocked_full_open_keeps_trial_geometry_but_requires_support(paired_inse
         robot.set_gripper("right", robot.OPEN)
     assert scene.step_count == start and robot.state().right == arm
     if recheck == "corrected":
-        with pytest.raises(ContactEvidenceRequired, match="Missing registered"):
-            robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
-                                edges={"first": [100, 100]})
+        result = robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
+                                     edges={"first": [100, 100]})
+        assert not result["contact_verified"] and "Missing registered" in result["reason"]
         assert scene.step_count == start
     if recheck:
         assert _check_insert_contacts(paired_insert, "release") == "ready"
         assert not robot.preview_both(**opening)["feasible"]
     robot.clear_payload("right")
-    assert robot.preview_both(**retreat)["feasible"] is bool(recheck)
-    if not recheck:
-        assert not robot.move_both(**retreat).reached
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-        assert scene.step_count == start
-        return
+    assert robot.preview_both(**retreat)["feasible"]
+    assert scene.step_count == start
     assert robot.move_both(**retreat).reached
     assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 

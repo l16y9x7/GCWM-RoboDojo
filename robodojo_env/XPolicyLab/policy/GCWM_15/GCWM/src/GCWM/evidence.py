@@ -15,6 +15,7 @@ from typing import Any
 from . import views
 from .milestone_status import (
     find_milestone,
+    lite_goal_id,
     milestone_status,
     milestone_summary,
     reopen_milestones,
@@ -125,23 +126,39 @@ class MilestoneRecorder:
         plan = self._plan()
         next_name = plan.get("next")
         active = find_milestone(plan, plan.get("next_id") or next_name) or {}
+        milestones = [milestone_summary(m) for m in plan.get("milestones", [])]
+        if getattr(self.robo, "_lite_mode", False):
+            statuses = {m["id"]: m["status"] for m in milestones}
+            mid = lite_goal_id(active.get("id"), statuses)
+            if mid != active.get("id"):
+                active = find_milestone(plan, mid) if mid is not None else {}
+            next_name = active.get("name")
         return {
             "milestone_hint": next_name if isinstance(next_name, str) and next_name else None,
             "milestone_id": active.get("id"),
             "milestone_target": active.get("target"),
             "milestone_evidence": active.get("evidence"),
             "goal": str(plan.get("goal") or ""),
-            "milestones": [milestone_summary(m) for m in plan.get("milestones", [])],
+            "milestones": milestones,
         }
 
-    def bind_action(self, tool: str, args: dict, milestones: dict[str, int] | None) -> Callable | None:
+    def bind_action(self, tool: str, args: dict, milestones: dict[str, int] | None,
+                    *, resolved: dict | None = None) -> Callable | None:
         """Freeze the plan at dispatch, even if the cell selects another ID later."""
         plan = self.context()
         available = {m["id"]: m["status"] for m in plan["milestones"] if m["status"] != "completed"}
         current = plan["milestone_id"]
         paired = tool == "move_both"
         arms = [a for a in ("left", "right") if not args[a].get("hold")] if paired else [args.get("arm")]
-        if milestones is not None:
+        if paired and milestones is not None and getattr(self.robo, "_lite_mode", False):
+            supplied = milestones if isinstance(milestones, dict) else {}
+            owners = {a: mid for a in arms
+                      if type(mid := supplied.get(a)) is int and mid in available}
+            if resolved is not None:
+                resolved.update(owners)
+            if not owners:
+                return (lambda record, result: self._check_maintained()) if self._maintain else None
+        elif milestones is not None:
             if not paired or not isinstance(milestones, dict) or set(milestones) != set(arms):
                 raise ValueError("Supply one milestone ID per moving arm in milestones.")
             if any(type(mid) is not int or mid not in available for mid in milestones.values()):
@@ -152,7 +169,8 @@ class MilestoneRecorder:
                 if not self._maintain:
                     return None
                 return lambda record, result: self._check_maintained()
-            if len(arms) == 2 and any(mid != current and s == "active" for mid, s in available.items()):
+            if (len(arms) == 2 and not getattr(self.robo, "_lite_mode", False)
+                    and any(mid != current and s == "active" for mid, s in available.items())):
                 raise ValueError("Multiple active milestones. Pass milestones=dict(left=left_id, right=right_id). "
                                  "Use the same ID for a shared outcome.")
             owners = dict.fromkeys(arms, current)
@@ -232,6 +250,11 @@ class MilestoneRecorder:
                 return {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
             decision = self.review_completion(payload)
             item = payload["milestone"]
+            if (decision.get("source") == "policy_self_check" and decision.get("spacing_warning")
+                    and self.review_notice is not None):
+                # Surface uncertainty even when the actor does not print the return value.
+                self.review_notice({"milestone_id": item["id"],
+                                    "spacing_warning": decision["spacing_warning"]})
             self._maintain.pop(item["id"], None)
             if decision.get("verdict") == "approved" and decision.get("maintain"):
                 fields = tuple(decision["maintain"])

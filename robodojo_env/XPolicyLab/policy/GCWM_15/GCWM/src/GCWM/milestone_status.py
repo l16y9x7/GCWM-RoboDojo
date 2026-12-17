@@ -28,6 +28,16 @@ def milestone_summary(item):
     }
 
 
+def lite_goal_id(current, statuses):
+    """Prefer the selected outcome. Never guess between interchangeable IDs."""
+    unfinished = [mid for mid, status in statuses.items() if status != "completed"]
+    if current in unfinished:
+        return current
+    active = [mid for mid in unfinished if statuses[mid] == "active"]
+    choices = active or unfinished
+    return choices[0] if len(choices) == 1 else None
+
+
 def reopen_milestones(plan, items, detail, *, select=True):
     """A manual correction takes priority. Automatic expiry preserves unrelated work."""
     select = select or plan.get("next_id") is None

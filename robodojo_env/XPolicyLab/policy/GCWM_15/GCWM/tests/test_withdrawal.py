@@ -198,7 +198,8 @@ def _retreat(robot, metres, **angles):
     return dict(left={"hold": True}, right=dict(xyz=goal, path="line", **angles))
 
 
-@pytest.mark.parametrize("review", ["stable", "uncertain", "shift", "slip", "gap_change", "open_first"])
+@pytest.mark.parametrize(
+    "review", ["stable", "uncertain", "shift", "cleanup", "gap_change", "open_first"])
 def test_partial_release_review_then_withdrawal(paired_insert, monkeypatch, review):
     robot, toolkit, scene, _, entries, _ = paired_insert
     robot._lite_mode = True
@@ -232,10 +233,10 @@ def test_partial_release_review_then_withdrawal(paired_insert, monkeypatch, revi
     assert scene.step_count == start
     if review == "open_first":
         assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
-    if review == "slip":
+    if review == "cleanup":
         robot.held_tip("right", clear=True)
     robot.clear_payload("right")
-    if review in ("shift", "slip"):
+    if review == "shift":
         assert not robot.preview_both(**exit_move)["feasible"]
         assert not robot.move_both(**exit_move).reached
         with pytest.raises(ContactEvidenceRequired):
@@ -295,13 +296,13 @@ def test_unverified_partial_opening_keeps_the_seat_available_for_recovery(world,
     assert robot.move_to(np.subtract(robot.state().left.tcp_pos, [.035, .035, 0]), arm="left", path="line").reached
     assert _check_insert_contacts(case, "release") == "ready"
     robot.payload("right", [.053, .043, .043], [.021, 0, 0])
-    # A sub-tolerance trial cannot establish release. A wider trial cannot
-    # authorize retreat after rejected support marks either.
+    # A sub-tolerance trial cannot establish release. Incomplete optional
+    # marks cannot invalidate measured jaw travel on a wider trial.
     robot.set_gripper("right", robot.OPEN, opening=.70 if bad_marks else .571)
     if bad_marks:
-        with pytest.raises(ContactEvidenceRequired, match="Missing registered"):
-            robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
-                                edges={"first": [100, 100]})
+        check = robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
+                                    edges={"first": [100, 100]})
+        assert check["status"] == "uncertain" and "Missing registered" in check["reason"]
     else:
         assert _check_insert_contacts(case, "release") == "ready"
     move = _retreat(robot, .04)
@@ -309,6 +310,11 @@ def test_unverified_partial_opening_keeps_the_seat_available_for_recovery(world,
     robot.clear_payload("right")
     start = scene.step_count
     assert robot.preview_both(**_retreat(robot, .001))["feasible"]
+    if bad_marks:
+        assert robot.preview_both(**move)["feasible"]
+        assert robot.move_both(**move).reached
+        assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+        return
     assert "in place" in robot.preview_both(**move)["reason"]
     assert robot.preview_routes([[move]])["selected_index"] is None
     assert not robot.move_both(**move).reached

@@ -891,6 +891,10 @@ def _loads(source, scene, loaded_arms):
     return set(loaded_arms).union(getattr(source, "_holds", {}), (scene or {}).get("payloads", {}))
 
 
+def _lite_mode(primitives):
+    return getattr(getattr(primitives, "_scene_memory", None), "lite_mode", False) is True
+
+
 def _carry_watch(primitives, state, loads, grips=None, *, exclude=(), gap_only=()):
     # Require an existing load and an unchanged squeeze. Never treat initial
     # closure, partial opening or a delayed release as evidence of slipping.
@@ -1047,7 +1051,7 @@ def move_pose(
     ways, goal, grip, result = _prepare_move(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
         opening=opening, limits=limits, loaded=arm in loads, both_loaded=loads.issuperset(ARMS),
-        fallbacks=fallbacks,
+        fallbacks=fallbacks, lite_mode=_lite_mode(primitives),
     )
     if not ways:
         return result
@@ -1147,7 +1151,7 @@ def move_pose(
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
     *, speed=1.0, opening=None, both_loaded=False, loaded=False, limits=(MOVE_TOL_MM, MOVE_TOL_DEG),
-    fallbacks=None,
+    fallbacks=None, lite_mode=False,
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
@@ -1174,7 +1178,9 @@ def _prepare_move(
         return turn > ARRIVE_DEG or all(
             kin.rotation_error(kin.fk(arm, way)[:3, :3], rotation) <= ARRIVE_DEG for way in path)
 
-    large_turn = both_loaded and turn >= DUAL_LOAD_TURN_DEG - 1e-8
+    # Lite lets the actor choose the final orientation. The loaded path planner
+    # still evaluates wrist winding and the full sweep of both loads.
+    large_turn = not lite_mode and both_loaded and turn >= DUAL_LOAD_TURN_DEG - 1e-8
     if large_turn:
         why = (f"Both hands carry loads. This would rotate the {arm} load {turn:.1f} deg. "
                "Keep its pose for observation. Use an existing view or secure one load first. "
@@ -1638,7 +1644,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                                          args.pop("angle_tol_deg", MOVE_TOL_DEG))
             paths[a], goals[a], grips[a], details[a] = _prepare_move(
                 state, start_joints, a, limits=limits[a], loaded=a in loads,
-                both_loaded=loads.issuperset(ARMS), fallbacks=fallbacks, **args)
+                both_loaded=loads.issuperset(ARMS), fallbacks=fallbacks,
+                lite_mode=_lite_mode(primitives), **args)
             if not paths[a]:
                 return refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
         else:

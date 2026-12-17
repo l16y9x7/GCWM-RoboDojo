@@ -63,6 +63,8 @@ class VisionCandidates:
     def detect(self, robot, kind, roi, camera, step, limit, overlay, **opts):
         from .vision_features import detect_contours, detect_edges
 
+        if _integer(limit) and getattr(robot, "_lite_mode", False):
+            limit = min(limit, 12)
         if not _integer(limit) or not 1 <= limit <= 12:
             raise ValueError("limit must be an integer from 1 to 12.")
         if not _integer(step) or step < -1:

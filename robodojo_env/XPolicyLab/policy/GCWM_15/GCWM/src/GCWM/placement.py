@@ -6,7 +6,7 @@ import re
 import numpy as np
 
 from . import views
-from .distance_review import DistanceReview, distance_limits
+from .distance_review import DistanceReview, _interval, _within, distance_limits
 from .execution_review import current_measurements
 from .hosts import robodojo_kinematics as kin
 from .hosts import robodojo_sight as sight
@@ -33,25 +33,32 @@ def check_spacing(ledger, item, task, step):
                (r.tool == "approach_gap" and r.kwargs.get("goal_id") == mid)]
     gaps = current_measurements(records, step=step, max_gaps=max(3, len(limits)))
     review = DistanceReview(step, limits, gaps)
-    reason, checks = review.validate(list(review.sources)[-len(limits):])
+    if ledger.memory.pending_placement(mid):
+        return dict(reason="A referenced load is still held. Check spacing after release.")
+    warning, checks = review.validate(list(review.sources)[-len(limits):], evidence_only=True)
     for check, limit in zip(checks, limits):
+        if "problem" in check:
+            warning = check["problem"]
+            continue
         # A height difference cannot establish a planar edge clearance.
         axis = check["direction"]
         if (re.search(r"\b(?:beside|behind|in front of|left of|right of)\b", limit["criterion"], re.I)
                 and abs(axis[2]) > math.hypot(*axis[:2])):
-            reason = "Measure the required planar gap along the surface."
-            break
-    if ledger.memory.pending_placement(mid):
-        reason = "A referenced load is still held. A pre-release gap cannot verify final spacing."
-    if not reason:
-        return dict(distances=checks)
-    criteria = list(dict.fromkeys(limit["criterion"] for limit in limits))
-    return dict(reason=reason, next_check=(
-        f"Use plan.set_next({mid}). After release and retreat, measure {len(limits)} gap(s) "
-        "in criterion order via robo.approach_gap({camera:[edge_rc,other_edge_rc],...}, "
-        "world_axis,step=robo.state().step) in two current views. Verify before moving again. "
-        + " / ".join(criteria)[:240]
-    ))
+            warning = "The measured axis does not establish a planar gap."
+            continue
+        if _within(check, limit):
+            continue
+        lo, hi = _interval(check)
+        # As in _within, a distance cap alone applies to magnitude.
+        lower = limit["min_m"] if limit["min_m"] is not None else -limit["max_m"]
+        upper = limit["max_m"] if limit["max_m"] is not None else math.inf
+        interval = f"Gap [{lo:.6g}, {hi:.6g}] m"
+        if lower < upper and (hi < lower - 1e-12 or lo > upper + 1e-12):
+            return dict(reason=f"{interval} is outside {limit['criterion']}.", distances=[check])
+        warning = f"{interval} overlaps a limit."
+    if warning:
+        return dict(spacing_warning=warning)
+    return dict(distances=checks)
 
 
 def _robot_state(state):

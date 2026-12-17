@@ -365,7 +365,13 @@ class RobotBase:
             raise ValueError("Explicit milestones require an active episode plan.")
         # Resolve the assignment before dispatch. Never forward plan IDs to the simulator.
         try:
-            check = bind(tool, kwargs, milestones) if bind else None
+            if bind and milestones is not None and getattr(self, "_lite_mode", False):
+                # Share only the recorder's validated subset with the scene graph.
+                resolved = {}
+                check = bind(tool, kwargs, milestones, resolved=resolved)
+                milestones = resolved
+            else:
+                check = bind(tool, kwargs, milestones) if bind else None
         except ValueError as exc:
             self._ledger.pause_motion("milestone_assignment", str(exc))
             raise MotionPaused() from exc

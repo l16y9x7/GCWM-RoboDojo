@@ -50,6 +50,26 @@ def test_observe_rejects_stale_frame_even_after_new_delivery(scene):
     assert scene.observe("O2", evidence="cam_head", orientation="upright", step=1)["object_id"] == "O2"
 
 
+def test_lite_observation_shorthand_never_confirms_a_grasp(scene):
+    scene._lite_mode = scene._ledger.memory.lite_mode = True
+    deliver(scene)
+    checks = scene._release_check_summary()
+    scene.observe("cap", evidence="cam_head", relation=("held by", "right"))
+    key = "visual/O1/relation"
+    assert scene.memory("cover")["facts"][key]["other"] == "@right"
+    # A real object named left takes precedence over a shorthand hand reference.
+    scene.objects(["left"])
+    scene.observe("cap", evidence="cam_head", relation=("on", "left"))
+    assert scene.memory("cover")["facts"][key]["other"] == "O3"
+    scene.wait(1)
+    deliver(scene)
+    scene.observe("cap", evidence="cam_head", changed=True)
+    assert scene.memory("cover")["facts"][key]["status"] == "needs_review"
+    assert not scene._loaded_arms() and scene._release_check_summary() == checks
+    with pytest.raises(ValueError):
+        scene.observe("cover", evidence="cam_head", relation=("on", "missing"))
+
+
 def test_observe_invalid_update_is_atomic(scene):
     deliver(scene)
     before = deepcopy(scene._ledger.memory.archive())

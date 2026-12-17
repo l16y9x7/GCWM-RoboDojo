@@ -106,6 +106,7 @@ class ContactEvidenceRequired(VisualEvidenceRequired):
     def __init__(self, arm: str, purpose: str, step: int, reason: str, *,
                  argument_error: bool = False, flat_allowed: bool = False,
                  withdrawal_mm: tuple[float, float] | None = None):
+        self.reason = reason
         self.purpose = purpose if withdrawal_mm is None else None
         if withdrawal_mm is not None:
             measured, minimum = withdrawal_mm

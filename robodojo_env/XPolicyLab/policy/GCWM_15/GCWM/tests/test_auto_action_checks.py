@@ -138,6 +138,110 @@ def test_shared_motion_has_one_record_and_still_requires_verification(episode):
     assert episode.plan.show(compact=True)[0]["status"] == "active"
 
 
+@pytest.mark.parametrize(("statuses", "current", "expected"), [
+    (["active", "active"], 2, 2),
+    (["active", "pending"], None, 1),
+    (["pending"], None, 1),
+    (["active", "active"], None, None),
+    (["pending", "pending"], None, None),
+])
+def test_lite_pair_uses_selected_or_unique_goal_without_approving(
+        episode, statuses, current, expected):
+    import harness.events
+
+    robot = episode.robot
+    memory = robot._ledger.memory
+    robot._lite_mode = memory.lite_mode = True
+    harness.events.bind(episode.recorder, scene=memory)
+    for i, status in enumerate(statuses, 1):
+        name = f"item {i}"
+        robot.objects([name])
+        episode.plan.add_milestone(target=f"place {name}", refs=[name], status=status)
+    episode.plan.set_next(current)
+    assert memory.active_goal == episode.recorder.context()["milestone_id"] == expected
+    result = episode.run(f"robo.move_both({PAIR})")
+    assert result.ok and episode.actions == ["move_both"], result.result
+    assert memory.archive()["decisions"][-1]["milestone_id"] == expected
+    assert [(r["arm"], r["milestone_id"]) for r in episode.history()] == (
+        [("both", expected)] if expected else []
+    )
+    assert episode.recorder.pending_acceptance() == list(range(1, len(statuses) + 1))
+    assert len(episode.plan.show(compact=True)) == len(statuses)
+
+
+def test_lite_pair_respects_explicit_ids_and_ignores_completed_goal(episode):
+    episode.robot._lite_mode = episode.robot._ledger.memory.lite_mode = True
+    episode.recorder.review_completion = lambda payload: {"verdict": "approved", "step": 0}
+    for target in ("first", "second"):
+        episode.plan.add_milestone(target=target, status="active")
+    episode.plan.set_next(1)
+    assert episode.run(f"robo.move_both({PAIR}, milestones=dict(left=2, right=1))").ok
+    assert [(r["arm"], r["milestone_id"]) for r in episode.history()] == [("left", 2), ("right", 1)]
+    episode.plan.mark(1, "completed", note="First observed")
+    episode.plan.set_next(None)
+    assert episode.recorder.context()["milestone_id"] == 2
+    result = episode.run(f"robo.move_both({PAIR}, milestones=dict(left=1, right=2))")
+    assert result.ok and episode.actions == ["move_both", "move_both"]
+    assert episode.recorder.pending_acceptance() == [2]
+    assert [(r["arm"], r["milestone_id"]) for r in episode.history()] == [
+        ("left", 2), ("right", 1), ("right", 2)
+    ]
+    decision = episode.robot._ledger.memory.archive()["decisions"][-1]
+    assert decision["assignments"] == {"right": 2} and decision["milestone_id"] is None
+
+
+@pytest.mark.parametrize(("supplied", "hold_right", "expected"), [
+    ({"left": 2}, False, {"left": 2}),
+    ({"left": 2, "right": 99}, False, {"left": 2}),
+    ({"left": "2", "right": 1}, False, {"right": 1}),
+    ({"left": True, "right": 2}, False, {"right": 2}),
+    ({"left": 2, "right": 1, "unused": 3}, True, {"left": 2}),
+    ({"right": 2}, True, {}),
+    ({"left": 99, "right": False}, False, {}),
+    ({"both": 1}, False, {}),
+    ([], False, {}),
+])
+def test_lite_partial_milestones_match_graph_and_motion(episode, supplied, hold_right, expected):
+    import harness.events
+
+    robot = episode.robot
+    memory = robot._ledger.memory
+    robot._lite_mode = memory.lite_mode = True
+    harness.events.bind(episode.recorder, scene=memory)
+    for name in ("first", "second"):
+        robot.objects([name])
+        episode.plan.add_milestone(target=f"place {name}", refs=[name], status="active")
+    episode.plan.set_next(1)
+    args = "dict(xyz=[-.2,0,.9]), dict(hold=True)" if hold_right else PAIR
+    result = episode.run(
+        f"m = {supplied!r}\nrobo.move_both({args}, milestones=m)\nassert m == {supplied!r}")
+    assert result.ok and episode.actions == ["move_both"], result.result
+    assert {row["arm"]: row["milestone_id"] for row in episode.history()} == expected
+    decision = memory.archive()["decisions"][-1]
+    assert decision["milestone_id"] is None and decision["assignments"] == expected
+    assert set(decision.get("milestone_refs", {})) == set(expected.values())
+    assert episode.recorder.pending_acceptance() == [1, 2]
+
+
+def test_lite_partial_ids_do_not_create_a_plan(episode):
+    import harness.events
+
+    robot = episode.robot
+    memory = robot._ledger.memory
+    robot._lite_mode = memory.lite_mode = True
+    memory.enable_graph()
+    harness.events.bind(episode.recorder, scene=memory)
+    command = f"robo.move_both({PAIR}, milestones=dict(left=1))"
+    for names in ([], ["part"]):
+        robot.objects(names)
+        result = episode.run(command)
+        assert "Before motion" in str(result.result)
+        assert not episode.actions and not episode.history() and not episode.plan.show(compact=True)
+    episode.plan.add_milestone(target="place part", refs=["part"])
+    assert episode.run(command).ok and episode.actions == ["move_both"]
+    assert episode.recorder.pending_acceptance() == [1]
+
+
 @pytest.mark.parametrize("mapping", [{"left": 1}, {"left": 1, "right": 99}])
 def test_invalid_mapping_cannot_start_motion(episode, mapping):
     episode.plan.add_milestone(target="first")

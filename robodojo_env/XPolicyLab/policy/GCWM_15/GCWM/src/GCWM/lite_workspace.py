@@ -1,10 +1,44 @@
-"""A bounded index of the policy's live Python bindings at a history rebuild."""
+"""Live Lite Python bindings and their cell sources."""
 
+import ast
+import linecache
 import re
+from contextlib import contextmanager
 from inspect import CO_VARARGS, CO_VARKEYWORDS
+from io import StringIO
 from types import FunctionType
+from uuid import uuid4
 
 _PRELOADED = {"robo", "np", "numpy", "math", "time", "display", "log"}
+
+
+class CellSources:
+    """Make inspect.getsource work for policy helpers without reading mutable files."""
+
+    def __init__(self):
+        # linecache is process-wide. Independent sessions all start at cell 1.
+        self._suffix = f"@{uuid4().hex}>"
+        self._sources = {}
+
+    def display(self, text):
+        return text.replace(self._suffix, ">")
+
+    @contextmanager
+    def active(self, index, code, tree):
+        filename = f"<cell {index}{self._suffix}"
+        if any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda)
+               for node in ast.walk(tree)):
+            lines = StringIO(code, newline=None).readlines()
+            if not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            self._sources[filename] = (len(code), None, lines, filename)
+        # A later cell may still use a previous definition via an alias or closure.
+        try:
+            linecache.cache.update(self._sources)
+            yield filename
+        finally:
+            for name in self._sources:
+                linecache.cache.pop(name, None)
 
 
 def _parameters(fn: FunctionType) -> str:
@@ -49,13 +83,17 @@ def workspace_index(toolkit) -> str:
         return ""
     functions, variables = [], []
     important = {"plan", "verify", "ids"}
+    sources = getattr(toolkit, "_cell_sources", None)
     for name, value in reversed(namespace.items()):
         if type(name) is not str or not name.isidentifier() or name.startswith("_"):
             continue
         if name in _PRELOADED:
             continue
         if type(value) is FunctionType:
-            cell = re.fullmatch(r"<cell ([0-9]+)>", value.__code__.co_filename)
+            filename = value.__code__.co_filename
+            if sources:
+                filename = sources.display(filename)
+            cell = re.fullmatch(r"<cell ([0-9]+)>", filename)
             if cell:
                 number = int(cell[1])
                 important.update(value.__code__.co_names)

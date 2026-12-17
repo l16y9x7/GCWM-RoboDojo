@@ -617,8 +617,9 @@ def test_lookup_and_failure_review(robot, tmp_path):
         robot.show(step=1, sim_step=99)
 
 
-@pytest.mark.parametrize("crop_key", ["bbox", "box"])
+@pytest.mark.parametrize("crop_key", ["bbox", "box", "roi"])
 def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, tmp_path, crop_key):
+    robot._lite_mode = crop_key == "roi"
     capture = robot._backend._capture
     capture.on_delivery([{"step": 0, "images": {"cam_head": None}},
                          {"step": 1, "sim_step": 2, "images": {"cam_left_wrist": None}}])()
@@ -641,6 +642,9 @@ def test_inspection_groups_only_delivered_views_with_native_pixel_marks(robot, t
         robot.image("cam_head", step=1)
     with pytest.raises(ValueError, match="one crop"):
         robot.inspect_views([{"camera": "cam_head", "box": [0, 0, 10, 10], "bbox": [5, 5, 15, 15]}])
+    if crop_key == "roi":
+        with pytest.raises(ValueError, match="one crop"):
+            robot.inspect_views([dict(panels[0], bbox=[0, 0, 10, 10])])
 
 
 def test_milestone_and_identical_action_share_one_delivered_overview(robot, tmp_path):

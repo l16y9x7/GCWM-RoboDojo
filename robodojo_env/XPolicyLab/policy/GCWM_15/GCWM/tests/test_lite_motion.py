@@ -72,20 +72,47 @@ def test_lite_close_requires_consistent_geometry(precision_pick, failure):
     assert scene.step_count == before
 
 
+def test_lite_omitted_step_still_requires_current_delivered_camera(precision_pick):
+    robot, scene, evidence = precision_pick
+    robot._lite_mode = True
+    marks = evidence("right")
+    step = marks.pop("step")
+    with pytest.raises(GraspEvidenceRequired):
+        robot.grasp_check("right", **dict(marks, camera="cam_left_wrist"))
+    with pytest.raises(GraspEvidenceRequired):
+        robot.grasp_check("right", step=step + 1, **marks)
+    assert robot.grasp_check("right", **marks)["step"] == step
+    assert scene.step_count == 0
+
+
+def test_lite_geometry_replaces_only_redundant_pad_text(precision_pick):
+    robot, scene, _ = precision_pick
+    robot._lite_mode = True
+    assert robot.move_to(arm="right", **_grasp_entry()).reached
+    before = scene.step_count
+    assert robot.grasp_check("right")["basis"] == "measured_geometry"
+    assert robot.grasp_check("right", aligned=True)["status"] == "ready"
+    with pytest.raises(GraspEvidenceRequired):
+        robot.grasp_check("right", aligned=True, grasp=_grasp_entry(depth=.007)["grasp"])
+    assert not robot.preview_both(dict(hold=True), dict(gripper=robot.CLOSE))["feasible"]
+    with pytest.raises(GraspEvidenceRequired):
+        robot.set_gripper("right", robot.CLOSE)
+    assert scene.step_count == before
+
+
 def test_lite_failed_support_recheck_stays_paused(placement, monkeypatch):
     robot, scene, marks = placement
     robot._lite_mode = True
     _delayed_flat_open(placement, monkeypatch)
     bad = dict(marks(), edges={"near": [65, 130], "far": [80, 150]})
-    with pytest.raises(ContactEvidenceRequired):
-        robot.contact_check("right", "release", **bad)
+    report = robot.contact_check("right", "release", **bad)
+    assert report["status"] == "uncertain" and not report["contact_verified"]
     before = scene.step_count
-    _both_previews(robot, _open(robot), False)
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("right", robot.OPEN)
+    _both_previews(robot, _open(robot), True)
     assert scene.step_count == before
     robot.wait(3)
     assert scene.grip["right"] == pytest.approx(.4)
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -106,10 +133,9 @@ def test_lite_measured_insert_keeps_alignment_and_seat_checks(world, tmp_path, p
     assert result["steps_used"] and result["reached"]
     assert result["status"] == "needs_verification" and result["alignment"] == "aligned"
     before = scene.step_count
-    _both_previews(robot, _open(robot), False)
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("right", robot.OPEN)
+    _both_previews(robot, _open(robot), True)
     assert scene.step_count == before
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 def test_lite_unmeasured_insert_requires_contact_in_preview_and_dispatch(world, tmp_path):
@@ -128,20 +154,21 @@ def test_lite_unmeasured_insert_requires_contact_in_preview_and_dispatch(world, 
     assert robot.insert(**args)["steps_used"]
 
 
-def test_lite_requested_review_cannot_be_bypassed_by_measured_insert(world, tmp_path):
+def test_lite_current_measured_insert_supersedes_incomplete_marks(world, tmp_path):
     robot, _, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=True)
     robot._lite_mode = True
     marks = _insert_marks(robot, tips, entries)
     before = scene.step_count
-    with pytest.raises(ContactEvidenceRequired):
-        robot.contact_check("right", "insert", step=args["step"], edges={})
-    with pytest.raises(ContactEvidenceRequired):
-        robot.insert(**args, **marks)
     ledger = _enable(robot, tmp_path)
+    review = robot.contact_check("right", "insert", step=args["step"], edges={})
+    assert review["status"] == "uncertain" and not review["contact_verified"]
     preview = robot.insert(**args, **marks, preview=True)
-    assert not preview["feasible"] and not preview["insert_ready"]
+    assert preview["feasible"] and preview["predicted_reached"]
     _check(ledger, _rows(ledger)[-1], [preview])
     assert scene.step_count == before
+    assert robot.insert(**args, **marks)["reached"]
+    assert not ledger.motion_pause
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 def test_lite_measured_insert_still_stops_on_drop(world, tmp_path, monkeypatch):

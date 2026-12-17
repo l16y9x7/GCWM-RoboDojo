@@ -68,6 +68,20 @@ def test_edge_selection_keeps_original_pixels_and_alternatives_independent():
         r.measure(choices, plane=PLANE, record=("O1", "span"))
 
 
+@pytest.mark.parametrize("method", ["edges", "contours"])
+def test_lite_large_limit_returns_the_same_bounded_candidates(method):
+    robot = _Robot()
+    robot._lite_mode = True
+    query = getattr(robot, method)
+    capped = getattr(_Robot(), method)(BOX, limit=12, overlay=False)
+    assert query(BOX, limit=24, overlay=False) == capped
+    for invalid in [0, -1, True, 1.5]:
+        with pytest.raises(ValueError):
+            query(BOX, limit=invalid)
+    with pytest.raises(ValueError, match="not delivered"):
+        query(BOX, camera="cam_left_wrist", limit=20)
+
+
 def test_contour_selection_uses_conditional_centers_only():
     r = _Robot()
     found = r.contours(BOX, shape="rectangle", overlay=False)

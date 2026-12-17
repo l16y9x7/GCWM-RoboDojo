@@ -10,7 +10,9 @@ from GCWM._backend import ContactEvidenceRequired
 from .test_insertion_preview import _pose, _register
 from .test_release_preview import _open
 from .test_robodojo_colour import _insertion_views, _measured_insert_case, _witness_insert
-from .test_robodojo_colour import world as world
+from .test_robodojo_colour import world as _world
+
+world = _world
 
 
 def _args(entry):
@@ -120,21 +122,17 @@ def test_total_depth_alias_preserves_measured_insert(world, tmp_path, paired):
     assert robot.insert(**args)["reached"]
 
 
-def test_changed_measured_stroke_still_needs_explicit_witness(world, tmp_path):
+def test_changed_measured_stroke_reuses_valid_current_pairs(world, tmp_path):
     robot, _, scene, tips, entries, args = _measured_insert_case(world, tmp_path, paired=False)
     robot._lite_mode = True
     args.update(views=_insertion_views(robot, tips, entries)["first"], depth=.022)
     start = scene.step_count
     assert robot.insert(**args, preview=True)["feasible"]
     _witness_insert(robot, entries)
-    previous = args.pop("depth")
+    args.pop("depth")
     for depth in (.023, .004, .006, .009, .012, .016, .020, .027, .029, .031):
         result = robot.insert(**args, total_depth_m=depth, preview=True)
-        assert result["geometry_feasible"] and result["action_allowed"] is False
-        assert result["recovery"]["previous_total_depth_m"] == previous
-        assert result["recovery"]["new_total_depth_m"] == depth
-        previous = depth
+        assert result["feasible"] and result["phase"] == "advance"
+        assert "recovery" not in result
     assert scene.step_count == start
-    _witness_insert(robot, entries)
-    assert robot.insert(**args, depth=previous, preview=True)["feasible"]
-    assert robot.insert(**args, total_depth_m=previous)["reached"]
+    assert robot.insert(**args, total_depth_m=.031)["reached"]

@@ -11,6 +11,7 @@ from math import dist, isfinite
 from time import time
 
 from .gripper import MAX_GAP_MM
+from .milestone_status import lite_goal_id
 from .scene_catalog import SceneCatalog, SceneInputError
 
 
@@ -202,6 +203,9 @@ class SceneMemory:
     @property
     def active_goal(self):
         """Bind measurements when made, even if the actor later changes goals."""
+        if self.lite_mode:
+            statuses = {mid: goal["status"] for mid, goal in self._goals.items()}
+            return lite_goal_id(self._current, statuses)
         if self._current is not None:
             return self._current
         active = [mid for mid, goal in self._goals.items() if goal["status"] == "active"]
@@ -229,6 +233,9 @@ class SceneMemory:
                 approved=item["status"] == "completed"
                 and (item.get("acceptance") or {}).get("verdict") == "approved",
             )
+            warning = (item.get("acceptance") or {}).get("spacing_warning")
+            if self.lite_mode and warning:
+                goals[mid]["spacing_warning"] = warning
         changes = {
             f"goal/M{mid}": goals.get(mid)
             for mid in sorted(self._goals.keys() | goals.keys())
@@ -383,8 +390,13 @@ class SceneMemory:
     def decision(self, record, cell, scope, milestones=None):
         self._resolve_edits()
         mid, target, purpose = scope
-        if mid is None and self.catalog:
-            mid = self._current
+        if self.lite_mode and milestones is not None:
+            # Missing or rejected arm IDs must not inherit the selected outcome.
+            if mid not in milestones.values():
+                target = purpose = ""
+            mid = None
+        elif mid is None and self.catalog:
+            mid = self.active_goal if self.lite_mode else self._current
         selected = set(milestones.values()) if milestones else {mid}
         linked = {m: g["refs"] for m, g in self._goals.items() if m in selected}
         subjects = {self.lookup(target, part=True)} - {None}
@@ -677,7 +689,10 @@ class SceneMemory:
         if relation is not None:
             if not isinstance(relation, (list, tuple)) or len(relation) != 2:
                 raise ValueError("Use relation=(predicate, other_object).")
-            other = self.catalog.arm_anchor(relation[1]) or self.entity(relation[1])
+            target = relation[1]
+            if self.lite_mode and target in ("left", "right") and not self.lookup(target):
+                target = "@" + target
+            other = self.catalog.arm_anchor(target) or self.entity(target)
             if oid == other:
                 raise ValueError("Use two distinct objects for a relation.")
             fields["relation"] = dict(value=_label(relation[0]), other=other)
@@ -687,7 +702,7 @@ class SceneMemory:
             if visibility == "hidden" and (fields or changed):
                 raise ValueError("A hidden object has no visible pose or relation in this view.")
             fields["visibility"] = dict(value=visibility)
-        if not fields:
+        if not fields and not (self.lite_mode and changed):
             raise ValueError("Supply orientation, relation or visibility.")
 
         changes = {}
@@ -734,7 +749,7 @@ class SceneMemory:
                 prior_bounds=fit,
             )
             stale.append(prefix)
-        if changes:
+        if changes or (self.lite_mode and changed):
             event = self._write("visual_report", changes, entity=oid, camera=evidence, changed=changed,
                                 conflicts=conflicts, invalidated=stale)
             if "orientation" in conflicts:
