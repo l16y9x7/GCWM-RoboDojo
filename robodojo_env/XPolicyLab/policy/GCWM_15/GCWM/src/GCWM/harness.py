@@ -221,7 +221,7 @@ HARNESS_FILES = {
                     change["checkpoint"] = data["checkpoint"]
                 return change
 
-            def _update(self, name, status, *, note="", capture=False, claim="", panels=None):
+            def _update(self, name, status, *, note="", capture=False, claim="", panels=None, checks=None):
                 data = self._read()
                 issue = status if status in ("failed", "blocked") else None
                 status = milestone_status(status)
@@ -230,12 +230,15 @@ HARNESS_FILES = {
                     raise KeyError(f"unknown milestone: {name!r}")
                 if status == "completed" and item.get("recheck") and not str(claim).strip():
                     raise ValueError("Use verify.check with fresh evidence after the disturbance.")
-                if status == "completed" and item.get("critical", True):
-                    previous = item.get("acceptance") or {}
+                previous = item.get("acceptance") or {}
+                if status == "completed" and (
+                    item.get("critical", True) or checks is not None or previous.get("checks")
+                ):
                     if item.get("recheck") or item["status"] != "completed" or previous.get("verdict") != "approved":
                         decision = self._emit("milestone.accept", {
                             "milestone": dict(item), "goal": data.get("goal", ""),
                             "claim": str(claim or note), "panels": panels,
+                            **({"checks": checks} if checks is not None else {}),
                         })
                         if not isinstance(decision, dict) or decision.get("verdict") not in (
                             "approved", "insufficient_evidence", "not_met"
@@ -327,18 +330,23 @@ HARNESS_FILES = {
 
             # Both methods still accept the old observation keyword for saved scripts.
             # Evidence is the only verification text returned to the model.
-            def check(self, milestone, *, ok, evidence, panels=None, observation=""):
+            def check(self, milestone, *, ok, evidence, panels=None, observation="", checks=None):
                 """Submit object evidence. Only accepted=True confirms a new completion.
 
                 On refusal read acceptance.reason and acceptance.next_check. ok=False reports loss.
                 A duplicate check leaves the completed plan alone without a new verdict.
+                Lite: checks=[dict(measurement_id=g["measurement_id"], min_m=lo, max_m=hi)]
+                reads current approach_gap evidence. max_m alone bounds magnitude.
+                Default field="gap_m" is axial. Use "lateral_offset_m" for transverse error.
                 """
                 if not isinstance(ok, bool):
                     raise TypeError("ok must be a verified bool")
+                if ok and checks is not None and events._scene is not None and not events._scene.lite_mode:
+                    raise ValueError("Optional numeric checks are available in Lite.")
                 record = {"milestone": milestone, "ok": ok, "accepted": False,
                           "plan_status": "completed" if ok else "active",
                           "evidence": str(evidence)}
-                return self._append(record, capture=True, panels=panels)
+                return self._append(record, capture=True, panels=panels, checks=checks)
 
             def check_result(self, milestone, result, *, arm=None, observation=""):
                 """Check an action's return values locally and record its outcome without approving the milestone."""
@@ -431,7 +439,7 @@ HARNESS_FILES = {
                     record["arm"] = arm
                 return self._append(record, capture=status == "failed")
 
-            def _append(self, record, *, capture, panels=None):
+            def _append(self, record, *, capture, panels=None, checks=None):
                 if self._action is not None:
                     record["action"], record["step"], record["call_index"] = self._action
                 # A scratch log cannot attest to, or update, an episode milestone.
@@ -465,14 +473,21 @@ HARNESS_FILES = {
                         # No plan transition for intermediate movements.
                         record["plan_status"] = "active"
                     else:
-                        plan = Plan()._update(item["id"], record["plan_status"], claim=record["evidence"], panels=panels)
+                        plan = Plan()._update(item["id"], record["plan_status"], claim=record["evidence"],
+                                              panels=panels, checks=checks)
                         item = find_milestone(plan, item["id"])
                         record["plan_status"] = item["status"]
                         if record["ok"] is True and "acceptance" in item:
                             decision = record["acceptance"] = item["acceptance"]
                             record["ok"] = {"approved": True, "not_met": False,
                                             "insufficient_evidence": None}[decision["verdict"]]
-                            # Independent reviews are already returned once in milestone_reviews.
+                            # Lite can accept the actor's own decision and still flag
+                            # an inconclusive second opinion in the same Python call.
+                            review = decision.get("independent_review") or {}
+                            if review.get("advisory"):
+                                record.update(advisory=True, reason=review["reason"], next_check=review["next_check"])
+                            elif review.get("verdict") == "not_met":
+                                record.update(reason=decision["reason"], next_check=decision["next_check"])
                             if (record["ok"] is not True and decision.get("reason")
                                     and decision.get("source") == "policy_self_check"):
                                 record["reason"] = decision["reason"]

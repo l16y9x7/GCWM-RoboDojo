@@ -151,6 +151,27 @@ def _finite(x):
     return type(x) in (int, float) and math.isfinite(x)
 
 
+def bound_pixel_error(m):
+    """Conservatively widen a copy of a host fit with intact paired pixel marks."""
+    from .geometry import marks_distinct
+
+    pixels = m.get("requested_pixel_error_px")
+    if not _finite(pixels) or not 0 < pixels < 2 or pixels != m.get("pixel_error_px"):
+        return
+    marks = m.get("marks_rc") or {}
+    views = [(c, marks[c]) for c in m.get("cameras", ()) if c in marks]
+    if len(views) < 2 or len(views) != len(m["cameras"]) or not marks_distinct(views, 2.):
+        return
+    # geometry.position_uncertainty uses nonnegative absolute Jacobian weights
+    # on (pixels + residual). Scaling by 2 / pixels thus upper-bounds the same
+    # fit at 2 px, including transverse norms, minima and sums over both points.
+    scale = 2. / pixels
+    for key in ("error_m", "lateral_error_m"):
+        if _finite(m.get(key)):
+            m[key] *= scale
+    m.update(requested_pixel_error_px=2., error_scale=scale)
+
+
 def _sign_only(m):
     # A successful fit may bound an absolute offset even if its direction is unknown.
     from .geometry import UNRESOLVED_SIGN
@@ -222,7 +243,7 @@ def _invalidate(m, message):
     m.pop("lateral_delta_xyz", None)
 
 
-def reconcile_measurements(measurements, limits=()):
+def reconcile_measurements(measurements, limits=(), *, check_lateral=False):
     """One chronological conflict check for the correction prompt and the verifier."""
     for i, new in enumerate(measurements):
         if new.get("status") != "measured":
@@ -256,6 +277,12 @@ def reconcile_measurements(measurements, limits=()):
             if abs(old["gap_m"] - sign * new["gap_m"]) > old["error_m"] + new["error_m"]:
                 for row in (old, new):
                     _invalidate(row, "Measurements of this pair disagree. Remeasure it.")
+            elif (check_lateral and order
+                  and all(_finite(m.get(k)) for m in (old, new) for k in ("lateral_offset_m", "lateral_error_m"))
+                  and abs(old["lateral_offset_m"] - new["lateral_offset_m"]) >
+                      old["lateral_error_m"] + new["lateral_error_m"]):
+                for row in (old, new):
+                    row["lateral_problem"] = "Transverse measurements of this pair disagree."
             elif limit and not _within(new, limit, sign):
                 _invalidate(old, "A later measurement touches or exceeds the limits.")
 

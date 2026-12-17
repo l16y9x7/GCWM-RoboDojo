@@ -39,8 +39,10 @@ plan.set_next(mid)
 Reuse IDs and nonempty refs. For prerequisites add
 `before=mid, critical=False` to plan.add_milestone.
 After motion, wait for a new view before observe.
-Check the object after release and retreat. For specified gaps, use current
-measurements with uncertainty. Report loss with ok=False.
+Check outcomes after release and retreat. Measure specified gaps. In verify.check use
+checks=[dict(measurement_id=g["measurement_id"], min_m=lo, max_m=hi)]
+with a current approach_gap result g. max_m alone bounds magnitude.
+field="lateral_offset_m" checks transverse error. Report loss with ok=False.
 
 ```python
 v = verify.check(mid, ok=observed_success, evidence=observed_result_text)
@@ -102,7 +104,7 @@ For separate goals use
 - Grasp with clearance on both sides. For a sized grasp, give the final approach
   grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) with opposing world points.
   w covers the widest span the jaws must clear along the closing axis. e includes
-  centring error per side. If blocked, change approach without shrinking w.
+  centring error per side. If blocked, try preview_grasps with a measured profile.
   Check both pads straddle the object at grasp depth, then close in place.
 - Pick with a short test lift. Check on fresh RGB that the object follows.
   Replace its world box with a TCP-local payload.
@@ -124,55 +126,56 @@ Use inspect.getdoc or inspect.signature for details."""
 
 # Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
 API_COMMENTS = {
-    "task": "Read the task instruction.",
-    "state": "Read both arms at an endpoint.",
-    "image": "Load a delivered RGB image into Python.",
-    "sim_frames": "Read delivered frames within an action.",
-    "show": "Send an original camera view to the model.",
-    "artifact": "Read a delivered endpoint image as PNG bytes.",
-    "camera_meta": "Read camera calibration at a given step.",
-    "demo": "View an official example from another episode.",
-    "segment": "Find a 2D mask by description.",
-    "edges": "Number straight edges. Filter vertical or horizontal.",
-    "contours": "Number outlines. Try ellipse or rectangle.",
-    "measure": "Check edge or center spacing in mm. Save one with record=(obj,label).",
-    "back_project": "Estimate a world point from one pixel.",
-    "locate": "Estimate 3D object geometry from RGB views.",
-    "scene": "List registered obstacles and loads.",
-    "protect": "Add or update a world collision box.",
-    "unprotect": "Remove a registered world box.",
-    "payload": "Attach a load box in gripper coordinates.",
-    "clear_payload": "Remove the load model after release.",
-    "move_to": "Move the pad midpoint. OPEN with entry_gap_mm sets approach clearance.",
-    "hold": "Assign or end a supporting grip.",
-    "preview_both": "Check one paired move without executing it.",
-    "preview_focus": "Label upcoming previews by target and purpose.",
-    "preview_history": "Recall prior route checks and blockers.",
+    "task": "Read instructions.",
+    "state": "Read both arms.",
+    "image": "Read delivered RGB.",
+    "sim_frames": "Read in-motion frames.",
+    "show": "Queue original RGB.",
+    "artifact": "Read endpoint PNG bytes.",
+    "camera_meta": "Read camera calibration.",
+    "demo": "View an official demo.",
+    "segment": "Mask by description.",
+    "edges": "Number edges by orientation.",
+    "contours": "Number outlines, fit shapes.",
+    "measure": "Edge or center spacing (mm). Save via record=(obj,label).",
+    "back_project": "Pixel to world point.",
+    "locate": "Estimate geometry from RGB.",
+    "scene": "List guards and loads.",
+    "protect": "Set a world box.",
+    "unprotect": "Remove a world box.",
+    "payload": "Set gripper-local load box.",
+    "clear_payload": "Remove released load.",
+    "move_to": "Move pad center. OPEN sets entry_gap_mm.",
+    "hold": "Start or end support.",
+    "preview_both": "Test one paired move.",
+    "preview_focus": "Label upcoming previews.",
+    "preview_history": "Recall paths and blockers.",
     "preview_layouts": "Index 0 is baseline. passing_shift_indices lists feasible shifts from 1.",
     "preview_routes": ("Check 1–4 routes of 1–4 segments. First pass sets selected_index and "
                        "next_move (first segment), else None."),
     "move_both": "Pair arm commands. Use dict(hold=True) to stay still. KEEP needs xyz.",
-    "transfer": "Perform one stage of a handoff.",
+    "transfer": "Run one handoff stage.",
     "set_gripper": "Open or close in place. With gap_mm or opening, set gripper=robo.OPEN.",
-    "wait": "Maintain both arms and grips while time advances.",
-    "home": "Return arms to initial joints while maintaining grips.",
-    "objects": "Register objects or look up their IDs.",
+    "wait": "Hold arms and grips.",
+    "home": "Reset joints, keep grips.",
+    "objects": "Register or look up IDs.",
     "observe": ('Record changes with a delivered camera name and optional pair, '
                 'e.g. evidence="cam_head", relation=("near", dest).'),
-    "memory": "Read object history or register a measured position.",
+    "memory": "Recall history or record position.",
     "preview_transport": "Geometry only. held_span_mm is width after closure. Use wider entry_gap_mm on approach.",
-    "payload_world": "Attach a load box given in world coordinates.",
+    "preview_grasps": "Two approach poses, fixed pitch/yaw/roll. profile=dict(center_xyz=p,error_mm=e,radius_mm=r) or size_mm=[depth,width]. Reuse candidates via preview_transport(**c).",
+    "payload_world": "Attach a world-space box.",
     "grasp_check": "Check pads before closure. Confirm the grip after closing.",
-    "held_tip": "Register, predict or clear a held tip.",
+    "held_tip": "Track a held tip.",
     "contact_check": "Check marks. Release marks are optional. ready alone cannot prove support.",
     "contact_view": "Plan a free wrist’s viewpoint without moving.",
-    "intrinsics": "Read image dimensions and camera intrinsics.",
-    "project": "Map world points to image pixels.",
-    "intersect_plane": "Intersect pixel rays with a known plane.",
+    "intrinsics": "Read camera intrinsics.",
+    "project": "World to pixel.",
+    "intersect_plane": "Ray to plane.",
     "triangulate": "Match a stationary point with [(cam1, rc1, step), (cam2, rc2, step)].",
-    "approach_gap": "Measure axial gap, lateral offset and uncertainty.",
-    "check_projection": "Compare projected and observed pixels.",
-    "inspect_views": "Combine delivered views into a single sheet.",
+    "approach_gap": "Axial gap, offset and uncertainty.",
+    "check_projection": "Check pixel residuals.",
+    "inspect_views": "Tile delivered views.",
     "insert": "Preview or insert. total_depth_m is measured from the entrance, never an increment.",
 }
 

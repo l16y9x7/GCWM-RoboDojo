@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import numpy as np
 
+from ..grasp_geometry import grasp_bounds
 from ..gripper import opening_for_gap
 from . import robodojo_kinematics as kin
 from . import robodojo_tools as tools
@@ -38,7 +39,7 @@ def _validate(stages, arm, occupied):
 def _pick_issue(state, arm, pose, box, opening, grasp=None):
     """Check the assumed held span at the contact locations on the validated entry pads."""
     if opening > tools._opening(state, arm):
-        return "The entry jaws are narrower than the assumed held width."
+        return "held_span_exceeds_gap", "The entry jaws are narrower than the assumed held width."
     gap_mm = tools.joint_gap_mm(opening)
     tcp, axis = kin.tcp(pose), pose[:3, 1]
     limit = np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M
@@ -50,18 +51,20 @@ def _pick_issue(state, arm, pose, box, opening, grasp=None):
         span = abs(along[1] - along[0]) * 1000
         error = 2 * grasp["error_mm"]
         if abs(span - gap_mm) > error + 1e-8:
-            return (f"held_span_mm={gap_mm:.2f} conflicts with pad contacts spanning "
-                    f"{span:.2f} ± {error:.2f} mm along the closing axis. "
-                    "Use the expected held span. Set the wider entry gap via "
-                    "entry_gap_mm on the approach.")
+            return "held_span_mismatch", (
+                f"held_span_mm={gap_mm:.2f} conflicts with pad contacts spanning "
+                f"{span:.2f} ± {error:.2f} mm along the closing axis. "
+                "Use the expected held span. Set the wider entry gap via "
+                "entry_gap_mm on the approach.")
         if np.any(abs(marks - box["center"]) > limit):
-            return "Measured pad contacts lie outside the protected pickup box. Recheck the marks and box."
+            return "contacts_outside_box", (
+                "Measured pad contacts lie outside the protected pickup box. Recheck the marks and box.")
         pads = marks + (np.sign(along) * (gap_mm / 2000) - along)[:, None] * axis
     else:
         # No unique point pair (including contact strips). Keep the original test.
         pads = tcp + np.array([[-1.], [1.]]) * (gap_mm / 2000) * axis
     if np.any(abs(pads - box["center"]) > limit):
-        return "The assumed pad contacts lie outside the protected pickup box."
+        return "pads_outside_box", "The assumed pad contacts lie outside the protected pickup box."
 
 
 def _pickup_overlap(name, source, obstacles, hit):
@@ -142,6 +145,9 @@ def preview_transport(
     other = "left" if arm == "right" else "right"
 
     def stop(stage, index, reason, **details):
+        info = details.get("grasp_constraints")
+        if info and info["arm"] == arm and stage in ("approach", "close"):
+            info["held_span_mm"] = round(float(gap_mm), 3)
         report.update(
             feasible=False,
             predicted_reached=False,
@@ -174,7 +180,7 @@ def preview_transport(
                 loaded_arms=loaded_arms,
             )
             if not (row["feasible"] and row["predicted_reached"]):
-                detail = {k: row[k] for k in ("collision", "left", "right") if k in row}
+                detail = {k: row[k] for k in ("collision", "left", "right", "grasp_constraints") if k in row}
                 reason = row["reason"]
                 hit = row.get("collision") or {}
                 if (stage == "carry" and i == 0 and hit.get("path_progress") == 0
@@ -203,9 +209,15 @@ def preview_transport(
         return report
     state = projected.state
     pose = kin.fk(arm, tools._joints(state, arm))
-    issue = _pick_issue(state, arm, pose, source, opening, approach[-1][arm].get("grasp"))
+    grasp = approach[-1][arm].get("grasp")
+    issue = _pick_issue(state, arm, pose, source, opening, grasp)
     if issue:
-        stop("close", 0, issue)
+        code, reason = issue
+        info = dict(arm=arm, entry_gap_mm=round(float(tools.joint_gap_mm(tools._opening(state, arm))), 3))
+        if grasp:
+            grasp_bounds(grasp, kin.tcp(pose), pose[:3, :3], diagnostics=info)
+        info["code"] = code
+        stop("close", 0, reason, grasp_constraints=info)
         return report
     contact = dict(arm=arm, body="gripper", obstacle=object_name, start=0.0)
     close = {arm: {"gripper": 1}, other: {"hold": True}, "contact": contact}

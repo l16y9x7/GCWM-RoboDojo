@@ -6,7 +6,7 @@ import re
 import numpy as np
 
 from . import views
-from .distance_review import DistanceReview, _interval, _within, distance_limits
+from .distance_review import DistanceReview, _finite, _interval, _problem, _within, distance_limits
 from .execution_review import current_measurements
 from .hosts import robodojo_kinematics as kin
 from .hosts import robodojo_sight as sight
@@ -17,7 +17,19 @@ from .slide_observation import _track
 _SPACING = re.compile(r"\b(?:gaps?|clearances?|spacing|distances?|separation|apart)\b|间距|间隙|净空|相隔", re.I)
 
 
-def check_spacing(ledger, item, task, step):
+def _interval_status(measurement, limit):
+    """Only a disjoint uncertainty interval establishes a miss."""
+    if _within(measurement, limit):
+        return "within"
+    lo, hi = _interval(measurement)
+    lower = limit["min_m"] if limit["min_m"] is not None else -limit["max_m"]
+    upper = limit["max_m"] if limit["max_m"] is not None else math.inf
+    if lower <= upper and (hi < lower - 1e-12 or lo > upper + 1e-12):
+        return "outside"
+    return "borderline"
+
+
+def check_spacing(ledger, item, task, step, *, gaps=None):
     """Reuse the actor's latest independent pairs for this goal at this endpoint."""
     target = item.get("target") or item.get("name", "")
     if (re.search(r"\b(?:before release|pre-release|while (?:held|holding)|in transit)\b|松爪前|持物期间", target, re.I)
@@ -29,9 +41,10 @@ def check_spacing(ledger, item, task, step):
     mid = item["id"]
     # The actor can change the active milestone between measuring and submitting.
     # Select by the goal at measurement time. Keep motion records as epoch barriers.
-    records = [r for r in ledger.records if r.stateful or
-               (r.tool == "approach_gap" and r.kwargs.get("goal_id") == mid)]
-    gaps = current_measurements(records, step=step, max_gaps=max(3, len(limits)))
+    if gaps is None:
+        records = [r for r in ledger.records if r.stateful or
+                   (r.tool == "approach_gap" and r.kwargs.get("goal_id") == mid)]
+        gaps = current_measurements(records, step=step, max_gaps=max(3, len(limits)))
     review = DistanceReview(step, limits, gaps)
     if ledger.memory.pending_placement(mid):
         return dict(reason="A referenced load is still held. Check spacing after release.")
@@ -46,19 +59,99 @@ def check_spacing(ledger, item, task, step):
                 and abs(axis[2]) > math.hypot(*axis[:2])):
             warning = "The measured axis does not establish a planar gap."
             continue
-        if _within(check, limit):
+        status = _interval_status(check, limit)
+        if status == "within":
             continue
         lo, hi = _interval(check)
-        # As in _within, a distance cap alone applies to magnitude.
-        lower = limit["min_m"] if limit["min_m"] is not None else -limit["max_m"]
-        upper = limit["max_m"] if limit["max_m"] is not None else math.inf
         interval = f"Gap [{lo:.6g}, {hi:.6g}] m"
-        if lower < upper and (hi < lower - 1e-12 or lo > upper + 1e-12):
+        if status == "outside":
             return dict(reason=f"{interval} is outside {limit['criterion']}.", distances=[check])
         warning = f"{interval} overlaps a limit."
     if warning:
         return dict(spacing_warning=warning)
     return dict(distances=checks)
+
+
+_CHECK_KEYS = ("measurement_id", "field", "min_m", "max_m")
+
+
+def _numeric_check(spec, current, records, mid, step):
+    """Bind a requested condition to the host copy, never a caller-supplied value."""
+    if not isinstance(spec, dict) or set(spec).difference(_CHECK_KEYS):
+        return dict(status="unavailable", reason="Use measurement_id, optional field and min_m or max_m.")
+    index = spec.get("measurement_id")
+    field = spec.get("field", "gap_m")
+    low, high = (v.item() if isinstance(v, np.generic) else v
+                 for v in (spec.get("min_m"), spec.get("max_m")))
+    if (not isinstance(field, str) or field not in ("gap_m", "lateral_offset_m") or
+            any(v is not None and not _finite(v) for v in (low, high)) or
+            (low is None and (high is None or high < 0)) or
+            (low is not None and high is not None and low > high)):
+        return dict(status="unavailable", reason="Use gap_m or lateral_offset_m and ordered finite metre limits.")
+    if type(index) is not int or not 0 <= index < len(records) or records[index].tool != "approach_gap":
+        return dict(status="unavailable", reason="Cite a current approach_gap measurement_id.")
+    record = records[index]
+    row = dict(measurement_id=index, field=field, min_m=low, max_m=high,
+               step=record.summary.get("step"), source=record.kwargs.get("source") or "approach_gap")
+    m = current.get(index)
+    lateral = field == "lateral_offset_m"
+    if row["source"] in ("projection", "insert"):
+        problem = "Predictions and insert feedback cannot confirm an observed object outcome."
+    elif record.kwargs.get("goal_id") != mid:
+        problem = "Measurement belongs to a different goal."
+    elif m is None:
+        problem = "Measurement is stale or unavailable at this endpoint."
+    elif lateral and m.get("lateral_problem"):
+        problem = m["lateral_problem"]
+    else:
+        problem = _problem(m, step, magnitude=lateral or low is None)
+    if problem:
+        return dict(row, status="unavailable", reason=problem)
+    if "error_scale" in m:
+        row.update(error_scale=m["error_scale"], pixel_error_px=m["pixel_error_px"])
+    value, error = m.get(field), m.get("lateral_error_m" if lateral else "error_m")
+    if not _finite(value) or not _finite(error) or error <= 0:
+        return dict(row, status="unavailable", reason="No valid measurement and uncertainty for this field.")
+    status = _interval_status(dict(gap_m=value, error_m=error), row)
+    return dict(row, status=status, value_m=value, error_m=error, direction=m["direction"], cameras=m["cameras"])
+
+
+def check_outcome(ledger, item, task, step, checks=None):
+    """Lite completion only. Motion, grasp and release permissions are unaffected."""
+    previous = item.get("acceptance") or {}
+    if checks is None and previous.get("step") == step:
+        # An immediate unqualified retry cannot turn a measured miss into success.
+        checks = [{k: row[k] for k in _CHECK_KEYS} for row in previous.get("checks", ())
+                  if row.get("status") == "outside"] or None
+    gaps = None
+    if checks is not None:
+        records = ledger.records
+        current = {m["measurement_id"]: m for m in current_measurements(records, step=step, for_checks=True)}
+        gaps = [m for i, m in current.items() if records[i].kwargs.get("goal_id") == item["id"]]
+    spacing = check_spacing(ledger, item, task, step, gaps=gaps) or {}
+    result = dict(verdict="not_met" if "reason" in spacing else "approved",
+                  evidence_source="approach_gap" if spacing.get("distances") else "self_report", **spacing)
+    if checks is None:
+        return result
+    if not isinstance(checks, (list, tuple)) or not checks:
+        return dict(result, verdict="insufficient_evidence", reason="Supply a nonempty list of numeric checks.")
+    rows = result["checks"] = [_numeric_check(c, current, records, item["id"], step) for c in checks]
+    if any("value_m" in row for row in rows):
+        result["evidence_source"] = "approach_gap"
+    if result["verdict"] == "not_met":
+        return result
+    for row in rows:
+        if row["status"] in ("outside", "borderline"):
+            detail = (f"{row['field']} #{row['measurement_id']} = {row['value_m']:.6g} "
+                      f"± {row['error_m']:.6g} m")
+            if row["status"] == "outside":
+                return dict(result, verdict="not_met", reason=f"{detail} is outside the requested limits.")
+            result.setdefault("spacing_warning", f"{detail} overlaps a limit.")
+    for row in rows:
+        if row["status"] == "unavailable":
+            return dict(result, verdict="insufficient_evidence", reason=row["reason"],
+                        next_check="Use a current observed pair for this goal.")
+    return result
 
 
 def _robot_state(state):

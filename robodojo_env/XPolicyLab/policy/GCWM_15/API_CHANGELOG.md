@@ -92,6 +92,12 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-18 · Lite v125 完整搬运**　同一目标、物体和手臂可用先前的落位意图重算当前路线。换目标或改目标描述后不继续沿用。实时 `transport_options` 只提供条件、预估保护盒和可复检参数副本，历史快照不提供行动许可。见 [`test_placement_history_is_scoped_to_actor_goal_and_item`](GCWM/tests/test_transport_search.py)。
+
+- **2026-12-18 · Lite v125**　按推荐中的保护盒名称读取 `grasp_candidates`。条目是可编辑的搬运预检参数副本。只在当前目标、场景和位姿下有效，历史快照不提供可执行参数。见 [`test_lite_grasp_candidates_expire_with_original_context`](GCWM/tests/test_automatic_grasps.py)。
+
+- **2026-12-17 · Lite v125**　预检原因摘要会截断数值。另存 `grasp_constraints`、同场景同手同目标的 `grasp_trials` 极值及上一类失败。极值间未必都试过。目标保留显式实测验收的编号、步骤、读数、误差、字段和结论，保留原物体观测。见 [`test_lite_transport_failure_reaches_memory_without_creating_live_evidence`](GCWM/tests/test_grasp_constraints.py)、[`test_goal_keeps_numeric_receipt_without_changing_object_state_or_feedback`](GCWM/tests/test_goal_receipts.py)。
+
 - **2026-12-17 · v125 精简与修复**　无位移或偏转量测的释放观察仍入图，去掉无条件的撤手提示。物体再次运动后，不再推送本轮已经失效的旧结果。明确矛盾和另一只手的有效风险保留。见 [`test_partial_open_archives_every_view_but_only_reports_measured_motion`](GCWM/tests/test_lite_placement.py)、[`test_motion_expires_only_the_affected_seat_hint_in_the_same_cell`](GCWM/tests/test_lite_placement.py)。
 
 - **2026-12-16 · v125**　Lite 为物体记录 `outcome/<ID>/<effect>`，区分 `slide_followed`、`seated`、`retained`、`release_footprint_stable`。三态仅描述该步的具体观察，受扰后的旧状态只在历史快照中可查。见 [`test_slide_and_seat_results_have_separate_scopes`](GCWM/tests/test_lite_placement.py)。
@@ -122,11 +128,32 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 **回归约束**　新证据不能改写旧决策。别名只用于关系和冲突归属，历史读取与当前证据分开记录。见 [`test_snapshots_and_decisions_are_causal`](GCWM/tests/test_scene_memory.py) 和 [`test_explicit_proxy_and_custom_fit_are_advisory`](GCWM/tests/test_scene_memory.py)。
 
+<a id="robo-preview_grasps"></a>
+
+### `robo.preview_grasps`
+
+`robo.preview_grasps(name: str, arm: str, *, profile, approach, carry, retreat=None, next_approach=None) -> dict`
+
+- **2026-12-18 · Lite v125 完整搬运**　指定路线全部失败时，`transport_checked` 单列额外的全程预检次数。需要人工判断条件的方案仅在 `transport_options` 提供，不混进 `candidates`。见 [`test_explicit_search_separates_conditional_transport_from_unmodified_candidates`](GCWM/tests/test_transport_search.py)。
+
+- **2026-12-18 · Lite v125**　显式搜索仍由调用者给截面，只返回通过指定全程的候选。自动建议复用相同的截面求解，另用当前双视角校核外形和接触点，不改保护盒。见 [`test_two_current_views_confirm_a_section_without_changing_the_collision_box`](GCWM/tests/test_grasp_evidence.py)、[`test_conflicting_or_incomplete_rgb_evidence_does_not_offer_a_profile`](GCWM/tests/test_grasp_evidence.py)。
+
+- **2026-12-17 · v125**　此前需要逐个手算抓点和开度。现可给定世界米制截面中心 `center_xyz`、单侧误差 `error_mm` 与圆半径 `radius_mm` 或沿进给及闭合轴的矩形尺寸 `size_mm=[depth,width]`。截面在指垫高度内有效，保护盒不得当作圆形证据。用两段固定腕姿接近，按新抓点平移后续持物路线。最多预检八组，返回最多三组可传给 `preview_transport(**candidate)` 的参数。未给撤离时只检查到搬运终点。
+- **回归约束**　全程保留保护盒、碰撞、调用者声明的接触及预检预算。预测跨度不能作为抓稳证据。平面不得缩宽，左右手及转腕后都须复用同一套几何。[`test_grasp_search_replays_full_chain_with_original_box_and_real_entry`](GCWM/tests/test_grasp_search.py)、[`test_circle_sweep_covers_whole_entry_in_the_local_wrist_frame`](GCWM/tests/test_grasp_search.py)、[`test_grasp_search_respects_obstacles_and_search_budget`](GCWM/tests/test_grasp_search.py)。
+
+- **Lite v125**　同一物体反复入位失败时，可提示一次按已测截面尝试搜索。成功、场景变动或运动后不继续报旧提示。候选已通过时把失败细节留在单条预检和图谱中。见 [`test_repeated_stalled_entry_offers_one_optional_search_hint`](GCWM/tests/test_grasp_search.py)。
+
 <a id="robo-preview_transport"></a>
 
 ### `robo.preview_transport`
 
 `robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat, next_approach=None, gap_mm=None) -> dict`
+
+- **2026-12-18 · Lite v125 完整搬运**　抓点可用但后续受阻时，工具在同轮剩余预算内最多再验证三条备选整线。满足五个阶段后才提供 `conditional_route`，明确起提支撑假设、物心偏移和偏航变化。保留原返回值、原保护盒及容差。只有沿竖直方向离开下方支撑时才考虑首段接触，不能覆盖侧碰。见 [`test_full_transport_suggestion_is_conditional_and_replayable`](GCWM/tests/test_transport_search.py)、[`test_no_contact_suggestion_for_unrelated_or_nonseparating_hits`](GCWM/tests/test_transport_search.py)、[`test_transport_search_does_not_drop_paired_moves_or_overspend`](GCWM/tests/test_transport_search.py)。
+
+- **2026-12-18 · Lite v125**　同轮未找到可行搬运且两段入位或闭爪有几何冲突时，Python 工具可在剩余预算内追加最多四次预检，回传至多两个 `grasp_candidates`。须分清 `through_simulated_close` 和 `transport_feasible`。后续受阻时标明原因，不自动豁免支撑接触，不增加入位权限。见 [`test_lite_offers_scoped_replayable_grasps_without_authorizing_motion`](GCWM/tests/test_automatic_grasps.py)、[`test_partial_offer_keeps_blocked_carry_and_original_contact`](GCWM/tests/test_automatic_grasps.py)、[`test_automatic_staging_offer_does_not_claim_release`](GCWM/tests/test_automatic_grasps.py)。
+
+- **2026-12-17 · v125**　抓取段失败时同时保留结构化几何原因和原文本，预测夹持跨度与入位宽度分列。随后的搬运碰撞仍归其实际阶段。见 [`test_lite_transport_failure_reaches_memory_without_creating_live_evidence`](GCWM/tests/test_grasp_constraints.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　抓取段的轻微触边提示随阶段及段号返回。整条路线仍检查抓宽、载荷和碰撞，几何通过不证明已经抓稳。见 [`test_lite_transport_keeps_pad_advice_on_projected_approach`](GCWM/tests/test_transport_preview.py)。
 - **2026-12-17 · v125 修复**　旧 `gap_mm` 容易混淆入位和抓持。`held_span_mm` 指接触点间距，接近段独立指定更宽的 `entry_gap_mm`。兼容原名，禁止同层重复指定。见 [`test_transport_aliases_reuse_exact_entry_across_spellings`](GCWM/tests/test_v125_gap_aliases.py)、[`test_held_span_cannot_replace_entry_clearance_or_change_evidence`](GCWM/tests/test_v125_gap_aliases.py)。
@@ -256,6 +283,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **回归约束** 不跨目标召回，也不在闭爪来源缺失时写入。[`test_slip_is_saved_and_recalled_only_for_the_acting_arm`](GCWM/tests/test_review_owner.py)、[`test_passive_slip_with_unreliable_closure_is_unassigned`](GCWM/tests/test_review_owner.py)。
 
 #### `run_openai_agent`
+
+- **2026-12-18 · Lite v125**　`lite_milestone_reviews` 限定每局可发起的独立关键目标验收次数。Lite 部署默认值由 3 改为 0，未配置也关闭，保留本地自验。显式启用时每个目标最多一次，不附主模型结论。仅同端点的有效新测量或实际状态变化可替代原反证。见 [`test_lite_deployment_keeps_independent_checks_opt_in`](GCWM/tests/test_lite_milestone_review.py)、[`test_zero_limit_leaves_the_single_actor_path_unchanged`](GCWM/tests/test_lite_milestone_review.py)、[`test_only_positive_critical_after_local_checks_and_capped`](GCWM/tests/test_lite_milestone_review.py)、[`test_same_endpoint_revision_and_unknown_do_not_override_counterevidence_but_new_fit_can`](GCWM/tests/test_lite_milestone_review.py)。
 
 - **2026-12-17 · Lite v125 策略记忆**　过去从注释和打印输出推测策略，可能带回过期预检。改为在阶段重建时选取最后一份已采纳的策略，标明来源和未验证属性。若来源仍在最近 9 轮中则不重复注入。图谱按当前操作提供有效的测量中心和来源步，执行记录单列曾被阻塞的动作。策略与测量分别限长，策略不改变图谱事实、里程碑结果或执行授权。见 [`test_lite_strategy_keeps_graph_estimates_separate_and_expires_failed_fits`](GCWM/tests/test_lite_summary.py)、[`test_lite_strategy_keeps_blocked_motion_while_discarding_old_search_noise`](GCWM/tests/test_lite_summary.py)、[`test_lite_strategy_surfaces_earlier_block_without_replaying_old_preview`](GCWM/tests/test_lite_summary.py)。
 
@@ -590,6 +619,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-17 · v125**　原碰撞文本之外，抓取失败时附可用的 `grasp_constraints`，分别标明参考位姿、轴、所需间距和前移范围。仅有宽度矛盾时不推断安全进深。见 [`test_narrow_gap_does_not_infer_a_safe_depth`](GCWM/tests/test_grasp_constraints.py)。
+
 - **2026-12-17 · Lite v125 Bug 修复**　入位和闭爪预检按实测或预计指垫位置判断。轻微触边在 `grasp_warnings` 里说明，另一指不合格仍拒绝。已释放空爪清理后预检和执行一致。见 [`test_lite_marginal_pad_does_not_mask_conflicting_geometry`](GCWM/tests/test_grasp_geometry.py)。
 - **2026-12-17 · Lite v125 精简校验**　原地张爪沿用执行条件，已撤离或无标点可预检。指尖扫掠碰撞仍拦截。见 [`test_lite_final_open_still_checks_finger_sweep`](GCWM/tests/test_lite_release_flow.py)。
 
@@ -647,6 +678,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-17 · v125**　受阻路线与单次预检复用结构化抓取约束。沿程位置与指垫需求都从段首计算，原候选排序和预检结论保留。见 [`test_preview_sweep_retains_segment_origin_and_obstruction_in_both_interfaces`](GCWM/tests/test_grasp_constraints.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　轻微触边的路线可参与选择，提示随对应路线和段号返回，不传给其他候选。见 [`test_lite_marginal_grasp_reaches_and_closes_with_advice`](GCWM/tests/test_lite_motion.py)。
 - **2026-12-17 · Lite v125 精简校验**　部分张开后的短撤离和最终张爪按相同规则预检，双持目标转角达 45° 也会继续计算真实路径。见 [`test_lite_can_finish_opening_without_another_picture`](GCWM/tests/test_lite_release_flow.py)、[`test_dual_turn_threshold_is_only_a_standard_policy_rule`](GCWM/tests/test_lite_loaded_turn.py)。
@@ -795,6 +828,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.approach_gap`
 
 `robo.approach_gap(views, direction, *, step: int, pixel_error_px: float = 2.0, previous=None, tolerance=None, axial_tolerance=None, refine=False) -> dict`
+
+- **2026-12-17 · Lite v125**　`measurement_id` 可传给 `verify.check`。验收使用原账本的副本。低于 2 px 的自选误差仅在原始双视角标点完整、仍可分辨时按 2 px 保守扩大，不修改原测量或运动控制。见 [`test_conservative_pixel_bound_covers_direct_recalculation_on_the_same_points`](GCWM/tests/test_lite_numeric_checks.py)。
 
 - **2026-12-16 · v125**　Lite 的独立间距测量按调用时的里程碑和动作端点绑定。忽略插入内部测量与纯投影。使用宿主留存的结果及误差。见 [`test_lite_measurement_reuses_only_the_host_result`](GCWM/tests/test_lite_placement.py)。
 
@@ -1276,7 +1311,11 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 ### `verify.check`
 
-`verify.check(milestone, *, ok, evidence, panels=None, observation='')`
+`verify.check(milestone, *, ok, evidence, panels=None, observation='', checks=None)`
+
+- **2026-12-18 · Lite v125**　只有首次提交关键目标完成且通过本地检查时才考虑独立复核。明确反证退回当前完成声明，证据不足保留自验并返回 `advisory`、`reason` 与 `next_check`，请求异常也不新增运动限制。见 [`test_advisory_and_full_reason_reach_verify_result_in_current_python_cell`](GCWM/tests/test_lite_milestone_review.py)、[`test_independent_advice_never_upgrades_a_failed_host_condition`](GCWM/tests/test_lite_milestone_review.py)。
+
+- **2026-12-17 · Lite v125**　可选 `checks=[dict(measurement_id=g["measurement_id"],min_m=lo,max_m=hi)]` 从当前目标、当前端点的原始测量取数。默认 `gap_m`，只传上界时检查绝对值，横向偏移用 `field="lateral_offset_m"`。有效误差区间明确越界则未达标，触边仅提示。主动引用计划、过期或矛盾证据返回不足。普通主模型自评继续可用，无新增运动限制或模型请求。见 [`test_real_harness_cannot_override_a_miss_by_editing_the_value_or_retrying`](GCWM/tests/test_lite_numeric_checks.py)、[`test_cited_pair_survives_compression_but_not_conflicting_evidence_or_motion`](GCWM/tests/test_lite_numeric_checks.py)、[`test_one_pair_can_check_both_axial_and_lateral_offsets`](GCWM/tests/test_lite_numeric_checks.py)。
 
 - **2026-12-17 · Lite v125 精简校验**　间距缺测、低精度或触边时保留自验及警告。可靠测量区间完全越界、仍持相关载荷或明确报告失败时拒绝完成。见 [`test_lite_reliable_gap_disjoint_from_requirement_still_blocks`](GCWM/tests/test_lite_placement.py)、[`test_lite_measurement_reuses_only_the_host_result`](GCWM/tests/test_lite_placement.py)。
 

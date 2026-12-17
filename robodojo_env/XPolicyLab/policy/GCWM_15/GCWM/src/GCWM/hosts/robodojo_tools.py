@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from ..grasp_geometry import assess_grasp, grasp_advance_mm, grasp_required_gap_mm
+from ..grasp_geometry import assess_grasp, grasp_bounds
 from ..gripper import MAX_GAP_MM, closure_width_m, joint_gap_mm, measured_joints
 from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
@@ -917,7 +917,7 @@ def _retention_issue(watch, state, steps):
     return watch.check({a: _opening(state, a, default=math.nan) for a in watch.refs}, steps)
 
 
-def _entry_review(source, state, arm, final_q, command, grasp, approach, *, lite_mode):
+def _entry_review(source, state, arm, final_q, command, grasp, approach, *, lite_mode, diagnostics=None):
     """Evaluate the achievable endpoint and narrowest available gap on entry."""
     if grasp is None and approach is None:
         return None, None
@@ -925,7 +925,7 @@ def _entry_review(source, state, arm, final_q, command, grasp, approach, *, lite
     gap = min(_opening(state, arm), _keep(source, state, arm) if command is None else command)
     phase, reference = ("entry", grasp) if grasp is not None else approach
     return assess_grasp(reference, kin.tcp(pose), pose[:3, :3], joint_gap_mm(gap),
-                        phase=phase, lite_mode=lite_mode)
+                        phase=phase, lite_mode=lite_mode, diagnostics=diagnostics)
 
 
 def _grasp_note(result, arm, warning):
@@ -961,6 +961,12 @@ def _explain_entry(result, specs, start, end, details, spans):
     if not grasp:
         return
     result["reason"] += f" [{section}]"
+    available = joint_gap_mm(min(spans[arm]))
+    info = result["grasp_constraints"] = dict(
+        code="collision", arm=arm, entry_gap_mm=round(float(available), 3),
+        obstacle=collision["obstacle"], hand_section=section,
+        hand_section_width_mm=collision["hand_section_width_mm"], blocked_tcp_xyz=collision["tcp_xyz"],
+    )
     if details[arm]["path"] != "line":
         return
     initial, final = kin.fk(arm, start[arm]), kin.fk(arm, end[arm])
@@ -975,8 +981,8 @@ def _explain_entry(result, specs, start, end, details, spans):
     if (travel[0] <= 0 or travel[1] < -1e-6 or travel[1] > travel[0] + 1e-6
             or np.linalg.norm(delta - np.outer(travel, axis), axis=1).max() > kin.IK_POS_TOL_M):
         return
-    window = grasp_advance_mm(grasp, target, rotation)
-    required = grasp_required_gap_mm(grasp, target, rotation)
+    required, window = grasp_bounds(grasp, target, rotation, diagnostics=info)
+    info["code"] = "collision"  # The first failure was the sweep, not the endpoint fit.
     if math.isfinite(required) and required > MAX_GAP_MM + 1e-8:
         result["reason"] += (f" Requires {required:.2f} mm gap (max {MAX_GAP_MM:g} mm). "
                              "Recenter or change grip.")
@@ -985,7 +991,6 @@ def _explain_entry(result, specs, start, end, details, spans):
         return
     planned, limit = travel * 1000
     minimum, maximum = (planned + d for d in window)
-    available = joint_gap_mm(min(spans[arm]))
     if maximum < 0 or minimum > maximum:
         return
     minimum = max(0., minimum)
@@ -1012,6 +1017,10 @@ def _explain_entry(result, specs, start, end, details, spans):
                               min_advance_mm=round(float(minimum), 3),
                               max_pad_advance_mm=round(float(maximum), 3),
                               required_gap_mm=round(float(required), 3))
+    entry = collision["entry"]
+    info.update(code=status, blocked_at_mm=entry["blocked_at_mm"],
+                pad_advance_mm=[entry["min_advance_mm"], entry["max_pad_advance_mm"]],
+                from_xyz=origin.round(6).tolist(), axis=axis.round(5).tolist())
     result["reason"] += note
 
 
@@ -1599,10 +1608,9 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             if not result["feasible"]:
                 summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                reason=result["reason"])
-                if "collision" in result:
-                    summary["collision"] = result["collision"]
-                if "slide" in result:
-                    summary["slide"] = result["slide"]
+                for key in ("collision", "slide", "grasp_constraints"):
+                    if key in result:
+                        summary[key] = result[key]
                 break
             if obstacle in projected._slides and projected._slides[obstacle] is not previous_slide:
                 summary.setdefault("slide_segments", []).append(index)
@@ -1715,10 +1723,15 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         errors[a], miss = _predict(a, targets[-1][a], goal, limits[a])
         if miss:
             misses.append(miss)
+        info = {} if preview else None
         issue, warning = _entry_review(grip_state, state, a, targets[-1][a], grips[a], specs[a].get("grasp"),
-                                       specs[a].get("_approach_grasp"), lite_mode=_lite_mode(primitives))
+                                       specs[a].get("_approach_grasp"), lite_mode=_lite_mode(primitives),
+                                       diagnostics=info)
         if issue:
-            return refused(issue, f"{a} grasp: ")
+            result = refused(issue, f"{a} grasp: ")
+            if info:
+                result["grasp_constraints"] = dict(arm=a, **info)
+            return result
         if warning:
             warnings[a] = warning
     if not misses:

@@ -48,6 +48,11 @@ class PreviewSearch:
         self.stopped = None
         self.scope = None
         self.only_blocked = True
+        self.grasp_attempts = []
+        self.grasp_context = None
+        self.transport_failure = None
+        self.transport_passed = False
+        self.explicit_grasp_search = False
         self.blockers = Counter()
         self.layout_blockers = Counter()
         self.last_failure = None
@@ -70,6 +75,11 @@ class PreviewSearch:
 
     def geometry_changed(self):
         """Earlier routes and collisions no longer describe the current pose/scene."""
+        self.grasp_attempts.clear()
+        self.grasp_context = None
+        self.transport_failure = None
+        self.transport_passed = False
+        self.explicit_grasp_search = False
         self.blockers.clear()
         self.layout_blockers.clear()
         self.last_failure = None
@@ -160,7 +170,8 @@ class PreviewSearch:
                                     break
                 continue
             self.last_failure = {
-                k: deepcopy(result[k]) for k in ("failed_segment", "reason", "collision") if k in result
+                k: deepcopy(result[k]) for k in ("failed_segment", "reason", "collision", "grasp_constraints")
+                if k in result
             }
             if result.get("feasible") and result.get("predicted_reached") is False:
                 self.last_failure["predicted_reached"] = False

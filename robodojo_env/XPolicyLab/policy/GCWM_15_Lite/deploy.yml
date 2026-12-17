@@ -20,6 +20,7 @@ images: on-sim-step
 feedback: pure
 openai_options:
   max_tokens: 8192
+  lite_milestone_reviews: 0
   max_context_images: 40
   history_milestones_only: true
   nudges: 20

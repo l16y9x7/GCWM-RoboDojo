@@ -374,6 +374,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         # achieved move associates a nominal target with its observed endpoint.
         self._positioned = {}
         self._preapproaches = []  # Exact first segments of checked, two-stage entries.
+        self._last_grasp_trial = None  # Avoid rechecking the same optional search on unchanged evidence.
         self._contact_evidence = {}
         self._lite_mode = False
         self._release_views = {}
@@ -455,6 +456,26 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._preapproaches.clear()
         return result
 
+    def preview_grasps(self, name: str, arm: str, *, profile, approach, carry, retreat=None,
+                       next_approach=None) -> dict:
+        """Search measured cross-sections. Returns up to three preview_transport kwargs in candidates.
+
+        Give profile=dict(center_xyz=world_point_at_grasp_height, error_mm=per_side,
+        radius_mm=r) for a circular section, or replace radius_mm with
+        size_mm=[depth, width] for a rectangle aligned to the pointing/closing axes.
+        Use a measured section valid across the finger height. Never infer shape from a guard.
+        Give a two-pose approach at a fixed explicit pitch, yaw and roll.
+        The search sizes the first OPEN, then enters straight with KEEP. It offsets
+        carry and retreat for the changed grasp. Supply any intended contacts yourself.
+        Without retreat only the chain through carry is tested. Predicted spans are
+        geometric hypotheses. Check actual closure and a short lift before carrying.
+        """
+        from .grasp_search import search_grasps
+
+        if self._ledger.preview_search:
+            self._ledger.preview_search.explicit_grasp_search = True
+        return search_grasps(self, name, _arm(arm), profile, approach, carry, retreat, next_approach)
+
     def preview_transport(self, name: str, arm: str, *, held_span_mm=None, approach, carry, retreat,
                           next_approach=None, gap_mm=None) -> dict:
         """Hypothetical transport of one protected box. Use preview_routes segments per phase.
@@ -487,6 +508,22 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if search:
                 search.count_collisions([result], layout=True)
                 search.note_scope(scope, [result])
+                if self._lite_mode and scope[0] == plan[0] and not search.explicit_grasp_search:
+                    if preview_passed(result):
+                        search.transport_passed = True
+                    elif ((result.get("failed_stage") in ("approach", "close")
+                           and (result.get("grasp_constraints") or {}).get("arm") == kwargs["arm"])
+                          or (result.get("failed_stage") in ("carry", "release", "retreat")
+                              and kwargs["retreat"] and not kwargs["next_approach"]
+                              and kwargs["approach"][-1][kwargs["arm"]].get("grasp"))):
+                        key = ledger.memory.grasp_offer_key(name, kwargs["arm"])
+                        if search.grasp_context != key:
+                            search.grasp_attempts.clear()
+                            search.transport_failure = None
+                            search.grasp_context = key
+                        search.grasp_attempts.append(deepcopy(kwargs))
+                        if result["failed_stage"] in ("carry", "release", "retreat"):
+                            search.transport_failure = (search.grasp_attempts[-1], deepcopy(result))
             ledger.memory.transport_result(kwargs, result, alternative=scope[0] != plan[0])
             return result
         finally:

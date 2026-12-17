@@ -399,8 +399,8 @@ def visual_request(prompt: str, context: dict, image: dict | None) -> list[dict]
 
 
 def current_measurements(records: list[CallRecord], *, step: int | None = None,
-                         max_gaps: int = 3) -> list[dict]:
-    """Share recent actor evidence at this endpoint, including unresolved measurements."""
+                         max_gaps: int = 3, for_checks: bool = False) -> list[dict]:
+    """Share endpoint evidence. Explicit numeric checks need every ID before deduplication."""
     found = []
     locations = 0
     for record in reversed(records):
@@ -433,6 +433,11 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None,
     # compressing the evidence for the model. The ledger retains the raw fit.
     found = deepcopy(found)
     gaps = [m for m in reversed(found) if m.get("tool") == "approach_gap"]
+    if for_checks:
+        for m in gaps:
+            distance_review.bound_pixel_error(m)
+        distance_review.reconcile_measurements(gaps, check_lateral=True)
+        return gaps
     distance_review.reconcile_measurements(gaps)
     recent = []
     seen = []

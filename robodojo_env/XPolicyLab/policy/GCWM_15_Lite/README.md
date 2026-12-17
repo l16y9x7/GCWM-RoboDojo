@@ -6,7 +6,10 @@ Lite v125 保留单模型规划，补充物体运动、支撑和松爪后的位�
 
 ## 决策与执行
 
-- 主模型通过 `verify.check` 或 `plan.mark` 确认目标，决定是否 `give_up`。没有独立验收、执行纠错、放弃审批模型或实验派发审计。首次运动仍需登记物体和目标。未完成目标会阻止 `finish`，放弃仍需实际归位。
+- 主模型通过 `verify.check` 或 `plan.mark` 确认目标，决定是否 `give_up`。首次运动仍需登记物体和目标。未完成目标会阻止 `finish`，放弃仍需实际归位。
+- 默认由主模型自验，保留本地数值检查。省略 `openai_options.lite_milestone_reviews` 或设为 `0` 均不会请求独立验收。需要对照时可在 [deploy.yml](deploy.yml) 将该项设为正整数，例如 `3` 表示每局最多 3 次。仅当关键目标首次提交完成且通过本地检查时触发，每个目标最多一次。独立验收依据近期 RGB、实际动作和测量，明确反证会退回完成声明。证据不足时保留主模型判断，并返回 `advisory`、`reason` 和 `next_check`。
+- `preview_transport` 的入位或模拟闭爪受阻时，如当前双视角支持给定截面，Python 回包可提供 `grasp_candidates`。用 `p = robo.memory(name)['grasp_candidates'][0]` 读取，核对后调用 `robo.preview_transport(**p)`。通过模拟闭爪的候选仍可能受阻于搬运，实际抓稳程度还需试提观察。
+- 如果回包还有 `conditional_route`，可用 `option = robo.memory(name)['transport_options'][0]` 查看完整备选路线。先核对 `option['requires']` 里的支撑面、落点和朝向是否符合任务，再用 `robo.preview_transport(**option['plan'])` 复检。只有明确允许自由落位时才采用平移或转向的候选。预检不执行动作，抓稳与松爪前的实际支撑仍需观察。
 - 入位且几何一致时可原地闭爪。原地松爪由主模型判断支撑，包括精细配合后的释放。可选标点不足会返回 `uncertain`，实测滑移、支撑偏移、交接未就绪与碰撞仍会阻止继续张爪。
 - 带图插入复用当前全部配对测量。推进到位后可以在同一轮继续，仍须判断物体是否入座。纠偏后须重新测量，无有效配对测量时推进仍需入口证据。
 - 双持调姿保留载荷、关节限位、沿程绕转和碰撞检查。目标转角本身不会触发拒绝。

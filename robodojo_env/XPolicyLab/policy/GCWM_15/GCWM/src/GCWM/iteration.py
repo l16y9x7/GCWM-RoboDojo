@@ -69,6 +69,7 @@ class IterationAudit:
         rows = payload.get("routes", [payload])
         checks = [{k: row[k] for k in (
             "feasible", "predicted_reached", "failed_stage", "failed_segment", "reason", "collision",
+            "grasp_constraints",
             "status", "release_ready", "insert_ready", "scope", "release_checked", "geometry_feasible",
             "slide", "slide_segments", "edge_checked", "next_approach_checked",
         ) if k in row} for row in rows if isinstance(row, dict)]

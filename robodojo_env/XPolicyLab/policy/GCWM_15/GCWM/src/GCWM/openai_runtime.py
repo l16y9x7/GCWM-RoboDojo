@@ -862,6 +862,7 @@ def run_openai_agent(
     history_image_cameras: list[str] | tuple[str, ...] | None = None,
     history_milestones_only: bool = False,
     lite_mode: bool = False,
+    lite_milestone_reviews: int = 0,
     execution_reviewer: bool = False,
     execution_reviewer_model: str | None = None,
     execution_reviewer_reasoning_effort: str | None = None,
@@ -894,8 +895,9 @@ def run_openai_agent(
     ``max_context_images`` bounds images retained in each request. In milestone
     mode, append within a stage and prune on completion or capacity overflow.
     Near the end of a known plan, preserve the existing prefix up to the limit.
-    ``lite_mode`` leaves milestone and abandonment decisions to the actor and
-    disables execution reviews even when the full policy's options are inherited.
+    ``lite_mode`` disables continuous execution reviews and lets the actor decide
+    when to stop. ``lite_milestone_reviews`` optionally budgets one independent
+    check per critical goal, only after the local completion checks pass.
     ``should_stop`` is asked between requests, between retries and during a rate
     limit's wait: once it answers true the loop ends there (``completed``) without
     another request.  It is how a host says that whoever owns the environment has
@@ -916,13 +918,15 @@ def run_openai_agent(
     post = transport or httpx_transport(api_key)
     if lite_mode:
         execution_reviewer = False
+        if type(lite_milestone_reviews) is not int or lite_milestone_reviews < 0:
+            raise ValueError("lite_milestone_reviews must be a non-negative integer")
     reviewer_model = execution_reviewer_model or model
     extra = extra_body or {}
     reviewer_effort = execution_reviewer_reasoning_effort or extra.get("reasoning_effort")
     reviewer_token_field = "max_completion_tokens" if "max_completion_tokens" in extra else "max_tokens"
     reviewer_tokens = (extra.get(reviewer_token_field, max_tokens) if execution_reviewer_max_tokens is None
                        else execution_reviewer_max_tokens)
-    if not lite_mode and (
+    if (not lite_mode or lite_milestone_reviews) and (
         execution_reviewer_timeout_s <= 0 or (reviewer_tokens is not None and reviewer_tokens < 0)
     ):
         raise ValueError("Review timeout must be positive and token limit non-negative.")
@@ -1038,6 +1042,8 @@ def run_openai_agent(
     denied_home = None
     blocked_reason = None
     milestone_requests = 0
+    lite_receipts = {}
+    lite_history = []
     recorder = getattr(arm_toolkit, "milestone_recorder", None)
     declined_evidence: dict[int, dict[bytes, dict]] = {}
     used_models = [model]
@@ -1092,6 +1098,8 @@ def run_openai_agent(
         try:
             code, payload = post(url, body, timeout)
             if isinstance(payload, dict):
+                if trace.get("review_id"):
+                    trace["response_model"] = payload.get("model")
                 error = payload.get("error")
                 for source, obj in (("body", payload), ("error", error)):
                     if not isinstance(obj, dict):
@@ -1117,14 +1125,17 @@ def run_openai_agent(
 
     def ask_expert(messages: list[dict], step: int, call_id: str, label: str, *, give_up: bool = False,
                    stationary: bool = False,
-                   milestone_id: int | None = None, distances=None, pending_release=(), pose=None):
+                   milestone_id: int | None = None, distances=None, pending_release=(), pose=None, review_id=None):
         nonlocal review_requests, give_up_requests, milestone_requests
         timeout = min(execution_reviewer_timeout_s, request_timeout_s, remaining() / 2)
         if timeout <= 0 or over():
             return "", None
         if milestone_id is not None:
             role, start_event = "milestone_verifier", "milestone_review_start"
-            parse = partial(parse_milestone, distances=distances, pending_release=pending_release, pose=pose)
+            if lite_mode:
+                from .lite_review import parse_expert as parse
+            else:
+                parse = partial(parse_milestone, distances=distances, pending_release=pending_release, pose=pose)
             milestone_requests += 1
         elif give_up:
             role, start_event = "give_up_reviewer", "give_up_review_start"
@@ -1145,11 +1156,12 @@ def run_openai_agent(
                         step=step, call_id=call_id, image=label)
         if milestone_id is not None:
             metadata["milestone_id"] = milestone_id
-        event(start_event, **metadata, token_limit=reviewer_tokens, timeout_s=timeout)
+        review_trace = {"review_id": review_id} if review_id else {}
+        event(start_event, **metadata, **review_trace, token_limit=reviewer_tokens, timeout_s=timeout)
         started_review = time.perf_counter()
         deadline = started_review + timeout
         tools = []
-        if milestone_id is not None:
+        if milestone_id is not None and not lite_mode:
             from . import review_math, review_vision
 
             tools = [*review_vision.specs(), review_math.spec()]
@@ -1168,7 +1180,7 @@ def run_openai_agent(
                 request["messages"] = [*body["messages"], {
                     "role": "user", "content": [{"type": "text", "text":
                         "Return the verdict now using available evidence."}]}]
-            trace = {"review_round": index + 1} if tools else {}
+            trace = {"review_round": index + 1} if tools else review_trace
             code, advice, error, usage, detail, calls = 0, "", None, {}, None, None
             start = time.perf_counter()
             try:
@@ -1222,7 +1234,7 @@ def run_openai_agent(
             body["messages"] = [*body["messages"], *followup]
         return "", None
 
-    def self_check(payload: dict) -> dict:
+    def self_check(payload: dict, *, call_id: str, reports: list) -> dict:
         # Only explicit completion claims reach this callback. A successful primitive
         # alone never completes a milestone, and plan.recheck still revokes it.
         state = arm_toolkit.robo._summary_dict()
@@ -1230,17 +1242,61 @@ def run_openai_agent(
                     "source": "policy_self_check"}
         if state.get("truncated") or over() or remaining() <= 0:
             return {**decision, "verdict": "insufficient_evidence", "reason": "Episode ended."}
-        from .placement import check_spacing
+        from .placement import check_outcome
 
         robo = arm_toolkit.robo
         item = payload["milestone"]
         task = current_plan().get("task_instruction") or robo.task
-        spacing = check_spacing(robo._ledger, item, task, state["step"])
-        if spacing and "reason" in spacing:
-            return {**decision, "verdict": "not_met", **spacing}
-        if spacing:
-            decision.update(spacing)
-        return {**decision, "verdict": "approved", "reason": payload.get("claim", "")}
+        mid, step = item["id"], state["step"]
+        local = check_outcome(robo._ledger, item, task, step, payload.get("checks"))
+        decision = {**decision, "reason": payload.get("claim", ""), **local}
+        if not (lite_milestone_reviews and item.get("critical", True) and decision["verdict"] == "approved"):
+            return decision
+        from . import lite_review
+
+        prior = lite_receipts.get(mid)
+        if prior is None and milestone_requests >= lite_milestone_reviews:
+            event("milestone_review_skipped", milestone_id=mid, step=step, reason="episode_limit")
+            return decision
+        if prior is not None and (prior[0] != step or prior[2]["verdict"] != "not_met"):
+            event("milestone_review_skipped", milestone_id=mid, step=step, reason="already_reviewed")
+            return decision
+        review_id = f"R{request_rounds}-M{mid}-S{step}"
+        try:
+            facts = lite_review.evidence(robo._ledger.records, step, mid)
+            pairs = lite_review.valid_pairs(step, facts["measurements"])
+            if prior is not None:
+                if pairs - prior[1]:
+                    event("milestone_review_skipped", milestone_id=mid, step=step, reason="changed_evidence")
+                    return decision
+                receipt = dict(prior[2], reused=True)
+                event("milestone_review_reused", call_id=call_id, milestone_id=mid, step=step,
+                      review_id=receipt["review_id"])
+            else:
+                target = item.get("target") or item["name"]
+                frames = lite_review.endpoint_frames(robo, step)
+                messages = lite_review.build_messages(task=task, target=target, step=step, frames=frames,
+                                                      history=lite_history if robo._ledger.cell_endpoint is None else (),
+                                                      **facts)
+                label = ", ".join(f"step_{n:04d} RGB" for n, _ in frames)
+                reason, detail = ask_expert(messages, step, call_id, label,
+                                            milestone_id=mid, review_id=review_id)
+                if not detail:
+                    raise ValueError("No usable review")
+                receipt = dict(review_id=review_id, reason=reason, **detail)
+                lite_receipts[mid] = (step, pairs, receipt)
+        except Exception as exc:
+            event("milestone_review_unavailable", review_id=review_id, call_id=call_id, milestone_id=mid,
+                  step=step, error=type(exc).__name__)
+            if prior is not None:
+                receipt = dict(prior[2], reused=True)
+            else:
+                receipt = dict(review_id=review_id, verdict="unavailable", reason="Independent review unavailable.")
+                lite_receipts[mid] = (step, set(), receipt)
+        if over() or remaining() <= 0:
+            return {**decision, "verdict": "insufficient_evidence", "reason": "Episode ended."}
+        reports.append(dict(milestone_id=mid, step=step, **receipt))
+        return lite_review.merge_decision(decision, receipt)
 
     def actor_give_up(reason: str, avoid: list | None) -> dict:
         # ArmToolkit still runs the checked home motion and requires measured arrival.
@@ -1714,9 +1770,8 @@ def run_openai_agent(
                         )
                     reports, notices = [], []
                     if recorder is not None:
-                        recorder.review_completion = self_check if lite_mode else partial(
-                            assess_milestone, call_id=call_id, reports=reports
-                        )
+                        recorder.review_completion = partial(self_check if lite_mode else assess_milestone,
+                                                             call_id=call_id, reports=reports)
                         recorder.review_notice = notices.append
                     # The note belongs to the actor. Never pass it to Python, the graph or motion checks.
                     note = None
@@ -1793,6 +1848,10 @@ def run_openai_agent(
                 if getattr(audit_ledger, "audit", None):
                     audit_ledger.audit.reply(audit_ledger, requests, call_id, name, arguments or {}, result)
                 feedback_text = _tool_result_text(result)
+                if lite_mode and lite_milestone_reviews and name == "python":
+                    lite_history.append({k: result.result.get(k) for k in
+                                         ("cell", "motion", "stdout", "error", "exception")})
+                    del lite_history[:-6]
                 transcript.add({"role": "tool", "tool_call_id": call_id, "content": feedback_text})
                 # A truncated tool message cannot stand in for the full image caption.
                 if len(feedback_text) <= MAX_TEXT_CHARS:
@@ -1917,6 +1976,8 @@ def run_openai_agent(
             "extra_body": extra_body or {},
             "tool_choice": tool_choice,
             "lite_mode": lite_mode,
+            **({"lite_milestone_reviews": lite_milestone_reviews, "lite_review_model": reviewer_model}
+               if lite_mode and lite_milestone_reviews else {}),
             "execution_reviewer": execution_reviewer,
             "execution_reviewer_model": None if lite_mode else reviewer_model,
             "execution_reviewer_reasoning_effort": None if lite_mode else reviewer_effort,

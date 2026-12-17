@@ -827,6 +827,13 @@ class ArmToolkit:
             self.robo._ledger.pause_motion("python", message)
             extra["exception"] = _trim(trace, 4000)
         search = self.robo._ledger.preview_search
+        if (search and search.grasp_attempts and not search.stopped and not search.transport_passed
+                and not search.explicit_grasp_search and not self.robo._ledger.motion_pause
+                and "exception" not in extra and "episode_finished" not in extra):
+            from .grasp_search import suggest_grasps
+
+            if candidates := suggest_grasps(self.robo, search):
+                extra = {"grasp_candidates": candidates, **extra}
         if search is not None and search.stopped:
             extra = {"preview_search": search.stopped, **extra}
         history = self.robo._ledger.preview_feedback(stopped=bool(search and search.stopped))

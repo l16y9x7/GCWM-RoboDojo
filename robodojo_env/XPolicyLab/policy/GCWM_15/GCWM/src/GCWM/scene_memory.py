@@ -136,6 +136,8 @@ class SceneMemory:
         self._catalog_delta = {}
         self._introduced = False
         self._pickup_hints = set()
+        self._grasp_offer = None
+        self._transport_intent = None
         self._other_pickups = set()
         self.guards = {}
 
@@ -217,31 +219,40 @@ class SceneMemory:
                    and hold["status"] == "assumed" for hold in self._holds.values())
 
     def sync_plan(self, plan):
-        """Goals are intentions. Only retain the review verdict as evidence of approval."""
+        """Keep the verdict and any explicit numeric receipts on the goal, separate from object state."""
         if self.catalog is None:
             return
         goals = {}
         for item in plan.get("milestones", ()):
             mid = item["id"]
             refs = self.resolve_refs(item.get("refs"))
+            review = item.get("acceptance") or {}
             goals[mid] = dict(
                 milestone_id=mid,
                 refs=refs,
                 target=item.get("target") or item["name"],
                 evidence=item.get("evidence", ""),
                 status=item["status"],
-                approved=item["status"] == "completed"
-                and (item.get("acceptance") or {}).get("verdict") == "approved",
+                approved=item["status"] == "completed" and review.get("verdict") == "approved",
             )
-            warning = (item.get("acceptance") or {}).get("spacing_warning")
+            warning = review.get("spacing_warning")
             if self.lite_mode and warning:
                 goals[mid]["spacing_warning"] = warning
+            if self.lite_mode and isinstance(review.get("checks"), (list, tuple)) and review["checks"]:
+                fields = ("measurement_id", "field", "value_m", "error_m", "status", "step")
+                receipts = [{k: row[k] for k in fields if k in row} for row in review["checks"]
+                            if isinstance(row, dict) and "status" in row]
+                if receipts:
+                    goals[mid]["checks"] = receipts
         changes = {
             f"goal/M{mid}": goals.get(mid)
             for mid in sorted(self._goals.keys() | goals.keys())
             if self._goals.get(mid) != goals.get(mid)
         }
         previous, self._current = self._current, plan.get("next_id")
+        if previous != self._current or (self._transport_intent and self._transport_intent[0] != self._goal_key()):
+            self._grasp_offer = None
+            self._transport_intent = None
         self._goals = goals
         if changes:
             self._write("plan", changes)
@@ -832,6 +843,40 @@ class SceneMemory:
         self._write("feature", {key: item})
         return dict(status=item["status"], key=key, snapshot_id=self.version)
 
+    def grasp_offer_key(self, name, arm):
+        return (name, arm, self._current, self.step, self.physical_epoch, self.geometry)
+
+    def _goal_key(self):
+        goal = self._goals.get(self._current, {})
+        return self._current, goal.get("target"), goal.get("refs")
+
+    def remember_transport(self, request, source_box):
+        """Keep the last requested placement, not a feasibility decision or contact grant."""
+        if self._current is None or not request.get("retreat"):
+            return
+        from .transport_search import placement_target
+
+        target = placement_target(request, source_box)
+        key = self._goal_key(), request["object_name"], request["arm"]
+        if self._transport_intent and self._transport_intent[:3] == key and self._transport_intent[3] != target:
+            self._grasp_offer = None
+        self._transport_intent = (*key, target)
+
+    def transport_target(self, name, arm):
+        if self._transport_intent and self._transport_intent[:3] == (self._goal_key(), name, arm):
+            return deepcopy(self._transport_intent[3])
+
+    def offered_grasps(self, name, arm):
+        if self._grasp_offer and self._grasp_offer[0] == self.grasp_offer_key(name, arm):
+            return self._grasp_offer[1]
+
+    def offer_grasps(self, name, arm, plans, report, options=()):
+        """Keep exact replayable arguments only for this live pose and protection scene."""
+        self._grasp_offer = (self.grasp_offer_key(name, arm), deepcopy(plans), deepcopy(options))
+        self._notices.pop("grasp_search", None)
+        oid = self.lookup(name, part=True)
+        self._write("grasp_candidates", {}, entity=oid, arm=arm, suggestion=deepcopy(report))
+
     def read(self, name, version=None):
         if not isinstance(name, str) or not name.strip() or name != name.strip():
             raise ValueError("Supply one stable nonempty object name.")
@@ -866,6 +911,12 @@ class SceneMemory:
         result = dict(
             snapshot_id=version or self.version, object_id=oid if subset else None, facts=subset
         )
+        if version is None and self._grasp_offer:
+            proxy, arm = self._grasp_offer[0][:2]
+            if name == proxy and (plans := self.offered_grasps(proxy, arm)):
+                result["grasp_candidates"] = deepcopy(plans)
+                if self._grasp_offer[2]:
+                    result["transport_options"] = deepcopy(self._grasp_offer[2])
         if self.catalog and subset:
             recent = []
             for i in range(int(result["snapshot_id"][1:]) - 1, -1, -1):
@@ -975,9 +1026,10 @@ class SceneMemory:
                     and item["geometry_version"] == self.geometry and item.get("entity") in ids):
                 comparisons.append(item)
         for item in sorted(comparisons, key=lambda it: int(it["event_id"][1:]))[-2:]:
-            strategy.append({k: item[k] for k in (
+            strategy.append({k: deepcopy(item[k]) for k in (
                 "geometry_only", "entity", "arm", "pickup", "destination", "scope", "status",
-                "failed_stage", "reason", "next_approach_checked", "blocked_by"
+                "failed_stage", "reason", "next_approach_checked", "blocked_by",
+                "held_span_mm", "grasp_constraints", "grasp_trials",
             ) if k in item})
         return dict(
             objects={v: k for k, v in self.entities.items() if v in ids},
@@ -1087,11 +1139,38 @@ class SceneMemory:
             self._pickup_hints.add(key)
             break
 
+    @staticmethod
+    def _grasp_trials(attempt, prior):
+        """Retain observed extremes, not a claim that intermediate values were checked."""
+        current = attempt.get("grasp_constraints") or {}
+        old = prior.get("grasp_constraints") or {}
+        scope = ("proxy", "milestone_id", "refs", "epoch", "step", "geometry_version")
+        # Only the carrying hand's approach and simulated closure have a held span.
+        if ("held_span_mm" not in current or "held_span_mm" not in old or current.get("arm") != attempt["arm"]
+                or old.get("arm") != attempt["arm"] or any(prior.get(k) != attempt[k] for k in scope)):
+            return
+        prev = prior.get("grasp_trials", {})
+        bounds = {}
+        for field in ("declared_width_mm", "entry_gap_mm", "held_span_mm"):
+            if field in old and field in current:
+                values = (*prev.get("min_max", {}).get(field, [old[field]]), current[field])
+                bounds[field] = [min(values), max(values)]
+        trials = dict(count=prev.get("count", 1) + 1, min_max=bounds)
+        # Preserve an earlier fit interval when a subsequent sweep is blocked
+        # (or vice versa). Each interval keeps its own reference pose and axis.
+        if current.get("code") != old.get("code"):
+            trials["other_failure"] = dict(event_id=prior["event_id"], **old)
+        elif "other_failure" in prev:
+            trials["other_failure"] = prev["other_failure"]
+        attempt["grasp_trials"] = trials
+
     def transport_result(self, request, result, *, alternative=False):
         """Keep the last alternative per outcome. Geometry never proves a grasp or release."""
         if self.catalog is None:
             return
         name, arm = request["object_name"], request["arm"]
+        if self.lite_mode and not alternative:
+            self.remember_transport(request, self.boxes.get(name))
         oid = self.owners.get(name) or self.lookup(name, part=True)
         if not oid:
             return
@@ -1105,10 +1184,10 @@ class SceneMemory:
         entry = request["approach"][-1][arm]
         mid = None if alternative else self._current
         attempt = dict(
-            entity=oid, arm=arm, milestone_id=mid, step=self.step,
+            entity=oid, proxy=name, arm=arm, milestone_id=mid, step=self.step,
             epoch=self.physical_epoch, refs=self._goals.get(mid, {}).get("refs", []),
             geometry_version=self.geometry, geometry_only=True, status=status,
-            scope=result.get("scope", "full"), gap_mm=request["gap_mm"],
+            scope=result.get("scope", "full"), gap_mm=request["gap_mm"], held_span_mm=request["gap_mm"],
             pickup={k: entry[k] for k in ("xyz", "pitch", "yaw", "roll") if k in entry},
             destination=request["carry"][-1][arm].get("xyz"),
         )
@@ -1117,10 +1196,26 @@ class SceneMemory:
         if not passed:
             attempt.update(failed_stage=stage, failed_segment=result.get("failed_segment"),
                            reason=str(result.get("reason", ""))[:150])
+            if result.get("grasp_constraints"):
+                attempt["grasp_constraints"] = result["grasp_constraints"]
             obstacle = (result.get("collision") or {}).get("obstacle")
             if stage == "approach" and obstacle and (blocker := self.owners.get(obstacle)):
                 attempt["blocked_by"] = blocker
         key = f"transport/{oid}/{arm}/{status}"
+        if not passed:
+            self._grasp_trials(attempt, self._facts.get(key, {}))
+        if self.lite_mode and not alternative:
+            # A short pointer once per stalled search. Full numbers stay in memory.
+            trials = attempt.get("grasp_trials", {})
+            prior = self._facts.get(f"transport/{oid}/{arm}/passed", {})
+            if passed or stage != "approach" or not trials:
+                self._notices.pop("grasp_search", None)
+            elif (trials["count"] == 2 and prior.get("geometry_version") != self.geometry
+                  and "declared_width_mm" in trials["min_max"]):
+                self._notices["grasp_search"] = dict(
+                    entity=oid, arm=arm,
+                    next="With a measured section, try robo.preview_grasps for entry depth and gap. "
+                         "Keep full guards. Details in memory.")
         if passed and mid is not None and "next_approach_checked" in attempt:
             self._check_followup(attempt, self._facts.get(key, {}))
         self._write("transport_preview", {key: attempt})
@@ -1404,6 +1499,10 @@ class SceneMemory:
             self._notices.pop(key, None)
 
     def _clear_entry_hints(self, oid=None):
+        if self._grasp_offer and (oid is None or self.owners.get(self._grasp_offer[0][0]) == oid):
+            self._grasp_offer = None
+        if oid is None or self._notices.get("grasp_search", {}).get("entity") == oid:
+            self._notices.pop("grasp_search", None)
         for arm in ("left", "right"):
             key = "close/" + arm
             note = self._notices.get(key, {})
@@ -1471,6 +1570,7 @@ class SceneMemory:
             return
         self._end_edits()
         self.physical_epoch += 1
+        self._notices.pop("grasp_search", None)
         decision = (
             self._decisions[-1]
             if self._decisions and self._decisions[-1]["call_index"] == record.index
