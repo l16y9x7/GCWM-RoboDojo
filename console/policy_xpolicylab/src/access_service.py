@@ -6,7 +6,7 @@ import uuid
 import os
 import sys
 import json
-import hashlib
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock, RLock
@@ -27,7 +27,8 @@ from core.models import (
 
 from .environment_manager import EnvironmentError, EnvironmentManager, PolicyEnvironmentSpec
 from .instance_manager import PolicyInstanceManager, PolicyLaunchSpec
-from .catalog import load_launch_profile, load_policy_manifest
+from .catalog import REPOSITORY_ROOT, load_launch_profile, load_policy_manifest
+from .package_revision import PackageRevision, package_revision
 from .session_runtime import ActionPollResult, PolicySessionRuntime, PolicySessionStateError
 from .validator import ValidationReport, validate_policy_package
 from .xpolicylab_client import XPolicyLabClient, XPolicyLabClientConfig
@@ -56,22 +57,6 @@ def _log_event(name: str, identity: ExecutionIdentity, **fields: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
-def _package_revision(package_dir: Path) -> str:
-    digest = hashlib.sha256()
-    relevant_suffixes = {".py", ".sh", ".json", ".yml", ".yaml", ".toml", ".lock", ".md"}
-    ignored_parts = {".git", ".venv", "__pycache__"}
-    files = sorted(
-        path for path in package_dir.rglob("*")
-        if path.is_file()
-        and not ignored_parts.intersection(path.relative_to(package_dir).parts)
-        and (path.name == ".env" or path.suffix in relevant_suffixes)
-    )
-    for path in files:
-        digest.update(path.relative_to(package_dir).as_posix().encode("utf-8"))
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
 @dataclass
 class _SessionHandle:
     session: PolicySession
@@ -93,6 +78,7 @@ class PolicyAccessService:
         instance_manager: PolicyInstanceManager | None = None,
         environment_manager: EnvironmentManager | None = None,
         client_builder: ClientBuilder | None = None,
+        results_root: str | Path | None = None,
     ) -> None:
         try:
             instances_per_gpu = int(os.environ.get("POLICY_INSTANCES_PER_GPU", "30"))
@@ -107,8 +93,9 @@ class PolicyAccessService:
         self._launch_specs: dict[str, PolicyLaunchSpec] = {}
         self._control_protocols: dict[str, dict[str, Any]] = {}
         self._package_dirs: dict[str, Path] = {}
-        self._package_revisions: dict[str, str] = {}
-        self._instance_package_revisions: dict[str, str] = {}
+        self._package_revisions: dict[str, PackageRevision] = {}
+        self._instance_codes: dict[str, dict] = {}
+        self._results_root = Path(results_root).expanduser().resolve() if results_root else None
         self._launch_locks: dict[str, RLock] = {}
         self._sessions: dict[str, _SessionHandle] = {}
         self._active_instances: set[str] = set()
@@ -130,6 +117,9 @@ class PolicyAccessService:
         report = validation_report or (validate_policy_package(package_dir) if package_dir is not None else None)
         if report is not None and report.package != definition.policy_name:
             raise PolicyAccessError("policy name does not match policy package")
+        if package_dir is not None:
+            package_path = Path(package_dir).resolve()
+            revision = package_revision(package_path)
         if environment_spec is not None:
             environment = self.register_environment(environment_spec, prepare=prepare_environment)
             if definition.environment_ref is not None and definition.environment_ref != environment.environment_id:
@@ -150,9 +140,8 @@ class PolicyAccessService:
             if control_protocol is not None:
                 self._control_protocols[definition.policy_id] = dict(control_protocol)
             if package_dir is not None:
-                package_path = Path(package_dir).resolve()
                 self._package_dirs[definition.policy_id] = package_path
-                self._package_revisions[definition.policy_id] = _package_revision(package_path)
+                self._package_revisions[definition.policy_id] = revision
         return report
 
     def list_policies(self) -> tuple[PolicyDefinition, ...]:
@@ -189,12 +178,24 @@ class PolicyAccessService:
         except EnvironmentError as exc:
             raise PolicyAccessError(str(exc)) from exc
 
-    def start_instance(self, policy_id: str, spec: PolicyLaunchSpec) -> PolicyInstance:
+    def instance_code(self, instance_id: str) -> dict | None:
         with self._lock:
-            definition = self._policies.get(policy_id)
-            if definition is None:
+            return deepcopy(self._instance_codes.get(instance_id))
+
+    def _launch_lock(self, policy_id: str) -> RLock:
+        with self._lock:
+            if policy_id not in self._policies:
                 raise PolicyAccessError(f"unknown policy: {policy_id}")
-            launch_lock = self._launch_locks.setdefault(policy_id, RLock())
+            return self._launch_locks[policy_id]
+
+    def start_instance(self, policy_id: str, spec: PolicyLaunchSpec) -> PolicyInstance:
+        with self._launch_lock(policy_id):
+            self._refresh_changed_package(policy_id)
+            return self._start_instance(policy_id, spec)
+
+    def _start_instance(self, policy_id: str, spec: PolicyLaunchSpec) -> PolicyInstance:
+        # Both explicit starts and automatic allocation hold the per-policy lock.
+        definition = self._policies[policy_id]
         environment_id = definition.environment_ref or spec.environment_id
         if definition.environment_ref and spec.environment_id and definition.environment_ref != spec.environment_id:
             raise PolicyAccessError("launch environment does not match policy environment_ref")
@@ -204,46 +205,74 @@ class PolicyAccessService:
             except EnvironmentError as exc:
                 raise PolicyAccessError(str(exc)) from exc
             spec = self._bind_environment(spec, environment)
-        # Serialize capacity checks and starts per policy. This closes the race
-        # where two session requests both observe no READY instance and launch
-        # duplicate policy servers.
-        with launch_lock:
-            with self._lock:
-                self._ensure_capacity_locked(policy_id, self.instances_per_gpu)
-            instance = self.instance_manager.start(policy_id, spec)
-            with self._lock:
-                revision = self._package_revisions.get(policy_id)
-                if revision is not None:
-                    self._instance_package_revisions[instance.policy_instance_id] = revision
-            return instance
+        with self._lock:
+            self._ensure_capacity_locked(policy_id, self.instances_per_gpu)
+        package = self._package_dirs.get(policy_id)
+        revision = self._package_revisions.get(policy_id)
+        if package is None or revision is None:
+            return self.instance_manager.start(policy_id, spec)
+        code = revision.launch_code(package)
+        # CPython's default pyc validation can miss equal-size edits within one
+        # second. Share bytecode only between workers of the same revision.
+        env = dict(spec.env or {})
+        cache = (env.get("PYTHONPYCACHEPREFIX") or os.getenv("PYTHONPYCACHEPREFIX")
+                 or REPOSITORY_ROOT / "var" / "policy_pycache")
+        env["PYTHONPYCACHEPREFIX"] = str(Path(cache) / revision.revision)
+        spec = replace(spec, env=env)
+        instance = self.instance_manager.start(policy_id, spec)
+        # A pull during slow startup can leave a process with mixed imports.
+        try:
+            if package_revision(package) != revision:
+                raise PolicyAccessError("policy code changed during startup; retry with the new version")
+        except (OSError, ValueError, PolicyAccessError) as exc:
+            self.instance_manager.stop(instance.policy_instance_id)
+            raise PolicyAccessError(f"could not verify policy startup: {exc}") from exc
+        with self._lock:
+            self._instance_codes[instance.policy_instance_id] = code
+        return instance
 
-    def _refresh_changed_package_locked(self, policy_id: str) -> None:
+    def _refresh_changed_package(self, policy_id: str) -> None:
+        # Hashing files and stopping old processes must not stall unrelated policies.
         package_dir = self._package_dirs.get(policy_id)
         if package_dir is None:
             return
-        revision = _package_revision(package_dir)
+        try:
+            revision = package_revision(package_dir)
+        except (OSError, ValueError) as exc:
+            raise PolicyAccessError(f"cannot read policy package: {exc}") from exc
         if revision != self._package_revisions.get(policy_id):
-            profile = load_launch_profile(package_dir)
             manifest = load_policy_manifest(package_dir)
-            self._launch_specs[policy_id] = PolicyLaunchSpec(
-                command=tuple(profile["command"]),
-                port=profile["port"],
-                port_count=profile.get("port_count", 1),
-                host=profile.get("host", "127.0.0.1"),
-                cwd=profile.get("cwd"),
-                env=profile.get("env"),
-                log_path=profile.get("log_path"),
-                ready_timeout_s=profile.get("ready_timeout_s", 30.0),
-                poll_interval_s=profile.get("poll_interval_s", 0.1),
-            )
+            if self._package_revisions[policy_id].has_launch_profile and not revision.has_launch_profile:
+                raise PolicyAccessError("policy launch.json was removed")
+            if revision.has_launch_profile:
+                profile = load_launch_profile(package_dir)
+                self._launch_specs[policy_id] = PolicyLaunchSpec(
+                    command=tuple(profile["command"]),
+                    port=profile["port"],
+                    port_count=profile.get("port_count", 1),
+                    host=profile.get("host", "127.0.0.1"),
+                    cwd=profile.get("cwd"),
+                    env=profile.get("env"),
+                    log_path=profile.get("log_path"),
+                    ready_timeout_s=profile.get("ready_timeout_s", 30.0),
+                    poll_interval_s=profile.get("poll_interval_s", 0.1),
+                )
             self._control_protocols[policy_id] = dict(manifest.get("control_protocol") or {})
             self._package_revisions[policy_id] = revision
 
-        for instance in self.instance_manager.list(policy_id=policy_id):
-            if (instance.state is PolicyInstanceState.READY
-                    and instance.policy_instance_id not in self._active_instances
-                    and self._instance_package_revisions.get(instance.policy_instance_id) != revision):
-                self.instance_manager.stop(instance.policy_instance_id)
+        with self._lock:
+            stale = [
+                i.policy_instance_id for i in self.instance_manager.list(policy_id=policy_id)
+                if i.state is PolicyInstanceState.READY and i.policy_instance_id not in self._active_instances
+                and not self._matches_revision(i)
+            ]
+        for instance_id in stale:
+            self.instance_manager.stop(instance_id)
+
+    def _matches_revision(self, instance: PolicyInstance) -> bool:
+        expected = self._package_revisions.get(instance.policy_id)
+        code = self._instance_codes.get(instance.policy_instance_id)
+        return expected is None or (code is not None and code["revision"] == expected.revision)
 
     def _ensure_capacity_locked(self, policy_id: str, max_instances: int) -> None:
         live_states = {
@@ -301,28 +330,20 @@ class PolicyAccessService:
         client_config: XPolicyLabClientConfig | None = None,
     ) -> PolicySession:
         identity.require("simulation_run_id", "workstation_id")
-        with self._lock:
-            if policy_id not in self._policies:
-                raise PolicyAccessError(f"unknown policy: {policy_id}")
-            launch_spec = self._launch_specs.get(policy_id)
-            launch_lock = self._launch_locks.setdefault(policy_id, RLock())
         # Reserve an available instance before constructing the session so two
         # concurrent requests cannot bind to the same READY process.
-        with launch_lock:
+        with self._launch_lock(policy_id):
+            self._refresh_changed_package(policy_id)
             with self._lock:
-                self._refresh_changed_package_locked(policy_id)
                 launch_spec = self._launch_specs.get(policy_id)
                 instance = self._find_available_instance(policy_id)
             if instance is None:
                 if launch_spec is None:
                     raise PolicyAccessError(f"no ready policy instance for policy: {policy_id}")
-                with self._lock:
-                    instance = self._find_available_instance(policy_id)
-                if instance is None:
-                    try:
-                        instance = self.start_instance(policy_id, launch_spec)
-                    except Exception as exc:
-                        raise PolicyAccessError(f"policy instance startup failed: {exc}") from exc
+                try:
+                    instance = self._start_instance(policy_id, launch_spec)
+                except Exception as exc:
+                    raise PolicyAccessError(f"policy instance startup failed: {exc}") from exc
             with self._lock:
                 if identity.policy_id not in (None, policy_id):
                     raise PolicyAccessError("execution policy_id does not match requested policy")
@@ -341,6 +362,7 @@ class PolicyAccessService:
                     PolicySessionState.CREATED,
                     identity,
                     utc_now(),
+                    policy_code=self.instance_code(instance.policy_instance_id),
                 )
                 if client is not None and client_builder is not None:
                     raise PolicyAccessError("provide client or client_builder, not both")
@@ -352,6 +374,17 @@ class PolicyAccessService:
                 self._active_instances.add(instance.policy_instance_id)
         # Opening the WebSocket can block. Reserve the instance first, then
         # connect outside both locks so unrelated sessions can keep polling.
+        if self._results_root and identity.batch_id and identity.execution_id and session.policy_code:
+            try:
+                from result_store.policy_code import write_policy_code
+                write_policy_code(self._results_root, identity.to_dict(), session.policy_code)
+            except Exception as exc:
+                # A storage failure says nothing about the health of the policy server.
+                with self._lock:
+                    self._active_instances.discard(instance.policy_instance_id)
+                    self._connecting_sessions.discard(session_id)
+                _log_event("policy_code_write_failed", identity, error_type=type(exc).__name__)
+                raise PolicyAccessError(f"could not record policy code: {exc}") from exc
         builder = client_builder or self._client_builder
         managed_endpoint = client is None and builder is None and client_config is None
         try:
@@ -393,7 +426,7 @@ class PolicyAccessService:
             handle.session = replace(handle.session, state=PolicySessionState.READY)
             self.instance_manager.mark_running(instance.policy_instance_id)
             _log_event("policy_session_ready", handle.session.identity,
-                       policy_instance_id=instance.policy_instance_id)
+                       policy_instance_id=instance.policy_instance_id, policy_code=session.policy_code)
             return handle.session
 
     def handle_observation(self, message: ObservationMessage, *, replay_digest: bytes | None = None):
@@ -482,7 +515,9 @@ class PolicyAccessService:
 
     def _find_available_instance(self, policy_id: str) -> PolicyInstance | None:
         for instance in self.instance_manager.list(policy_id=policy_id):
-            if instance.state is PolicyInstanceState.READY and instance.policy_instance_id not in self._active_instances:
+            if (instance.state is PolicyInstanceState.READY
+                    and instance.policy_instance_id not in self._active_instances
+                    and self._matches_revision(instance)):
                 return instance
         return None
 

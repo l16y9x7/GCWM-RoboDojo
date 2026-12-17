@@ -70,7 +70,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 instances = self.server.service.instance_manager.list(policy_id=definition.policy_id)
                 policies.append({
                     "policy": definition.to_dict(),
-                    "instances": [instance.to_dict() for instance in instances],
+                    "instances": [self._instance_document(instance) for instance in instances],
                     "max_instances_per_gpu": self.server.service.max_instances_per_gpu(definition.policy_id),
                 })
             self._json_response(HTTPStatus.OK, {"policies": policies})
@@ -135,7 +135,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                     instances = self.server.service.instance_manager.list(policy_id=policy_id)
                     self._json_response(HTTPStatus.OK, {
                         "policy_id": policy_id,
-                        "instances": [instance.to_dict() for instance in instances],
+                        "instances": [self._instance_document(instance) for instance in instances],
                     })
                 except (KeyError, ValueError) as exc:
                     self._json_error(HTTPStatus.NOT_FOUND, "policy_not_found", str(exc))
@@ -254,7 +254,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                         environment_id=body.get("environment_id"),
                     )
                     instance = self.server.service.start_instance(policy_id, spec)
-                    self._json_response(HTTPStatus.CREATED, instance.to_dict())
+                    self._json_response(HTTPStatus.CREATED, self._instance_document(instance))
                 except (PolicyAccessError, ValueError, KeyError, TypeError) as exc:
                     self._json_error(HTTPStatus.BAD_REQUEST, "instance_start_failed", str(exc))
                 return
@@ -262,7 +262,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 instance_id = suffix.removeprefix("stop/")
                 try:
                     instance = self.server.service.stop_instance(instance_id)
-                    self._json_response(HTTPStatus.OK, instance.to_dict())
+                    self._json_response(HTTPStatus.OK, self._instance_document(instance))
                 except (KeyError, PolicyAccessError, RuntimeError) as exc:
                     self._json_error(HTTPStatus.NOT_FOUND, "instance_not_found", str(exc))
                 return
@@ -278,7 +278,7 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
                 session = self.server.service.create_session(policy_id, identity)
                 instance = self.server.service.instance_manager.get(session.policy_instance_id)
                 response = session.to_dict()
-                response["policy_instance"] = instance.to_dict()
+                response["policy_instance"] = self._instance_document(instance)
                 self._json_response(HTTPStatus.CREATED, response)
             except (PolicyAccessError, ValueError, KeyError, TypeError) as exc:
                 self._json_error(HTTPStatus.CONFLICT, "session_create_failed", str(exc))
@@ -324,6 +324,13 @@ class _PolicyAccessHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # Access-layer callers use structured platform logs; avoid stderr noise.
         return
+
+    def _instance_document(self, instance) -> dict:
+        document = instance.to_dict()
+        code = self.server.service.instance_code(instance.policy_instance_id)
+        if code is not None:
+            document["policy_code"] = code
+        return document
 
     def _authorized(self) -> bool:
         expected = self.server.token

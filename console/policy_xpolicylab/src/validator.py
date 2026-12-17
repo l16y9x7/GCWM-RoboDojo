@@ -11,6 +11,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+if __package__:
+    from .package_revision import package_roots, read_manifest
+else:  # Direct validator.py invocation
+    from package_revision import package_roots, read_manifest
+
 
 REQUIRED_MODEL_METHODS = ("reset", "update_obs", "get_action")
 
@@ -22,22 +27,10 @@ class ValidationReport:
     checks: tuple[str, ...]
 
 
-def _load_manifest(package_dir: Path) -> dict[str, Any]:
-    path = package_dir / "manifest.json"
-    if not path.is_file():
-        raise ValueError(f"missing manifest.json: {path}")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid manifest.json: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ValueError("manifest.json must contain an object")
-    return value
-
-
 def validate_policy_package(package_dir: str | Path) -> ValidationReport:
     root = Path(package_dir).resolve()
-    manifest = _load_manifest(root)
+    manifest = read_manifest(root)
+    package_roots(root, manifest)
     for name in ("policy_name", "interface_name", "interface_version", "entrypoint"):
         if not isinstance(manifest.get(name), str) or not manifest[name].strip():
             raise ValueError(f"manifest field {name!r} must be a non-empty string")

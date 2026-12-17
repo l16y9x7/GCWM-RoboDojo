@@ -22,6 +22,7 @@ from core.task_catalog import ALL_TASK_GROUPS
 from core.benchmark_registry import benchmark_identity, benchmark_key, get_benchmark
 
 from .history import HistoryCatalog, contained, deletion_records, read_json, step_usage
+from .policy_code import POLICY_CODE_FILE, read_policy_code
 
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -142,7 +143,8 @@ class ResultStore:
             current = self._read_json(manifest_path)
             if current:
                 old_identity = current.get("identity") or {}
-                if {**old_identity, **benchmark_identity(old_identity)} != metadata["identity"]:
+                if (current.get("policy_id", policy_id) != policy_id or
+                        {**old_identity, **benchmark_identity(old_identity)} != metadata["identity"]):
                     raise ResultStoreError("identity_conflict", "result_id is already bound to another execution", 409)
                 if "layout_id" in current or "layout_id" in metadata:
                     if current["seed"] != seed or (
@@ -169,6 +171,12 @@ class ResultStore:
                 current["source_report_path"] = str(body.get("report_path") or current.get("source_report_path", ""))
                 current["simulation_status"] = "finished" if current["result"] is not None else "unknown"
                 metadata = current
+            # Provenance comes only from the policy host. Never trust a node's
+            # request body or look up the policy's current checkout here.
+            if "policy_code" not in metadata:
+                code = read_policy_code(self.root, {**identity_document, "policy_id": policy_id})
+                if code:
+                    metadata["policy_code"] = code
             self._record_steps(metadata, runtime_limit)
             self._write_json(manifest_path, metadata)
             execution_document = {
@@ -197,7 +205,9 @@ class ResultStore:
         source_name: str | None = None,
         camera: str | None = None,
     ) -> dict[str, Any]:
-        if not _FILENAME.fullmatch(filename) or filename in {".", "..", "manifest.json", "robodojo.json", "execution.json"}:
+        if not _FILENAME.fullmatch(filename) or filename.rstrip(".").lower() in {
+            "", "manifest.json", "robodojo.json", "execution.json", POLICY_CODE_FILE,
+        }:
             raise ResultStoreError("invalid_filename", "artifact filename is invalid")
         if kind not in {"result", "video", "log", "sample", "other"}:
             raise ResultStoreError("invalid_artifact", "unsupported artifact kind")
@@ -434,9 +444,16 @@ class ResultStore:
         return self.history.agent_result_directories()
 
     def batch_with_policy_errors(self, batch):
-        if self.history:
-            for item in batch.get("items", []):
-                for record in (item, *item.get("attempts", [])):
+        snapshots = {}
+        for item in batch.get("items", []):
+            for record in (item, *item.get("attempts", [])):
+                if record.get("simulation_run_id"):
+                    code = read_policy_code(self.root, {
+                        **record, "batch_id": batch["batch_id"], "item_id": item.get("item_id"),
+                    }, snapshots=snapshots)
+                    if code:
+                        record["policy_code"] = code
+                if self.history:
                     result = record.get("result")
                     enriched = self.history.with_provider_error(batch["batch_id"], record, result)
                     if enriched is not result:

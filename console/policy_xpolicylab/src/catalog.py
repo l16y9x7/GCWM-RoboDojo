@@ -11,6 +11,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from .package_revision import package_roots, read_manifest
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY_ROOT = REPOSITORY_ROOT.parent / "robodojo_env" / "XPolicyLab" / "policy"
@@ -74,10 +76,8 @@ def load_launch_profile(package_dir: str | Path) -> dict[str, Any]:
 def load_policy_manifest(package_dir: str | Path) -> dict[str, Any]:
     """Load the package manifest used as the registered policy contract."""
 
-    path = Path(package_dir) / "manifest.json"
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("manifest.json must contain an object")
+    value = read_manifest(Path(package_dir))
+    package_roots(Path(package_dir), value)
     protocol = value.get("control_protocol")
     if protocol is not None:
         if not isinstance(protocol, dict):
@@ -104,9 +104,7 @@ def _inspect_package(package_dir: Path, *, timeout_s: float) -> dict[str, Any] |
         "error": None,
     }
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict):
-            raise ValueError("manifest.json must contain an object")
+        manifest = load_policy_manifest(package_dir)
         if manifest.get("smoke_only") is True:
             return None
         base.update({

@@ -505,6 +505,7 @@ function updateEpisodeReplay() {
 
 function renderEpisodeDetail(result, replay, main, info) {
   const identity = result.identity || {};
+  const version = policyVersion(result.policy_code);
   const verdict = resultVerdict(result.result);
   const scoreLog = (result.artifacts || []).find(file => file.filename === 'score_diagnostics.jsonl');
   const runId = result.result_id || identity.simulation_run_id || '—';
@@ -513,13 +514,14 @@ function renderEpisodeDetail(result, replay, main, info) {
   const kv = [
     ['任务', result.task_name || '未记录'], ['Seed', result.seed ?? '—'], ['布局', result.layout_id ?? '未记录'],
     ['批次', episodeBatchName(identity.batch_id)], ['策略服务', result.policy_id || '未记录'],
+    ['策略版本', version?.summary || '未记录', version?.detail],
     ['GPU / 工位', identity.workstation_id ? workstationLabel(identity) : '未记录'],
     ['仿真步 / 上限', episodeStepUsage(result)],
     ...(pythonUsageText(result) ? [['Python 调用 / 上限', pythonUsageText(result)]] : []),
     ['运行时长', result.duration_seconds == null ? '未记录' : `${Number(result.duration_seconds).toFixed(1)} 秒`],
     ['开始时间', result.episode_started_at || result.started_at ? fmtTime(result.episode_started_at || result.started_at) : '未记录'], ['完成时间', result.finished_at ? fmtTime(result.finished_at) : '未记录'],
   ];
-  info.innerHTML = `<section class="episode-panel"><div class="episode-panel-head episode-runtime-head"><h2>运行信息</h2>${tag(verdict)}</div><div class="episode-kv">${kv.map(([label, value]) => `<div><span>${label}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div></section>
+  info.innerHTML = `<section class="episode-panel"><div class="episode-panel-head episode-runtime-head"><h2>运行信息</h2>${tag(verdict)}</div><div class="episode-kv">${kv.map(([label, value, title]) => `<div><span>${label}</span><strong${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(value)}</strong></div>`).join('')}</div></section>
     <section class="episode-panel episode-result-panel"><div class="episode-panel-head"><h2>仿真结果数据</h2>${scoreLog ? `<a class="text-link" href="${escapeHtml(artifactUrl(result, scoreLog))}" download>下载评分明细</a>` : ''}</div><div class="episode-result-data">${renderResultValue(result.result || {})}</div></section>`;
   const commands = document.createElement('div');
   main.prepend(commands);

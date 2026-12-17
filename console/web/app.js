@@ -851,6 +851,31 @@ async function registerPolicyCandidate(policyId) {
   await refreshPolicyCatalog(true);
 }
 
+// These values belong to the process that served the run. Never infer them from the current policy.
+function policyVersion(code) {
+  if (typeof code?.revision !== 'string' || !code.revision) return null;
+  const commit = code.git_source_commit || code.git_commit;
+  const summary = [String(commit || '').slice(0, 7), code.revision.slice(0, 10)].filter(Boolean).join(' · ');
+  const detail = [
+    code.git_source_commit && `策略提交 ${code.git_source_commit}`,
+    code.git_commit && `启动时 HEAD ${code.git_commit}`,
+    code.git_dirty && '策略目录有未提交的改动',
+    `SHA-256 ${code.revision}`,
+    Array.isArray(code.dependencies) && code.dependencies.length && `共享依赖 ${code.dependencies.join('、')}`,
+  ].filter(Boolean).join('\n');
+  return {summary: summary + (code.git_dirty ? ' *' : ''), detail};
+}
+
+function policyVersionLines(record) {
+  const attempts = record.attempts?.some(row => row.policy_code) ? record.attempts : [record];
+  return attempts.map(row => {
+    const version = policyVersion(row.policy_code);
+    if (!version) return '';
+    const label = attempts.length > 1 ? `第 ${row.attempt_number} 次` : '版本';
+    return `<span class="sub" title="${escapeHtml(version.detail)}">${escapeHtml(label)} ${escapeHtml(version.summary)}</span>`;
+  }).join('');
+}
+
 function renderBatches() {
   const batches = [...state.batches].sort(latestFirst);
   const previousBatchId = state.selectedBatchId;
@@ -909,7 +934,7 @@ function renderBatches() {
         ? `<button class="text-link" data-retry="${escapeHtml(item.item_id)}" data-batch-id="${escapeHtml(selected.batch_id)}">重试</button>`
         : ['failed', 'exception'].includes(item.state) && Number(item.attempt_number || 0) >= MAX_ITEM_ATTEMPT_COUNT
           ? '<span class="status-text" title="已达到 3 次重试上限">重试耗尽</span>' : '—';
-      return `<tr><td>${escapeHtml(item.task_name)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${itemSteps(item)}</td><td>${status}</td><td>${retry}</td></tr>`;
+      return `<tr><td>${escapeHtml(item.task_name)}${policyVersionLines(item)}</td><td>${escapeHtml(item.seed)}</td><td>${escapeHtml(String(item.layout_id ?? "默认"))}</td><td>${escapeHtml(workstationLabel(item))}</td><td>${itemSteps(item)}</td><td>${status}</td><td>${retry}</td></tr>`;
     }).join('');
     const pauseNotice = selected.pause_reason?.message
       ? `<p class="batch-pause-reason" title="${escapeHtml(selected.pause_reason.message)}">批次暂停：${escapeHtml(selected.pause_reason.message)}</p>` : '';
@@ -1092,7 +1117,7 @@ function renderResults() {
     const artifacts = result.artifacts || [];
     const report = artifacts.some(item => item.kind === 'result' || ['_result.json', 'result.json'].includes(item.filename)) ? '已登记' : '未收集';
     const video = result.video_status || (artifacts.some(item => item.kind === 'video') ? 'uploaded' : 'unknown');
-    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}<span class="sub">${escapeHtml(benchmarkLabel(identity))}</span></td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}<span class="sub">仿真步 / 上限 ${escapeHtml(episodeStepUsage(result))}</span>${pythonUsageLine(result)}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
+    return `<tr><td class="batch-id">${escapeHtml(result.result_id || identity.simulation_run_id)}</td><td>${escapeHtml(result.task_name)}<span class="sub">${escapeHtml(benchmarkLabel(identity))}</span></td><td class="batch-id">${escapeHtml(identity.batch_id)}</td><td>${escapeHtml(result.policy_id)}${policyVersionLines(result)}</td><td>${escapeHtml(workstationLabel({workstation_id: identity.workstation_id, resource_pool_id: identity.resource_pool_id}))}</td><td>${verdict}<span class="sub">仿真步 / 上限 ${escapeHtml(episodeStepUsage(result))}</span>${pythonUsageLine(result)}</td><td>${escapeHtml(report)}</td><td>${escapeHtml(stateText(video))}</td><td>${escapeHtml(fmtTime(result.finished_at || result.updated_at || result.created_at))}</td><td><button class="text-link" data-episode-open="${escapeHtml(episodeKey(result))}">查看任务记录</button></td></tr>`;
   }).join('') || '<tr><td colspan="10" class="empty">当前筛选下没有结果</td></tr>';
   const pageWindow = new Set([1, pageCount, ...Array.from({length: Math.min(5, pageCount)}, (_, i) =>
     Math.max(1, Math.min(pageCount, state.resultsPage - 2 + i)))]);

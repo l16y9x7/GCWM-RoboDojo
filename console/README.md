@@ -18,6 +18,40 @@ from this project.
 - `tests/fixtures/`: test-only fake nodes and policy endpoints. These fixtures
   are not deployment entry points.
 
+## Policy updates and per-run versions
+
+In a policy's `manifest.json`, declare sibling directories whose code the worker
+loads. For example, GCWM_15_Lite declares `"code_dependencies": ["GCWM_15"]`.
+The policy host follows transitive declarations within the same policy catalog.
+An undeclared sibling has no effect. Missing or invalid dependencies prevent a
+new binding until the package is readable again.
+
+At session allocation and explicit worker startup, the host checks the contents
+of the policy and its dependencies. It includes Python, shell, JSON, YAML, TOML,
+lock and Markdown files and `.env`. An idle worker with a stale fingerprint is
+retired. Busy workers keep their current sessions and are checked before reuse.
+A change during startup invalidates that worker. Python bytecode caches are
+separated by revision under `console/var/policy_pycache/` by default.
+
+The policy service and scheduler must share `BATCH_RESULTS_ROOT` (default
+`console/var/results`). Each scheduled binding records the instance snapshot in
+`<batch_id>/results/<simulation_run_id>/policy_code.json` before the first reset.
+The same `policy_code` appears on the batch item, its attempt and the registered
+result manifest. It includes the SHA-256 fingerprint, dependency names, Git HEAD
+at launch, the latest commit touching those packages, and their dirty status.
+Git fields can be unavailable for exported packages. The UI shows an asterisk
+for uncommitted changes. Historical runs without a snapshot remain unversioned.
+
+When installing this platform change, wait for active sessions to finish.
+From the repository root on the control host, run the preflight first.
+
+```bash
+bash console/start.sh check-restart && bash console/start.sh restart
+```
+
+This restarts the console services including shared SAM3. Subsequent changes to
+tracked policy files take effect at the next allocation without a console restart.
+
 ## Validation
 
 Policy logs are stored under `results/<batch-name>__<batch-id>/<ordinal>_<task>__<run-id>/`.

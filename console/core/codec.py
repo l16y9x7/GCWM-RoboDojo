@@ -114,6 +114,7 @@ def decode_policy_session(payload: Any) -> PolicySession:
         value["policy_session_id"], value["policy_instance_id"],
         _enum(PolicySessionState, value["state"], "policy session state"),
         decode_identity(value["identity"]), value["created_at"], value.get("ended_at"),
+        value.get("policy_code"),
     )
 
 

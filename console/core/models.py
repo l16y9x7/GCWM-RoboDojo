@@ -344,6 +344,7 @@ class PolicySession(ModelMixin):
     identity: ExecutionIdentity
     created_at: str
     ended_at: str | None = None
+    policy_code: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _require_text("policy_session_id", self.policy_session_id)

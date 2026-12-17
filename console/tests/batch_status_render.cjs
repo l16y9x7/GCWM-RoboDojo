@@ -105,4 +105,33 @@ assert.match(element('[data-slot="selected-batch"]').innerHTML, /Python 调用 1
 render([{state: 'running', simulation_run_id: 'sim2'}], 'running');
 assert.doesNotMatch(element('[data-slot="selected-batch"]').innerHTML, /217 \/ 300/);
 assert.equal(vm.runInContext("stepUsageText({sim_step: 0, sim_step_source: 'frame'})", context), '0 / —（最后记录帧）');
+const code = {
+  revision: 'a'.repeat(64), git_source_commit: 'b'.repeat(40), git_commit: 'c'.repeat(40),
+  git_dirty: true, dependencies: ['Shared'],
+};
+render([{state: 'running', policy_code: code, attempts: [
+  {attempt_number: 1, policy_code: {revision: 'd'.repeat(64)}},
+  {attempt_number: 2, policy_code: code},
+]}], 'running');
+const versions = element('[data-slot="selected-batch"]').innerHTML;
+assert.match(versions, /第 1 次 d{10}</);
+assert.match(versions, /第 2 次 b{7} · a{10} \*</);
+assert.match(versions, /启动时 HEAD c{40}/);
+assert.match(versions, /共享依赖 Shared/);
+context.resultFixture = {identity: {batch_id: 'batch-status'}, result_id: 'sim1', policy_code: code};
+context.document.createElement = () => ({});
+context.mountCommandSnapshots = () => {};
+context.episodeInfo = {};
+vm.runInContext(`
+  state.results = [resultFixture];
+  renderResults();
+  updateEpisodeReplay = () => {};
+  const episodeMain = {prepend() {}, querySelectorAll() {return [];}};
+  renderEpisodeDetail(resultFixture, null, episodeMain, episodeInfo);
+`, context);
+assert.match(element('[data-slot="results"]').innerHTML, /版本 b{7} · a{10}/);
+assert.match(context.episodeInfo.innerHTML, /SHA-256 a{64}/);
+vm.runInContext("renderEpisodeDetail({result_id: 'sim1'}, null, episodeMain, episodeInfo)", context);
+assert.match(context.episodeInfo.innerHTML, /策略版本<\/span><strong>未记录</);
+assert.doesNotMatch(context.episodeInfo.innerHTML, /SHA-256/);
 console.log(`${checks} batch task status render checks passed.`);
