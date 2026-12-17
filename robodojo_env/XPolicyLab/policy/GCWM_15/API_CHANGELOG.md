@@ -134,6 +134,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_grasps(name: str, arm: str, *, profile, approach, carry, retreat=None, next_approach=None) -> dict`
 
+- **2026-12-18 · v125 Bug 修复**　原先仅展示最早的三条失败，可能遗漏已通过模拟闭爪的抓法。无解时 `blockers` 按失败阶段和段次优先展示走得最远的尝试，优先覆盖不同阶段，仍最多三条。首项已通过模拟闭爪时，`simulated_close` 提供对应 TCP、入位开度与模拟跨度，仅供诊断。候选排序和预检预算不变。见 [`test_grasp_summary_keeps_late_progress_and_its_own_pickup`](GCWM/tests/test_grasp_search.py)、[`test_grasp_summary_prefers_later_segments_and_keeps_distinct_stages`](GCWM/tests/test_grasp_search.py)。
+
 - **2026-12-18 · Lite v125 完整搬运**　指定路线全部失败时，`transport_checked` 单列额外的全程预检次数。需要人工判断条件的方案仅在 `transport_options` 提供，不混进 `candidates`。见 [`test_explicit_search_separates_conditional_transport_from_unmodified_candidates`](GCWM/tests/test_transport_search.py)。
 
 - **2026-12-18 · Lite v125**　显式搜索仍由调用者给截面，只返回通过指定全程的候选。自动建议复用相同的截面求解，另用当前双视角校核外形和接触点，不改保护盒。见 [`test_two_current_views_confirm_a_section_without_changing_the_collision_box`](GCWM/tests/test_grasp_evidence.py)、[`test_conflicting_or_incomplete_rgb_evidence_does_not_offer_a_profile`](GCWM/tests/test_grasp_evidence.py)。
@@ -330,6 +332,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-18 · Lite v125 Bug 修复**　持物手原位增大开度时可重述当前位姿，和仅指定夹距复用同一释放检查，保留原运动学与碰撞检查。见 [`test_lite_stationary_open_matches_gripper_only`](GCWM/tests/test_lite_stationary_open.py)。
+
 - **2026-12-17 · Lite v125 Bug 修复**　抓取接触点在稳定区内、仅误差带轻微触边时可入位，具体偏差写入 `Move.note`。夹距不足仍在运动前拒绝。见 [`test_lite_marginal_grasp_reaches_and_closes_with_advice`](GCWM/tests/test_lite_motion.py)。
 - **2026-12-17 · Lite v125 精简校验**　取消双持时仅按目标转角拒绝单臂调姿。两侧载荷仍进入规划和避碰。见 [`test_dual_load_single_arm_dispatch_keeps_the_loaded_ik_branch`](GCWM/tests/test_lite_loaded_turn.py)。
 
@@ -381,6 +385,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_both`
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
+
+- **2026-12-18 · Lite v125 Bug 修复**　按每只手的实测位姿和开度识别原位张爪，保留部分张爪的撤离参照。移动、换手和已检测的掉件继续受原有检查约束。见 [`test_lite_explicit_partial_open_preserves_withdrawal`](GCWM/tests/test_lite_stationary_open.py)、[`test_lite_stationary_open_excludes_motion_and_handoff`](GCWM/tests/test_lite_stationary_open.py)、[`test_lite_stationary_open_preserves_detected_loss`](GCWM/tests/test_lite_stationary_open.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　逐手检查接触点，轻微触边只提示对应手。另一侧的明确冲突仍阻止整段。已释放的空手撤离时，保持开度和显式全开均接受碰撞检查。见 [`test_lite_marginal_grasp_reaches_and_closes_with_advice`](GCWM/tests/test_lite_motion.py)。
 - **2026-12-17 · Lite v125 精简校验**　缺少或部分写错里程碑映射不再阻止运动，也不会自动完成任务。双持调姿按实际路径检查，保留异常绕转保护。见 [`test_lite_partial_milestones_match_graph_and_motion`](GCWM/tests/test_auto_action_checks.py)、[`test_lite_dual_turn_still_rejects_unsafe_paths`](GCWM/tests/test_lite_loaded_turn.py)。
@@ -619,6 +625,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-18 · Lite v125 Bug 修复**　仅因显式传入当前 `xyz` 而多要求接触标记的问题已修复。原位张爪继续检查扫掠碰撞，实际收窄不享受释放条件。见 [`test_lite_stationary_open_matches_gripper_only`](GCWM/tests/test_lite_stationary_open.py)、[`test_lite_stationary_open_keeps_collision_and_narrowing_guards`](GCWM/tests/test_lite_stationary_open.py)。
+
 - **2026-12-17 · v125**　原碰撞文本之外，抓取失败时附可用的 `grasp_constraints`，分别标明参考位姿、轴、所需间距和前移范围。仅有宽度矛盾时不推断安全进深。见 [`test_narrow_gap_does_not_infer_a_safe_depth`](GCWM/tests/test_grasp_constraints.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　入位和闭爪预检按实测或预计指垫位置判断。轻微触边在 `grasp_warnings` 里说明，另一指不合格仍拒绝。已释放空爪清理后预检和执行一致。见 [`test_lite_marginal_pad_does_not_mask_conflicting_geometry`](GCWM/tests/test_grasp_geometry.py)。
@@ -678,6 +686,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-18 · Lite v125 Bug 修复**　路线首段与单段预检统一识别原位张爪。后续从别处回到起点时不能借用当前端点的释放判断。见 [`test_lite_future_return_to_start_is_not_stationary_open`](GCWM/tests/test_lite_stationary_open.py)。
 
 - **2026-12-17 · v125**　受阻路线与单次预检复用结构化抓取约束。沿程位置与指垫需求都从段首计算，原候选排序和预检结论保留。见 [`test_preview_sweep_retains_segment_origin_and_obstruction_in_both_interfaces`](GCWM/tests/test_grasp_constraints.py)。
 

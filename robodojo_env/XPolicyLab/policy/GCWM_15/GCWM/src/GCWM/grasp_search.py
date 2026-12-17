@@ -108,11 +108,43 @@ def _plans(robot, name, arm, profile, approach, carry, retreat, next_approach,
         yield plan
 
 
+def _blocker_summary(failures):
+    """Prefer later stages and waypoints, then show distinct failure stages first."""
+    stages = ("approach", "close", "carry", "release", "retreat", "next_approach")
+
+    def progress(item):
+        report = item[1]
+        stage = report.get("failed_stage")
+        return (stages.index(stage) if stage in stages else -1, report.get("failed_segment") or 0)
+
+    ordered = sorted(failures, key=progress, reverse=True)
+    primary, others, seen = [], [], set()
+    for _, report in ordered:
+        detail = {key: report[key] for key in ("failed_stage", "failed_segment", "reason", "grasp_constraints")
+                  if key in report}
+        if detail in primary or detail in others:
+            continue
+        stage = detail.get("failed_stage")
+        (others if stage in seen else primary).append(detail)
+        seen.add(stage)
+    summary = (primary + others)[:3]
+    if summary:
+        plan, report = ordered[0]
+        if (summary[0].get("failed_stage") in stages[2:]
+                and [s["stage"] for s in report.get("stages", [])][:2] == ["approach", "close"]):
+            arm = plan["arm"]
+            pre, entry = plan["approach"]
+            summary[0]["simulated_close"] = dict(
+                tcp_xyz=entry[arm]["xyz"], entry_gap_mm=pre[arm]["entry_gap_mm"],
+                held_span_mm=round(plan["held_span_mm"], 3))
+    return summary
+
+
 def search_grasps(robot, name, arm, profile, approach, carry, retreat, next_approach):
     plans = list(_plans(robot, name, arm, profile, approach, carry, retreat, next_approach))
     result = dict(geometry_only=True, grasp_verified=False, candidates=[], checked=0,
                   scope="through_carry" if retreat is None else "through_retreat")
-    blockers = []
+    failures = []
     blocked_transfer = None
     if not plans:
         result["reason"] = "No sampled contact fits the measured profile, uncertainty and jaw travel."
@@ -134,14 +166,11 @@ def search_grasps(robot, name, arm, profile, approach, carry, retreat, next_appr
             if (not blocked_transfer and report.get("failed_stage") in ("carry", "release", "retreat")
                     and [s["stage"] for s in report.get("stages", [])][:2] == ["approach", "close"]):
                 blocked_transfer = plan, report
-            detail = {key: report[key] for key in ("failed_stage", "reason", "grasp_constraints")
-                      if key in report}
-            if detail not in blockers and len(blockers) < 3:
-                blockers.append(detail)
+            failures.append((plan, report))
     # Keep failures in the individual preview records. Show them in the
     # aggregate only when the actor needs a different plan.
     if not result["candidates"]:
-        result["blockers"] = blockers
+        result["blockers"] = _blocker_summary(failures)
         if (robot._lite_mode and blocked_transfer and budget and budget.remaining()
                 and not robot._loaded_arms() and not robot._pending_open
                 and not robot._insert_corridors and not robot._precision_release_arms):

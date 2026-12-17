@@ -1076,7 +1076,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if not spec or spec.get("hold"):
                     continue
                 opening = spec.get("opening")
-                moving = "xyz" in spec
+                moving = "xyz" in spec and not self._plain_open(arm, spec, segment, live=index == 0)
                 reason = None
                 warning = None
                 guarded = check and check.at_approach
@@ -1458,7 +1458,33 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     return message
                 raise ValueError(message)
 
-    def _release_requests(self, tool, specs, kwargs):
+    def _plain_open(self, arm, spec, kwargs, *, live=True):
+        """Recognize in-place release without removing the pose from the physical plan."""
+        contact = kwargs.get("contact")
+        if ("handoff" in kwargs or (isinstance(contact, dict)
+                and contact.get("obstacle") in ("left_payload", "right_payload"))):
+            return False
+        if "xyz" not in spec:
+            return True
+        # A later waypoint may return to the live pose from a different position.
+        if not live or not self._lite_mode or spec.get("gripper") != self.OPEN or "grasp" in spec:
+            return False
+        if arm not in self._loaded_arms() and (arm, "release") not in self._contact_evidence:
+            return False  # A sized pregrasp must retain its approach geometry.
+        state = self._latest_state()
+        wrist = state.arm(arm)
+        if (self._handoff_active(state.step) or spec.get("opening", 1.) <= wrist.gripper
+                or self._pose_changes(spec, wrist)):
+            return False
+        # Near vertical the displayed yaw/roll are simplified. Reissuing them
+        # can turn the actual wrist. Allow only the three angles' rounding error.
+        from .hosts import robodojo_kinematics as kin
+
+        rotation = kin.rot_from_quat(wrist.eef_quat)
+        target, _ = kin.requested_orientation(rotation, spec.get("pitch"), spec.get("yaw"), spec.get("roll"))
+        return kin.rotation_error(rotation, target) <= 3 * .005
+
+    def _release_requests(self, tool, specs, kwargs, *, live=True):
         """Use the same actual opening and stroke exemptions in preview and dispatch."""
         widening, checks = set(), {}
         for arm in sorted(self._precision_release_arms):
@@ -1478,10 +1504,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if (check and check.opening_target == opening and arm not in self._release_supports
                     and self._pending_open.get(arm) == opening):
                 continue  # Only an uninterrupted stroke may reuse its previous authorization.
-            contact = kwargs.get("contact")
-            cross_arm = isinstance(contact, dict) and contact.get("obstacle") in (
-                "left_payload", "right_payload")
-            checks[arm] = "xyz" not in spec and "handoff" not in kwargs and not cross_arm
+            checks[arm] = self._plain_open(arm, spec, kwargs, live=live)
         return widening, checks
 
     def _actor_release(self, arm, plain_open):
@@ -1508,7 +1531,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def _preview_release_issue(self, route, index):
         """A future support check cannot borrow evidence from the current endpoint."""
         segment = route[index]
-        _, checks = self._release_requests("move_both", segment, segment)
+        _, checks = self._release_requests("move_both", segment, segment, live=index == 0)
         for arm, plain_open in checks.items():
             if self._actor_release(arm, plain_open):
                 continue
@@ -1561,6 +1584,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     pair["contact"] = side.pop("contact")
                 kwargs = {**kwargs, **self._guard_entry_route([pair])[0][arm]}
         widening, checks = self._release_requests(tool, specs, kwargs)
+        in_place = {arm for arm in self.ARMS if "xyz" in specs.get(arm, {})
+                    and self._plain_open(arm, specs[arm], kwargs)}
         approved = {}
         for arm, plain_open in checks.items():
             if not self._actor_release(arm, plain_open):
@@ -1590,6 +1615,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._reviewed_losses.clear()
             for arm in self.ARMS:
                 spec = specs.get(arm, {})
+                if arm in in_place:
+                    # Record an opening, not a new grasp approach. Keep the measured
+                    # partial-stroke origin available for withdrawal as for grip().
+                    spec = {k: spec[k] for k in ("gripper", "opening") if k in spec}
                 if (spec.get("gripper") in (self.OPEN, self.CLOSE) or "handoff" in kwargs
                         or (tool in ("home", "insert") and (arm in specs or "both" in specs))):
                     self._empty_returns.pop(arm, None)

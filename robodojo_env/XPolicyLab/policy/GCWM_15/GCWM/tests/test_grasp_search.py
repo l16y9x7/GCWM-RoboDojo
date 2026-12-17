@@ -89,6 +89,49 @@ def test_grasp_search_respects_obstacles_and_search_budget(station):
     assert not search.stopped and env.step_count == 0
 
 
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("stage", ["carry", "release", "retreat", "next_approach"])
+def test_grasp_summary_keeps_late_progress_and_its_own_pickup(station, monkeypatch, arm, stage):
+    robot, _, env = station
+    args = _template(robot, arm, circular=True)
+    stages = ["approach", "close", "carry", "release", "retreat", "next_approach"]
+    attempts = []
+
+    def fail(**plan):
+        n = len(attempts)
+        attempts.append(plan)
+        failed = stage if n == 5 else "approach"
+        return dict(feasible=False, failed_stage=failed, failed_segment=0,
+                    reason=f"obstruction {n}", stages=[{"stage": k} for k in stages[:stages.index(failed)]])
+
+    monkeypatch.setattr(robot, "preview_transport", fail)
+    report = robot.preview_grasps(**args)
+    assert not report["candidates"] and not report["grasp_verified"] and env.step_count == 0
+    assert report["checked"] == len(attempts) > 5 and not report["untested"]
+    best, second, third = report["blockers"]
+    assert best["failed_stage"] == stage and best["reason"] == "obstruction 5"
+    assert [second["reason"], third["reason"]] == ["obstruction 0", "obstruction 1"]
+    assert "simulated_close" not in second and "simulated_close" not in third
+    pre, entry = attempts[5]["approach"]
+    assert best["simulated_close"] == dict(
+        tcp_xyz=entry[arm]["xyz"], entry_gap_mm=pre[arm]["entry_gap_mm"],
+        held_span_mm=round(attempts[5]["held_span_mm"], 3))
+
+
+def test_grasp_summary_prefers_later_segments_and_keeps_distinct_stages():
+    from GCWM.grasp_search import _blocker_summary
+
+    failures = [({}, dict(failed_stage=s, failed_segment=n, reason=why)) for s, n, why in [
+        ("approach", 1, "a"), ("approach", 1, "a"), ("carry", 0, "b"),
+        ("carry", 2, "c"), ("close", 0, "d"), ("approach", 0, "e")]]
+    before = deepcopy(failures)
+    summary = _blocker_summary(failures)
+    assert [(row["reason"], row["failed_segment"]) for row in summary] == [("c", 2), ("d", 0), ("a", 1)]
+    assert failures == before and "simulated_close" not in summary[0]
+    assert len(_blocker_summary(failures[:2])) == 1
+    assert not _blocker_summary([])
+
+
 def test_grasp_search_never_invents_a_profile_or_shrinks_a_flat_face(station):
     robot, _, env = station
     args = _template(robot)
