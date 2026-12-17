@@ -1,0 +1,92 @@
+"""Only the model's short history changes. Full events and GCWM-Mem remain authoritative."""
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from GCWM.lite_summary import build_summary
+
+from .test_scene_graph import graph as _graph
+from .test_scene_memory import close
+
+graph = _graph
+
+
+def tool(**values):
+    return dict(role="tool", content=json.dumps(values))
+
+
+def test_handoff_distinguishes_intent_motion_checks_and_refusal():
+    code = json.dumps({"code": "# Try the opposite side\nraise AssertionError()"})
+    messages = [
+        dict(role="assistant", tool_calls=[{"function": {"arguments": code}}, {"function": {}}]),
+        tool(preview_history=[dict(milestone_id=2, approach={"left": "line"}, failed=3,
+                                   last_reason="insufficient clearance")]),
+        tool(motion=dict(action="move_both", step=9, reached=True, arms={"left": {"gap_mm": 39}})),
+        dict(role="assistant"),
+        tool(stdout="{'accepted':False}",
+             motion_pause=dict(action="verify.check", reason="tilted")),
+        dict(role="user", content=[
+            dict(type="text", text="Milestone 2 | active\nCheck — failed"),
+            dict(type="image_url", image_url={"url": "not for the digest"}),
+        ]),
+    ]
+    before = deepcopy(messages)
+    text = build_summary(messages)
+    assert messages == before and text == build_summary(messages)
+    assert "R1 Intent Try the opposite side" in text and "AssertionError" not in text
+    assert "R1 Motion" in text and '"reached":true' in text and '"gap_mm":39' in text
+    assert "R1 Preview" in text and "insufficient clearance" in text
+    assert "R2 Checkpoint Milestone 2 | active" in text and "R2 Paused" in text
+    assert "R2 Printed {'accepted':False}" in text and "not for the digest" not in text
+
+
+def test_summary_uses_current_graph_without_marking_facts_read(graph):
+    toolkit = SimpleNamespace(robo=SimpleNamespace(_ledger=graph))
+    memory = graph.memory
+    close(graph, arm="left", name="O1", mid=1)
+    memory.loss("left", 3)
+    memory.observe("O1", evidence="cam_head", visibility="partial", uncertain=True)
+    saved = deepcopy((memory.archive(), memory.notice(), memory._reads, memory._historical_reads))
+    old = dict(arm="left", holding=True, arms={"left": {"gap_mm": 19}}, step=1)
+    text = build_summary([dict(role="assistant"), tool(motion=old)], toolkit=toolkit)
+    assert (memory.archive(), memory.notice(), memory._reads, memory._historical_reads) == saved
+    assert "GCWM-Mem at summary time" in text and memory.version in text
+    assert "Plan M1 active" in text and "mount" in text and "Plan M2 active" in text
+    assert '"long item":"O1"' in text and '"status":"lost"' in text
+    assert "Last pose risk" in text and "grasp lost" in text and "Past arms" in text
+    assert "partial" in text and "uncertain" in text
+
+
+@pytest.mark.parametrize("preview", [{"blocked": 3}, None, "message", [None, "invalid"]])
+def test_bad_optional_fields_do_not_drop_the_pause(preview):
+    text = build_summary([
+        None, {}, dict(role="assistant", tool_calls=["bad", {"function": []}]),
+        dict(role="user", content=[{"text": None}, 4]),
+        tool(motion=1, scene_memory={"objects": ["bad"], "updates": 4},
+             preview_history=preview, preview_search="bad", motion_pause="recheck support"),
+        tool(motion_pause={"action": "x" * 300, "reason": "grasp lost"}),
+    ])
+    assert "recheck support" in text and "grasp lost" in text
+    assert ('"blocked":3' in text) == isinstance(preview, dict)
+
+
+def test_long_noisy_history_keeps_alerts_without_verbatim_outputs():
+    messages = [
+        dict(role="assistant"),
+        tool(scene_memory=dict(objects={"part": "O1"}, updates=[
+            dict(status="contradicted", entity="O1", reason="moved"),
+            dict(entity="O1", invalidated=["position"]),
+        ]), motion=dict(grasp_alerts={"right": {"kind": "gap_collapse"}})),
+    ]
+    for i in range(100):
+        messages.extend([dict(role="assistant", content=f"{i} " + "试" * 800),
+                         tool(stdout="points" * 500, motion_pause={"reason": f"blocked {i}"}),
+                         dict(role="tool", content="{truncated")])
+    text = build_summary(messages)
+    assert "R101 Paused" in text and "blocked 99" in text
+    assert "R1 Alert" in text and "contradicted" in text and "gap_collapse" in text
+    assert '"part":"O1"' in text and "invalidated" in text
+    assert "points" not in text and len(text.encode()) < 5200

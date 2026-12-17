@@ -170,13 +170,63 @@ def test_release_interrupts_only_on_a_visible_contradiction(placement, tmp_path,
     robot.payload("right", [.04, .05, .03])
     monkeypatch.setattr("GCWM.placement._changed_wrist", lambda *a: dict(status=status))
     toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
-    toolkit.execute_tool("python", {"code": "robo.set_gripper('right',robo.OPEN)\nrobo.wait(2)"})
+    reply = toolkit.execute_tool("python", {"code": "robo.set_gripper('right',robo.OPEN)\nrobo.wait(2)"})
     motions = [r for r in robot._ledger.records if r.stateful]
     assert len(motions) == (1 if status == "contradicted" else 2)
     fact = mem._facts["outcome/O1/release_footprint_stable"]
     assert fact["status"] == status and fact["from_step"] == 0 and fact["step"] == 1
     assert fact["cycle"] == 1 and fact["arm"] == "right"
     assert "holds/right" not in mem._facts
+    updates = reply.result.get("scene_memory", {}).get("updates", [])
+    assert any(note.get("effect") == fact["effect"] for note in updates) == (status == "contradicted")
+    if status == "contradicted":
+        assert mem.pose_risk(2)["reason"] == "visible motion during release"
+
+
+@pytest.mark.parametrize("measurement", [dict(reason="No usable view."), dict(shift_mm=4., yaw_deg=1.)])
+def test_partial_open_archives_every_view_but_only_reports_measured_motion(measurement):
+    ledger = _ledger()
+    mem = ledger.memory
+    mem._start_grasp({}, "left", "O1", 2, True, .3)
+    for step in (1, 2):
+        ledger.set_context(cell=step)
+        record = ledger.open("grip", dict(arm="left", gripper=-1), stateful=True)
+        observation = dict(entity="O1", cycle=1, from_step=0, status="uncertain", **measurement)
+        record.summary = dict(step=step, opening=.3 + .1 * step, holding=False,
+                              release_observation={"left": observation})
+        record.ok, record.env_steps = True, 1
+        ledger.commit(record)
+        fact = mem.read("O1")["facts"]["outcome/O1/release_footprint_stable"]
+        assert fact["step"] == step and fact["status"] == "uncertain" and "next" not in fact
+        assert mem.release_in_progress("left") and not mem.unladen_for_review()
+        if "shift_mm" in measurement:
+            note, = mem.notice()["updates"]
+            assert note["shift_mm"] == 4. and "next" not in note
+        else:
+            assert mem.notice() is None
+
+
+def test_motion_expires_only_the_affected_seat_hint_in_the_same_cell():
+    ledger = _ledger()
+    mem = ledger.memory
+    ledger.set_context(cell=1)
+    for arm, oid in (("left", "O1"), ("right", "O2")):
+        mem._start_grasp({}, arm, oid, 2, True, .3)
+        check = ledger.open("contact_check", dict(arm=arm), stateful=False)
+        check.summary = dict(arm=arm, purpose="release", step=0, status="ready",
+                             seat=dict(status="uncertain", next="Check the support."))
+        check.ok = True
+        ledger.commit(check)
+    before = mem.version
+    for steps in (0, 1):
+        grip = ledger.open("grip", dict(arm="left", gripper=-1), stateful=True)
+        grip.summary = dict(step=steps, opening=.4, holding=False)
+        grip.ok, grip.env_steps = True, steps
+        ledger.commit(grip)
+        arms = {note["arm"] for note in mem.notice()["updates"]}
+        assert arms == ({"right"} if steps else {"left", "right"})
+    assert "outcome/O1/seated" not in mem.read("O1")["facts"]
+    assert "outcome/O1/seated" in mem.read("O1", before)["facts"]
 
 
 def test_slide_and_seat_results_have_separate_scopes():

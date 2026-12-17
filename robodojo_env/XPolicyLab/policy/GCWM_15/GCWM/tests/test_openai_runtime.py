@@ -11,7 +11,153 @@ from PIL import Image
 
 from GCWM._backend import Ledger
 from GCWM.arms import ArmResult, ArmToolkit
-from GCWM.openai_runtime import _Transcript, _tool_result_text, run_openai_agent
+from GCWM.openai_runtime import _tool_result_text, _Transcript, run_openai_agent
+
+
+@pytest.mark.parametrize("lite", [False, True])
+def test_lite_batches_old_output_without_losing_python_or_replay(tmp_path, lite):
+    robot = SimpleNamespace(_backend=SimpleNamespace(env_steps=lambda: 0), _ledger=Ledger(),
+                            _take_show_requests=lambda: [], _reported_success=lambda: False)
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    snapshots = {}
+
+    def transport(_url, body, _timeout):
+        n = len(toolkit.turns)
+        if n in (32, 33, 56, 57, 61) and n not in snapshots:
+            snapshots[n] = deepcopy(body["messages"])
+        if n == 61:
+            return 200, {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+        code = "x = 17\nprint('x' * 500)" if not n else "print('z' * 500)" if n < 60 else "print(x)"
+        if n == 60 and lite:
+            code = ("import json\n"
+                    "saved = json.load(open('history_R48.json', encoding='utf-8'))['R1']\n"
+                    "assert 'x = 17' in saved['calls'][0]['arguments']\n"
+                    "assert 'x'*500 in saved['results'][0]\nprint(x)")
+        fn = {"name": "python", "arguments": json.dumps({"code": code})}
+        call = {"id": f"id{n}", "function": fn}
+        usage = {"prompt_tokens": 60000, "prompt_tokens_details": {"cached_tokens": 54000}}
+        if not lite and n == 1:
+            del usage["prompt_tokens_details"]
+        msg = {"tool_calls": [call], "reasoning_content": "hidden"}
+        return 200, {"usage": usage, "choices": [{"message": msg, "finish_reason": "tool_calls"}]}
+
+    report = run_openai_agent(
+        "scene", [], toolkit, model="test", base_url="http://localhost/v1", api_key=None,
+        max_turns=70, budget_s=30, out_dir=tmp_path, lite_mode=lite, transport=transport, nudges=0,
+    )
+    assert report["compactions"] == (2 if lite else 0)
+    assert snapshots[33] == snapshots[56][:len(snapshots[33])]
+    for n, messages in snapshots.items():
+        assert messages[0]["content"] == "scene"
+        cutoff = ((n - 9) // 24) * 24 if lite else 0
+        start = 1 + bool(cutoff)
+        assert len(messages) == start + 2 * (n - cutoff)
+        if cutoff:
+            assert f"history_R{cutoff}.json" in messages[1]["content"]
+            assert "x" * 500 not in messages[1]["content"]
+            assert "hidden" not in str(messages)
+        pairs = zip(messages[start::2], messages[start+1::2], strict=True)
+        for k, (ask, reply) in enumerate(pairs, cutoff):
+            assert ask["tool_calls"][0]["id"] == reply["tool_call_id"] == f"id{k}"
+    assert report["cache_hit_rate"] == (0.9 if lite else None)
+    assert report["uncached_input_tokens"] == (61 * 6000 if lite else None)
+    assert json.loads(snapshots[61][-1]["content"])["stdout"].strip() == "17"
+    archive = json.loads((tmp_path / "messages.json").read_text("utf8"))
+    assert "x" * 500 in archive[2]["content"]
+    manifests = (tmp_path / "request_log/requests.jsonl").read_text("utf8").splitlines()
+    sent = json.loads(manifests[61])["messages"]
+    assert len(sent) == len(snapshots[61])
+    assert sent[1].get("stage_through") == (48 if lite else None)
+    assert len(list(tmp_path.glob("history_R*.json"))) == (2 if lite else 0)
+    if lite:
+        assert "hidden" not in (tmp_path / "history_R48.json").read_text()
+        lines = (tmp_path / "openai_events.jsonl").read_text("utf8").splitlines()
+        events = [json.loads(s) for s in lines]
+        assert [e["memory"] for e in events if e["type"] == "history_stage"] == [
+            snapshots[k][1]["content"] for k in (33, 57)]
+
+
+def test_lite_history_preserves_safety_feedback_and_decisions(tmp_path):
+    t = _Transcript(tmp_path)
+    t.add(dict(role="user", content="instructions"))
+    payload = {"stdout": "x" * 500, "motion_pause": {"reason": "insufficient support"},
+               "motion": {"step": 2, "reached": False}, "scene_memory": {"updates": ["slip"]},
+               "preview_history": {"blocked": 3}, "exception": "invalid pose"}
+    replies = [json.dumps(payload), json.dumps({"stdout": "log " * 200 + "{'accepted': False}"}),
+               '{"stdout":"' + "x" * 300 + "[truncated]", '{"stdout":"1.2"}']
+    for k in range(33):
+        fn = {"name": "python", "arguments": "{}"}
+        calls = [{"id": f"{k}_{i}", "function": fn} for i in range(4)]
+        t.add({"role": "assistant", "tool_calls": calls})
+        for call, text in zip(calls, replies, strict=True):
+            t.add({"role": "tool", "tool_call_id": call["id"], "content": text})
+    original = deepcopy(t.messages)
+    t.trim_lite_history(59999)
+    assert t.request_messages() == original
+    t.trim_lite_history(60000, toolkit=SimpleNamespace(workspace=tmp_path))
+    wire = t.request_messages()
+    assert "insufficient support" in wire[1]["content"]
+    assert wire[2:] == original[1 + 24*5:] and t.messages == original
+    saved = json.loads((tmp_path / "history_R24.json").read_text("utf8"))
+    assert saved["R1"]["results"] == saved["R24"]["results"] == replies
+
+
+def test_lite_history_keeps_checkpoint_and_latest_views_while_planning(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    t.add({"role": "user", "content": "instructions"}, [("opening.jpg", b"scene")], opening=True)
+    checkpoint = {"checkpoint_id": "c1", "milestone": {"name": "lift", "status": "active"}}
+    for i in range(17):
+        t.add({"role": "assistant", "tool_calls": [{"id": str(i)}]})
+        t.add({"role": "tool", "tool_call_id": str(i), "content": json.dumps({"stdout": "x"*500})})
+        if i in (0, 1, 2, 3):
+            t.add({"role": "user"}, [(f"view{i}.jpg", bytes([i]))], caption_views=True,
+                  image_cameras=["cam_left_wrist" if i == 2 else "cam_head"],
+                  image_contexts=[checkpoint if i == 0 else None])
+    original = deepcopy(t.messages)
+    t.trim_lite_history(47000)
+    assert t.messages == original
+    t.enforce_image_limit(4)
+    views = deepcopy([m for m in t.messages if m["role"] == "user"])
+    t.trim_lite_history(47000)
+    assert t.compactions == 1
+    assert views == [m for m in t.messages if m["role"] == "user"]
+    assert sum(m["role"] == "assistant" for m in t.request_messages()) == 9
+    assert [m["tool_call_id"] for m in t.request_messages() if m["role"] == "tool"] == [
+        str(i) for i in range(8, 17)]
+    assert t.request_messages()[2:4] == views[1:]
+    assert t.messages[0] == original[0] and len(t.recorded) == len(t.messages)
+    assert [Path(p.recorded["image_ref"]).stem.split("_", 1)[1] for p in t._image_parts] == [
+        "opening", "view0", "view3"]
+    assert "view1.jpg" not in str(t.recorded)
+
+
+def test_lite_stage_keeps_paired_views_action_reference_and_checkpoint(tmp_path):
+    t = _Transcript(tmp_path, history_milestones_only=True)
+    t.add({"role": "user", "content": "task"}, [("demo.jpg", b"ref")], opening=True)
+    for n in range(36):
+        t.add({"role": "assistant", "content": "action"})
+        if n == 1:
+            context = {"checkpoint_id": "k", "milestone": {"name": "goal", "status": "active"}}
+            t.add({"role": "user"}, [("cp.jpg", b"key")], image_cameras=["overview"],
+                  image_contexts=[context])
+        elif n == 29:
+            t.add({"role": "user"}, [("old.jpg", b"old")], caption_views=True)
+        elif n == 33:
+            t.add({"role": "user"}, [("live.jpg", b"live")],
+                  overview_sources={(81, "sha"): "live.jpg"})
+        elif n in (34, 35):
+            t.add({"role": "user"}, [(f"pair{n}_{i}.jpg", bytes([n, i])) for i in range(2)])
+        t.publish()
+    t.trim_lite_history(60000)
+    assert [Path(p.recorded["image_ref"]).stem.split("_", 1)[1] for p in t._image_parts] == [
+        "demo", "cp", "live", "pair34_0", "pair34_1", "pair35_0", "pair35_1"]
+    before = deepcopy(t.request_messages())
+    for n in range(8):
+        t.add({"role": "assistant", "content": "inspect"})
+        t.add({"role": "user"}, [(f"view{n}.png", bytes([n]))])
+        t.trim_lite_history(70000)
+    assert t.compactions == 1
+    assert t.request_messages()[:len(before)] == before
 
 
 def test_transcript_keeps_image_parts_and_records_archive_refs(tmp_path):

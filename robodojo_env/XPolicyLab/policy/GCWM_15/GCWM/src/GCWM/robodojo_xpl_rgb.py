@@ -204,6 +204,7 @@ class _Withdrawal:
     push_axis: np.ndarray | None = None
     # Previous endpoint for direction and omitted angles only. Never shift the origin.
     previous: tuple[tuple[float, ...], np.ndarray] | None = None
+    needs_support: bool = False  # A stationary refusal invalidates authority, not the measured origin.
 
     @staticmethod
     def at_stop(wrist):
@@ -222,7 +223,7 @@ class _Withdrawal:
         """Project one contiguous exit leg, checking its actual endpoint when provided."""
         from .hosts import robodojo_kinematics as kin
 
-        if (self.near_face is None or spec.get("path") != "line" or spec.get("gripper") != 0
+        if (self.needs_support or self.near_face is None or spec.get("path") != "line" or spec.get("gripper") != 0
                 or "grasp" in spec or "xyz" not in spec):
             return None
         origin = kin.rot_from_quat(self.origin.eef_quat)
@@ -1003,6 +1004,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             # Only the contiguous exit prefix is exempt. Each candidate projects
             # its own endpoints without changing the live seat or opening rights.
             exit_check = self._withdrawals.get(arm)
+            if exit_check and exit_check.needs_support:
+                exit_check = None
             unloading = exit_check is not None and exit_check.near_face is not None
             empty = self._empty_returns.get(arm)
             if empty and (arm in self._loaded_arms() or not empty.current(self._latest_state().arm(arm))):
@@ -1040,6 +1043,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     releasing = exit_check is not None
                     if releasing and exit_check.cleared():
                         exit_check = None
+                elif (releasing and moving and target is not None and 0 < target < 1
+                      and not exit_check and arm not in self._supporting
+                      and (seat := self._release_supports.get(arm))):
+                    # A small trial opening or a disputed release has no measured
+                    # exit. Do not lose the only pose where support can be checked.
+                    wrist = self._latest_state().arm(arm)
+                    if (math.dist(wrist.tcp_pos, seat.tcp) <= seat.tolerance < math.dist(spec["xyz"], seat.tcp)
+                            and _Withdrawal(wrist)._backoff(spec["xyz"]) > 0
+                            and arm not in self.scene()["payloads"]):
+                        reason = (f"No verified {arm} exit. Recheck support and open further in place "
+                                  "before retreat, or re-establish a secure grasp.")
                 if moving and opening is not None and arm in self._precision_release_arms:
                     wrist = self._latest_state().arm(arm)
                     releasing = opening > wrist.gripper and not self._pose_changes(spec, wrist)
@@ -1608,7 +1622,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             )
             if stationary:
                 self._ledger.memory.refusal(record)
+                # A blocked opening may leave the checked, partly open hand exactly
+                # where it was. Require fresh marks before reusing that geometry.
+                self._withdrawals = {
+                    arm: replace(exit_check, needs_support=True)
+                    for arm, exit_check in self._withdrawals.items()
+                    if arm in approved and exit_check.previous is None and exit_check.push_axis is None
+                }
             else:
+                self._withdrawals.clear()
                 # An unexplained change in aperture must not look like the
                 # intentional removal of a tip after an approved partial release.
                 for arm in self._release_supports.keys() & self._held_points.keys():
@@ -1618,7 +1640,6 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._pair_references.clear()
                 self._observation_history.clear()
             self._contact_evidence.clear()
-            self._withdrawals.clear()
             self._empty_returns.clear()
             self._reviewed_losses.clear()
             # A failed backend reply may follow partial motion with no new endpoint.
@@ -1868,11 +1889,23 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if purpose not in ("release", "insert"):
             raise ValueError("purpose must be 'release' or 'insert'")
         self._explicit_contacts.add((arm, purpose))
-        if purpose == "release":
-            self._precision_release_arms.add(arm)
-        withdrawal = self._withdrawals.pop(arm, None)
         self._contact_evidence[arm, purpose] = None
         state = self.state()
+        if purpose == "release":
+            self._precision_release_arms.add(arm)
+            # During a measured retreat the old contact is no longer reachable.
+            # No new mark can substitute for the remaining travel.
+            if progress := self._withdrawal_progress_mm(arm, state):
+                raise ContactEvidenceRequired(arm, purpose, state.step, "", withdrawal_mm=progress)
+        # Rechecking in place suspends use of the origin. A missing label need
+        # not erase the stroke, and a later invalidation must never be undone.
+        withdrawal = self._withdrawals.get(arm)
+        if withdrawal:
+            if purpose != "release" or withdrawal.previous or withdrawal.push_axis is not None:
+                del self._withdrawals[arm]
+                withdrawal = None
+            else:
+                withdrawal = self._withdrawals[arm] = replace(withdrawal, needs_support=True)
         flat_allowed = purpose == "release" and self._flat_support_allowed(arm, state.step)
 
         def refuse(reason, *, argument_error=False):
@@ -1989,8 +2022,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
             # Compare frames only across an approved in-place partial opening.
             previous = self._seat_probes.pop(arm, None)
-            unloaded = (withdrawal and not withdrawal.previous and withdrawal.push_axis is None
-                        and arm not in self._pending_open)
+            unloaded = withdrawal and arm not in self._pending_open
             if seated:
                 payload = self.scene()["payloads"].get(arm) if "load" in sources else None
             seat, probe = review_seat(witness, state.arm(arm), sources, images, seated, corridor,
@@ -2001,6 +2033,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if dispute and dispute[0] == witness.epoch:
                 seat = dispute[1]
             if seat["status"] == "contradicted":
+                self._withdrawals.pop(arm, None)
                 self._seat_disputes[arm] = (witness.epoch, seat.copy())
                 self._pause_open(arm)
                 self._ledger.pause_motion("contact_check", seat["reason"], step)
@@ -2008,6 +2041,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._seat_probes[arm] = probe
         if not seat or seat["status"] != "contradicted":
             self._contact_evidence[arm, purpose] = witness
+            # A valid mark is not proof of separation. Preserve the original
+            # reference; only measured travel beyond the payload can finish it.
+            if withdrawal:
+                withdrawal.needs_support = False
         args = dict(arm=arm, purpose=purpose, step=step,
                     camera=sources if isinstance(camera, dict) else camera, edges=marks)
         if flat_support:
@@ -2047,7 +2084,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             issue = "Current contact evidence required"
             if change:
                 issue += ". " + change[2]
-            # A fresh contact_check would abandon an ongoing verified exit.
+            # An unfinished exit needs actual separation before further opening.
             if purpose == "release" and plain_open:
                 withdrawal_mm = self._withdrawal_progress_mm(arm, state)
         elif evidence.flat_support:

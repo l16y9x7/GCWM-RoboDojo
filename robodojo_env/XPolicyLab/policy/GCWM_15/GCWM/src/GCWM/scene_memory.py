@@ -1288,9 +1288,12 @@ class SceneMemory:
         if not oid:
             return
         self._expire_extents(oid, changes)
-        for key in self._facts:
-            if key.startswith(f"outcome/{oid}/"):
-                changes.setdefault(key, None)
+        for key, fact in self._facts.items():
+            if key.startswith(f"outcome/{oid}/") and key not in changes:
+                changes[key] = None
+                # A later action in this cell can supersede an earlier observation.
+                if fact["status"] != "contradicted":
+                    self._notices.pop(key, None)
         for prefix in ("position/", "candidate/", "orientation/"):
             key = prefix + oid
             if key in self._facts and (
@@ -1388,7 +1391,11 @@ class SceneMemory:
         fact = dict(result, entity=oid, effect=effect, step=self.step, **context)
         key = f"outcome/{oid}/{effect}"
         changes[key] = fact
-        if fact.get("next") and fact["status"] != "confirmed":
+        notify = fact.get("next")
+        if effect == "release_footprint_stable":
+            # A missing track says nothing about whether it is safe to withdraw.
+            notify = fact["status"] == "contradicted" or "shift_mm" in fact or "yaw_deg" in fact
+        if notify and fact["status"] != "confirmed":
             self._notices[key] = fact
         else:
             self._notices.pop(key, None)
@@ -1635,8 +1642,7 @@ class SceneMemory:
             if observation["status"] == "contradicted":
                 self._invalidate(oid, changes, "visible motion during release")
                 risks.append((owners.get(arm, mid), "visible motion during release", oid))
-            self._outcome(changes, oid, "release_footprint_stable", observation, arm=arm,
-                          next="Check the released object after retreat. Remeasure any required edge gap.")
+            self._outcome(changes, oid, "release_footprint_stable", observation, arm=arm)
         if handoff.get("stage") in ("close", "release"):
             receiver = handoff.get("receiver")
             subject = self._holds.get(receiver, {}).get("entity")

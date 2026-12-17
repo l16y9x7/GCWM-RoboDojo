@@ -36,6 +36,12 @@ Lite v125 保留单模型规划，补充物体运动、支撑和松爪后的位�
 
 ## 配置和复核
 
+Lite v125 在阶段重建时保留最近 9 轮主模型调用和对应回包。更早的交互整理为带轮号的执行记录、失败原因与模型意图，附 GCWM-Mem 快照及当前 Python 名称和函数索引。两次重建之间保持摘要不变，按顺序追加新交互。移除旧图时积累 8 轮可归档记录即可重建，否则需积累 24 轮，且上一轮输入达到 60,000 tokens 或缺少用量记录。
+
+重建时保留开场、里程碑参考图、最近两组图像和最新动作参考帧，仍受总图数上限约束。可用 `robo.show(camera, step=n)` 回查原图，用 `json.load(open('history_R24.json', encoding='utf-8'))['R1']` 查看早期调用与结果，文件名以当前摘要为准。历史不授予执行权限。
+
+`messages.json` 保留调用及原始工具回包。`request_log/requests.jsonl` 的 `stage_through` 指向 `openai_events.jsonl` 中对应的 `history_stage` 摘要。按模型回报汇总 `cache_hit_rate` 和 `uncached_input_tokens`，输入量已知但缺少缓存统计时这两项为空。
+
 模型优先取 [deploy.yml](deploy.yml) 的 `model`，其次取 `GCWM_MODEL`，缺省使用 `gpt-6-sol`。网关与 SAM3 沿用 GCWM_15 的启动配置。启动脚本读取 Lite 目录下的可选 `.env` 或原版配置。勿提交凭据。
 
 固定提示见 [lite_prompt.py](../GCWM_15/GCWM/src/GCWM/lite_prompt.py)。接口签名按运行时代码生成，每个方法和属性的用途通过 `API_COMMENTS` 维护。查看离线组装结果时可在 GCWM_15/GCWM 目录使用已安装依赖的 Python 运行下列命令。

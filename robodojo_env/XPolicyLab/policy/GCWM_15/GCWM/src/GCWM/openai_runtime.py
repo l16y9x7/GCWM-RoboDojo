@@ -308,7 +308,7 @@ class _Transcript:
             or any(not isinstance(camera, str) or not camera for camera in history_image_cameras)
         ):
             raise ValueError("history_image_cameras must be a list of camera names or None")
-        self.messages: list[dict[str, Any]] = []  # what is sent to the model
+        self.messages: list[dict[str, Any]] = []  # full public exchanges before stage selection
         self.recorded: list[dict[str, Any]] = []  # same, images as {"image_ref": path}
         self.images_dir = out_dir / "images"
         self.images_dir.mkdir(parents=True, exist_ok=True)
@@ -318,6 +318,73 @@ class _Transcript:
         )
         self._history_milestones_only = history_milestones_only
         self._image_parts: list[_ContextImage] = []
+        self.compactions = 0
+        self._archived_turns = 0
+        self._stage: dict[str, str] | None = None
+        self._images_trimmed = False
+
+    def trim_lite_history(self, prompt_tokens: int, *, toolkit=None) -> None:
+        """Freeze a stage at an existing prefix break, or in long uninterrupted runs."""
+        images_trimmed, self._images_trimmed = self._images_trimmed, False
+        if not images_trimmed and 0 < prompt_tokens < 60_000:
+            return
+        turns = [i for i, m in enumerate(self.messages) if m["role"] == "assistant"]
+        end = len(turns) - 9
+        if end - self._archived_turns < (8 if images_trimmed else 24):
+            return
+        from .lite_summary import build_summary
+        from .lite_workspace import workspace_index
+
+        # The parallel audit record contains private reasoning and host metadata.
+        # Use only messages already shown to the actor, never that record.
+        old = self.messages[turns[0]:turns[end]]
+        summary = build_summary(old, toolkit=toolkit)
+        index = workspace_index(toolkit)
+        header = ""
+        if toolkit is not None:
+            path = toolkit.workspace / f"history_R{end}.json"
+            with path.open("x", encoding="utf-8") as out:
+                json.dump(_public_history(old), out, ensure_ascii=False)
+            header = (f"Recall R1–R{end} via json.load(open('{path.name}', encoding='utf-8'))['R1']"
+                      " (replace R1). Reopen delivered views with robo.show(camera, step=n).")
+        self._stage = {"role": "user", "content": "\n".join(filter(None, (summary, index, header)))}
+        self._archived_turns = end
+        self.compactions += 1
+        self._trim_stage_images()
+        self._images_trimmed = False
+
+    def _trim_stage_images(self) -> None:
+        """Keep paired views together, plus the latest action if the last views were overlays."""
+        batches = [m["content"] for m in self.messages if isinstance(m.get("content"), list)
+                   and any(p.get("type") == "image_url" for p in m["content"])]
+        keep = {id(p) for batch in batches[-2:] for p in batch}
+        latest = self._latest_checkpoints()
+        last_action = next((p for p in reversed(self._image_parts) if p.action_frame), None)
+        self._remove_images([
+            p for p in self._image_parts
+            if not p.opening and id(p.sent) not in keep and p is not last_action
+            and latest.get(p.milestone_key()) is not p
+        ])
+
+    def _request_entries(self):
+        """Project whole assistant/tool groups. Image eviction can change message indices."""
+        remaining = self._archived_turns
+        for i, msg in enumerate(self.messages):
+            if self._stage is None:
+                yield i, msg
+            elif i == 0:
+                yield i, msg
+                yield None, self._stage
+            else:
+                if msg["role"] == "assistant":
+                    remaining -= 1
+                if remaining < 0 or (
+                    msg["role"] == "user" and isinstance(msg.get("content"), list)
+                ):
+                    yield i, msg
+
+    def request_messages(self) -> list[dict[str, Any]]:
+        return [msg for _, msg in self._request_entries()]
 
     def _save_image(self, data: bytes, name: str) -> str:
         self._image_index += 1
@@ -532,6 +599,7 @@ class _Transcript:
     def _remove_images(self, parts: list[_ContextImage]) -> None:
         if not parts:
             return
+        self._images_trimmed = True
         sent_ids = {id(part.sent) for part in parts}
         recorded_ids = {id(part.recorded) for part in parts}
         annotation_ids = {id(part.annotation) for part in parts if part.annotation is not None}
@@ -552,7 +620,12 @@ class _Transcript:
         """Describe this request's transcript without copying message or image data."""
 
         messages = []
-        for index, message in enumerate(self.recorded):
+        for index, _ in self._request_entries():
+            if index is None:
+                messages.append({"index": None, "role": "user", "images": [],
+                                 "stage_through": self._archived_turns})
+                continue
+            message = self.recorded[index]
             content = message.get("content")
             images = []
             if isinstance(content, list):
@@ -574,6 +647,22 @@ class _Transcript:
             "recorded_at": time.time(),
             "messages": messages,
         }
+
+
+def _public_history(messages):
+    """Visible code and replies by round, without image payloads or host fields."""
+    rows = {}
+    for message in messages:
+        if message["role"] == "assistant":
+            row = {"calls": [call.get("function", {}) for call in message.get("tool_calls", [])],
+                   "results": []}
+            if isinstance(message.get("content"), str):
+                row["text"] = message["content"]
+            rows[f"R{len(rows) + 1}"] = row
+        elif message["role"] == "tool":
+            row["results"].append(message["content"])
+    return rows
+
 
 def _usage_fields(usage: dict[str, Any] | None) -> dict[str, int]:
     usage = usage or {}
@@ -964,8 +1053,14 @@ def run_openai_agent(
     def over() -> bool:
         return bool(should_stop is not None and should_stop())
 
+    cache_unreported = False
+
     def account_usage(raw: dict | None) -> dict[str, int]:
+        nonlocal cache_unreported
         usage = _usage_fields(raw)
+        details = (raw or {}).get("prompt_tokens_details") or {}
+        if usage["prompt"] and details.get("cached_tokens") is None:
+            cache_unreported = True
         for key in totals:
             totals[key] += usage[key]
         request_profile.append(totals["prompt"])
@@ -1397,7 +1492,7 @@ def run_openai_agent(
         request_rounds += 1
         body: dict[str, Any] = {
             "model": model,
-            "messages": transcript.messages,
+            "messages": transcript.request_messages(),
             "tools": tools,
             "tool_choice": tool_choice,
         }
@@ -1446,7 +1541,7 @@ def run_openai_agent(
                 attempt=attempt,
                 status_code=code,
                 latency_s=round(latency, 3),
-                messages=len(transcript.messages),
+                messages=len(body["messages"]),
                 ok=bool(ok),
                 error=None if ok else str(payload)[:2000],
             )
@@ -1478,6 +1573,7 @@ def run_openai_agent(
             warnings.append(message)
             wait(max(0.0, min(60.0, 2.0 * attempt, remaining())))
 
+    last_prompt = 0
     try:
         while True:
             if remaining() <= 0:
@@ -1489,6 +1585,16 @@ def run_openai_agent(
                 if post_budget_replies <= 0:
                     break
                 post_budget_replies -= 1
+            if lite_mode:
+                previous_stage = transcript.compactions
+                try:
+                    transcript.trim_lite_history(last_prompt, toolkit=arm_toolkit)
+                except Exception as exc:
+                    # Compaction is optional. Never lose a decision to a failed snapshot.
+                    event("history_error", error=str(exc)[:300])
+                if previous_stage != transcript.compactions:
+                    event("history_stage", through=transcript._archived_turns,
+                          memory=transcript._stage["content"], images=len(transcript._image_parts))
             response = chat()
             if response is None:
                 if over():
@@ -1499,6 +1605,7 @@ def run_openai_agent(
                     status, returncode = "error", 2
                 break
             usage = account_usage(response.get("usage"))
+            last_prompt = usage["prompt"]
             choice = response["choices"][0]
             finish_reasons.append(choice.get("finish_reason"))
             message = choice.get("message") or {}
@@ -1752,6 +1859,7 @@ def run_openai_agent(
         )
         (out_dir / "last_message.md").write_text(last_text or "", encoding="utf-8")
 
+    cache_known = bool(totals["prompt"]) and not cache_unreported
     return {
         "runtime": "openai",
         "model": model,
@@ -1759,6 +1867,8 @@ def run_openai_agent(
         "base_url": base_url,
         "input_tokens": totals["prompt"],
         "cached_input_tokens": totals["cached"],
+        "uncached_input_tokens": totals["prompt"] - totals["cached"] if cache_known else None,
+        "cache_hit_rate": totals["cached"] / totals["prompt"] if cache_known else None,
         "output_tokens": totals["completion"],
         "reasoning_output_tokens": totals["reasoning"],
         "total_tokens": totals["prompt"] + totals["completion"],
@@ -1774,7 +1884,7 @@ def run_openai_agent(
         "tool_requests": tool_requests,
         "errors": errors,
         "warnings": warnings,
-        "compactions": 0,
+        "compactions": transcript.compactions,
         "max_turns_hit": False,
         "status": status,
         **({"blocked_reason": blocked_reason} if status == "blocked" else {}),

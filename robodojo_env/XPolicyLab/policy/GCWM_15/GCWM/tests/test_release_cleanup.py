@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from GCWM._backend import ContactEvidenceRequired, ToolError
+from GCWM.hosts import robodojo_kinematics as kin
 
 from . import test_robodojo_colour as fixtures
 from .test_robodojo_colour import _check_insert_contacts, _measured_insert_case, _seat_for_release
@@ -41,6 +42,44 @@ def test_refused_open_preserves_geometry_but_requires_fresh_support(paired_inser
     assert _check_insert_contacts(paired_insert, "release") == "ready"
     assert robot.set_gripper("right", robot.OPEN, gap_mm=49, contact=contact).opening > .6
     assert scene.step_count > start
+
+
+@pytest.mark.parametrize("recheck", [False, True, "corrected"])
+def test_blocked_full_open_keeps_trial_geometry_but_requires_support(paired_insert, recheck):
+    robot, _, scene, *_ = paired_insert
+    robot._lite_mode = True
+    observe = scene.get_obs
+    scene.get_obs = lambda: dict(observe(), additional_info={"custom_benchmark": {"benchmark_id": "custom10"}})
+    retreat = _stage(paired_insert, clear=False)
+    assert _check_insert_contacts(paired_insert, "release") == "ready"
+    arm = robot.state().right
+    # Only the last part of the opening stroke collides with this fixture.
+    obstacle = arm.tcp_pos + kin.rot_from_quat(arm.eef_quat) @ [.151 - kin.TCP_OFFSET, .049, 0.]
+    robot.protect("wall", obstacle, [.002] * 3, margin=0.)
+    start = scene.step_count
+    opening = dict(left={"hold": True}, right={"gripper": robot.OPEN})
+    assert not robot.preview_both(**opening)["feasible"]
+    with pytest.raises(ToolError, match="wall"):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start and robot.state().right == arm
+    if recheck == "corrected":
+        with pytest.raises(ContactEvidenceRequired, match="Missing registered"):
+            robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
+                                edges={"first": [100, 100]})
+        assert scene.step_count == start
+    if recheck:
+        assert _check_insert_contacts(paired_insert, "release") == "ready"
+        assert not robot.preview_both(**opening)["feasible"]
+    robot.clear_payload("right")
+    assert robot.preview_both(**retreat)["feasible"] is bool(recheck)
+    if not recheck:
+        assert not robot.move_both(**retreat).reached
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == start
+        return
+    assert robot.move_both(**retreat).reached
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 @pytest.mark.parametrize("mode", ["lost", "unknown", "advanced", "alert", "missing_steps", "grip"])

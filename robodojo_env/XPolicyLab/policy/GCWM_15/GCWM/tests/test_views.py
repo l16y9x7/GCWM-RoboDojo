@@ -477,6 +477,28 @@ def test_caught_invalid_motion_still_stops_the_cell(robot, tmp_path):
     assert not [r for r in robot._ledger.records if r.stateful]
 
 
+def test_lite_can_reopen_a_delivered_view_after_stage_archival(robot, tmp_path):
+    tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    tr = _Transcript(tmp_path, history_milestones_only=True)
+    tr.add({"role": "user", "content": "task"})
+    for n in range(36):
+        tr.add({"role": "assistant", "content": "inspect"})
+        if n == 0:
+            result = tools.execute_tool("python", {"code": "robo.wait(10)\nrobo.show('cam_head')"})
+            assert result.ok
+            batch = list(zip(result.result["images"], result.images, strict=True))
+            tr.add({"role": "user"}, batch, image_cameras=result.image_cameras,
+                   on_sent=result.on_sent)
+            tr.publish()
+            first = result.images[-1]
+        elif n in (34, 35):
+            tr.add({"role": "user"}, [(f"overlay_{n}.png", b"overlay")])
+    tr.trim_lite_history(60000, toolkit=tools)
+    assert not any("step_0001_" in p.recorded["image_ref"] for p in tr._image_parts)
+    original = tools.execute_tool("python", {"code": "robo.show('cam_head', step=1)"})
+    assert original.ok and original.images[-1] == first
+
+
 def test_show_with_motion_delivers_original_once_without_early_access(robot, tmp_path):
     tools = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
     result = tools.execute_tool("python", {"code": """

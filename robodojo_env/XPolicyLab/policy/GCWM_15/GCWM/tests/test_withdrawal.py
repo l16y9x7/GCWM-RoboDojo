@@ -198,6 +198,129 @@ def _retreat(robot, metres, **angles):
     return dict(left={"hold": True}, right=dict(xyz=goal, path="line", **angles))
 
 
+@pytest.mark.parametrize("review", ["stable", "uncertain", "shift", "slip", "gap_change", "open_first"])
+def test_partial_release_review_then_withdrawal(paired_insert, monkeypatch, review):
+    robot, toolkit, scene, _, entries, _ = paired_insert
+    robot._lite_mode = True
+    exit_move = _stage(paired_insert, clear=False)
+    observe = scene.get_obs
+    scene.get_obs = lambda: dict(observe(), additional_info={"custom_benchmark": {"benchmark_id": "custom10"}})
+    robot.wait(1)
+    camera = "cam_left_wrist"
+    texture = np.random.default_rng(43).integers(0, 256, (480, 640, 3), dtype=np.uint8)
+
+    def mark(shift=0):
+        step = robot.state().step
+        toolkit.state.on_delivery([dict(step=step, images={camera: None})])()
+        edges = {k: robot.project(v, camera) for k, v in entries.items()}
+        center = np.rint(np.mean(list(edges.values()), axis=0)).astype(int)
+        y, x = center - [14, 0]
+        edges.update(load=[y + shift, x], support=center + [14, 0])
+        image = texture.copy()
+        image[y-7+shift:y+8+shift, x-7:x+8] = texture[y-7:y+8, x-7:x+8]
+        monkeypatch.setattr(robot, "image", lambda *args, **kw: image)
+        return robot.contact_check("right", "release", camera=camera, step=step, edges=edges)
+
+    assert mark()["status"] == "ready"
+    robot.set_gripper("right", robot.OPEN, gap_mm=55)
+    start = scene.step_count
+    if review == "uncertain":
+        assert _check_insert_contacts(paired_insert, "release") == "ready"
+        assert robot._ledger.records[-1].summary["seating_confirmed"] is None
+    else:
+        assert mark(7 if review == "shift" else 0)["seating_confirmed"] is (review != "shift")
+    assert scene.step_count == start
+    if review == "open_first":
+        assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+    if review == "slip":
+        robot.held_tip("right", clear=True)
+    robot.clear_payload("right")
+    if review in ("shift", "slip"):
+        assert not robot.preview_both(**exit_move)["feasible"]
+        assert not robot.move_both(**exit_move).reached
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == start
+        return
+    assert robot.preview_routes([[exit_move]])["selected_index"] == 0
+    if review == "gap_change":
+        # Inject a measured closing drift during the withdrawal, after the
+        # support check passed. A valid plan cannot override real feedback.
+        step = scene.step
+        monkeypatch.setattr(scene, "step", lambda action: step({**action, "right_ee_joint_state": [.61]}))
+        robot.move_both(**exit_move)
+        assert robot.state().right.gripper == pytest.approx(.61)
+        assert not any(r.summary.get("verified_exits") for r in robot._ledger)
+        start = scene.step_count
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == start
+        return
+    assert robot.move_both(**exit_move).reached
+    if review != "open_first":
+        assert robot._ledger.records[-1].summary["verified_exits"] == ["right"]
+        assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+
+
+def test_recheck_during_short_retreat_neither_opens_nor_loses_progress(paired_insert):
+    robot, _, scene, *_ = paired_insert
+    last = _stage(paired_insert)
+    assert robot.move_both(**_retreat(robot, .008)).reached
+    start = scene.step_count
+    with pytest.raises(ContactEvidenceRequired, match="Clearance"):
+        _check_insert_contacts(paired_insert, "release")
+    with pytest.raises(ContactEvidenceRequired, match="Clearance"):
+        robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == start
+    assert robot.move_both(**last).reached
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+
+
+@pytest.mark.parametrize("bad_marks", [False, True])
+def test_unverified_partial_opening_keeps_the_seat_available_for_recovery(world, tmp_path, bad_marks):
+    scene = world[0]
+    observe = scene.get_obs
+
+    def feedback():
+        obs = observe()
+        joint = obs["state"]["right_ee_joint_state"]
+        joint[0] = max(joint[0], .544)
+        return dict(obs, additional_info={"custom_benchmark": {"benchmark_id": "custom10"}})
+
+    scene.get_obs = feedback
+    case = _measured_insert_case(world, tmp_path, paired=True)
+    robot = case[0]
+    robot._lite_mode = True
+    _seat_for_release(case)
+    assert robot.move_to(np.subtract(robot.state().left.tcp_pos, [.035, .035, 0]), arm="left", path="line").reached
+    assert _check_insert_contacts(case, "release") == "ready"
+    robot.payload("right", [.053, .043, .043], [.021, 0, 0])
+    # A sub-tolerance trial cannot establish release. A wider trial cannot
+    # authorize retreat after rejected support marks either.
+    robot.set_gripper("right", robot.OPEN, opening=.70 if bad_marks else .571)
+    if bad_marks:
+        with pytest.raises(ContactEvidenceRequired, match="Missing registered"):
+            robot.contact_check("right", "release", camera="cam_head", step=robot.state().step,
+                                edges={"first": [100, 100]})
+    else:
+        assert _check_insert_contacts(case, "release") == "ready"
+    move = _retreat(robot, .04)
+    assert robot.preview_both(**move)["feasible"]  # still transporting the load
+    robot.clear_payload("right")
+    start = scene.step_count
+    assert robot.preview_both(**_retreat(robot, .001))["feasible"]
+    assert "in place" in robot.preview_both(**move)["reason"]
+    assert robot.preview_routes([[move]])["selected_index"] is None
+    assert not robot.move_both(**move).reached
+    assert scene.step_count == start
+    assert _check_insert_contacts(case, "release") == "ready"
+    release = dict(left={"hold": True}, right=dict(gripper=robot.OPEN))
+    assert robot.preview_routes([[release]])["selected_index"] == 0
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+    assert robot.preview_routes([[move]])["selected_index"] == 0
+    assert robot.move_both(**move).reached
+
+
 @pytest.mark.parametrize("mode", ["push", "paired"])
 @pytest.mark.parametrize("split", [False, True])
 def test_push_exit_keeps_original_reference_and_accepts_current_pitch(
