@@ -14,6 +14,74 @@ from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.openai_runtime import _tool_result_text, _Transcript, run_openai_agent
 
 
+def test_lite_strategy_uses_only_existing_python_calls_and_preserves_cached_prefix(tmp_path):
+    robot = SimpleNamespace(_backend=SimpleNamespace(env_steps=lambda: 0), _ledger=Ledger(),
+                            _take_show_requests=lambda: [], _reported_success=lambda: False)
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    snapshots = {}
+    dispatched = []
+    execute = toolkit.execute_tool
+
+    def dispatch(name, args):
+        assert name == "python" and "strategy_memory" not in args
+        dispatched.append(args["code"])
+        return execute(name, args)
+
+    toolkit.execute_tool = dispatch
+    count = 0
+
+    def transport(_url, body, _timeout):
+        nonlocal count
+        count += 1
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in body["tools"]}
+        assert set(schemas) == {"python", "finish", "give_up"}
+        assert schemas["python"]["required"] == ["code"]
+        assert schemas["python"]["properties"]["strategy_memory"]["type"] == "string"
+        if count in (34, 57, 58, 82):
+            snapshots[count] = deepcopy(body["messages"])
+        if count == 82:
+            robot._reported_success = lambda: True
+            return 200, {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+        assert count < 82
+        args = {"code": "x = 42"}
+        if count in (1, 2, 3, 4, 5, 6, 7, 8, 50, 51):
+            args["strategy_memory"] = {
+                1: "old idea", 2: "approach from left", 3: "", 4: {"wrong": True},
+                5: "x" * 3201, 6: "exception", 7: "invalid", 8: "empty code",
+                50: "interim plan", 51: "support first, then retreat",
+            }[count]
+        if count == 6:
+            args["code"] = "1/0"
+        if count == 7:
+            args["image_return"] = "invalid"
+        if count == 8:
+            args["code"] = "  "
+        fn = {"name": "python", "arguments": json.dumps(args)}
+        calls = [{"id": str(count), "function": fn}]
+        if count == 6:
+            calls.append({"id": "skipped", "function": {"name": "python", "arguments": json.dumps({
+                "code": "x = -1", "strategy_memory": "unexecuted idea"
+            })}})
+        return 200, {"usage": {"prompt_tokens": 60000}, "choices": [
+            {"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}
+
+    report = run_openai_agent(
+        "scene", [], toolkit, model="test", base_url="http://localhost/v1", api_key=None,
+        max_turns=90, budget_s=30, out_dir=tmp_path, lite_mode=True, transport=transport, nudges=0, retries=0,
+    )
+    assert count == 82 and len(dispatched) == 81 and "x = -1" not in dispatched
+    assert report["compactions"] == 3
+    assert snapshots[34] == snapshots[57][:len(snapshots[34])]
+    assert 'Actor strategy R2 (unverified) "approach from left"' in snapshots[34][1]["content"]
+    assert "Actor strategy" not in snapshots[58][1]["content"]
+    assert str(snapshots[58]).count("support first, then retreat") == 1
+    last = snapshots[82][1]["content"]
+    assert 'Actor strategy R51 (unverified) "support first, then retreat"' in last
+    assert not any(x in last for x in ("approach from left", "interim plan", "unexecuted idea"))
+    assert not hasattr(robot._ledger.memory, "strategy_memory")
+    assert not _Transcript(tmp_path).strategy_memory
+
+
 @pytest.mark.parametrize("lite", [False, True])
 def test_lite_batches_old_output_without_losing_python_or_replay(tmp_path, lite):
     robot = SimpleNamespace(_backend=SimpleNamespace(env_steps=lambda: 0), _ledger=Ledger(),
@@ -22,6 +90,8 @@ def test_lite_batches_old_output_without_losing_python_or_replay(tmp_path, lite)
     snapshots = {}
 
     def transport(_url, body, _timeout):
+        fields = body["tools"][0]["function"]["parameters"]["properties"]
+        assert ("strategy_memory" in fields) is lite
         n = len(toolkit.turns)
         if n in (32, 33, 56, 57, 61) and n not in snapshots:
             snapshots[n] = deepcopy(body["messages"])

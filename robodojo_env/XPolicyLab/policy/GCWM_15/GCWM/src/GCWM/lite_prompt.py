@@ -18,9 +18,11 @@ the next approach. If paths conflict, shorten one move or take turns.
 If needed and allowed, reposition a movable object for reach or visibility,
 change hands or use stable support to free a hand.
 
-Keep a plan while the object makes progress or evidence rules out options.
-Correct small errors locally. If retries stall or undo progress, recheck what
-blocks the object and change the grasp, support or sequence.
+Stay with a plan while the object advances or evidence rules out options.
+Correct small errors locally. If retries stall or undo progress, reassess
+the grasp, support or sequence.
+With the first plan and on strategy changes, include `strategy_memory`
+alongside `code` in the same python call. Never call just to write a note.
 
 # Plan and remember
 Before motion, register visible objects and goals.

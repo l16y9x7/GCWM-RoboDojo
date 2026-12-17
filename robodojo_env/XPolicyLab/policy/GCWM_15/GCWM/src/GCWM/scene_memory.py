@@ -906,6 +906,17 @@ class SceneMemory:
                 note += " Remeasure disputed bounds before relying on a smaller fit."
             return dict(max_jaw_gap_mm=MAX_GAP_MM, proxy_world_span_mm=spans, note=note)
 
+    def measured_centers(self, objects):
+        """Current graph estimates only. No read attribution or collision-only prior bounds."""
+        centers = []
+        for oid in objects:
+            fact = self._facts.get("position/" + oid)
+            if fact and fact["status"] in ("measured", "observed_motion") and fact.get("center"):
+                event = self._events[int(fact["event_id"][1:]) - 1]
+                centers.append(dict(entity=oid, step=event["step"], source=fact["status"],
+                                    world_m=list(fact["center"]), error_mm=fact.get("error_mm")))
+        return sorted(centers, key=lambda x: x["step"], reverse=True)
+
     def review_context(self, mid):
         """Current bindings only. Facts here never grant permission to move."""
         if not self.catalog:

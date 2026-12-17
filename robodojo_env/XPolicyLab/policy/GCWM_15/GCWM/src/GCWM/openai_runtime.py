@@ -320,6 +320,7 @@ class _Transcript:
         self._image_parts: list[_ContextImage] = []
         self.compactions = 0
         self._archived_turns = 0
+        self.strategy_memory: tuple[int, str] | None = None
         self._stage: dict[str, str] | None = None
         self._images_trimmed = False
 
@@ -338,7 +339,7 @@ class _Transcript:
         # The parallel audit record contains private reasoning and host metadata.
         # Use only messages already shown to the actor, never that record.
         old = self.messages[turns[0]:turns[end]]
-        summary = build_summary(old, toolkit=toolkit)
+        summary = build_summary(old, toolkit=toolkit, strategy=self.strategy_memory)
         index = workspace_index(toolkit)
         header = ""
         if toolkit is not None:
@@ -939,7 +940,14 @@ def run_openai_agent(
     tools = openai_tools(arm_toolkit.get_tools_spec())
     has_give_up = any(tool["function"]["name"] == "give_up" for tool in tools)
     if lite_mode:
+        from .lite_summary import STRATEGY_FIELD
+
         for tool in tools:
+            if tool["function"]["name"] == "python":
+                schema = tool["function"]["parameters"]
+                tool["function"]["parameters"] = {
+                    **schema, "properties": {**schema.get("properties", {}), "strategy_memory": STRATEGY_FIELD},
+                }
             if tool["function"]["name"] == "give_up":
                 tool["function"]["description"] = (
                     "Stop early when the task is unattainable. Both arms must return home safely."
@@ -1710,9 +1718,18 @@ def run_openai_agent(
                             assess_milestone, call_id=call_id, reports=reports
                         )
                         recorder.review_notice = notices.append
+                    # The note belongs to the actor. Never pass it to Python, the graph or motion checks.
+                    note = None
+                    if lite_mode and name == "python" and arguments and "strategy_memory" in arguments:
+                        arguments = arguments.copy()
+                        note = arguments.pop("strategy_memory")
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
+                    if (isinstance(note, str) and note.strip() and len(note) <= STRATEGY_FIELD["maxLength"]
+                            and result.ok and result.result.get("cell")
+                            and isinstance(arguments.get("code"), str) and arguments["code"].strip()):
+                        transcript.strategy_memory = (request_rounds, note.strip())
                     decision = result.result.get("give_up_review") or {}
                     if name == "give_up" and decision.get("stop_in_place") is True:
                         blocked_reason = decision["reason"]

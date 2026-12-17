@@ -72,6 +72,9 @@ def test_lite_strategy_pairs_safe_moves_and_allows_local_recovery():
     assert "take turns" in strategy and "stable support" in strategy
     assert "evidence rules out options" in strategy and "Correct small errors locally" in strategy
     assert "stall or undo progress" in strategy
+    assert "strategy_memory" in strategy and "alongside `code`" in strategy
+    assert "Never call just to write a note" in strategy
+    assert "strategy_memory" not in build_prompt_parts(card)[0]
     assert "before=mid, critical=False" in guide
     assert "with the other hand clear" not in guide
 

@@ -248,6 +248,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 #### `run_openai_agent`
 
+- **2026-12-17 · Lite v125 策略记忆**　过去从注释和打印输出推测策略，可能带回过期预检。改为在阶段重建时选取最后一份已采纳的策略，标明来源和未验证属性。若来源仍在最近 9 轮中则不重复注入。图谱按当前操作提供有效的测量中心和来源步，执行记录单列曾被阻塞的动作。策略与测量分别限长，策略不改变图谱事实、里程碑结果或执行授权。见 [`test_lite_strategy_keeps_graph_estimates_separate_and_expires_failed_fits`](GCWM/tests/test_lite_summary.py)、[`test_lite_strategy_keeps_blocked_motion_while_discarding_old_search_noise`](GCWM/tests/test_lite_summary.py)、[`test_lite_strategy_surfaces_earlier_block_without_replaying_old_preview`](GCWM/tests/test_lite_summary.py)。
+
 - **2026-12-17 · v125 分阶段归档**　Lite 将早期调用和回复整体归档，替代只缩短标准输出的处理。重建时保留最近 9 轮完整调用和回包，同步整理图片、只读图谱和失败记录。摘要仅在重建时更新，不改变动作权限。已交付原图仍可回查。新增 `cache_hit_rate` 和 `uncached_input_tokens`。见 [`test_lite_stage_keeps_paired_views_action_reference_and_checkpoint`](GCWM/tests/test_openai_runtime.py)、[`test_summary_uses_current_graph_without_marking_facts_read`](GCWM/tests/test_lite_summary.py)、[`test_lite_can_reopen_a_delivered_view_after_stage_archival`](GCWM/tests/test_views.py)。
 
 - **2026-12-17 · v125 精简与修复**　Lite 优先在图像淘汰时批处理早期输出，无新图时按上一轮用量及积累轮数处理。后续并入分阶段归档，采用 9 轮保留窗口。原文留档，不增加总结请求。见 [`test_lite_history_preserves_safety_feedback_and_decisions`](GCWM/tests/test_openai_runtime.py)、[`test_lite_history_keeps_checkpoint_and_latest_views_while_planning`](GCWM/tests/test_openai_runtime.py)。
@@ -1283,6 +1285,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+- **2026-12-17 · Lite v125 专用可选参数**　Lite 在上述工具参数中增加 `strategy_memory?: string`，与 `code` 一同提交，由运行时接收，执行器只收到原有参数。主模型首次规划或换方案时写入一份简短记录。建议两三句，提示上限 800 tokens，程序按 3,200 字符限制写入，摘要展示另受 3,200 字节限制。省略、空白、类型不符、超长、空代码、回包异常或跳过调用均保留上一份。调用原文随本局归档，常规版签名不变。见 [`test_lite_strategy_uses_only_existing_python_calls_and_preserves_cached_prefix`](GCWM/tests/test_openai_runtime.py)。
 
 - **2026-12-17 · v125 分阶段归档**　早期 Python 调用和回包改存当局工作区 `history_R*.json`，按助手轮号取回。摘要附当前可用名称、函数签名和来源文件，保留原解释器。索引不调用用户函数或输出变量值。见 [`test_index_never_formats_values_or_runs_hooks`](GCWM/tests/test_lite_workspace.py)、[`test_lite_batches_old_output_without_losing_python_or_replay`](GCWM/tests/test_openai_runtime.py)。
 

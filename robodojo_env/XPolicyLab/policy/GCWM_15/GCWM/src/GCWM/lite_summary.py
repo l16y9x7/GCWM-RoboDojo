@@ -3,7 +3,18 @@
 from __future__ import annotations
 
 import json
-import re
+
+
+# Optional metadata on the existing Lite Python call. No new tool or model turn.
+STRATEGY_FIELD = {
+    "type": "string",
+    "maxLength": 3200,
+    "description": (
+        "Replace your strategy note in 2-3 short sentences. Keep the goal, approach, "
+        "ruled-out options, open questions and next action. Plans are tentative. "
+        "Omit when unchanged. Max 800 tokens."
+    ),
+}
 
 
 def _json(text):
@@ -47,36 +58,34 @@ def _graph(toolkit, objects):
         yield (f"GCWM-Mem at summary time {memory.version}, step {memory.step}, "
                f"active goal {active} (includes recent turns)")
         if context.get("arms"):
-            yield "Operations " + _short(context["arms"], 360)
+            yield "Last operations " + _short(context["arms"], 360)
         if risk := memory.pose_risk(active):
             yield "Last pose risk " + _short(risk)
         yield "Object IDs " + _short(archive["entities"], 410)
         goals = archive["goals"]
-        for mid in sorted(goals, key=lambda m: (m != active, goals[m]["status"] != "active"))[:8]:
+        ordered = sorted(goals, key=lambda m: (m != active, goals[m]["status"] != "active"))
+
+        def goal_line(mid):
             item = goals[mid]
-            yield (f"Plan M{mid} {item['status']} {_short(item['refs'], 60)} "
-                   f"{_short(item['target'], 100)}")
-        for key in ("recent_blocks", "strategy_history", "visual_reports"):
+            return f"Plan M{mid} {item['status']} {_short(item['refs'], 60)} {_short(item['target'], 100)}"
+
+        if active in goals:
+            yield goal_line(active)
+        for center in memory.measured_centers(context["objects"])[:2]:
+            yield "Estimated center " + _short(center)
+        for key in ("recent_blocks", "strategy_history"):
             if context.get(key):
                 yield key + " " + _short(context[key], 260)
+        for mid in ordered[:8]:
+            if mid != active:
+                yield goal_line(mid)
+        if reports := context.get("visual_reports"):
+            yield "Actor visual reports " + _short(reports, 260)
     elif objects:
         yield "Object IDs " + _short(objects, 410)
 
 
-def _intent(message):
-    """Keep short actor notes, never evaluate code or treat a proposed action as executed."""
-    if isinstance(message.get("content"), str) and message["content"].strip():
-        return message["content"]
-    for call in _records(message.get("tool_calls")):
-        args = _json(_json(call.get("function")).get("arguments"))
-        code = args.get("code")
-        if isinstance(code, str):
-            for line in code.splitlines():
-                if line.lstrip().startswith("# "):
-                    return line.lstrip()[2:]
-
-
-def build_summary(messages, *, toolkit=None) -> str:
+def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) -> str:
     """Summarise an archived prefix. R counts assistant turns, including multi-call turns."""
     turn = 0
     objects = {}
@@ -92,14 +101,12 @@ def build_summary(messages, *, toolkit=None) -> str:
             continue
         if msg.get("role") == "assistant":
             turn += 1
-            if note := _intent(msg):
-                add("Intent", note, limit=140)
             continue
         if msg.get("role") == "user":
             for part in _records(msg.get("content")):
                 text = part.get("text")
                 if isinstance(text, str) and text.startswith("Milestone "):
-                    add("Checkpoint", text, key=text.split(" |", 1)[0], limit=260)
+                    add("Checkpoint", text, key=text.split(" |", 1)[0], limit=170)
         if msg.get("role") != "tool":
             continue
         result = _json(msg.get("content"))
@@ -111,46 +118,61 @@ def build_summary(messages, *, toolkit=None) -> str:
                 add("Alert", item)
             elif any(k in item for k in ("effect", "withdrawal", "deferred", "repeated")):
                 add("Observation", {k: v for k, v in item.items() if k != "next"})
+        pause = result.get("motion_pause")
         if motion := _json(result.get("motion")):
+            # Projected routes are specific to the pose at which they were tested.
+            events.pop("Preview", None)
             if motion.get("grasp_alerts"):
                 add("Alert", motion["grasp_alerts"])
+            for issue in (*_records(motion.get("earlier_issues")), motion):
+                if issue.get("blocked"):
+                    fields = _fields(issue, "step arm action reason")
+                    if issue is motion and "reason" not in fields:
+                        fields["reason"] = _json(pause).get("reason")
+                    add("Blocked", fields, key=(str(issue.get("action")), str(issue.get("arm"))), limit=220)
             action = _fields(motion, "step action arm reached blocked milestones holding opening "
                                      "estimated_depth lateral_error")
             add("Motion", action, key=str(motion.get("arm", "both")))
             if motion.get("arms"):
                 add("Past arms", _fields(motion, "step arms"), key="last", limit=360)
-        if pause := result.get("motion_pause"):
-            add("Paused", _fields(_json(pause), "reason action arm step kind") or pause)
-        elif error := result.get("exception") or result.get("error"):
-            add("Error", error)
+        if pause and not motion.get("blocked"):
+            info = _json(pause)
+            add("Paused", _fields(info, "reason action arm step kind") or pause,
+                key=(str(info.get("action")), str(info.get("arm"))) if info else None)
         for preview in _records(result.get("preview_history")):
             if preview.get("failed") or preview.get("blocked"):
                 add("Preview", _fields(preview, "milestone_id approach failed blocked target "
                                         "last_reason reason"), limit=240)
         if search := _json(result.get("preview_search")):
             add("Preview", _fields(search, "reason candidates_checked blockers last_failure"))
-        for line in str(result.get("stdout", "")).splitlines():
-            if re.search(r"""['"]accepted['"]\s*:\s*(?:True|False|true|false)""", line):
-                add("Printed", line)
 
-    # Keep whole lines, prioritising adverse evidence over optional notes. Bound
-    # UTF-8 bytes to avoid a runtime tokenizer dependency or splitting characters.
-    lines = [
-        f"History through R{turn}. Later evidence supersedes older reports. "
-        "Intent, checkpoint and printed text are actor reports."
-    ]
-    remaining = 5000
-    for line in _graph(toolkit, objects):
+    # A note already in the verbatim suffix needs no second copy. A late
+    # strategy change also supersedes every earlier note, even across rebuilds.
+    lines = [f"History through R{turn}. Later evidence takes priority. Plan and Checkpoint are actor reports."]
+    if strategy and strategy[0] <= turn:
+        source, note = strategy
+        text = " ".join(note.split())
+        # Keep an oversized multilingual note from taking over the next window.
+        if len(text.encode("utf-8", "replace")) > 3200:
+            text = text.encode("utf-8", "replace")[:3160].decode("utf-8", "ignore") + " [truncated]"
+        lines.append(f"Actor strategy R{source} (unverified) " + json.dumps(text, ensure_ascii=False))
+
+    # Budget graph and execution evidence independently of the actor's text.
+    remaining = 3800
+    if graph_lines is None:
+        graph_lines = _graph(toolkit, objects)
+    for line in graph_lines:
         cost = len(line.encode("utf-8", "replace")) + 1
-        if remaining - cost >= 2850:
+        if remaining - cost >= 1800:
             lines.append(line)
             remaining -= cost
     selected = []
-    for kind, count in (("Alert", 4), ("Paused", 3), ("Past arms", 1), ("Motion", 3),
-                        ("Checkpoint", 4), ("Preview", 3), ("Observation", 3),
-                        ("Intent", 3), ("Printed", 2), ("Error", 2)):
+    for kind, count in (("Past arms", 1), ("Blocked", 2), ("Alert", 3), ("Paused", 3),
+                        ("Motion", 3), ("Observation", 2), ("Checkpoint", 1), ("Preview", 1)):
         latest = events.get(kind, {}).values()
         for event in sorted(latest, key=lambda v: v[0], reverse=True)[:count]:
+            if kind == "Preview" and turn - event[0] >= 9:
+                continue
             cost = len(event[1].encode("utf-8", "replace")) + 1
             if cost <= remaining:
                 selected.append(event)
