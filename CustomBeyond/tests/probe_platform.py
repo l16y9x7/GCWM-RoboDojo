@@ -358,6 +358,8 @@ def run(a, replay):
     ):
         assert counts[event] == 1, event
     assert not (directory / "policy.sock").exists()
+    assert (directory / "request.json").stat().st_mode & 0o777 == 0o640
+    assert (directory / "identity.json").stat().st_mode & 0o777 == 0o600
     for key in ("publication", "session_cleanup"):
         assert json.loads((directory / (key + ".json")).read_text())["status"] == "complete"
     svc.acknowledge([e["event_id"] for e in events])
@@ -381,6 +383,8 @@ def main():
     a = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Probe checks require Python assertions")
+    # Match the systemd service before starting any threads in this standalone CLI.
+    os.umask(0o077)
     if a.wire_only:
         a.early = True
     replay = Replay(json.loads(a.trajectory.read_text()), a.early)

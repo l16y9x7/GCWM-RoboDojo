@@ -24,7 +24,8 @@ class DockerMultiGpuTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         config = RuntimeConfig("node", "3", self.root / "runtime.sqlite3", self.root / "results",
                                gpu_indices=("0", "1", "3"))
-        with patch.dict(os.environ, {"CUSTOM_BENCHMARK_GPU_MODE": "cdi"}):
+        with patch.dict(os.environ, {"CUSTOM_BENCHMARK_GPU_MODE": "cdi",
+                                     "CUSTOM_BENCHMARK_WORKER_MODE": "independent"}):
             self.backend = DockerBackend(config)
         self.backend.memory_guard = Mock()
         self.payload = {"execution_id": "exec-one", "simulation_run_id": "sim-one", "node_id": "node",
@@ -36,6 +37,36 @@ class DockerMultiGpuTests(unittest.TestCase):
         self.run_dir.mkdir(parents=True)
         self.backend.material_cache = self.root / "material_cache"
         self.backend.material_cache.mkdir()
+
+    @unittest.skipUnless(os.name == "posix", "Linux worker permissions")
+    def test_beyond_shares_only_sanitized_request_under_private_service_umask(self):
+        payload = dict(self.payload, benchmark_id="custom_beyond", benchmark_version="1.0.0",
+                       task_name="gate_puck", policy_access_token="must-not-leak")
+        directory = self.backend._run_directory(payload)
+        directory.mkdir(parents=True)
+        identity = directory / "identity.json"
+        identity.write_text("{}")
+        identity.chmod(0o600)
+        monitor = Mock(return_value={"status": "intercepted"})
+        self.backend.beyond = Mock()
+        self.backend.beyond_ready = lambda: True
+        self.backend._monitor_session = monitor
+        # Emulate service file creation without changing the test process umask.
+        from custom_benchmark.simulation.recording import save_json
+
+        def private_save(path, value):
+            save_json(path, value)
+            path.chmod(0o600)
+
+        with patch("custom_benchmark.services.docker_backend.save_json", side_effect=private_save), \
+             patch("custom_benchmark.services.docker_backend.policy_link"):
+            self.backend._run_admitted_session(directory, payload, Mock(), threading.Event(), Mock(), Mock())
+        monitor.assert_called_once()
+        request = directory / "request.json"
+        self.assertEqual(request.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(identity.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(request.read_text()), {"identity": self.backend.journal_identity(payload)})
+        self.assertNotIn("must-not-leak", request.read_text())
 
     def test_gpu_mode_uses_scheduled_workstation_for_both_docker_device_modes(self):
         for mode, argument, value in (("cdi", "--device", "nvidia.com/gpu=1"), ("nvidia", "--gpus", "device=1")):

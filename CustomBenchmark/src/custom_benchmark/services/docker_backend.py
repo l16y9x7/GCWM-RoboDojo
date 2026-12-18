@@ -381,7 +381,11 @@ class DockerBackend:
                 raise RuntimeError("CustomBeyond release is not available")
             command = self.beyond.command(self, payload, run_dir)
             # Do not copy policy endpoints, credentials or hidden case data into the job.
-            save_json(run_dir / "request.json", {"identity": self.journal_identity(payload)})
+            request = run_dir / "request.json"
+            save_json(request, {"identity": self.journal_identity(payload)})
+            # The service runs with UMask=0077. The cap-dropped worker has the
+            # service GID, not the host UID. Share only this sanitized request.
+            request.chmod(0o640)
             with policy_link(run_dir, self.policy_url, self.policy_token, payload["policy_session_id"]):
                 return self._monitor_session(run_dir, payload, on_event, cancel, lease, ready,
                                              command, None)
