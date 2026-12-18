@@ -14,6 +14,67 @@ class VisualMarks:
     def __init__(self):
         self.step = None
         self._items = {}
+        self._pixels = {}
+        self._endpoint = None
+        self._solutions = {}
+        self._cell = None
+        self._sources = set()
+
+    def solve(self, ledger, operation, cameras, inputs, compute):
+        """Memoize small pure geometry solves. No image access, evidence IDs or permissions."""
+        endpoint = ledger.memory.physical_epoch, ledger.memory.step
+        if endpoint != self._endpoint:
+            self._endpoint = endpoint
+            self._solutions.clear()
+        cell = ledger.current_cell
+        if self._cell != cell:
+            self._cell = cell
+            self._sources.clear()
+        key = self._solve_key(operation, cameras, inputs, endpoint[1])
+        if key is None:
+            self._sources.add(None)
+            return compute()
+        if key in self._solutions:
+            source, result = self._solutions[key]
+            self._sources.add(source)
+            return deepcopy(result)
+        self._sources.add(cell)
+        result = compute()
+        if len(self._solutions) >= 256:
+            self._solutions.pop(next(iter(self._solutions)))
+        self._solutions[key] = cell, deepcopy(result)
+        return result
+
+    @staticmethod
+    def _solve_key(operation, cameras, inputs, current):
+        # Camera order matters: triangulation reports residuals in that order.
+        calibration = []
+        for name, step, view in cameras:
+            if step not in (-1, current) or not hasattr(view, "pose"):
+                return None
+            calibration.append((str(name), view.shape, view.fx, view.fy, view.cx, view.cy,
+                                view.pose.tobytes()))
+        args = []
+        for value in inputs:
+            if value is None:
+                args.append(None)
+                continue
+            try:
+                a = np.asarray(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if a.dtype.kind not in "iuf" or a.size > 256:
+                return None
+            args.append((a.shape, a.dtype.str, a.tobytes()))
+        return operation, tuple(calibration), tuple(args)
+
+    def reuse_hint(self, cell):
+        """Only flag a cell whose geometry inputs all came from earlier cells."""
+        if (self._cell != cell or not self._sources
+                or None in self._sources or cell in self._sources):
+            return None
+        origin = f"R{next(iter(self._sources))}" if len(self._sources) == 1 else "earlier cells"
+        return f"Same geometry inputs as {origin}. Reused calculations add no new observation."
 
     def save(self, row, views, *, camera=None, error=None):
         if row.get("projected_views") or row["status"] not in ("marked", "measured"):
@@ -21,7 +82,18 @@ class VisualMarks:
         if self.step != row["step"]:
             self.step = row["step"]
             self._items.clear()
+            self._pixels.clear()
         key = token_hex(6)
+        if camera is None:
+            # A new error assumption or axis may change a calculation, but the
+            # cameras still supplied exactly the same observations. Keep each
+            # calculation's own uncertainty when the caller selects a row.
+            signature = tuple(sorted((cam, np.asarray(rc, float).shape,
+                                      np.asarray(rc, float).tobytes())
+                                     for cam, rc in views.items()))
+            first = self._pixels.setdefault(signature, key)
+            if first != key:
+                row["same_pixels_as"] = first
         self._items[key] = (deepcopy(views), camera, error)
         row["evidence_id"] = key
 

@@ -137,6 +137,42 @@ def test_transport_rechecks_next_arm_from_projected_retreat(station):
     assert before["stages"] == after["stages"] and env.step_count == 0
 
 
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_transport_omitted_retreat_is_a_staging_preview(station, arm, blocked):
+    robot, host, env = station
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    plan = _plan(robot, arm)
+    del plan["retreat"], plan["next_approach"]
+    plan["held_span_mm"] = plan.pop("gap_mm")
+    if blocked:
+        robot.protect("block", [.10 if arm == "right" else -.10, -.177, .877],
+                      [.009, .009, .011], .001)
+    saved = deepcopy((plan, host._scene, env.grip))
+    actual = robot.preview_transport(**plan)
+    assert actual == robot.preview_transport(**plan, retreat=None)
+    assert actual["scope"] == "through_carry"
+    assert actual["release_checked"] is actual["retreat_checked"] is False
+    assert actual["support_verified"] is False and "predicted_box" not in actual
+    assert actual["feasible"] is (not blocked)
+    if blocked:
+        assert actual["failed_stage"] == "carry" and actual["collision"]["obstacle"] == "block"
+    else:
+        assert [s["stage"] for s in actual["stages"]] == ["approach", "close", "carry"]
+        assert actual["predicted_reached"]
+    assert (plan, host._scene, env.grip) == saved
+    assert not env.step_count and not host._primitives._holds
+
+
+def test_staging_preview_cannot_skip_to_next_approach(station):
+    robot, _, env = station
+    plan = _plan(robot)
+    del plan["retreat"]
+    with pytest.raises(ToolError, match="next_approach needs a retreat"):
+        robot.preview_transport(**plan)
+    assert env.step_count == 0
+
+
 def test_transport_rejects_floating_pickup_and_occupied_arms(station):
     robot, _, env = station
     plan = _plan(robot)

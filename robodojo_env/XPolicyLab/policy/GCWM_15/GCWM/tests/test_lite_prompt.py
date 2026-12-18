@@ -50,6 +50,14 @@ def test_lite_comments_match_every_live_method_and_property():
     assert sum("  # " in line for line in api) == len(signatures)
 
 
+def test_transport_compatibility_preserves_compact_call_form():
+    cls = get_adapter("robodojo_xpl_rgb").robot_cls
+    compact = _signatures(cls, "robo", compact=True, include_on_demand=True)
+    full = _signatures(cls, "robo", compact=False)
+    assert "approach, carry, retreat, next_approach=None" in compact["preview_transport"]
+    assert "retreat=None" in full["preview_transport"].split(" -> ")[0]
+
+
 def test_lite_short_guide_keeps_camera_values_and_query_scope():
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
     assert "step=0 initial" in guide and "help is disabled" in guide

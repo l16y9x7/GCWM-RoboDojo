@@ -1,10 +1,12 @@
 """Ordered alternatives at one live endpoint. No plan or permission survives the call."""
 
 import json
+import re
 import time
 from copy import deepcopy
 
 from .hosts.robodojo_tools import batch_ik
+from .preview_diagnosis import checked, summarize
 
 
 def _key(value):
@@ -39,7 +41,7 @@ def _candidate(robot, candidate):
     path = dict(source, segments=public) if isinstance(source, dict) else public
     if kind == "transport":
         request = dict(candidate, approach=path)
-        return kind, route, first, request, _key(request)
+        return kind, route, first, request, _key({"retreat": None, **request})
     return kind, route, first, path, _key(route)
 
 
@@ -66,12 +68,68 @@ def _failure(index, outcome, arm):
     detail = {k: outcome[k] for k in (
         "reason", "failed_stage", "failed_segment", "collision", "grasp_constraints",
         "withdrawal_option", "release_ready", "insert_ready",
+        "scope", "release_checked", "retreat_checked",
     ) if k in outcome}
     if arm:
         detail.update(failed_arm=arm, change=f"Revise {arm} path or target first.")
     if outcome.get("feasible") and not outcome.get("predicted_reached"):
         detail.setdefault("reason", "Arrival within tolerance was not confirmed.")
     return dict(index=index, **detail)
+
+
+def _failure_groups(failures):
+    """Summarize checked candidates only. Never reuse this grouping for pruning."""
+    groups = {}
+    for item in failures:
+        # Preserve the stage, hand and any independent entry prerequisite. Varying
+        # geometric measurements are evidence for one example, not the whole group.
+        shared = {k: item[k] for k in (
+            "failed_stage", "failed_segment", "failed_arm", "entry_requirement",
+            "scope", "release_checked", "retreat_checked", "release_ready", "insert_ready",
+        ) if k in item}
+        reason = str(item.get("reason") or "Preview failed.")
+        step = re.fullmatch(r"planned step (\d+): (.+)", reason, re.DOTALL)
+        if step:
+            reason = step[2]
+        collision = item.get("collision") or {}
+        grasp = item.get("grasp_constraints") or {}
+        example = {}
+        contact = collision.get("contact_candidate")
+        if collision:
+            reason = re.sub(r" \(padded clearance_mm=[-\d.]+, path_progress=[\d.]+\)", "", reason)
+            shared["collision"] = {k: collision[k] for k in (
+                "arm", "body", "obstacle", "hand_section",
+            ) if k in collision}
+            if contact:
+                example["contact_candidate"] = contact
+                if "contact_note" in collision:
+                    example["contact_note"] = collision["contact_note"]
+        if grasp.get("code"):
+            if not collision:
+                reason = f"{grasp.get('arm', '')} grasp: {grasp['code']}".strip()
+            if "also" in grasp:
+                shared["also"] = grasp["also"]
+            example["grasp_constraints"] = grasp
+        elif match := re.fullmatch(
+            r"((?:left|right): out of reach): the closest pose the arm can take is "
+            r"[\d.]+ m and \d+ deg away", reason,
+        ):
+            reason = match[1]
+            example["reason"] = item["reason"]
+        shared["reason"] = reason
+        # Initial contact and later contact have distinct prerequisites.
+        key = (_key(shared) or object(), bool(step), bool(contact), example.get("contact_note"))
+        if key not in groups:
+            group = groups[key] = dict(indices=[], **shared)
+            if step:
+                group["planned_steps"] = []
+            if example:
+                group["example"] = dict(index=item["index"], **example)
+        group = groups[key]
+        group["indices"].append(item["index"])
+        if step:
+            group["planned_steps"].append(int(step[1]))
+    return list(groups.values())
 
 
 def solve_moves(robot, candidates, *, execute, milestones):
@@ -84,6 +142,8 @@ def solve_moves(robot, candidates, *, execute, milestones):
     failed_arms = set()
     seen = set()
     entry_problems = set()
+    failures = []
+    checks = []
     skipped = {}
     result = dict(selected_index=None, next_move=None, motion=None,
                   checked=0, skipped=skipped, failure=None)
@@ -134,8 +194,17 @@ def solve_moves(robot, candidates, *, execute, milestones):
                 if outcome.get("reason") != reason:
                     result["failure"]["entry_requirement"] = dict(arm=side, segment=leg,
                                                                    reason=reason)
+            failures.append(result["failure"])
+            if getattr(robot, "_lite_mode", False):
+                checks.append(checked(kind, outcome, problem=problem))
 
     if result["selected_index"] is None:
+        if len(failures) > 1:
+            # Many callers print just failure. Keep its previous last-candidate
+            # fields intact and avoid growing successful responses.
+            result["failure"]["groups"] = _failure_groups(failures)
+            if summary := summarize(checks):
+                result["failure"]["summary"] = summary
         if not search or search.seconds < search.MAX_SECONDS:
             start = time.monotonic()
             try:

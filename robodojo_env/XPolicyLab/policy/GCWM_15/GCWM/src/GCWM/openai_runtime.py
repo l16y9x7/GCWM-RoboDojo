@@ -263,6 +263,9 @@ class _ContextImage:
     on_sent: Callable[[], None] | None = None
     opening: bool = False
     action_frame: tuple[int, str] | None = None
+    raw_source: tuple[int, str] | None = None
+    published: bool = False
+    can_reference: bool = False
 
     def milestone_key(self) -> int | str | None:
         context = self.context or {}
@@ -301,7 +304,7 @@ class _Transcript:
 
     def __init__(
         self, out_dir: Path, *, history_image_cameras: list[str] | tuple[str, ...] | None = None,
-        history_milestones_only: bool = False,
+        history_milestones_only: bool = False, lite_mode: bool = False,
     ) -> None:
         if history_image_cameras is not None and (
             not isinstance(history_image_cameras, (list, tuple))
@@ -317,6 +320,7 @@ class _Transcript:
             frozenset(history_image_cameras) if history_image_cameras is not None else None
         )
         self._history_milestones_only = history_milestones_only
+        self._reuse_originals = lite_mode
         self._image_parts: list[_ContextImage] = []
         self.compactions = 0
         self._archived_turns = 0
@@ -369,7 +373,7 @@ class _Transcript:
             and latest.get(p.milestone_key()) is not p
         ])
 
-    def _request_entries(self):
+    def _visible_entries(self):
         """Project whole assistant/tool groups. Image eviction can change message indices."""
         remaining = self._archived_turns
         for i, msg in enumerate(self.messages):
@@ -385,6 +389,37 @@ class _Transcript:
                     msg["role"] == "user" and isinstance(msg.get("content"), list)
                 ):
                     yield i, msg
+
+    def _request_entries(self):
+        """Reference only delivered originals still present in this exact request.
+
+        Never edit the stored transcript. If an older image is evicted, the
+        next request includes the full surviving copy, even after compaction.
+        """
+        if not self._reuse_originals:
+            yield from self._visible_entries()
+            return
+        originals = {id(p.sent): p for p in self._image_parts if p.raw_source is not None}
+        seen = {}
+        for index, msg in self._visible_entries():
+            content = msg.get("content")
+            if msg.get("role") == "user" and isinstance(content, list):
+                for pos, item in enumerate(content):
+                    image = originals.get(id(item))
+                    if image is None:
+                        continue
+                    key = image.raw_source
+                    prior = seen.setdefault(key, [])
+                    if image.can_reference and any(p.sent == item for p in prior):
+                        if content is msg["content"]:
+                            content = list(content)
+                        content[pos] = {"type": "text", "text":
+                                        f"Same RGB as {key[1]} at step {key[0]} above."}
+                    elif image.published:
+                        prior.append(image)
+                if content is not msg["content"]:
+                    msg = dict(msg, content=content)
+            yield index, msg
 
     def request_messages(self) -> list[dict[str, Any]]:
         return [msg for _, msg in self._request_entries()]
@@ -403,6 +438,7 @@ class _Transcript:
     def publish(self) -> None:
         """Allow lookup only for views that survived filtering in a successful request."""
         for image in self._image_parts:
+            image.published = True
             if image.on_sent is not None:
                 image.on_sent()
                 image.on_sent = None
@@ -473,6 +509,17 @@ class _Transcript:
                 entry = _ContextImage(sent_part, recorded_part, camera, context,
                                       on_sent=(on_sent or {}).get(name), opening=opening,
                                       action_frame=frames.get(name))
+                if self._reuse_originals and not context and not opening and name not in diagnosed:
+                    match = re.fullmatch(
+                        r"original_step_(\d+)_(?:initial|final|sim_\d+)_(cam_\w+)\.png", name)
+                    if match and camera in (None, match[2]):
+                        entry.raw_source = (int(match[1]), match[2])
+                        # Freeze eligibility on arrival. Publishing a whole batch
+                        # must never rewrite that batch in the next request.
+                        entry.can_reference = any(
+                            p.published and p.raw_source == entry.raw_source and p.sent == sent_part
+                            for p in self._image_parts
+                        )
                 key = entry.milestone_key()
                 if key is not None:
                     if key in latest and entry.merge_same_frame(latest[key]):
@@ -623,7 +670,7 @@ class _Transcript:
         """Describe this request's transcript without copying message or image data."""
 
         messages = []
-        for index, _ in self._request_entries():
+        for index, projected in self._request_entries():
             if index is None:
                 messages.append({"index": None, "role": "user", "images": [],
                                  "stage_through": self._archived_turns})
@@ -636,6 +683,7 @@ class _Transcript:
                     {"part": part_index, "image_ref": part["image_ref"]}
                     for part_index, part in enumerate(content)
                     if isinstance(part, dict) and part.get("type") == "image_ref"
+                    and projected["content"][part_index].get("type") == "image_url"
                 ]
             messages.append(
                 {
@@ -960,7 +1008,7 @@ def run_openai_agent(
                 )
     transcript = _Transcript(
         out_dir, history_image_cameras=history_image_cameras,
-        history_milestones_only=history_milestones_only,
+        history_milestones_only=history_milestones_only, lite_mode=lite_mode,
     )
     started = time.perf_counter()
 
@@ -1804,6 +1852,10 @@ def run_openai_agent(
                         result.result = {"milestone_notices": notices, **result.result}
                     if name == "python":
                         result.result = compact_feedback_output(result.result)
+                        if lite_mode and index + 1 < len(calls) and result.ok and result.images:
+                            # All pictures wait for the last tool. A guide alone
+                            # could otherwise skip later calls or be obsolete.
+                            result.drop_sole_contact_guide()
                 if pause := result.result.get("motion_pause"):
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
                 if stopped_call is None and (

@@ -305,6 +305,16 @@ class Ledger:
         # own labels verbatim until the actor identifies a more specific goal.
         return scope
 
+    def note_preview_checks(self, tool, since, results):
+        """Pair validated inputs with final outcomes, never with a preceding probe."""
+        if self.preview_search is None or not self.memory.lite_mode:
+            return
+        from .preview_diagnosis import collect
+
+        args = next((r.kwargs for r in self._records[since:] if r.tool == tool), None)
+        if args is not None:
+            self.preview_search.diagnostics.extend(collect(tool, args, results))
+
     def record_previews(self, results, routes, *, starts, skill) -> None:
         check_pickup = not skill and self.memory.catalog
         plan = self._plan_scope(self.preview_plan())

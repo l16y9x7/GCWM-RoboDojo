@@ -1,5 +1,6 @@
 """Ordered batch selection and execution via the real paired-motion interface."""
 
+import ast
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import pytest
 
 from GCWM.arms import ArmToolkit
 from GCWM.hosts import robodojo_tools
+from GCWM.preview_search import PreviewSearch
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
 from .test_preview_search import PreviewBackend
@@ -198,3 +200,89 @@ def test_batch_missing_arrival_is_never_automatic_execution():
     result = robot_for(backend).solve_moves([leg(-.2)], execute=True)
     assert not backend.moves and result["selected_index"] is None
     assert "tolerance" in result["failure"]["reason"]
+
+
+def test_batch_printed_failure_maps_checked_indices_only(tmp_path, monkeypatch):
+    backend = Backend()
+    robot = robot_for(backend)
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    monkeypatch.setattr(PreviewSearch, "MAX_CANDIDATES", 4)
+    outcomes = iter([
+        dict(feasible=False, reason="planned step 14: left hand may intersect the table"),
+        dict(feasible=False, reason="right: every solution puts part of the arm into the table"),
+        dict(feasible=False, reason="planned step 8: left hand may intersect the table"),
+        dict(feasible=True, predicted_reached=False),
+    ])
+    monkeypatch.setattr(backend, "preview", lambda segments: next(outcomes))
+    options = [leg(x) for x in (.1, .2, .2, .3, .4, .5)]
+    out = toolkit.execute_tool("python", {"code": f"""
+res = robo.solve_moves({options!r}, execute=True)
+print(res["failure"])
+print(res["checked"], res["skipped"]["duplicate"], res["untested_from"])
+"""}).result
+    failure, counts = out["stdout"].splitlines()
+    assert counts == "4 1 5"
+    failure = ast.literal_eval(failure)
+    assert failure["index"] == 4 and "tolerance" in failure["reason"]
+    first, second, third = failure["groups"]
+    assert first == dict(indices=[0, 3], reason="left hand may intersect the table",
+                         planned_steps=[14, 8])
+    assert second["indices"] == [1] and "right" in second["reason"]
+    assert third == dict(indices=[4], reason=failure["reason"])
+    assert not backend.moves
+
+
+def test_batch_keeps_candidate_specific_contact_and_separate_stages(monkeypatch):
+    robot = robot_for(Backend())
+
+    def preview(**kw):
+        x = kw["approach"][0]["right"]["xyz"][0]
+        collision = dict(arm="left", body="payload", obstacle="right gripper",
+                         contact_candidate=dict(arm="right", obstacle="left_payload",
+                                                body="gripper", start=x),
+                         contact_note="Only for intentional contact.")
+        stage = "approach" if x < .3 else "carry"
+        return dict(feasible=False, reason="payload contact", collision=collision,
+                    scope="through_carry", release_checked=False, retreat_checked=False,
+                    failed_stage=stage, failed_segment=0)
+
+    monkeypatch.setattr(robot, "preview_transport", preview)
+    a, b, c = [dict(approach=[leg(x)], carry=[leg(-.1)]) for x in (.1, .2, .3)]
+    opts = [a, dict(a, retreat=None), b, c]
+    result = robot.solve_moves(opts)
+    assert "retreat" not in a and result["checked"] == 3
+    assert result["skipped"] == {"duplicate": 1}
+    last = result["failure"]
+    assert last["scope"] == "through_carry"
+    assert not last["release_checked"] and not last["retreat_checked"]
+    assert last["collision"]["contact_candidate"]["start"] == .3
+    first, second = last["groups"]
+    assert first["indices"] == [0, 2] and first["failed_stage"] == "approach"
+    assert first["example"]["index"] == 0 and "contact_candidate" not in first["collision"]
+    assert first["example"]["contact_candidate"]["start"] == .1
+    assert "intentional" in first["example"]["contact_note"]
+    assert second["indices"] == [3] and second["failed_stage"] == "carry"
+    assert second["example"]["index"] == 3
+
+
+def test_batch_distinguishes_secondary_grasp_and_entry_failures(monkeypatch):
+    from GCWM import candidate_search
+
+    robot = robot_for(Backend())
+    problem = ("left", 0, "keep entry needs contact data")
+    extra = iter([None, None, None, problem, problem])
+    monkeypatch.setattr(candidate_search, "_entry_problem", lambda *args: next(extra))
+    outcome = dict(feasible=False, reason="right grasp: pad depth outside range")
+    depth = dict(arm="right", code="pad_depth", tcp_shift_mm=[2, 8])
+    responses = iter([depth, dict(depth, tcp_shift_mm=[3, 6]),
+                      dict(depth, also="transverse"), depth])
+    monkeypatch.setattr(robot, "preview_both",
+                        lambda **kw: dict(outcome, grasp_constraints=next(responses)))
+    result = robot.solve_moves([leg(v/10) for v in range(5)])
+    assert result["checked"] == 4 and result["skipped"] == {"unchanged_entry_requirement": 1}
+    first, second, third = result["failure"]["groups"]
+    assert first["indices"] == [0, 1]
+    assert first["example"] == dict(index=0, grasp_constraints=depth)
+    assert second["indices"] == [2] and second["also"] == "transverse"
+    assert third["indices"] == [3]
+    assert third["entry_requirement"] == dict(arm="left", segment=0, reason=problem[2])

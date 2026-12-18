@@ -1250,6 +1250,7 @@ class RobodojoRobot(RobotBase):
 
     def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
         search = self._ledger.preview_search if search_candidates else None
+        since = len(self._ledger) if search is not None else None
         layout = "layout" in kwargs
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
         if search is None:
@@ -1274,6 +1275,9 @@ class RobodojoRobot(RobotBase):
             return result
         if search is not None:
             search.record(results, routes, submitted, skill)
+            if skill != "withdrawal" and tool in (
+                    "preview_both", "preview_routes", "preview_insert"):
+                self._ledger.note_preview_checks(tool, since, results)
         self._ledger.record_previews(results, routes, starts=self._ledger.preview_starts, skill=skill)
         return _PreviewResult(result) if tool == "preview_both" else result
 

@@ -106,7 +106,7 @@ def preview_transport(
     gap_mm,
     approach,
     carry,
-    retreat,
+    retreat=None,
     next_approach=None,
     scene,
     loaded_arms=(),

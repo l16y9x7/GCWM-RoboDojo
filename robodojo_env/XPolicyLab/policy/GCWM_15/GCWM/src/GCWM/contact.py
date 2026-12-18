@@ -17,11 +17,15 @@ class InsertionPath:
     depth: float
     tolerance: float
 
-    def same_geometry(self, other):
+    def same_entry(self, other):
+        """The observed opening and reference point do not depend on travel depth."""
         return all(np.allclose(a, b, rtol=0, atol=1e-6) for a, b in (
             (self.entry, other.entry), (self.axis, other.axis), (self.local_tip, other.local_tip),
-            (self.depth, other.depth), (self.tolerance, other.tolerance),
+            (self.tolerance, other.tolerance),
         ))
+
+    def same_geometry(self, other):
+        return self.same_entry(other) and abs(self.depth - other.depth) <= 1e-6
 
     def advances(self, wrist, spec):
         """Does the requested tip segment travel inward through the registered opening?"""
@@ -57,6 +61,7 @@ class InsertionCorridor:
     measured: InsertionPath | None = None
     step: int | None = None
     entrances: list | None = None
+    source_cell: int | None = None
 
     def advances(self, wrist, spec):
         return self.request.advances(wrist, spec) or (

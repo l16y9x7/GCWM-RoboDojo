@@ -70,6 +70,12 @@ def _doc(obj: Any, compact: bool) -> str:
 def _render_callable(owner: str, name: str, fn: Any, *, compact: bool) -> str:
     sig = inspect.signature(fn)
     params = _format_parameters(sig, compact=compact)
+    # The v125 compact guide still requests an explicit exit plan (or None).
+    # Keep its cached prefix stable while the full API exposes the omission default.
+    if compact and name == "preview_transport" and "retreat=None" in params:
+        params[params.index("retreat=None")] = "retreat"
+    if compact and name == "held_tip" and "feature=None" in params:
+        params.remove("feature=None")  # Optional reference selection is explained on demand.
     ret = _annotation(sig.return_annotation)
     suffix = f" -> {ret}" if ret else ""
     head = f"{owner}.{name}({', '.join(params)}){suffix}"

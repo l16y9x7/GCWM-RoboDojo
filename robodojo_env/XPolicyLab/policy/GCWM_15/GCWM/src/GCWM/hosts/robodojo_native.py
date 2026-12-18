@@ -454,7 +454,8 @@ class NativeToolkit:
                                 key = "recheck:" + key
                             obstacles[key] = dict(box, memory_guard=True)
                             supplemental.append(key)
-                payload = handler(**kwargs)
+                with tools.preview_ik.solving(self._primitives, name):
+                    payload = handler(**kwargs)
                 if self._bounds.record(name, kwargs, payload, self._scene, self._memory):
                     payload = dict(payload, prior_bounds_changed=True)
                 if self._primitives._slides:

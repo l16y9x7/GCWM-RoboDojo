@@ -529,12 +529,26 @@ class SceneConflict(str):
     """Keep existing text errors usable and expose details to structured previews."""
 
     details: dict
+    contact_candidate: dict | None = None
+
+
+@dataclass(frozen=True)
+class _SceneHit:
+    arm: str
+    body: str
+    obstacle: str
+    gap: float
+    hand_index: int | None = None
+    alternate: bool = False
+    # API contact pair, which may differ from the displayed collision direction.
+    contact: tuple[str, str, str] | None = None
 
 
 class _SceneSweep:
     """Conservative joint sweep of registered boxes, including rotation about the TCP."""
 
     def __init__(self, scene, protected, contact, hands):
+        self.scene = scene
         self.contact = contact
         self.hands = hands
         obstacles = scene.get("obstacles", {})
@@ -598,11 +612,13 @@ class _SceneSweep:
             hands = _box_gaps(poses[a], padded(a, self.hands[a]), identity, self.fixed)
             for j, name in enumerate(self.names):
                 if arms[j] <= 0:
-                    return a, "arm", name, arms[j], None, j >= self.registered
+                    return _SceneHit(a, "arm", name, arms[j], alternate=j >= self.registered)
                 gaps = hands[:4, j] if allowed(a, "gripper", name) else hands[:, j]
                 gap = gaps.min()
                 if gap <= 0:
-                    return a, "gripper", name, gap, int(gaps.argmin()), j >= self.registered
+                    pair = (a, "gripper", name) if gaps[:4].min() > 0 else None
+                    return _SceneHit(a, "gripper", name, gap, int(gaps.argmin()),
+                                     alternate=j >= self.registered, contact=pair)
 
         for a, boxes in self.loads.items():
             b = "right" if a == "left" else "left"
@@ -610,29 +626,36 @@ class _SceneSweep:
             pose = self.load_pose(a, poses[a])
             if not allowed(a, "payload", "table") and _hand_hits_table(pose, load):
                 z = pose[2, 3] + pose[2, :3] @ load[0][0] - np.abs(pose[2, :3]) @ load[1][0]
-                return a, "payload", "table", z - TABLE_Z
+                return _SceneHit(a, "payload", "table", z - TABLE_Z,
+                                 contact=(a, "payload", "table"))
             if self.fixed is not None:
                 gaps = _box_gaps(pose, load, identity, self.fixed)[0]
                 for j, (name, gap) in enumerate(zip(self.names, gaps, strict=True)):
                     if gap <= 0 and not allowed(a, "payload", name):
-                        return a, "payload", name, gap, None, j >= self.registered
+                        return _SceneHit(a, "payload", name, gap, alternate=j >= self.registered,
+                                         contact=(a, "payload", name))
             if self.protected is not None:
                 gap = _box_gaps(pose, load, identity, self.protected).min()
                 if gap <= 0:
-                    return a, "payload", "home avoid box", gap
+                    return _SceneHit(a, "payload", "home avoid box", gap)
             gap = _link_gaps(links[b], pose, load)[0] - travel[b]
             if gap <= 0:
-                return a, "payload", b + " arm", gap
+                return _SceneHit(a, "payload", b + " arm", gap)
             fingers_allowed = allowed(b, "gripper", a + "_payload")
             hand = tuple(v[:4] for v in self.hands[b]) if fingers_allowed else self.hands[b]
-            gap = _box_gaps(pose, load, poses[b], padded(b, hand)).min()
+            gaps = _box_gaps(pose, load, poses[b], padded(b, hand))[0]
+            gap = gaps.min()
             if gap <= 0:
-                return a, "payload", b + " gripper", gap
+                # Only the receiving fingers can touch a load. Derive the API
+                # pair here, never by parsing a potentially user-defined name.
+                fingers_only = b not in self.loads and gaps[:4].min() > 0
+                pair = (b, "gripper", a + "_payload") if fingers_only else None
+                return _SceneHit(a, "payload", b + " gripper", gap, contact=pair)
             if a == "left" and b in self.loads:
                 other_pose = self.load_pose(b, poses[b])
                 gap = _box_gaps(pose, load, other_pose, padded(b, self.loads[b])).min()
                 if gap <= 0:
-                    return a, "payload", b + " payload", gap
+                    return _SceneHit(a, "payload", b + " payload", gap)
         return None
 
     def issue(self, chain, links, q, step, t0, t1):
@@ -643,8 +666,8 @@ class _SceneSweep:
         if hit is None:
             return None
         if max(travel.values()) <= .0005:
-            arm, body, name, gap = hit[:4]
-            alternate = len(hit) == 6 and hit[5]
+            arm, body, name, gap = hit.arm, hit.body, hit.obstacle, hit.gap
+            alternate = hit.alternate
             advice = " Recheck the measured boundary before moving." if alternate else ""
             reason = SceneConflict(f"{arm} {body} may intersect {name!r} "
                                    f"(padded clearance_mm={gap * 1000:.2f}, path_progress={t0:.4f}){advice}")
@@ -653,8 +676,22 @@ class _SceneSweep:
                                   path_progress=round(float(t0), 5))
             if alternate:
                 reason.details["requires_remeasurement"] = True
+            elif hit.contact and self.contact is None:
+                # t0 is the conservative beginning of this blocked interval.
+                # Keep its precision so the same preview can use the boundary.
+                side, part, obstacle = hit.contact
+                box = self.scene.get("obstacles", {}).get(obstacle, {})
+                if "recheck_offset" not in box and not box.get("memory_guard"):
+                    try:
+                        reason.contact_candidate = validate_contact(
+                            self.scene,
+                            dict(arm=side, body=part, obstacle=obstacle, start=float(t0)),
+                        )
+                    except ValueError:
+                        # A synthetic scene may contain a box without a public contact name.
+                        pass
             if body == "gripper":
-                index = hit[4]
+                index = hit.hand_index
                 pose = chain[arm][-1]
                 centers, half = self.hands[arm]
                 # Full local span across this section, with fixed padding. The

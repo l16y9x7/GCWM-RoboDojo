@@ -68,6 +68,18 @@ class ArmResult:
     review_images: dict[int, str] = field(default_factory=dict)
     preview_stall: dict | None = None
 
+    def drop_sole_contact_guide(self) -> None:
+        """An unsolicited illustration must not stop a queued call or outlive its target."""
+        labels = self.result.get("images", ())
+        if (len(self.images) == len(labels) == 1 and labels[0].startswith("contact_guide_")
+                and "contact_guide" in self.result and not self.result.get("motion_pause")):
+            self.on_sent.pop(labels[0], None)
+            self.result.pop("contact_guide")
+            self.result.pop("images")
+            self.images.clear()
+            self.image_cameras.clear()
+            self.image_contexts.clear()
+
     def combine_matching_overviews(self, labels: list[str]) -> None:
         """One identical observation can serve as both action feedback and milestone evidence."""
         redundant = []
@@ -594,16 +606,25 @@ class ArmToolkit:
         from . import views
 
         step, arm, targets, anchors = guide
+        # A different mark label, camera or rejected zero-step command is not
+        # a new physical view. Deduplicate only after actual model delivery.
+        lite_entry = getattr(self.robo, "_lite_mode", False) and "entry" in targets
+        if lite_entry:
+            xyz = tuple(round(float(v), 6) for v in targets["entry"])
+            key = self.robo._ledger.memory.physical_epoch, arm, xyz
+            if key in self._sent_contact_guides:
+                return
         regions = views.contact_regions(
             self.robo, step, capture.delivered_endpoint_cameras(step), targets, anchors)
         if not regions:
             return
         camera, bins, rgb = regions
-        key = (step, arm, camera, bins, targets.get("label"))
-        if key in self._sent_contact_guides:
-            result["contact_guide"] = (f"Recheck the earlier step {step} {camera} guide. "
-                                       "If obscured or inconsistent, change view or remeasure.")
-            return
+        if not lite_entry:
+            key = (step, arm, camera, bins, targets.get("label"))
+            if key in self._sent_contact_guides:
+                result["contact_guide"] = (f"Recheck the earlier step {step} {camera} guide. "
+                                           "If obscured or inconsistent, change view or remeasure.")
+                return
         label = f"contact_guide_step_{step:04d}_{arm}_{camera}.png"
         attach(label, views.contact_guide(rgb, bins), camera)
         # No observation rights are granted by a prediction, even after delivery.
@@ -716,14 +737,24 @@ class ArmToolkit:
                         overview_sources[step, views.frame_digest(current)] = label
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("image_warnings", []).append(f"Contact view step {step}: {exc}")
-            guide = getattr(ledger, "contact_guide", None)
-            if (guide and policy not in ("none", "on-demand")
-                    and pause["action"] == "contact_check" and pause.get("issue") == "visual_evidence"
-                    and guide[:2] == (step, pause.get("arm"))):
+        # Lite can return uncertain without pausing Python. Show only the
+        # unresolved endpoint, even when the caller printed selected fields.
+        guide = getattr(ledger, "contact_guide", None)
+        if guide and capture is not None and guide[0] == capture.index(-1):
+            lite = getattr(self.robo, "_lite_mode", False)
+            paused = (needs_evidence_view and pause.get("action") == "contact_check"
+                      and pause.get("issue") == "visual_evidence"
+                      and guide[:2] == (pause.get("step"), pause.get("arm")))
+            if lite and (diagnosis := guide[2].get("diagnosis")):
+                printed = (str(result.get(k, "")) for k in ("stdout", "value", "motion_pause"))
+                if all(diagnosis not in field for field in printed):
+                    result["contact_diagnostic"] = diagnosis
+            if (paused or (lite and "entry" in guide[2])) and policy not in ("none", "on-demand"):
                 try:
                     self._attach_contact_guide(guide, capture, attach, on_sent, result)
-                except Exception as exc:  # An optional illustration must preserve the actual pause.
-                    result.setdefault("image_warnings", []).append(f"Contact guide step {step}: {exc}")
+                except Exception as exc:  # Preserve the actual contact decision.
+                    result.setdefault("image_warnings", []).append(
+                        f"Contact guide step {guide[0]}: {exc}")
         # Share the overview's exact endpoint. An original can survive image
         # filtering alone, so its delivery callback grants just that camera.
         for camera in getattr(ledger, "endpoint_views", ()):
@@ -847,6 +878,22 @@ class ArmToolkit:
             memory = extra.setdefault("scene_memory", dict(snapshot_id=self.robo._ledger.memory.version))
             memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
         extra["stdout"] = _trim(stdout.getvalue())
+        if (getattr(self.robo, "_lite_mode", False) and not self.robo._ledger.motion_pause
+                and "episode_finished" not in extra and self.robo._ledger.cell_endpoint is None):
+            from .preview_diagnosis import summarize
+
+            if search and (summary := summarize(search.diagnostics)):
+                printed = extra["stdout"] + extra.get("value", "")
+                useful = not summary["passed"] or summary["checked"] >= 4 or "read" in summary
+                if useful and repr(summary) not in printed:
+                    extra["preview_summary"] = summary
+                if search.stopped and "common_entry" in summary:
+                    search.stopped["next"] = summary["next"]
+            marks = getattr(self.robo, "_visual_marks", None)
+            if (marks and "exception" not in extra and not self._displayed
+                    and not self.robo._show_requests
+                    and (hint := marks.reuse_hint(self.robo._ledger.current_cell))):
+                extra["visual_reuse"] = hint
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra):

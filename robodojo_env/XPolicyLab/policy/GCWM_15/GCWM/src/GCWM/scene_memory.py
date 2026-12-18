@@ -1483,12 +1483,30 @@ class SceneMemory:
             event = self._write("confirmed_empty", changes, arm=arm, review_step=step)
             self._risk(hold["mid"], "grasp lost", event, hold["entity"])
 
+    def tip_features(self, arm, choices):
+        """Record point identities, never an insertion or release authorization."""
+        hold = self._holds.get(arm)
+        if not self.lite_mode or not hold or not hold.get("entity"):
+            return
+        key = f"tip_features/{arm}"
+        fact = dict(entity=hold["entity"], cycle=hold["cycle"], arm=arm, step=choices.stamp[0],
+                    advisory=True, selected=choices.active,
+                    points={name: dict(local_m=p.local.tolist(), error_mm=round(p.error_m*1000, 3))
+                            for name, p in choices.points.items()})
+        if any(self._facts.get(key, {}).get(k) != v for k, v in fact.items()):
+            self._write("tip_features", {key: fact})
+
+    def forget_tip_features(self, arm):
+        key = f"tip_features/{arm}"
+        if key in self._facts:
+            self._write("tip_recheck", {key: None}, arm=arm)
+
     def tip_cleanup(self, arm, *, retained):
         """Audit a logical cleanup without synthesizing any physical progress."""
         if self.catalog and (hold := self._holds.get(arm)):
             self._write(
                 "held_tip_clear",
-                {},
+                {f"tip_features/{arm}": None} if f"tip_features/{arm}" in self._facts else {},
                 arm=arm,
                 entity=hold["entity"],
                 cycle=hold["cycle"],
@@ -1604,7 +1622,8 @@ class SceneMemory:
         if not isinstance(contact, dict):
             contact = {}
         # Pixel selections are tied to a particular view and physical state.
-        changes = {key: None for key in self._facts if key.startswith("feature/")}
+        changes = {key: None for key in self._facts
+                   if key.startswith(("feature/", "tip_features/"))}
         risks = []
         alerts = set(s.get("grasp_alerts") or {}) | set(s.get("grasp_changes") or {})
         for arm in ("left", "right"):

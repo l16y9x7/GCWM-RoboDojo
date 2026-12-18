@@ -20,6 +20,9 @@ class ContactWitness:
     flat_support: bool = False
     # Opt in only while checking fresh marks. Never store predictions as evidence.
     guide: dict | None = None
+    # The path actually checked, if known. A region check alone has no bound entry.
+    path: object | None = None
+    sources: dict | None = None
 
     def _matches(self, label, xyz, radius):
         """Distance from this sight line to an expected world point, allowing pixel rounding."""
@@ -33,7 +36,30 @@ class ContactWitness:
         ray = view.rays(*self.marks[label])
         delta = np.subtract(xyz, view.pos)
         separation = np.linalg.norm(np.cross(delta, ray)) / np.linalg.norm(ray)
-        return separation <= radius + 2 * depth * np.hypot(1 / view.fx, 1 / view.fy)
+        allowed = radius + 2 * depth * np.hypot(1 / view.fx, 1 / view.fy)
+        if self.guide is not None and self.guide.get("diagnose") and separation > allowed:
+            miss = float(separation - allowed)
+            if miss < self.guide.get("miss", float("inf")):
+                self.guide.update(miss=miss, nearest=label, distance=float(separation),
+                                  allowed=float(allowed), expected_rc=(float(row), float(col)))
+        return separation <= allowed
+
+    def entry_diagnosis(self, corridor):
+        """Describe this comparison only. A predicted pixel never counts as a mark."""
+        guide = self.guide
+        cell = corridor.source_cell
+        source = f"R{cell}" if cell is not None else "current plan"
+        if "nearest" in guide:
+            label = guide["nearest"]
+            camera = (self.sources or {}).get(label, "that view")
+            row, col = guide["expected_rc"]
+            detail = (f"nearest {str(label)[:48]} ray {guide['distance'] * 1000:.2f} mm, "
+                      f"allowed {guide['allowed'] * 1000:.2f} mm. "
+                      f"Expected near ({row:.1f},{col:.1f}) in {camera}.")
+        else:
+            detail = "Entry outside the submitted views. Choose another view."
+        xyz = ", ".join(f"{v:.4f}" for v in guide["entry"])
+        return f"Entry from {source}: {detail} Target ({xyz}) m. Confirm a visible edge."
 
     def _hits_payload(self, label, centre, rotation, payload, grip_z):
         """For flat support, intersect the load box at or below the grip."""

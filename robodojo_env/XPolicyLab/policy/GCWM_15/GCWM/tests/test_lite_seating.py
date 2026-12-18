@@ -10,9 +10,12 @@ from GCWM._backend import ContactEvidenceRequired
 from GCWM.arms import ArmToolkit
 from GCWM.feedback import compact_display, compact_feedback_output
 
+from . import test_robodojo_colour as colour
 from .test_flat_release import placement  # noqa: F401
 from .test_insertion_preview import _pose, _register
-from .test_robodojo_colour import _witness_insert, world  # noqa: F401
+from .test_robodojo_colour import _witness_insert
+
+world = colour.world
 
 
 def _stroke(entry, depth=.012):
@@ -20,7 +23,7 @@ def _stroke(entry, depth=.012):
 
 
 @pytest.mark.parametrize("preview", [True, False])
-def test_insert_plan_change_reports_new_depth_and_recovers(world, tmp_path, preview):
+def test_depth_only_rechecks_same_entry_without_new_marks(world, tmp_path, preview):
     robot, scene, _, entry = _register(world, tmp_path)
     robot._lite_mode = True
     start = scene.step_count
@@ -28,14 +31,10 @@ def test_insert_plan_change_reports_new_depth_and_recovers(world, tmp_path, prev
     new = _stroke(entry, .009)
     if preview:
         result = robot.insert(**new, preview=True)
-        assert not result["feasible"] and result["geometry_feasible"]
-        assert "depth 12 to 9 mm" in result["reason"]
-    with pytest.raises(ContactEvidenceRequired, match="depth 12 to 9 mm.*contact_check.*same arguments"):
-        robot.insert(**new)
+        assert result["feasible"] and result["predicted_reached"]
     assert scene.step_count == start
-    _witness_insert(robot, {"edge": entry})
-    assert robot.insert(**new, preview=True)["feasible"]
     assert robot.insert(**new)["reached"]
+    assert scene.step_count > start
 
 
 @pytest.mark.parametrize("ordinary", [False, True])

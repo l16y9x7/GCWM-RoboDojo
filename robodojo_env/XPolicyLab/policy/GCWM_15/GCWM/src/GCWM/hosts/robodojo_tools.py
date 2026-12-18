@@ -38,6 +38,7 @@ from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
     _grip_args, _move_tolerances, _speed, _wait_steps,
 )
+from . import preview_ik
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 from . import slide_guard
@@ -371,7 +372,7 @@ def _branch_path(arm, q, target, path, res, *, alternate=False):
                 f"and {res.rot_err_deg:.0f} deg from it"
             )
     if path in ("line", "auto"):
-        ways, why = kin.line_path(arm, q, goal)
+        ways, why = preview_ik.line(arm, q, goal)
         if why is None:
             return _followable(q, ways), "line", None, note
         if path == "line":
@@ -402,7 +403,7 @@ def _plans(arm, q, target, path, start_joints, *, limits, loaded, turn):
     endpoint from the current state; multi-segment preview continues from it.
     """
     solved = [] if loaded else None
-    first = kin.best_solution(arm, target, q, extra_seeds=[start_joints[arm]], candidates=solved)
+    first = preview_ik.best(arm, target, q, start_joints[arm], candidates=solved)
     primary = _branch_path(arm, q, target, path, first)
     initial, mode, _, _ = primary
     if solved is None or (not initial and mode is None):
@@ -515,7 +516,7 @@ def _alternatives(
         t = np.eye(4)
         t[:3, :3] = kin.orientation(*angles)
         t[:3, 3] = p
-        res = kin.best_solution(arm, t, q, extra_seeds=[start_joints[arm]])
+        res = preview_ik.best(arm, t, q, start_joints[arm])
         return res.ok and not res.collides
 
     out = []
@@ -624,8 +625,16 @@ def _needs_sweep(state, scene, contact=None):
             or any(kin.clearance_violations(a, _joints(state, a)) for a in ARMS))
 
 
-def _collision(issue):
+def _collision(issue, *, supports_contact=False):
     details = getattr(issue, "details", None)
+    candidate = getattr(issue, "contact_candidate", None)
+    if supports_contact and details and candidate:
+        note = (
+            "Only if intended, check start and preview this segment with contact=contact_candidate."
+            if candidate["start"] else
+            "start=0 covers the full segment. Verify intended initial contact and preview again."
+        )
+        details = dict(details, contact_candidate=candidate, contact_note=note)
     return {"collision": details} if details else {}
 
 
@@ -795,6 +804,24 @@ def wait(primitives, steps=1, *, scene=None, loaded_arms=()):
     return dict(steps_used=used, truncated=_spent(status))
 
 
+def _insert_line(primitives, arm, start, goal, preview, out):
+    """Only reuse the pure IK solve, never clearance, measured contact or dispatch."""
+    memory = getattr(primitives, "_scene_memory", None)
+    if not preview or not getattr(memory, "lite_mode", False):
+        return kin.line_path(arm, start, goal)
+    stamp = (memory.physical_epoch, memory.step)
+    previous, cache = getattr(primitives, "_insert_lines", (None, None))
+    if previous != stamp:
+        cache = {}
+        primitives._insert_lines = (stamp, cache)
+    key = (arm, tuple(start), goal.tobytes())
+    if key in cache:
+        out["kinematics_reused"] = True
+    else:
+        cache[key] = kin.line_path(arm, start, goal)
+    return cache[key]
+
+
 def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, tolerance,
            preview=False, scene=None, contact=None):
     """Track a rigid tip along the supplied unit axis, with no joint swing or jaw release."""
@@ -823,7 +850,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                steps_used=0, truncated=False)
 
     def stop(reason):
-        collision = _collision(reason)
+        collision = _collision(reason, supports_contact=True)
         blocked = (out["steps_used"] > 0 or bool(collision)) and not out["truncated"]
         return {**out, "blocked": blocked, "reason": str(reason), **collision}
 
@@ -834,7 +861,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     depth_tol = min(tolerance, depth / 2, travel / 2)
     goal = pose.copy()
     goal[:3, 3] += travel * axis
-    ways, why = kin.line_path(arm, start[arm], goal)
+    ways, why = _insert_line(primitives, arm, start[arm], goal, preview, out)
     if why:
         return stop(why)
     path = _timed_path(start[arm], _followable(start[arm], ways), speed)
@@ -1130,7 +1157,7 @@ def move_pose(
         reason = prefix + str(issue)
         out = _finish_move(state, result, goal, final_q, steps, limits, check_lag=False)
         return {**out, "reached": False, "blocked": True, "reason": reason,
-                **_collision(issue)}
+                **_collision(issue, supports_contact=True)}
 
     _, miss = _predict(arm, final_q, goal, limits)
     if miss:
@@ -1361,7 +1388,8 @@ def grip(
             issue = _observed_issue(primitives, state, joints, targets, scene, contact)
             if issue:
                 return dict(arm=arm, opening=last, blocked=True, reason=str(issue),
-                            error=str(issue), steps_used=steps, **_collision(issue))
+                            error=str(issue), steps_used=steps,
+                            **_collision(issue, supports_contact=True))
         state, status = _act(primitives, state, joints, {arm: command}, acting=(arm,))
         steps += 1
         now = _opening(state, arm)
@@ -1573,7 +1601,7 @@ def _pickup_exit(primitives, state, start_joints, pose, pickup, loaded_arms):
     primitives._check_cancelled()
     current = _joints(state, arm)
     target, _ = _target(arm, current, pose["xyz"], pose["pitch"], pose["yaw"], pose.get("roll", 0.))
-    solution = kin.best_solution(arm, target, current, extra_seeds=[start_joints[arm]])
+    solution = preview_ik.best(arm, target, current, start_joints[arm])
     limits = _move_tolerances(pose.get("position_tol_mm", MOVE_TOL_MM),
                               pose.get("angle_tol_deg", MOVE_TOL_DEG))
     errors, miss = _predict(arm, solution.q, target, limits)
@@ -1710,8 +1738,9 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         reason = prefix + str(issue)
         if preview:
             return dict(feasible=False, predicted_reached=False, approximate=False,
-                        reason=reason, **_collision(issue))
-        return dict(reached=False, blocked=True, reason=reason, steps_used=0, **_collision(issue))
+                        reason=reason, **_collision(issue, supports_contact=True))
+        return dict(reached=False, blocked=True, reason=reason, steps_used=0,
+                    **_collision(issue, supports_contact=True))
 
     for a, spec in specs.items():
         primitives._check_cancelled()
@@ -1917,7 +1946,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         "blocked": blocked,
         "reached": reached,
         "reason": str(reason) if reason else None,
-        **_collision(reason),
+        **_collision(reason, supports_contact=True),
     }
     if warnings:
         result["grasp_warnings"] = warnings

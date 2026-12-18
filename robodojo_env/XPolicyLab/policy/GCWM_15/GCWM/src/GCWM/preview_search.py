@@ -44,6 +44,7 @@ class PreviewSearch:
 
     def __init__(self):
         self.checked = 0
+        self.diagnostics = []
         self.seconds = 0.0
         self.stopped = None
         self.scope = None
@@ -75,6 +76,7 @@ class PreviewSearch:
 
     def geometry_changed(self):
         """Earlier routes and collisions no longer describe the current pose/scene."""
+        self.diagnostics.clear()
         self.grasp_attempts.clear()
         self.grasp_context = None
         self.transport_failure = None
