@@ -70,6 +70,29 @@ class ResidentHostTests(unittest.TestCase):
         directory, payload = case
         save_json(directory / "shared_done.json", {"execution_id": payload["execution_id"]})
 
+    def test_packing_v2_uses_readonly_mount_and_rotates_only_idle_worker(self):
+        first = self.job(1)
+        self.backend.packing_v2 = False
+        before = self.submit(first)
+        self.assertNotIn('memory_packing.py', str(self.commands[0]))
+        self.backend.packing_v2 = True
+        second = self.job(2)
+        with self.assertRaisesRegex(RuntimeError, 'Drain old shared worker'):
+            self.submit(second)
+        self.assertEqual(len(self.commands), 1)
+        self.finish(first)
+        after = self.submit(second)
+        self.assertNotEqual(before['profile'], after['profile'])
+        self.assertIn('dst=/opt/CustomBenchmark/src/custom_benchmark/tasks/memory_packing.py,readonly',
+                      str(self.commands[-1]))
+
+    def test_packing_v2_rejects_unexpected_source(self):
+        self.backend.packing_v2 = True
+        with patch('custom_benchmark.services.docker_backend.PACKING_V2_SHA256', '0' * 64):
+            with self.assertRaisesRegex(ValueError, 'scorer'):
+                self.backend.packing_mount()
+            self.assertFalse(self.backend.ready())
+
     def test_two_jobs_share_even_before_kit_ready_and_retire_only_after_both_finish(self):
         a, b = self.job(1), self.job(2)
         resident = self.submit(a)

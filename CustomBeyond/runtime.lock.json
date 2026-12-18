@@ -1,0 +1,40 @@
+{
+  "files": {
+    "manifest.json": "f8cc0c34b87758de5c8048ca8d7cd1cca1976f13080de27d08deb771bbf23d40",
+    "src/advanced.py": "e716436e492c2a599a24cf078ee0e537734021979219abe49a38229b235f0922",
+    "src/forge.py": "07a737ec8668535873301e7661cb0dfa59e1a7e78cd898c3533922ea5dfc297e",
+    "src/judge.py": "b83fcc42e5d9c2e52eff6846b0301fdd19b6b9c1c31d4068e6ca1ce8914b541b",
+    "src/physx_judge.py": "74cc559f69d539bfc01602bb61e022015dcb3588e3d13704145b40b772bee859",
+    "src/platform_recording.py": "9cfb603a6540b9be0212abd5460bd013c162814f20ed8b51bf3bb77874d104e0",
+    "src/platform_worker.py": "df50fad834f1c7d1ebcf75077a403313fac4a3493144c766da1c02904a169702",
+    "src/platform_x5.py": "ff7c394dcac7e4230d97836875bb390928cf0fbcacc1ae05b75a8c34e253e76b",
+    "src/registration.py": "16e8fc76dfdf2fe166461ccabf327effacf1ee81c41d9a3c5aa9dccb3b4f26f1",
+    "src/station.py": "4c30928588408f5d4d9ad9b47e898387d24e1a84394e65ba563d1289fa997e21",
+    "src/suite.py": "c6228697e3ad622122de566357462e482a54140a69c65226aa9b12371785360b"
+  },
+  "image_id": "sha256:d5eaf0e03a042475c30e28a2133f040a6a058e527c5e69a3bea6c23d9e7863aa",
+  "robot": {
+    "ARX.usd": "5723a835bf5627a935a8dabb3a44447725bd1465243ce791e221b3e990121d63",
+    "X5A.urdf": "7aaa308a1a5b6a213d914db86ba09ddd6252f25cb498ac9a148bfa6c7166a423",
+    "configuration/ARX_base.usd": "01a382332e3a60ee2fc61013d2ad13dd0df287d43142e2b854a6b3853e0c892b",
+    "configuration/ARX_physics.usd": "96369690dd2a0bdc583f21e7a985e2a0c0d9a50e0f4c6d41d8dc4d9c918df53b",
+    "configuration/ARX_robot.usd": "89b2d4349c05691d71d13007f7747e61b64ab5bf7707cca55fcb0e575f45a063",
+    "configuration/ARX_sensor.usd": "7dfddb8b25ea5ff43e327b63b22c496141bc727c89b616a06e022abcca847677",
+    "configuration/X5A_temp_base.usd": "18ac17e17edc1e6e1661f3b20cf59edd3ba4292150dfcb02c4f5c1def2a199ec",
+    "configuration/X5A_temp_physics.usd": "71959c376a0cb79c9cfef3e7c6449c9aa204590095965bdc37a094c1dad9f1e5",
+    "configuration/X5A_temp_robot.usd": "89b2d4349c05691d71d13007f7747e61b64ab5bf7707cca55fcb0e575f45a063",
+    "configuration/X5A_temp_sensor.usd": "7dfddb8b25ea5ff43e327b63b22c496141bc727c89b616a06e022abcca847677",
+    "curobo.yml": "cc0d01a957851469fd3fbf23659a1e933436a10adf4343f629cc9dbce5ac2ec3",
+    "curobo_tmp.yml": "5eea08bf7ef276bf9dfd078ef9f69221e9a67c8cf6cd19fce5ef66d42e96b3f2",
+    "meshes/base_link.STL": "898dbe3af3a98857358ac5a3d74e085ec9c69946737e767dad139776761cbd92",
+    "meshes/link1.STL": "04a52b86a5b28c847377a9167e7effab0478fa591052e83b0b32cf8709bb3885",
+    "meshes/link2.STL": "2865da6a962c814abaf9251497bcf5f5e3b67610e3b657ddcaa9de8b3d45e83e",
+    "meshes/link3.STL": "3ac2411b0cbffcf4808cae4c215cfeab607f240cd124eeba209ac7986ac047c0",
+    "meshes/link4.STL": "3447ddef920c22e4607b887e1cc588037dfb51c37825c4cac86a5391425469c4",
+    "meshes/link5.STL": "934b3e70ce2987f8de999de29d8ef72c8370dced8e9fdf6f9ddd3e7e24c1e464",
+    "meshes/link6.STL": "32dca4ededcf3215163207b9aea1046114ae59921555d1e068ee46fa6e53915e",
+    "meshes/link7.STL": "ec3d40b39cccde0075ca3d16603f14f180fce41a46b446473d384def7a1b0be0",
+    "meshes/link8.STL": "29f7a8379cad81797e82e4ba099455cc275ac6ac5bb9e264ce46719fd7d2bb60",
+    "robot_config.yml": "9de4f63b84c0f730623c09af7a2d530d84973981397280b6e4b626b50ba6f1c9"
+  }
+}

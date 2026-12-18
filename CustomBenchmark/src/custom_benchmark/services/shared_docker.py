@@ -236,6 +236,7 @@ class SharedDocker:
             for src, dst in ((b.assets, "/assets,readonly"), (b.extensions, "/benchmark-dependencies/extensions,readonly"),
                              (cache, "/root/.cache"), (runs, "/runs"), (control, "/control")):
                 args.extend(["--mount", f"type=bind,src={src.resolve()},dst={dst}"])
+            args.extend(b.packing_mount())
             self.docker(*args, image, "python", "-B", "-m", "custom_benchmark.services.shared_worker",
                         "/control", timeout=120)
             self.starting[gpu] = (generation, permit, time.monotonic() + b.startup_timeout)
@@ -258,9 +259,11 @@ class SharedDocker:
         expected = os.environ.get("CUSTOM_BENCHMARK_IMAGE_ID")
         if not image or (expected and image != expected):
             raise RuntimeError("Shared image does not match deployment")
-        profile = hashlib.sha256(json.dumps([str(b.assets.resolve()), str(b.dependencies.resolve()),
-                                             b.gpu_mode, b.policy_url, b.policy_token, b.camera_startup_timeout,
-                                             str(directory.parent.resolve())]).encode()).hexdigest()
+        settings = [str(b.assets.resolve()), str(b.dependencies.resolve()), b.gpu_mode,
+                    b.policy_url, b.policy_token, b.camera_startup_timeout, str(directory.parent.resolve())]
+        # Never reuse a worker with the old in-image evaluator after a scorer rollout.
+        settings.extend(b.packing_mount())
+        profile = hashlib.sha256(json.dumps(settings).encode()).hexdigest()
         with self.locked(gpu):
             self.watch(gpu)
             resident = self.inspect(gpu)

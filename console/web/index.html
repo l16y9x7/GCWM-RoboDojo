@@ -305,6 +305,15 @@ select.batch-selector:focus,select.batch-selector:focus-visible,#episode-batch:f
 .batch-create-form .task-row-actions .layout-summary{flex:1;min-width:0}
 .batch-create-form .task-row-actions .button{flex:none;padding:7px 10px;font-size:12px}
 .batch-create-form .form-actions{padding-top:2px}
+.suite-guide{border:1px solid #354950;border-radius:6px;background:#121f27;font-size:12px;margin-bottom:14px}
+.suite-guide summary{cursor:pointer;padding:10px 14px;color:var(--cyan);line-height:1.65}
+.suite-guide summary [data-slot=suite-count]{display:inline-block;margin-left:14px;color:#b6c7c8}
+.suite-guide .waiting{color:var(--amber)}
+.suite-task{display:grid;grid-template-columns:8em minmax(0,1fr) auto;gap:12px;border-top:1px solid var(--line);padding:9px 14px;line-height:1.6}
+.suite-task strong{font-weight:550;color:#e2eceb}
+.suite-task span,.suite-task small{color:#b4c6c9;font-size:12px}
+.suite-task small{font-variant-numeric:tabular-nums;white-space:nowrap}
+@media(max-width:600px){.suite-task{grid-template-columns:minmax(0,1fr) auto;gap:3px 12px}.suite-task span{grid-column:1/-1;grid-row:2}}
 @media(max-width:1120px){#view-batches .workspace-grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:1000px){.batch-create-form .task-count-field{flex-basis:92px}}
 @media(max-width:560px){.batch-create-form .task-builder-head{align-items:flex-start;flex-direction:column;gap:3px}.batch-create-form .task-plan-settings{padding:10px}.batch-create-form .task-item{grid-template-columns:minmax(0,1fr);gap:7px;padding:10px}.batch-create-form .task-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.batch-create-form .task-item select{font-size:13px;padding:0 7px}}

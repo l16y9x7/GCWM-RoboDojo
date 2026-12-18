@@ -41,7 +41,8 @@ const stateClass = value => ({online: 'online', idle: 'idle', ready: 'ready', as
 const stateText = value => stateLabels[value] || value || '未知';
 const tag = value => `<span class="status-text ${stateClass(value)}">${escapeHtml(stateText(value))}</span>`;
 const policyReady = policy => policy.scheduler_state === 'ready' && policy.access_registered;
-const taskGroupLabels = {generalization: '泛化任务', memory: '记忆任务', precision: '精细操作', 'long-horizon': '长时序任务', open: '开放任务', 'custom-open': '自定义开放任务'};
+const taskGroupLabels = {generalization: '泛化任务', memory: '记忆任务', precision: '精细操作', 'long-horizon': '长时序任务', open: '开放任务', 'custom-open': '自定义开放任务',
+  'beyond-contact': '接触与协作', 'beyond-sequence': '时序与结构', 'beyond-information': '主动观察与决策'};
 
 async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, {
@@ -72,6 +73,7 @@ function showView(name, {pushHistory = true} = {}) {
   if (name !== 'episodes') pauseEpisodeVideos();
   if (pushHistory) {
     const params = new URLSearchParams({view: name});
+    if (name === 'batches' && state.benchmarkId) params.set('benchmark', `${state.benchmarkId}/${state.benchmarkVersion}`);
     if (name === 'episodes') {
       if (state.selectedEpisodeBatchId) params.set('batch', state.selectedEpisodeBatchId);
       if (liveEpisode) params.set('live', liveEpisode.run);
@@ -90,7 +92,11 @@ function showView(name, {pushHistory = true} = {}) {
     }).catch(() => {});
   }
   if (name === 'policies') refreshPolicyCatalog();
-  if (name === 'batches') renderWorkstationProfiles();
+  if (name === 'batches') {
+    renderWorkstationProfiles();
+    const requested = new URLSearchParams(location.hash.slice(1)).get('benchmark');
+    if (!pushHistory && requested && /^[\w.-]+\/[\w.-]+$/.test(requested)) changeBenchmark(requested);
+  }
   if (name === 'batches' && !state.taskCatalogLoaded) refreshTaskCatalog();
   if ((name === 'results' || name === 'episodes') && Date.now() - state.resultsAt > 5000) {
     if (state.busy) refreshAfterCurrent = true;
@@ -159,10 +165,11 @@ function renderShell() {
     <div class="workspace-grid"><section class="section"><div class="section-head"><div><h2>创建评测批次</h2><p>先登记策略并确认可用，再提交任务计划。</p></div></div><div class="section-body">
       <form id="batch-form" class="batch-create-form"><div class="form-grid"><div class="field full"><label for="batch-name">批次名称</label><input id="batch-name" required maxlength="120" placeholder="例如 stack task validation"></div>
       <div class="field full"><label for="benchmark-select">Benchmark / 版本</label><select id="benchmark-select"><option value="robodojo/legacy">RoboDojo · legacy</option></select><small>仅列出可运行任务；调度到支持同一 Benchmark 和版本的工位。</small></div>
-      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项共 N 次）</option><option value="non-open">34 个非 Open 任务（完整评测）</option><option value="all-tasks" hidden disabled>全部任务（每项 N 个布局）</option><option value="all-layouts" hidden disabled>全部任务（全部布局）</option></select></div>
+      <div class="field"><label for="task-scope">任务范围</label><select id="task-scope" name="task-scope"><option value="selected" selected>指定任务联调</option><option value="non-open-sample">全任务（每项共 N 次）</option><option value="non-open">34 个非 Open 任务（完整评测）</option><option value="development" hidden disabled>开发集</option><option value="paired" hidden disabled>双分支对照</option><option value="transfer" hidden disabled>迁移检查集</option><option value="all-tasks" hidden disabled>全部任务（每项 N 个布局）</option><option value="all-layouts" hidden disabled>全部任务（全部布局）</option></select></div>
       <div class="field"><label for="evaluation-seed">评测 Seed</label><select id="evaluation-seed" name="seed"><option value="0" selected>Seed 0</option><option value="1">Seed 1</option><option value="2">Seed 2</option></select></div>
       <div class="field"><label for="reserve">仿真 GPU 安全余量 (MiB)</label><input id="reserve" type="number" min="0" value="8192" required></div>
       <div class="field"><label for="batch-workstation-profile">GPU 工位配置</label><select id="batch-workstation-profile" aria-describedby="profile-scope"><option value="">沿用当前全局配置</option></select><small id="profile-scope">选定的配置在启动时对所有批次生效。</small></div></div>
+      <details class="suite-guide" hidden><summary><span data-slot="suite-ready"></span><span data-slot="suite-count"></span></summary><div data-slot="suite-tasks"></div></details>
       <div class="task-builder"><div class="task-builder-head"><strong>任务计划</strong><span data-slot="task-plan-hint" aria-live="polite"></span></div>
       <div class="task-plan-settings hidden" id="sample-options">
         <label><span id="sample-count-label">每项总次数</span> <input id="sample-count" type="number" min="1" step="1" value="1" required disabled></label>
@@ -205,6 +212,11 @@ function taskScopeOptions() {
   }
   const count = benchmarkTaskNames().length;
   const label = count ? `全部 ${count} 个任务` : '全部任务';
+  if (state.taskSpecs?.length === count && count && state.taskSpecs.every(t => t.layout_sets)) {
+    options.push({value: 'development', label: '开发集（全部开发布局）'});
+    if (state.taskSpecs.some(t => t.paired)) options.push({value: 'paired', label: '双分支对照（仅开发集）'});
+    options.push({value: 'transfer', label: '迁移检查集（留出布局）'});
+  }
   return [...options, {value: 'all-tasks', label: `${label}（每项 N 个布局）`},
     {value: 'all-layouts', label: `${label}（全部布局）`}];
 }
@@ -247,7 +259,7 @@ function syncTaskPlanMode() {
   if (selected) {
     hint.textContent = '为所选 Seed 选择布局编号或取前 N 个布局';
     form.querySelectorAll('.task-item').forEach(updateTaskLayouts);
-  } else if (sample || scope === 'all-layouts') {
+  } else if (sample || scope === 'all-layouts' || ['development', 'paired', 'transfer'].includes(scope)) {
     if (!state.taskCatalogLoaded) {
       hint.textContent = '正在加载任务和布局…';
       return;
@@ -262,8 +274,13 @@ function syncTaskPlanMode() {
         const split = includeRandom ? `配对任务标准 ${standard} 次、random ${random} 次` : '配对任务仅跑标准版';
         hint.textContent = `Seed ${seed} · ${plan.length / count} 个非 Open 任务，每项 ${count} 次，${split}，共 ${plan.length} 次`;
       } else {
-        const selection = sample ? `每项取前 ${count} 个布局` : '包含此 Seed 的全部已登记布局';
-        hint.textContent = `Seed ${seed} · ${benchmarkTaskNames().length} 个任务，${selection}，共 ${plan.length} 次`;
+        const split = {development: '仅开发布局', paired: '每个场景各测两个分支', transfer: '留出布局，建议仅用于迁移检查'};
+        let selection = sample ? `每项取前 ${count} 个布局` : split[scope] || '包含此 Seed 的全部已登记布局';
+        if (['all-layouts', 'all-tasks'].includes(scope) && plan.some(item =>
+          state.taskSpecs?.find(t => t.task_id === item.task_name)?.layout_sets?.transfer.includes(item.layout_id))) {
+          selection += '（含留出布局）';
+        }
+        hint.textContent = `Seed ${seed} · ${new Set(plan.map(v => v.task_name)).size} 个任务，${selection}，共 ${plan.length} 次`;
       }
     } catch (error) {
       hint.textContent = error.message;
@@ -273,8 +290,20 @@ function syncTaskPlanMode() {
   }
 }
 
+function catalogOptions(selected) {
+  const specs = new Map((state.taskSpecs || []).map(t => [t.task_id, t]));
+  return Object.entries(state.taskGroups).map(([group, tasks]) => {
+    const options = tasks.map(id => {
+      const task = specs.get(id);
+      const label = task?.name && task.name !== id ? `${task.name} · ${id}` : id;
+      return `<option value="${escapeHtml(id)}" ${id === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    }).join('');
+    return `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${options}</optgroup>`;
+  }).join('');
+}
+
 function taskRow(task = {}) {
-  const taskOptions = Object.entries(state.taskGroups).map(([group, tasks]) => `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${tasks.map(name => `<option value="${escapeHtml(name)}" ${name === task.task_name ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')}</optgroup>`).join('');
+  const taskOptions = catalogOptions(task.task_name);
   return `<div class="task-item">
     <div class="task-fields">
     <select name="task_name" required aria-label="任务组与任务">${taskOptions || '<option value="">加载任务目录…</option>'}</select>
@@ -371,6 +400,18 @@ function buildScopeLayoutPlan(scope, seed, count = null, includeRandom = true) {
   if (scope === 'all-tasks' && (!Number.isSafeInteger(count) || count < 1)) {
     throw new Error('每项布局数须为正整数');
   }
+  if (['development', 'paired', 'transfer'].includes(scope)) {
+    const plans = [];
+    for (const task of benchmarkTaskNames()) {
+      const spec = state.taskSpecs.find(row => row.task_id === task);
+      if (scope === 'paired' && !spec?.paired) continue;
+      const ids = spec?.layout_sets?.[scope === 'transfer' ? 'transfer' : 'development'];
+      if (!ids?.length) throw new Error(`${task} 未登记所选布局集`);
+      plans.push(...buildLayoutPlan({task, seeds: [seed], catalog: state.layoutCatalog[task], text: ids.join(','), count: 1}));
+    }
+    if (!plans.length || plans.length > 10000) throw new Error('请选择 1 至 10000 次任务');
+    return plans;
+  }
   return scope === 'all-tasks' || scope === 'all-layouts'
     ? buildBenchmarkLayoutPlan(seed, scope === 'all-tasks' ? count : null)
     : buildNonOpenLayoutPlan(seed, scope === 'non-open-sample' ? count : null, includeRandom);
@@ -388,14 +429,23 @@ function updateTaskLayouts(row) {
   const available = selection.seeds.filter(Number.isInteger).map(seed =>
     `Seed ${seed} 可用 ${selection.catalog?.[seed]?.length || 0} 个`).join(' · ');
   const summary = row.querySelector('.layout-summary');
+  const spec = state.taskSpecs?.find(t => t.task_id === selection.task);
   let message;
   try {
     const plan = buildLayoutPlan(selection);
     const perSeed = plan.length / selection.seeds.length;
     if (explicit) input.value = perSeed;
     message = `Seed ${selection.seeds[0]} ${explicit ? '已选' : '取前'} ${perSeed} 个布局，共 ${plan.length} 次`;
+    if (spec?.layout_sets && plan.some(item => spec.layout_sets.transfer.includes(item.layout_id))) message += '（含留出布局）';
   } catch (error) { message = error.message; }
   summary.textContent = [selection.catalog && available, message].filter(Boolean).join(' ｜ ');
+  if (spec?.layout_sets) {
+    const {development, transfer} = spec.layout_sets;
+    const tip = spec.paired ? '相邻偶数和奇数为一组对照。' : '';
+    const detail = document.createElement('div');
+    detail.textContent = `${spec.description} 上限 ${spec.step_limit} 步。${tip}开发 ${development.join('、')}，留出 ${transfer.join('、')}。`;
+    summary.appendChild(detail);
+  }
 }
 
 function batchesOfState(...states) { return state.batches.filter(batch => states.includes(batch.state)); }
@@ -764,6 +814,53 @@ async function refreshPolicyCatalog(force = false) {
   }
 }
 
+function changeBenchmark(key) {
+  const current = selectedBenchmark();
+  if (key === `${current.benchmark_id}/${current.benchmark_version}`) return;
+  [state.benchmarkId, state.benchmarkVersion] = key.split('/');
+  state.taskCatalogLoaded = false;
+  state.taskGroups = {};
+  state.layoutCatalog = {};
+  state.taskSpecs = [];
+  const select = document.getElementById('benchmark-select');
+  if (![...select.options].some(option => option.value === key)) select.add(new Option(key, key));
+  select.value = key;
+  document.querySelector('[data-slot="task-rows"]').innerHTML = taskRow();
+  document.querySelector('.suite-guide').hidden = true;
+  syncTaskPlanMode();
+}
+
+function renderSuiteGuide() {
+  const panel = document.querySelector('.suite-guide');
+  if (!panel) return;
+  const specs = state.taskSpecs || [];
+  panel.hidden = !specs.length || !specs.every(task => task.layout_sets);
+  if (panel.hidden) return;
+  panel.querySelector('[data-slot="suite-count"]').textContent = `查看 ${specs.length} 项任务与步数`;
+  panel.querySelector('[data-slot="suite-tasks"]').innerHTML = specs.map(task =>
+    `<div class="suite-task"><strong>${escapeHtml(task.name)}</strong><span>${escapeHtml(task.description)}</span><small>${Number(task.step_limit)} 步</small></div>`
+  ).join('');
+  updateSuiteSupport();
+}
+
+function updateSuiteSupport() {
+  const panel = document.querySelector('.suite-guide');
+  if (!panel || panel.hidden) return;
+  const key = selectedBenchmark();
+  const counts = [];
+  for (const node of state.nodes) {
+    if (node.state !== 'online') continue;
+    const stations = node.metadata?.runtime?.workstations || [];
+    const supported = stations.filter(row => (row.benchmark_capabilities || []).some(cap =>
+      cap.benchmark_id === key.benchmark_id && cap.benchmark_version === key.benchmark_version &&
+      state.taskSpecs.every(t => cap.task_ids?.includes(t.task_id))));
+    if (supported.length) counts.push(`${node.node_id} · ${supported.length} 个兼容工位`);
+  }
+  const status = panel.querySelector('[data-slot="suite-ready"]');
+  status.textContent = counts.join(' ｜ ') || '等待节点上报兼容工位';
+  status.classList.toggle('waiting', !counts.length);
+}
+
 async function refreshTaskCatalog() {
   if (state.taskCatalogLoaded) return;
   const request = (state.taskCatalogRequest || 0) + 1;
@@ -787,11 +884,11 @@ async function refreshTaskCatalog() {
     document.querySelectorAll('[data-slot="task-rows"] .task-item').forEach(row => {
       const select = row.querySelector('[name="task_name"]');
       const selected = select.value || 'stack_bowls';
-      const options = Object.entries(state.taskGroups).map(([group, tasks]) => `<optgroup label="${escapeHtml(taskGroupLabels[group] || group)} · ${tasks.length}">${tasks.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')}</optgroup>`).join('');
-      select.innerHTML = options;
+      select.innerHTML = catalogOptions(selected);
       select.value = Object.values(state.taskGroups).some(tasks => tasks.includes(selected)) ? selected : (Object.values(state.taskGroups).flat()[0] || '');
     });
     state.taskCatalogLoaded = true;
+    renderSuiteGuide();
     syncTaskPlanMode();
   } catch (error) {
     if (request === state.taskCatalogRequest) toast(`任务目录加载失败：${error.message}`, true);
@@ -1563,6 +1660,7 @@ async function refreshAll(showMessage = false) {
     const errors = [];
     if (nodesResult.status === 'fulfilled') state.nodes = nodesResult.value.nodes || [];
     else errors.push(`节点: ${nodesResult.reason.message}`);
+    if (activeView === 'batches') updateSuiteSupport();
     if (workstationPoolResult.status === 'fulfilled') {
       if (!savingPoolSize && state.workstationPool === previousPoolSnapshot) state.workstationPool = workstationPoolResult.value;
     } else errors.push(`工位池: ${workstationPoolResult.reason.message}`);
@@ -2126,12 +2224,9 @@ document.addEventListener('submit', event => {
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'benchmark-select') {
-    [state.benchmarkId, state.benchmarkVersion] = event.target.value.split('/');
-    state.taskCatalogLoaded = false;
-    state.taskGroups = {};
-    state.layoutCatalog = {};
-    document.querySelector('[data-slot="task-rows"]').innerHTML = taskRow();
-    syncTaskPlanMode();
+    changeBenchmark(event.target.value);
+    const params = new URLSearchParams({view: 'batches', benchmark: event.target.value});
+    history.replaceState({view: 'batches'}, '', `#${params}`);
     refreshTaskCatalog();
     return;
   }

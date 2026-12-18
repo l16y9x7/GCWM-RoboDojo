@@ -1,0 +1,494 @@
+{
+  "schema_version": 1,
+  "benchmark_id": "custom_beyond",
+  "benchmark_version": "1.0.0",
+  "name": "CustomBeyond · 双 X5 进阶",
+  "tasks": [
+    {
+      "task_id": "gate_puck",
+      "number": 11,
+      "name": "绕障推盘",
+      "group": "beyond-contact",
+      "description": "沿桌面绕开障碍，让推盘经过蓝色通道并完全进入绿区。",
+      "status": "ready",
+      "step_limit": 800,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "gate_puck"
+      ]
+    },
+    {
+      "task_id": "hook_rescue",
+      "number": 12,
+      "name": "低棚钩取",
+      "group": "beyond-contact",
+      "description": "使用 L 形钩把货物从低棚中拉出来，再停入绿区。",
+      "status": "ready",
+      "step_limit": 1100,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "hook_rescue"
+      ]
+    },
+    {
+      "task_id": "tandem_ferry",
+      "number": 13,
+      "name": "双臂运载",
+      "group": "beyond-contact",
+      "description": "两臂同时提起带载托盘越过门槛，保持载荷不掉落。",
+      "status": "ready",
+      "step_limit": 1200,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "tandem_ferry"
+      ]
+    },
+    {
+      "task_id": "split_batch",
+      "number": 14,
+      "name": "定量分装颗粒",
+      "group": "beyond-contact",
+      "description": "按指定数量倒出两份颗粒，避免洒落。",
+      "status": "ready",
+      "step_limit": 1600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "split_batch"
+      ]
+    },
+    {
+      "task_id": "bridge_load",
+      "number": 15,
+      "name": "架桥承重",
+      "group": "beyond-sequence",
+      "description": "在双桥墩上搭桥，并把重物稳定放在板的中心。",
+      "status": "ready",
+      "step_limit": 1100,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "bridge_load"
+      ]
+    },
+    {
+      "task_id": "flip_dispatch",
+      "number": 16,
+      "name": "翻面识别归档",
+      "group": "beyond-information",
+      "description": "翻转白片，观察背面颜色后按色分拣。",
+      "status": "ready",
+      "step_limit": 1400,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "1": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "2": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "transfer": [
+          4,
+          5
+        ]
+      },
+      "paired": true,
+      "resident_profile": [
+        "isolated-x5",
+        "flip_dispatch"
+      ]
+    },
+    {
+      "task_id": "orbit_pick",
+      "number": 17,
+      "name": "旋转工作台取件",
+      "group": "beyond-sequence",
+      "description": "从转盘上抓走指定物件，让其余物体继续随盘转动。",
+      "status": "ready",
+      "step_limit": 950,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "orbit_pick"
+      ]
+    },
+    {
+      "task_id": "drawer_return",
+      "number": 18,
+      "name": "开屉取物复位",
+      "group": "beyond-sequence",
+      "description": "拉开抽屉、取出货物交付并关好空屉。",
+      "status": "ready",
+      "step_limit": 1200,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2
+        ],
+        "1": [
+          0,
+          1,
+          2
+        ],
+        "2": [
+          0,
+          1,
+          2
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1
+        ],
+        "transfer": [
+          2
+        ]
+      },
+      "paired": false,
+      "resident_profile": [
+        "isolated-x5",
+        "drawer_return"
+      ]
+    },
+    {
+      "task_id": "balance_probe",
+      "number": 21,
+      "name": "天平辨重",
+      "group": "beyond-information",
+      "description": "用天平辨别两件包裹的轻重，只交付重件。",
+      "status": "ready",
+      "step_limit": 1600,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "1": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "2": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "transfer": [
+          4,
+          5
+        ]
+      },
+      "paired": true,
+      "resident_profile": [
+        "isolated-x5",
+        "balance_probe"
+      ]
+    },
+    {
+      "task_id": "late_signal",
+      "number": 22,
+      "name": "中途改签",
+      "group": "beyond-information",
+      "description": "让包裹停稳完成扫码，再根据亮起的信号灯投递。",
+      "status": "ready",
+      "step_limit": 1100,
+      "seeds": [
+        0,
+        1,
+        2
+      ],
+      "layouts": {
+        "0": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "1": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "2": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "layout_sets": {
+        "development": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "transfer": [
+          4,
+          5
+        ]
+      },
+      "paired": true,
+      "resident_profile": [
+        "isolated-x5",
+        "late_signal"
+      ]
+    }
+  ]
+}

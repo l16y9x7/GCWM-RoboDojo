@@ -20,6 +20,7 @@ import uuid
 
 from custom_benchmark import BENCHMARK_ID, BENCHMARK_VERSION
 from custom_benchmark.registry import capabilities, get_task
+from custom_benchmark.services.beyond import is_beyond
 from custom_benchmark.simulation.config import solver_profile
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,160}\Z")
@@ -141,6 +142,19 @@ class RuntimeService:
         self.retiring = set()
         self.retired = set()
 
+    def _namespace(self, payload):
+        pair = payload.get("benchmark_id"), payload.get("benchmark_version")
+        if pair == (BENCHMARK_ID, BENCHMARK_VERSION):
+            return pair
+        if is_beyond(payload) and getattr(self.backend, "beyond", None) is not None:
+            return pair
+        raise ValueError("Unsupported benchmark version")
+
+    def _task(self, payload):
+        self._namespace(payload)
+        name = payload.get("task_name")
+        return self.backend.beyond.task(name) if is_beyond(payload) else get_task(name)
+
     def _retire(self, gpu):
         # Docker can take seconds. Never block the heartbeat or claim a GPU
         # has been released until the previous container is gone.
@@ -172,6 +186,12 @@ class RuntimeService:
         with self.lock:
             occupied = self._occupied()
             available = bool(self.config.enabled and self.backend.ready())
+            supported = capabilities()
+            beyond = getattr(self.backend, "beyond", None)
+            beyond_layouts = {}
+            if available and beyond is not None and self.backend.beyond_ready():
+                supported = [*supported, beyond.capability]
+                beyond_layouts = {name: item["layouts"] for name, item in beyond.tasks.items()}
             capacity = self._capacity()
             stations, pools, processes, draining = [], [], [], []
             by_station = {}
@@ -214,7 +234,7 @@ class RuntimeService:
                     slot = self.config.station_identity({"workstation_id": station_id})[1]
                     station = {"workstation_id": station_id, "resource_pool_id": pool_id, "gpu_index": gpu,
                                "process_id": f"custom10-{gpu}", "state": "idle" if enabled else "error",
-                               "benchmark_capabilities": capabilities() if enabled and slot <= size else []}
+                               "benchmark_capabilities": supported if enabled and slot <= size else []}
                     if station_id in selected:
                         row, payload = selected[station_id]
                         station.update(payload)
@@ -224,7 +244,8 @@ class RuntimeService:
                         draining.append(station_id)
                     stations.append(station)
             return {"ready": available and len(blocked_gpus) < len(self.config.gpus), "runtime_version": BENCHMARK_VERSION,
-                    "benchmark_capabilities": capabilities(), "resident_stations": shared,
+                    "benchmark_capabilities": supported, "resident_stations": shared,
+                    **({"custom_beyond_layouts": beyond_layouts} if beyond_layouts else {}),
                     "custom_memory": guard.snapshot() if guard is not None else {},
                     "custom_scene_routing": routing,
                     "custom_solver_profiles": {name: solver_profile(name) for name in capabilities()[0]["task_ids"]},
@@ -268,23 +289,19 @@ class RuntimeService:
                 raise ValueError("executions must be a list of objects")
             for item in requested:
                 safe_id(item.get("execution_id"))
-                if (item.get("benchmark_id"), item.get("benchmark_version")) != (BENCHMARK_ID, BENCHMARK_VERSION):
-                    raise ValueError("Reconciliation benchmark namespace does not match this worker")
+                self._namespace(item)
                 if item.get("workstation_id") is not None:
                     self.config.station_identity(item)
             return
         safe_id(payload.get("execution_id"))
         gpu, _ = self.config.station_identity(payload)
-        if (payload.get("benchmark_id"), payload.get("benchmark_version")) != (BENCHMARK_ID, BENCHMARK_VERSION):
-            raise ValueError("Unsupported benchmark version")
+        self._namespace(payload)
         if kind == "start_execution":
-            if (payload.get("benchmark_id"), payload.get("benchmark_version")) != (BENCHMARK_ID, BENCHMARK_VERSION):
-                raise ValueError("Unsupported benchmark version")
             if payload.get("resource_pool_id") != self.config.pool_for(gpu):
                 raise ValueError("Wrong GPU resource pool")
             for field in ("batch_id", "item_id", "simulation_run_id", "policy_id"):
                 safe_id(payload.get(field))
-            task = get_task(payload.get("task_name"))
+            task = self._task(payload)
             seed, layout = payload.get("seed", 0), payload.get("layout_id", 0)
             if type(seed) is not int or type(layout) is not int or layout not in task["layouts"].get(str(seed), []):
                 raise ValueError("Unknown seed/layout")
@@ -337,6 +354,9 @@ class RuntimeService:
                 if not status["ready"] or station is None or station["state"] != "idle" or station.get("draining"):
                     # A temporary rejection must not poison retries of the same queued start command.
                     return {"accepted": False, "message": "Runtime disabled, busy, capacity zero, or requires recovery"}
+                if is_beyond(payload) and not any(is_beyond(c) and payload["task_name"] in c["task_ids"]
+                                                  for c in station["benchmark_capabilities"]):
+                    return {"accepted": False, "message": "CustomBeyond worker unavailable"}
                 if self.db.execute("SELECT 1 FROM executions WHERE id=?", (payload["execution_id"],)).fetchone():
                     raise ValueError("Execution identity already used")
                 gpu, _ = self.config.station_identity(payload)
@@ -353,7 +373,8 @@ class RuntimeService:
                 row = self.db.execute("SELECT payload,state FROM executions WHERE id=?", (payload["execution_id"],)).fetchone()
                 if row:
                     stored = json.loads(row["payload"])
-                    for key in ("workstation_id", "resource_pool_id", "node_id", "simulation_run_id"):
+                    for key in ("workstation_id", "resource_pool_id", "node_id", "simulation_run_id",
+                                "benchmark_id", "benchmark_version"):
                         if payload.get(key) is not None and payload[key] != stored.get(key):
                             raise ValueError(f"Stop command has conflicting {key}")
                     cancel = self.active.get(payload["execution_id"])
@@ -383,14 +404,17 @@ class RuntimeService:
             execution_id = safe_id(item.get("execution_id"))
             row = self.db.execute("SELECT state,payload,result_json FROM executions WHERE id=?", (execution_id,)).fetchone()
             state = row[0] if row else "absent"
-            report = {"execution_id": execution_id, "benchmark_id": BENCHMARK_ID, "benchmark_version": BENCHMARK_VERSION,
+            report = {"execution_id": execution_id, "benchmark_id": item.get("benchmark_id", BENCHMARK_ID),
+                      "benchmark_version": item.get("benchmark_version", BENCHMARK_VERSION),
                       "state": {"unresolved": "unknown", "stopping": "running", "stopped": "absent"}.get(state, state),
                       "cleaned": state in {"absent", "succeeded", "failed", "exception", "stopped"}}
             if row:
                 stored_payload = json.loads(row[1])
-                for key in ("workstation_id", "resource_pool_id", "node_id", "simulation_run_id"):
+                for key in ("workstation_id", "resource_pool_id", "node_id", "simulation_run_id",
+                            "benchmark_id", "benchmark_version"):
                     if item.get(key) is not None and item[key] != stored_payload.get(key):
                         raise ValueError(f"Reconciliation has conflicting {key}")
+                report.update(benchmark_id=stored_payload["benchmark_id"], benchmark_version=stored_payload["benchmark_version"])
                 if stored_payload.get("started_at"):
                     report["started_at"] = stored_payload["started_at"]
                 if state in {"succeeded", "failed", "exception"}:
@@ -415,7 +439,7 @@ class RuntimeService:
                 payload.update(fields)
             if name == "execution_started":
                 fields["started_at"] = fields.get("started_at") or fields.get("timestamp") or utc_now()
-                fields["step_limit"] = get_task(payload["task_name"])["step_limit"]
+                fields["step_limit"] = self._task(payload)["step_limit"]
                 payload["started_at"] = fields["started_at"]
             with self.lock, self.db:
                 if name == "execution_started":

@@ -73,13 +73,14 @@ class Reservation:
         self.phase = 'reserved'
         self.peak_mib = self.minimum_available_mib = None
         self.quarantined = False
+        self.ephemeral = not guard.shared
 
     def record(self, run_dir):
         """Persist observed container usage, never attribute shared RAM to one slot."""
         try:
             with self.guard.condition:
                 data = dict(execution_id=self.execution_id, container=self.name,
-                            shared=self.guard.shared, container_peak_mib=self.peak_mib,
+                            shared=not self.ephemeral, container_peak_mib=self.peak_mib,
                             host_min_available_mib=self.minimum_available_mib)
             (Path(run_dir) / 'memory.json').write_text(json.dumps(data), encoding='utf-8')
         except OSError:
@@ -113,7 +114,7 @@ class Reservation:
                 return
             del self.guard.active[self.execution_id]
             self.guard._reset_baseline(self.name)
-            if not self.guard.shared:
+            if self.ephemeral:
                 self.guard.containers.pop(self.name, None)
 
 

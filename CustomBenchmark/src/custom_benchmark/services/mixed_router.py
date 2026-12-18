@@ -10,6 +10,7 @@ import json
 import uuid
 
 from custom_benchmark.registry import capabilities
+from .beyond import BEYOND, is_beyond
 from .router import BackendError, CUSTOM, namespace
 from .runtime import safe_id
 from .shared_router import LEGACY_CAPABILITY, SharedRouterService
@@ -19,7 +20,35 @@ TERMINAL = {'released', 'cancelled'}
 CLEANED = {'absent', 'stopped', 'succeeded', 'failed', 'exception'}
 
 
+def mixed_namespace(value):
+    return BEYOND if is_beyond(value) else namespace(value)
+
+
+def extra_tasks(snapshot, station=None):
+    """Respect explicit per-station exclusions. A missing declaration enables nothing."""
+    source = snapshot.get('benchmark_capabilities')
+    if station is not None:
+        row = next((r for r in snapshot.get('workstations', []) if r.get('workstation_id') == station), {})
+        source = row.get('benchmark_capabilities', source)
+    if not isinstance(source, list):
+        return []
+    matches = [entry.get('task_ids') for entry in source if isinstance(entry, dict) and is_beyond(entry)]
+    if len(matches) != 1 or not isinstance(matches[0], list):
+        return []
+    tasks = matches[0]
+    return tasks if all(isinstance(t, str) and t for t in tasks) and len(tasks) == len(set(tasks)) else []
+
+
 class MixedRouterService(SharedRouterService):
+    def _route(self, payload, *, start=False):
+        if is_beyond(payload):
+            if not self.config.enabled:
+                raise ValueError('Custom routing is disabled')
+            if payload.get('workstation_id') is not None:
+                self._identity(payload)
+            return 'custom'
+        return super()._route(payload, start=start)
+
     def __init__(self, config, legacy, custom):
         super().__init__(config, legacy, custom)
         self.db.executescript("""
@@ -60,7 +89,7 @@ class MixedRouterService(SharedRouterService):
 
     def _check_identity(self, lease, supplied, *, event=False):
         saved = lease['command']['payload']
-        self._same_execution(saved, supplied)
+        self._same_execution(saved, supplied, identify=mixed_namespace)
         for key in ('process_id', 'gpu_id'):
             if supplied.get(key) is not None and saved.get(key) is not None and supplied[key] != saved[key]:
                 raise ValueError('Execution identity conflicts with persisted command: ' + key)
@@ -165,8 +194,10 @@ class MixedRouterService(SharedRouterService):
         if len(reports) != 1 or reports[0].get('execution_id') != lease['id']:
             raise BackendError('Invalid mixed execution reconciliation')
         report = reports[0]
-        if report.get('benchmark_id') is not None and namespace(report) != namespace(lease['command']['payload']):
+        if report.get('benchmark_id') is not None and mixed_namespace(report) != mixed_namespace(lease['command']['payload']):
             raise BackendError('Reconciliation came from the wrong benchmark')
+        if is_beyond(lease['command']['payload']) and not is_beyond(report):
+            raise BackendError('Missing CustomBeyond identity')
         return report
 
     def _refresh_leases(self, snapshots):
@@ -304,6 +335,22 @@ class MixedRouterService(SharedRouterService):
                       'workstations': [], 'resource_pools': [], 'processes': [],
                       'benchmark_execution_profiles': [{'benchmark_id': CUSTOM[0], 'benchmark_version': CUSTOM[1],
                                                         'resident_stations': shared, 'worker_per_execution': not shared}]}
+            extra = extra_tasks(snapshots['custom'])
+            if extra:
+                result['benchmark_execution_profiles'].append({
+                    'benchmark_id': BEYOND[0], 'benchmark_version': BEYOND[1],
+                    'resident_stations': False, 'worker_per_execution': True,
+                })
+
+            def available_tasks(name, station):
+                if name == 'legacy':
+                    return [LEGACY_CAPABILITY]
+                supported = capabilities()
+                tasks = [t for t in extra_tasks(snapshots['custom'], station) if t in extra]
+                if tasks:
+                    supported.append({'benchmark_id': BEYOND[0], 'benchmark_version': BEYOND[1], 'task_ids': tasks})
+                return supported
+
             observed = self._observed()
             leases = {row['station']: row for row in self._leases().values() if row['state'] not in TERMINAL}
             for gpu in self.config.shared_gpus:
@@ -327,7 +374,7 @@ class MixedRouterService(SharedRouterService):
                         row['state'] = live.get('state', 'running') if live else 'preparing'
                         if not snapshots[lease['backend']].get('_reachable') or lease['state'] in {'stopping', 'cancel_requested'}:
                             row['state'] = 'unresolved' if not snapshots[lease['backend']].get('_reachable') else 'stopping'
-                        row['benchmark_capabilities'] = capabilities() if lease['backend'] == 'custom' else [LEGACY_CAPABILITY]
+                        row['benchmark_capabilities'] = available_tasks(lease['backend'], station)
                         active_ids.add(lease['id'])
                     elif occupied:
                         row.update(deepcopy(occupied[0][1]))
@@ -335,7 +382,7 @@ class MixedRouterService(SharedRouterService):
                     else:
                         for name, snapshot in snapshots.items():
                             if self._backend_ready(snapshot, gpu, station):
-                                row['benchmark_capabilities'].extend(capabilities() if name == 'custom' else [LEGACY_CAPABILITY])
+                                row['benchmark_capabilities'].extend(available_tasks(name, station))
                         if not row['benchmark_capabilities']:
                             row['state'] = 'error'
                     if conflict:
@@ -429,6 +476,18 @@ class MixedRouterService(SharedRouterService):
                 # Fresh starts require an authoritative idle row from their engine.
                 if not self._backend_ready(snapshots[backend], gpu, payload['workstation_id']):
                     return {'accepted': False, 'message': 'Selected backend workstation is not ready'}
+                if is_beyond(payload) and (
+                        payload.get('task_name') not in extra_tasks(snapshots[backend]) or
+                        payload.get('task_name') not in extra_tasks(snapshots[backend], payload['workstation_id'])):
+                    return {'accepted': False, 'message': 'Selected workstation lacks CustomBeyond task'}
+                if is_beyond(payload):
+                    # Validate before reserving a durable lease. A rejected layout never occupied a slot.
+                    layouts = snapshots[backend].get('custom_beyond_layouts', {}).get(payload['task_name'], {})
+                    seed, layout = payload.get('seed', 0), payload.get('layout_id', 0)
+                    if type(seed) is not int or type(layout) is not int or layout not in layouts.get(str(seed), []):
+                        raise ValueError('Unsupported CustomBeyond seed or layout')
+                    if payload.get('policy_session_id'):
+                        raise ValueError('A policy session must be created by the runtime')
                 with self.db:
                     self.db.execute('INSERT INTO mixed_leases VALUES(?,?,?,?,?,NULL)',
                                     (execution, payload['workstation_id'], backend, json.dumps(command), 'pending'))
@@ -511,7 +570,7 @@ class MixedRouterService(SharedRouterService):
                 backend = self._route(item)
                 if lease:
                     self._check_identity(lease, item)
-                bid, version = namespace(item)
+                bid, version = mixed_namespace(item)
                 if lease and lease['state'] in TERMINAL | {'pending'}:
                     terminal = lease['state'] in TERMINAL
                     reports.append({'execution_id': execution, 'benchmark_id': bid, 'benchmark_version': version,

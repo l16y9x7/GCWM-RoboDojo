@@ -59,8 +59,8 @@ class SharedRouterService(RouterService):
         return selected
 
     @staticmethod
-    def _same_execution(saved, supplied):
-        if namespace(saved) != namespace(supplied):
+    def _same_execution(saved, supplied, *, identify=namespace):
+        if identify(saved) != identify(supplied):
             raise ValueError('Execution benchmark identity conflicts with persisted command')
         for key in ('execution_id', 'workstation_id', 'resource_pool_id', 'node_id', 'batch_id', 'item_id',
                     'simulation_run_id', 'policy_id', 'config_version', 'task_name', 'seed', 'layout_id'):

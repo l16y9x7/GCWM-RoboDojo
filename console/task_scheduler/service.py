@@ -23,7 +23,7 @@ from core.scheduling import (
 )
 from core.models import WorkstationState
 from core.task_catalog import TASK_NAMES, agent_evaluation_plan, configured_step_limit, resident_profile
-from core.benchmark_registry import benchmark_identity, benchmark_key, execution_runtime, get_benchmark, supports_execution
+from core.benchmark_registry import BEYOND, benchmark_identity, benchmark_key, execution_runtime, get_benchmark, supports_execution
 
 
 class SchedulerError(RuntimeError):
@@ -2429,14 +2429,14 @@ class SchedulerService:
                 node_runtimes[station["node_id"]] = json.loads(station["node_metadata"] or "{}").get("runtime") or {}
             runtime = execution_runtime(node_runtimes[station["node_id"]], config)
             mixed = runtime.get("mixed_benchmark_slots") is True
-            if benchmark_key(config)[0] == "custom10" and runtime.get("custom_memory"):
+            if (benchmark_key(config)[0] == "custom10" or benchmark_key(config) == BEYOND) and runtime.get("custom_memory"):
                 node_id = station["node_id"]
                 if node_id not in custom_assignments:
                     custom_assignments[node_id] = self._db.execute(
                         "SELECT a.execution_id,a.resource_pool_id FROM assignments a "
                         "JOIN executions e ON e.execution_id=a.execution_id "
-                        "WHERE a.node_id=? AND a.state!='released' AND e.benchmark_id='custom10'",
-                        (node_id,),
+                        "WHERE a.node_id=? AND a.state!='released' AND e.benchmark_id IN ('custom10', ?)",
+                        (node_id, BEYOND[0]),
                     ).fetchall()
                 reason = _custom_ram_blocker(runtime["custom_memory"], custom_assignments[node_id], pool_id)
                 if reason:

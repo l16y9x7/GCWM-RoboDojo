@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import math
 import os
 from pathlib import Path
@@ -18,7 +19,12 @@ from .runtime import safe_id
 from .startup_gate import StartupGate
 from .memory_guard import MemoryGuard
 from .shared_docker import SharedDocker
+from .beyond import IMAGE_ID, BeyondRelease, end_verdict, is_beyond, policy_link
 from custom_benchmark.simulation.recording import save_json
+
+
+PACKING_V2_SHA256 = "3b20788cd249893bccf8e9414cd6f5b7e08474dededd850826f44f63e7b47c48"
+PACKING_DEST = "/opt/CustomBenchmark/src/custom_benchmark/tasks/memory_packing.py"
 
 
 class DockerBackend:
@@ -26,6 +32,9 @@ class DockerBackend:
         self.config = config
         self.docker = ["docker", "-H", os.environ.get("CUSTOM_BENCHMARK_DOCKER_HOST", "unix:///run/robodojo-docker/docker.sock")]
         self.image = os.environ.get("CUSTOM_BENCHMARK_IMAGE", "custom-benchmark:0.1.0")
+        self.packing_v2 = os.environ.get("CUSTOM_BENCHMARK_PACKING_V2", "0") == "1"
+        if self.packing_v2:
+            self.packing_mount()
         self.gpu_mode = os.environ.get("CUSTOM_BENCHMARK_GPU_MODE", "cdi")
         if self.gpu_mode not in {"cdi", "nvidia"}:
             raise ValueError("CUSTOM_BENCHMARK_GPU_MODE must be cdi or nvidia")
@@ -45,6 +54,13 @@ class DockerBackend:
         self.quarantined = {}
         self.residents = SharedDocker(self)
         self._readiness_cache = None
+        beyond_root = os.environ.get("CUSTOM_BEYOND_ROOT")
+        self.beyond = None
+        if beyond_root:
+            try:
+                self.beyond = BeyondRelease(beyond_root, self.assets)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                logging.getLogger(__name__).exception("CustomBeyond verification failed, disabling this suite")
         self.startup_gate = StartupGate(
             int(os.environ.get("CUSTOM_BENCHMARK_STARTUP_CONCURRENCY", "2")),
             int(os.environ.get("CUSTOM_BENCHMARK_STARTUP_PER_GPU", "1")))
@@ -54,12 +70,24 @@ class DockerBackend:
                 and 0 < self.camera_startup_timeout < self.startup_timeout < 4200):
             raise ValueError("Require 0 < camera startup timeout < worker startup timeout < 4200")
 
+    def packing_mount(self):
+        """Opt in for custom10 only. Keep the independently pinned X5 image intact."""
+        if not self.packing_v2:
+            return []
+        path = Path(__file__).resolve().parents[1] / "tasks" / "memory_packing.py"
+        if path.is_symlink() or "," in str(path) or hashlib.sha256(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest() != PACKING_V2_SHA256:
+            raise ValueError("Invalid partition_pack_close_box.v2 scorer")
+        return ["--mount", f"type=bind,src={path},dst={PACKING_DEST},readonly"]
+
     def ready(self):
         if (not self.assets.is_dir() or not self.extensions.is_dir() or not self.material_cache.is_dir()
                 or not self.policy_url or not self.result_url):
             return False
         try:
             from .release_integrity import verify_release
+            self.packing_mount()
             self._readiness_cache = verify_release(self.assets, self.dependencies, self._readiness_cache)
             result = subprocess.run(self.docker + ["image", "inspect", self.image], capture_output=True, timeout=10)
             if result.returncode:
@@ -76,6 +104,15 @@ class DockerBackend:
         except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
             return False
 
+    def beyond_ready(self):
+        if self.beyond is None or os.environ.get("CUSTOM_BENCHMARK_IMAGE_ID") != IMAGE_ID:
+            return False
+        try:
+            self.beyond.verify()
+            return True
+        except (OSError, ValueError):
+            return False
+
     def _policy(self, path, body, timeout=180):
         req = urllib.request.Request(self.policy_url.rstrip("/") + path,
                                      data=json.dumps(body).encode(),
@@ -84,6 +121,8 @@ class DockerBackend:
             return json.load(response)
 
     def container_name(self, payload):
+        if is_beyond(payload):
+            return "custom-beyond-" + safe_id(payload["execution_id"])
         if self.shared:
             return self.residents.name(self.config.station_identity(payload)[0])
         return "custom10-" + payload["execution_id"]
@@ -103,10 +142,10 @@ class DockerBackend:
         return stopped
 
     def _stop(self, payload):
-        if self.residents.owns(payload):
+        if not is_beyond(payload) and self.residents.owns(payload):
             return self.residents.stop(payload)
         # Recovery must also work after changing modes.
-        name = "custom10-" + payload["execution_id"]
+        name = self.container_name(payload) if is_beyond(payload) else "custom10-" + payload["execution_id"]
         inspected = subprocess.run(self.docker + ["inspect", name], capture_output=True, text=True, timeout=15)
         if inspected.returncode:
             # A daemon failure must not masquerade as a confirmed release.
@@ -124,9 +163,10 @@ class DockerBackend:
 
     def worker_stopped(self, payload):
         """Read-only confirmation used by recovery; it must never stop a live trial."""
-        if self.residents.owns(payload):
+        if not is_beyond(payload) and self.residents.owns(payload):
             return self.residents.stopped(payload)
-        inspected = subprocess.run(self.docker + ["inspect", "custom10-" + payload["execution_id"]], capture_output=True, text=True, timeout=15)
+        name = self.container_name(payload) if is_beyond(payload) else "custom10-" + payload["execution_id"]
+        inspected = subprocess.run(self.docker + ["inspect", name], capture_output=True, text=True, timeout=15)
         if inspected.returncode:
             return "No such object" in inspected.stderr or "No such container" in inspected.stderr
         container = json.loads(inspected.stdout)[0]
@@ -143,6 +183,8 @@ class DockerBackend:
 
     def close_session(self, run_dir, session_id, result):
         pending = run_dir / "session_cleanup_pending.json"
+        if session_id.startswith("custom_beyond_session_"):
+            result = end_verdict(result)
         try:
             self._policy("/v1/policy-sessions/" + urllib.parse.quote(session_id, safe="") + "/end",
                          {"result": result}, timeout=15)
@@ -194,10 +236,11 @@ class DockerBackend:
         self.config.station_identity(payload)
         safe_id(payload.get("execution_id"))
         safe_id(payload.get("simulation_run_id"))
-        if ((payload.get("benchmark_id"), payload.get("benchmark_version")) != ("custom10", "0.1.0")
+        if ((not is_beyond(payload) and
+             (payload.get("benchmark_id"), payload.get("benchmark_version")) != ("custom10", "0.1.0"))
                 or payload.get("node_id") != self.config.node_id):
             raise ValueError("Recovery identity does not belong to this runtime")
-        if run_dir != (self.config.results_root / payload["benchmark_version"] / payload["simulation_run_id"]).resolve():
+        if run_dir != self._run_directory(payload).resolve():
             raise ValueError("Recovery directory and identity disagree")
         if not self.worker_stopped(payload):
             return {"recovered": False, "reason": "Worker termination is not confirmed; recovery made no changes"}
@@ -219,11 +262,17 @@ class DockerBackend:
         return {"recovered": session_ok and publication_ok, "session_cleanup_complete": session_ok,
                 "publication_complete": publication_ok}
 
+    def _run_directory(self, payload):
+        base = self.config.results_root
+        if is_beyond(payload):
+            base = base / "custom_beyond"
+        return base / safe_id(payload["benchmark_version"]) / safe_id(payload["simulation_run_id"])
+
     def run(self, payload, on_event, cancel):
         self.config.station_identity(payload)
         if cancel.is_set():
             return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
-        run_dir = self.config.results_root / payload["benchmark_version"] / payload["simulation_run_id"]
+        run_dir = self._run_directory(payload)
         run_dir.mkdir(parents=True, exist_ok=False)
         if not run_dir.resolve().is_relative_to(self.config.results_root.resolve()):
             raise RuntimeError("Result directory escapes the independent results root")
@@ -232,7 +281,7 @@ class DockerBackend:
             "process_id", "gpu_id", "policy_id", "config_version", "benchmark_id", "benchmark_version"}}
         # The access API accepts caller-assigned session IDs. Persist it before
         # POST so even a timeout/crash or malformed response has a known cleanup target.
-        session_id = "custom10_session_" + uuid.uuid4().hex
+        session_id = ("custom_beyond_session_" if is_beyond(payload) else "custom10_session_") + uuid.uuid4().hex
         session_identity["policy_session_id"] = session_id
         save_json(run_dir / "identity.json", self.journal_identity({**payload, "policy_session_id": session_id}))
         save_json(run_dir / "session_cleanup_pending.json", {"policy_session_id": session_id, "status": "creation_pending"})
@@ -241,7 +290,7 @@ class DockerBackend:
             session = self._policy("/v1/policy-sessions", {"identity": session_identity})
             identity = session.get("identity") or {}
             for key, value in session_identity.items():
-                if key in {"benchmark_id", "benchmark_version"} and identity.get(key) in (None, ""):
+                if not is_beyond(payload) and key in {"benchmark_id", "benchmark_version"} and identity.get(key) in (None, ""):
                     continue  # Transitional access service: namespace must never contradict the request.
                 if identity.get(key) != value:
                     raise RuntimeError(f"Policy session identity mismatch: {key}")
@@ -271,7 +320,9 @@ class DockerBackend:
             return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
         token.quarantined = False
         try:
-            if self.shared:
+            if is_beyond(payload):
+                token.ephemeral = True
+            elif self.shared:
                 result = self.residents.run(run_dir, self._job(payload), cancel, token, record, on_event)
                 if result is not None:
                     return result
@@ -286,7 +337,7 @@ class DockerBackend:
 
     def _cold_session(self, run_dir, payload, on_event, cancel, token, record, queued):
         gpu_index, _ = self.config.station_identity(payload)
-        if not self.retire_idle(gpu_index):
+        if not is_beyond(payload) and not self.retire_idle(gpu_index):
             raise RuntimeError("Drain the shared GPU worker before switching to independent mode")
         record("queued")
         lease = self.startup_gate.acquire(gpu_index, cancel)
@@ -325,6 +376,15 @@ class DockerBackend:
         gpu_index, _ = self.config.station_identity(payload)
         if cancel.is_set():
             return {"status": "cancelled", "success": False, "reason": "cancelled_before_launch"}
+        if is_beyond(payload):
+            if not self.beyond_ready():
+                raise RuntimeError("CustomBeyond release is not available")
+            command = self.beyond.command(self, payload, run_dir)
+            # Do not copy policy endpoints, credentials or hidden case data into the job.
+            save_json(run_dir / "request.json", {"identity": self.journal_identity(payload)})
+            with policy_link(run_dir, self.policy_url, self.policy_token, payload["policy_session_id"]):
+                return self._monitor_session(run_dir, payload, on_event, cancel, lease, ready,
+                                             command, None)
         # Cache copying is also admitted: ten cold workers must not saturate storage.
         client_cache = run_dir / "cache/ov/client"
         shutil.copytree(self.material_cache, client_cache, symlinks=False)
@@ -345,8 +405,13 @@ class DockerBackend:
             "--mount", f"type=bind,src={self.extensions.resolve()},dst=/benchmark-dependencies/extensions,readonly",
             "--mount", f"type=bind,src={(run_dir / 'cache').resolve()},dst=/root/.cache",
             "--mount", f"type=bind,src={run_dir.resolve()},dst=/output",
+            *self.packing_mount(),
             self.image, "python", "-B", "-m", "custom_benchmark.services.worker", "/output/request.json"]
         environment = {**os.environ, "CUSTOM_BENCHMARK_POLICY_ACCESS_TOKEN": self.policy_token}
+        return self._monitor_session(run_dir, payload, on_event, cancel, lease, ready,
+                                     command, environment)
+
+    def _monitor_session(self, run_dir, payload, on_event, cancel, lease, ready, command, environment):
         cursor = 0
         started = time.monotonic()
         scene_ready = False

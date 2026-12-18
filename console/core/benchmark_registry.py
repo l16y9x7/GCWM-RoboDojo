@@ -14,6 +14,7 @@ import re
 
 DEFAULT_BENCHMARK_ID = "robodojo"
 DEFAULT_BENCHMARK_VERSION = "legacy"
+BEYOND = ("custom_beyond", "1.0.0")
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -152,6 +153,21 @@ def _load_manifest(path):
             if not isinstance(profile, list) or not profile or any(not isinstance(v, str) or not v for v in profile):
                 raise ValueError(f"invalid resident_profile: {name}")
             task.update(seeds=seeds, layouts=layouts, step_limit=limit, resident_profile=tuple(profile))
+            if "layout_sets" in source:
+                sets = source["layout_sets"]
+                if not isinstance(sets, dict) or set(sets) != {"development", "transfer"}:
+                    raise ValueError(f"invalid layout sets: {name}")
+                if any(not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids)
+                       for ids in sets.values()):
+                    raise ValueError(f"invalid layout set IDs: {name}")
+                ids = sets["development"] + sets["transfer"]
+                if len(set(ids)) != len(ids) or any(set(ids) != set(v) for v in layouts.values()):
+                    raise ValueError(f"layout sets must partition every seed: {name}")
+                paired = source.get("paired", False)
+                if type(paired) is not bool or (paired and any(i ^ 1 not in group for group in sets.values() for i in group)):
+                    raise ValueError(f"incomplete layout pair: {name}")
+                task.update(layout_sets=sets, paired=paired, name=str(source.get("name") or name),
+                            description=str(source.get("description") or ""))
         tasks[name] = task
     return Benchmark(**identity, name=str(data.get("name") or identity["benchmark_id"]), tasks=tasks)
 
@@ -159,7 +175,9 @@ def _load_manifest(path):
 def benchmarks():
     registered = [_legacy_benchmark()]
     configured = os.environ.get("CONSOLE_BENCHMARK_MANIFESTS")
-    paths = [Path(item) for item in configured.split(os.pathsep) if item] if configured else [ROOT / "CustomBenchmark/manifest.json"]
+    paths = [Path(item) for item in configured.split(os.pathsep) if item] if configured else [
+        ROOT / "CustomBenchmark/manifest.json", ROOT / "CustomBeyond/manifest.json",
+    ]
     keys = {(DEFAULT_BENCHMARK_ID, DEFAULT_BENCHMARK_VERSION)}
     for path in paths:
         if not path.is_file():
@@ -223,6 +241,9 @@ def execution_runtime(runtime, identity):
     runtime = runtime if isinstance(runtime, dict) else {}
     expected = benchmark_key(identity)
     profiles = runtime.get("benchmark_execution_profiles", [])
+    if expected == BEYOND:
+        # Each slot starts its own container. No resident layout can be reused.
+        runtime = {**runtime, "resident_stations": False, "worker_per_execution": True}
     if expected[0] == "custom10" and (runtime.get("custom_memory") or {}).get("shared"):
         # A mixed node's top-level scene map describes the legacy backend.
         # Never refill a custom slot based on another simulator's layout.

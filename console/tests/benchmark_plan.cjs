@@ -7,7 +7,7 @@ const {execFileSync} = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, 'console/web/app.js'), 'utf8');
 const registry = JSON.parse(execFileSync(process.env.PYTHON || 'python', ['-c',
-  'import json; from core.benchmark_registry import benchmarks; print(json.dumps([{**b.identity,"groups":b.groups(),"layouts":b.layouts()} for b in benchmarks()]))'],
+  'import json; from core.benchmark_registry import benchmarks; print(json.dumps([{**b.identity,"groups":b.groups(),"layouts":b.layouts(),"specs":list(b.tasks.values())} for b in benchmarks()]))'],
   {cwd: root, env: {...process.env, PYTHONPATH: path.join(root, 'console')}}));
 const context = vm.createContext({state: {}});
 for (const name of ['buildLayoutPlan', 'pairedLayoutCounts', 'buildNonOpenLayoutPlan', 'parseLayoutIds',
@@ -21,6 +21,7 @@ for (const name of ['buildLayoutPlan', 'pairedLayoutCounts', 'buildNonOpenLayout
 }
 for (const benchmark of registry) {
   context.state.taskGroups = benchmark.groups;
+  context.state.taskSpecs = benchmark.specs;
   context.state.layoutCatalog = benchmark.layouts;
   context.state.benchmarkId = benchmark.benchmark_id;
   context.state.benchmarkVersion = benchmark.benchmark_version;
@@ -42,6 +43,19 @@ for (const benchmark of registry) {
       }
       assert.throws(() => context.buildScopeLayoutPlan('all-tasks', seed, 1), /不适用/);
       assert.throws(() => context.buildScopeLayoutPlan('all-layouts', seed), /不适用/);
+    } else if (benchmark.benchmark_id === 'custom_beyond') {
+      const plan = scope => context.buildScopeLayoutPlan(scope, seed);
+      const key = row => [row.task_name, row.seed, row.layout_id].join(':');
+      const all = plan('all-layouts'), dev = plan('development'), hold = plan('transfer'), pairs = plan('paired');
+      assert.equal(all.length, 39);
+      assert.equal(dev.length, 26);
+      assert.equal(hold.length, 13);
+      assert.equal(pairs.length, 12);
+      assert.equal(new Set(dev.concat(hold).map(key)).size, 39);
+      assert.ok(all.every(t => dev.concat(hold).some(v => key(v) === key(t))));
+      assert.ok(pairs.every(t => dev.some(v => key(v) === key(t)) &&
+        pairs.some(v => v.task_name === t.task_name && v.layout_id === (t.layout_id ^ 1))));
+      assert.throws(() => plan('non-open'), /不适用/);
     } else {
       assert.throws(() => context.buildNonOpenLayoutPlan(seed), /34/);
       assert.throws(() => context.buildScopeLayoutPlan('non-open', seed), /不适用/);
@@ -129,7 +143,7 @@ function selectBenchmark(id) {
   const benchmark = registry.find(row => row.benchmark_id === id);
   assert.ok(benchmark, id);
   Object.assign(context.state, {benchmarkId: id, benchmarkVersion: benchmark.benchmark_version,
-    taskGroups: benchmark.groups, layoutCatalog: benchmark.layouts, taskCatalogLoaded: true});
+    taskGroups: benchmark.groups, taskSpecs: benchmark.specs, layoutCatalog: benchmark.layouts, taskCatalogLoaded: true});
   context.syncTaskPlanMode();
 }
 function selectScope(value) {
@@ -234,6 +248,23 @@ async function verifySubmission() {
   assert.equal(posted[2].payload.preset, 'agent_full');
   assert.equal(posted[2].payload.seed, 1);
   assert.equal('task_plan' in posted[2].payload, false);
+  selectBenchmark('custom_beyond');
+  assert.equal(option('development').hidden, false);
+  for (const [scope, size] of [['development', 26], ['paired', 12], ['transfer', 13], ['all-layouts', 39]]) {
+    selectScope(scope);
+    assert.ok(hint.textContent.includes('共 ' + size + ' 次'));
+    await context.submitBatch(button);
+    const batch = posted.at(-1).payload;
+    assert.equal(batch.benchmark_id, 'custom_beyond');
+    assert.equal(batch.benchmark_version, '1.0.0');
+    assert.equal(batch.task_plan.length, size);
+    assert.equal('preset' in batch, false);
+  }
+  selectScope('paired');
+  selectBenchmark('custom10');
+  assert.equal(option('paired').hidden, true);
+  assert.equal(elements['[name="task-scope"]'].value, 'selected');
+  console.log('CustomBeyond passed: development, paired-only, transfer, full manifest; 3 x 39.');
   console.log('In-memory submissions: custom task_plan only; invalid counts/scopes blocked; official agent_full unchanged.');
 }
 verifySubmission().catch(error => { console.error(error); process.exitCode = 1; });
