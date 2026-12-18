@@ -1,7 +1,7 @@
 """Advisory feedback for the actual alternatives checked in a Lite Python cell."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -9,6 +9,7 @@ class Check:
     outcome: str
     prerequisites: frozenset
     tool: str
+    fingertip: dict | None = field(default=None, hash=False)
 
 
 def _category(row):
@@ -59,7 +60,14 @@ def checked(tool, row, route=(), problem=None):
                 requirements.add((arm, index, str(reason)))
     if problem:
         requirements.add(problem)
-    return Check(_category(row), frozenset(requirements), tool)
+    outcome = _category(row)
+    info = row.get("grasp_constraints") or {}
+    trial = None
+    if (not requirements and outcome == "grasp_depth" and info.get("fingertip_trial")
+            and row.get("release_ready") is not False and row.get("insert_ready") is not False):
+        trial = {k: info[k] for k in ("arm", "checked_tcp_xyz", "axis", "entry_gap_mm",
+                                      "tip_margin_mm", "error_mm") if k in info}
+    return Check(outcome, frozenset(requirements), tool, trial)
 
 
 def collect(tool, args, results):
@@ -76,7 +84,7 @@ def collect(tool, args, results):
 
 def summarize(checks):
     """Count alternatives, not wrist samples, skipped items or projected segments."""
-    if len(checks) < 2:
+    if not checks or (len(checks) < 2 and not checks[0].fingertip):
         return None
     counts = Counter(c.outcome for c in checks)
     passed = counts.pop("passed", 0)
@@ -91,6 +99,16 @@ def summarize(checks):
         # from another call as the selected route in the caller's current one.
         report["next"] = ("Check selected_index and next_move on each result."
                           if route_only else "Compare passing previews before another sweep.")
+        return report
+    # The agent may print only reasons from a sweep. Surface a single checked
+    # alternative when no regular route passed, never select or run it.
+    trial = max((c.fingertip for c in checks if c.fingertip), default=None,
+                key=lambda t: t["tip_margin_mm"] - t["error_mm"])
+    if trial:
+        report["fingertip_trial"] = trial
+        report["next"] = ("If stable entry is blocked, re-preview this grasp with fingertip=True. "
+                          "Only entry and closing sweep checked. Visually confirm both pads via "
+                          "grasp_check before closing, then test lift.")
         return report
     common = checks[0].prerequisites.intersection(*(c.prerequisites for c in checks[1:]))
     if common:

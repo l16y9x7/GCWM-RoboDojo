@@ -1,6 +1,6 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-18 · Lite v125 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-19 · Lite v126 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
@@ -96,6 +96,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+**2026-12-19 · Lite v126**　单次夹距归零可能被泛化到其他抓法。图谱将掉件证据绑定物体、手臂和抓持周期，区分入位指令与闭爪实测。上下文压缩保留这一记录，同一只手换目标后不沿用原入位参数。见 [`test_loss_feedback_carries_measured_gap_and_command_separately`](GCWM/tests/test_lite_grasp_scope.py)、[`test_entry_cannot_be_transferred_to_another_subject`](GCWM/tests/test_lite_grasp_scope.py)。
+
 - **2026-12-18 · Lite v125 完整搬运**　同一目标、物体和手臂可用先前的落位意图重算当前路线。换目标或改目标描述后不继续沿用。实时 `transport_options` 只提供条件、预估保护盒和可复检参数副本，历史快照不提供行动许可。见 [`test_placement_history_is_scoped_to_actor_goal_and_item`](GCWM/tests/test_transport_search.py)。
 
 - **2026-12-18 · Lite v125**　按推荐中的保护盒名称读取 `grasp_candidates`。条目是可编辑的搬运预检参数副本。只在当前目标、场景和位姿下有效，历史快照不提供可执行参数。见 [`test_lite_grasp_candidates_expire_with_original_context`](GCWM/tests/test_automatic_grasps.py)。
@@ -156,6 +158,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.solve_moves`
 
 `robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
+
+**2026-12-19 · Lite v126**　两点同时对齐时可能受关节限位或障碍阻挡。仅在允许绕边旋转的接近阶段选填 `edge_lift`，向量垂直于目标连线，指向远离入口的一侧，长度为允许的最大单端抬高量（米）。优先原目标，额外姿态仍需预检。返回 `fit.edge_setup` 时，`max_error_mm` 对应调整后的接近点，`nominal_miss_mm` 对应原目标。见 [`test_edge_choices_preserve_spacing_and_never_advance_past_the_requested_plane`](GCWM/tests/test_rigid_fit.py)、[`test_optional_edge_lift_rechecks_path_and_reports_nominal_error`](GCWM/tests/test_rigid_fit.py)。
+
+**2026-12-19 · v126**　原接口要求调用者先手算腕姿。新增独立的刚体对齐候选列表，传 `dict(arm=arm, step=measurement_step, fit=[(held_xyz, goal_xyz), ...])`，世界坐标、`tolerance` 和 `error_m` 均为米。单点平移，两点对齐方向，三个非共线点可确定姿态。末端可达但特征点偏离时不选该候选，测量误差触边仅提示。原列表行为不变，`execute=True` 仍只派发首个合格动作。预检不证明实际入座。见 [`test_rigid_points_preserve_offset_and_check_load`](GCWM/tests/test_rigid_fit.py)、[`test_fit_misses_do_not_suggest_wrong_route`](GCWM/tests/test_rigid_fit.py)、[`test_unobservable_axis_skips_only_that_candidate`](GCWM/tests/test_rigid_fit.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　多条已查候选均失败时，failure.summary 补充实查数与原因分布。跳过项不计入统计。已输出该摘要时，回包不再重复附加同一份。见 [`test_solve_moves_counts_actual_checks_and_avoids_duplicate_report`](GCWM/tests/test_lite_candidate_feedback.py)。
 
@@ -535,6 +541,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.grasp_check(arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False, grasp=None) -> dict`
 
+**2026-12-19 · Lite v126**　显式指端浅夹不继承常规测量入位的自动确认。用当前图像核对两侧接触和重叠，闭爪后建议短距离试提。稳定夹持仍可复用测量。见 [`test_fingertip_trial_needs_current_pad_evidence`](GCWM/tests/test_fingertip_trial.py)、[`test_fingertip_cannot_borrow_prior_measured_authorization`](GCWM/tests/test_fingertip_trial.py)。
+
 - **2026-12-18 · Lite v125 提示**　闭爪后的 `post_close` 是只读报告。原注释易被理解为能直接确认抓稳，现说明用试提观察跟随情况。见 [`test_lite_pick_phase_is_read_only_after_closure`](GCWM/tests/test_lite_grasp_phase.py)。
 
 - **2026-12-18 · Lite v125**　入位检查的 `status='ready'` 同时返回 `ready=True`。闭爪后查询返回 `status='post_close'`、`ready=False`、`phase` 和后续建议。只读当前手的抓持周期，夹爪停止不能证明物体跟手。见 [`test_lite_pick_phase_is_read_only_after_closure`](GCWM/tests/test_lite_grasp_phase.py)。
@@ -671,6 +679,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_both`
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
+
+**2026-12-19 · Lite v126**　此前深度超出稳定区只有拒绝原因。对双侧标点仍在指端、宽度和横向余量足够、另一臂保持的入位，路径和闭爪扫掠都通过才提示 `fingertip_trial`。原结果及候选顺序不变，调用者可显式将 `fingertip=True` 放入 `grasp` 重试。见 [`test_previews_offer_only_a_checked_fingertip_trial`](GCWM/tests/test_fingertip_trial.py)、[`test_blocked_closing_sweep_gets_no_fingertip_offer`](GCWM/tests/test_fingertip_trial.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　同一物理状态下，按手臂、起始关节、目标变换和求解参数复用逆解与直线路径。每次仍重查载荷、碰撞、接触和到位。循环预检在 Python 回包的 preview_summary 汇总各类结果，只有全部被查候选都有同手、同段、同一入位条件时才提示共同原因。见 [`test_common_condition_survives_mixed_preview_failures`](GCWM/tests/test_lite_candidate_feedback.py)、[`test_native_lite_cache_saves_ik_only`](GCWM/tests/test_lite_candidate_feedback.py)。
 
@@ -1419,6 +1429,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `plan.mark`
 
 `plan.mark(name, status, *, note='')`
+
+**2026-12-19 · Lite v126**　一次掉件后同时报告多个受阻目标时，反馈区分实际掉件物体和缺少匹配证据的目标。保留调用者的状态决定，不要求重抓。见 [`test_actor_blocked_marks_keep_control_and_separate_measured_loss`](GCWM/tests/test_lite_grasp_scope.py)。
 
 - **2026-12-18 · Lite v125 提示**　说明 blocked 和 failed 记录问题后仍保持活动状态。见 [`test_lite_plan_examples_reopen_only_disturbed_outcomes`](GCWM/tests/test_lite_api_examples.py)。
 

@@ -178,8 +178,16 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
         result = _json(msg.get("content"))
         scene = _json(result.get("scene_memory"))
         objects.update(_json(scene.get("objects")))
+        loss_arms = set()
         for item in _records(scene.get("updates")):
-            if (item.get("status") == "contradicted" or item.get("closure") == "unconfirmed"
+            if loss := _json(item.get("lost_pick")):
+                loss_arms.add(loss.get("arm"))
+                fields = _fields(loss, "entity arm mid step reason gap_mm before_loss_gap_mm close_gap_mm "
+                                       "entry_gap_mm entry_command close_tcp_m")
+                add("Alert", {"lost_pick": fields}, limit=300)
+            elif item.get("reported_without_matching_loss"):
+                add("Observation", _fields(item, "grasp_loss_on reported_without_matching_loss"))
+            elif (item.get("status") == "contradicted" or item.get("closure") == "unconfirmed"
                     or any(item.get(k) for k in ("invalidated", "conflicts", "recovery"))):
                 add("Alert", item)
             elif any(k in item for k in ("effect", "withdrawal", "deferred", "repeated")):
@@ -188,8 +196,12 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
         if motion := _json(result.get("motion")):
             # Projected routes are specific to the pose at which they were tested.
             events.pop("Preview", None)
-            if motion.get("grasp_alerts"):
-                add("Alert", motion["grasp_alerts"])
+            if alerts := motion.get("grasp_alerts"):
+                if loss_arms and isinstance(alerts, dict):
+                    alerts = {arm: a for arm, a in alerts.items()
+                              if arm not in loss_arms or _json(a).get("kind") != "gap_collapse"}
+                if alerts:
+                    add("Alert", alerts)
             for issue in (*_records(motion.get("earlier_issues")), motion):
                 if issue.get("blocked"):
                     fields = _fields(issue, "step arm action reason")

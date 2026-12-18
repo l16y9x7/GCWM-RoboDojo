@@ -37,8 +37,10 @@ def normalize_grasp(grasp):
     import numpy as np
 
     keys = {"contacts", "width_mm", "error_mm"}
-    if not isinstance(grasp, dict) or set(grasp) not in (keys, keys | {"surface_mm"}):
-        raise ValueError("grasp requires contacts, width_mm and error_mm, optionally surface_mm")
+    if not isinstance(grasp, dict) or set(grasp) not in (keys, keys | {"surface_mm"}, keys | {"fingertip"}):
+        raise ValueError("grasp requires contacts, width_mm and error_mm, optionally surface_mm or fingertip")
+    if type(grasp.get("fingertip", False)) is not bool:
+        raise ValueError("grasp fingertip must be a boolean")
     # Preserve booleans in mixed numeric lists until each coordinate has been checked.
     points = np.asarray(grasp["contacts"], dtype=object)
     if points.shape != (2, 3):
@@ -49,6 +51,8 @@ def normalize_grasp(grasp):
     if width <= 0 or error < 0:
         raise ValueError("grasp requires width_mm > 0 and error_mm >= 0")
     data = dict(contacts=contacts, width_mm=width, error_mm=error)
+    if grasp.get("fingertip"):
+        data["fingertip"] = True
     if "surface_mm" in grasp:
         face = grasp["surface_mm"]
         if not isinstance(face, dict) or set(face) != {"along", "height"}:
@@ -192,6 +196,18 @@ def _fit(grasp, tcp, rotation, gap_mm, phase, *, edge_notes=None, diagnostics=No
             f"offset and {error:.2f} mm uncertainty. Mark opposing faces and align the jaws.", required,
             prior_depth=depth_issue)
 
+    # A nominal point on the reserved end of each finger can justify a
+    # *trial*, never a stable grasp. Gap and opposing contacts already passed.
+    # Keep the full transverse margin, and reject errors spanning the entire
+    # tip region. The depth uncertainty may still extend beyond the tips.
+    if (depth_issue and edge_notes is not None and strip is None and phase == "entry"
+            and min(x) > hi + _EPS_MM and max(x) < _FINGERTIP_X_MM - _EPS_MM
+            and 2 * error < _RESERVE_MM and max(abs(z)) + error <= _PAD_HALF_Z_MM + _EPS_MM):
+        if grasp.get("fingertip"):
+            return required, None, None
+        if diagnostics is not None:
+            diagnostics["tip_margin_mm"] = round(float(_FINGERTIP_X_MM - max(x)), 3)
+
     minimum = max(x) + error - hi
     maximum = min(x) - error - lo
     if strip is not None and phase == "entry":
@@ -232,6 +248,9 @@ def assess_grasp(grasp, tcp, rotation, gap_mm, *, phase="entry", lite_mode=False
         diagnostics.clear()
     notes = [] if lite_mode else None
     _, window, issue = _fit(grasp, tcp, rotation, gap_mm, phase, edge_notes=notes, diagnostics=diagnostics)
+    if not issue and lite_mode and phase == "entry" and grasp.get("fingertip"):
+        return None, ("Fingertip trial only. Confirm both pads and overlap in the current view via "
+                      "grasp_check. After closing, test a short lift and check object following before carrying.")
     if issue and diagnostics is not None and math.isfinite(gap_mm):
         diagnostics["entry_gap_mm"] = round(float(gap_mm), 3)
     if not issue and notes:

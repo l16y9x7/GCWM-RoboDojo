@@ -326,6 +326,8 @@ class MilestoneRecorder:
             if issue := review_reason(milestone):
                 reason = milestone["note"] or milestone["evidence"] or issue
                 self.robo._ledger.pause_motion(kind, reason, checkpoint["source"]["native_step"])
+                if getattr(self.robo, "_lite_mode", False) and kind == "plan.mark":
+                    self.robo._ledger.memory.reported_issue(milestone["id"])
             public_source = {k: v for k, v in checkpoint["source"].items() if k != "image_ref"}
             public_source["image_id"] = image_name if preview is not None else None
             public = dict(checkpoint, source=public_source)

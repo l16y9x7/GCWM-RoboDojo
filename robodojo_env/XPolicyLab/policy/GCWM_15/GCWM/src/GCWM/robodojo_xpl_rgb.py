@@ -380,6 +380,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._insert_pairs = {}
         self._insert_corridors = {}
         self._insert_options = {}
+        self._fit_hint_sent = False
         self._changed_insert = {}
         self._seat_probes = {}
         self._seat_disputes = {}
@@ -511,7 +512,33 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         and actual task progress. A geometry preview alone cannot verify support.
         No selection leaves motion and next_move None. Inspect failure, skipped
         and optional ik_advice (unverified) or untested_from (search budget).
+
+        For a rigid load before contact use a list of fit alternatives instead:
+        [dict(arm='left', step=s, fit=[(held_xyz, goal_xyz), ...])].
+        Use corresponding measured world points in metres at the current step.
+        One point translates, two align a line with minimal twist, three
+        noncollinear points fix orientation. Use goals clear of the entrance.
+        Optional tolerance=.003 bounds predicted point error, error_m is the
+        combined measurement uncertainty. path='line', speed=.25, contact=None.
+        For a free-twist two-point approach only, optionally pass edge_lift
+        (world m vector away from the entrance, perpendicular to the edge).
+        After nominal alignment, allow either end raised up to this length.
+        Check fit.edge_setup for the actual goals and lift before executing.
+        Keep the payload registered. No automatic grip change or insertion.
+        Check actual points after moving. A predicted fit cannot verify seating.
         """
+        if (isinstance(candidates, (list, tuple)) and candidates
+                and isinstance(candidates[0], dict) and "fit" in candidates[0]):
+            from .rigid_fit import solve_fit
+
+            self._fit_hint_sent = True
+            result = solve_fit(self, candidates, execute=execute, milestones=milestones)
+            if search := self._ledger.preview_search:
+                fit = result.get("fit") or {}
+                search.fit_note = " ".join(fit[k] for k in ("note", "warning") if k in fit) or (
+                    result.get("failure") or {}).get("reason")
+            return result
+
         from .candidate_search import solve_moves
 
         return solve_moves(self, candidates, execute=execute, milestones=milestones)
@@ -726,8 +753,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._resolve_loss(kwargs["arm"])
         return result
 
-    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
-        report = super()._preview_paths(tool, kwargs, submitted, skill=skill, search_candidates=search_candidates)
+    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True,
+                       check_endpoint=None):
+        report = super()._preview_paths(tool, kwargs, submitted, skill=skill,
+                                        search_candidates=search_candidates, check_endpoint=check_endpoint)
+        if check_endpoint:
+            report.pop("_edge_routes", None)
+            return report
         if (tool == "preview_both" and (options := report.pop("_edge_routes", None))
                 and search_candidates and not skill and "layout" not in kwargs):
             self._preview_edge_setup(kwargs, options)
@@ -1048,6 +1080,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         # A measured approach already has pad geometry. Asking about it or
         # confirming it in Lite does not require two extra text descriptions.
         if ((aligned is True or not has_evidence) and self._measured_approach(arm, check)
+                and not (isinstance(grasp, dict) and grasp.get("fingertip") is True)
                 and (step is None or (type(step) is int and step == self._latest_state().step))):
             current = self._latest_state().step
             warning = self._validate_grasp(arm, check, grasp, current)
@@ -1280,6 +1313,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     def _measured_approach(self, arm, check):
         endpoint = self._positioned.get(arm)
         return (self._lite_mode and endpoint and check and check.grasp
+                and not check.grasp.get("fingertip")
                 and check.geometry_required and check.at_approach
                 and not check.review_requested and check.disputed_at is None
                 and self._at_grasp_endpoint(self._latest_state().arm(arm), endpoint[1]))

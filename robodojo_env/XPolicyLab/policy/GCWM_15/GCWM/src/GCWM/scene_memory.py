@@ -120,6 +120,8 @@ class SceneMemory:
         self._written = set()
         self._inferred = set()
         self._holds = {}
+        self._entry_pose = {}
+        self._reported_issues = set()
         self._cycle = 0
         self._risks = {}
         self._object_risks = {}
@@ -254,6 +256,9 @@ class SceneMemory:
         if previous != self._current or (self._transport_intent and self._transport_intent[0] != self._goal_key()):
             self._grasp_offer = None
             self._transport_intent = None
+        self._reported_issues = {mid for mid in self._reported_issues if mid in goals
+                                 and goals[mid]["status"] == "active"
+                                 and goals[mid]["refs"] == self._goals[mid]["refs"]}
         self._goals = goals
         if changes:
             self._write("plan", changes)
@@ -372,6 +377,28 @@ class SceneMemory:
         self._historical_reads.clear()
         self._notices.clear()
         self._catalog_delta.clear()
+
+    def reported_issue(self, mid):
+        """Compare actor-reported blocks before another move. Never transfer a physical loss."""
+        if not self.lite_mode or mid not in self._goals or mid in self._reported_issues:
+            return
+        self._reported_issues.add(mid)
+        if len(self._reported_issues) < 2:
+            return
+        matched, unmatched = set(), []
+        for goal_id in sorted(self._reported_issues):
+            refs = self._nodes(self._goals.get(goal_id, {}).get("refs", ()))
+            objects = refs.intersection(self.entities.values())
+            losses = {obj for obj in objects if "last_grasp_loss/" + obj in self._facts}
+            if losses:
+                matched.update(losses)
+            elif objects:
+                unmatched.append(f"M{goal_id}")
+        if matched and unmatched:
+            self._notices["grasp_scope"] = dict(
+                grasp_loss_on=sorted(matched), reported_without_matching_loss=unmatched,
+                next="Assess these goals separately. A lost grasp only tests that pickup.",
+            )
 
     def _end_edits(self):
         self._removed.clear()
@@ -493,7 +520,7 @@ class SceneMemory:
                 notes = sorted(self._notices.values(), key=lambda note: not (
                     isinstance(note, dict) and (note.get("closure") == "unconfirmed"
                                                 or note.get("status") == "contradicted"
-                                                or "recovery" in note)
+                                                or "recovery" in note or "grasp_loss_on" in note)
                 ))
                 report["updates"] = notes[:3]
             return report
@@ -1564,11 +1591,17 @@ class SceneMemory:
         else:
             self._notices.pop(key, None)
 
-    def _start_grasp(self, changes, arm, oid, mid, holding, opening):
+    def _start_grasp(self, changes, arm, oid, mid, holding, opening, pickup=None):
         """Publish one grasp cycle. Physical payload geometry is managed by the host."""
         self._cycle += 1
         hold = dict(entity=oid, cycle=self._cycle, mid=mid, status="assumed",
                     start=self.step, closure_stop=holding is True)
+        if self.lite_mode and oid and holding is True:
+            if pickup:
+                hold["pickup"] = pickup
+            key = "last_grasp_loss/" + oid
+            if key in self._facts:
+                changes[key] = None  # Older snapshots still contain the previous attempt.
         self._holds[arm] = hold
         changes["holds/" + arm] = hold.copy()
         self._operation(changes, arm, hold, "grasp", opening=opening, holding=holding)
@@ -1609,6 +1642,7 @@ class SceneMemory:
             return
         self._end_edits()
         self.physical_epoch += 1
+        self._reported_issues.clear()
         self._notices.pop("grasp_search", None)
         decision = (
             self._decisions[-1]
@@ -1657,6 +1691,14 @@ class SceneMemory:
             full = isinstance(opening, int | float) and opening >= 0.97
             previous = self._facts.get("operation/" + arm)
             interrupted = s.get("blocked") or s.get("truncated") or s.get("reached") is False
+            entry = self._entry_pose.pop(arm, None) if recheck else None
+            if (self.lite_mode and oid and not prior_hold and not handoff and not s.get("slide")
+                    and record.ok and s.get("reached") is True and not interrupted and not alerts
+                    and "xyz" in spec and spec.get("gripper") != 1 and contact.get("body") == "gripper"
+                    and record.env_steps and not out.get("blocked")):
+                # A command gives intent. Keep it distinct from measured TCP and gap at closure.
+                pose = {k: spec[k] for k in ("pitch", "yaw", "roll", "path") if k in spec}
+                self._entry_pose[arm] = (oid, dict(entry_command=pose, entry_gap_mm=out.get("gap_mm")))
             # The next Python cell can check and close together. Send the reminder
             # with the completed entry, without carrying contact into any command.
             if (self.catalog and oid and record.tool in ("move_pose", "move_both") and record.ok
@@ -1691,7 +1733,15 @@ class SceneMemory:
                     if (prior_hold and prior_hold.get("closure_stop") and not prior_hold.get("identity_uncertain")
                             and holding is True and arm not in alerts and "xyz" not in spec and not full):
                         oid = prior_hold["entity"]
-                self._start_grasp(changes, arm, oid, hand_mid, holding, opening)
+                pickup = {}
+                if self.lite_mode and oid and holding is True:
+                    if entry and entry[0] == oid and not handoff and "xyz" not in spec:
+                        pickup.update(entry[1])
+                    if "gap_mm" in out:
+                        pickup["close_gap_mm"] = out["gap_mm"]
+                    if tcp := _vec(out.get("tcp_xyz")):
+                        pickup["close_tcp_m"] = tcp
+                self._start_grasp(changes, arm, oid, hand_mid, holding, opening, pickup)
                 if (self.catalog and holding is True and (out.get("gap_mm") or 0) > 0
                         and not prior_hold and not interrupted
                         and not handoff and arm not in alerts and oid and name in self.boxes
@@ -1746,6 +1796,16 @@ class SceneMemory:
                                        reason=alert.get("kind") or cause),
                                   arm=arm, cycle=hold["cycle"])
                     if lost:
+                        loss = dict(entity=hold["entity"], arm=arm, cycle=hold["cycle"], mid=hold["mid"],
+                                    step=self.step, reason="gap_collapse", gap_mm=alert["gap_mm"],
+                                    before_loss_gap_mm=alert["initial_gap_mm"],
+                                    **hold.get("pickup", {}))
+                        changes["last_grasp_loss/" + hold["entity"]] = loss
+                        self._notices[arm].update(
+                            lost_pick=loss,
+                            next="Loss applies to this pickup only. Consider another contact or approach "
+                                 "and check that the object follows a short lift.",
+                        )
                         self._notices[arm]["recovery"] = (
                             "Only if a current delivered view shows empty jaws and the separate object, "
                             f"report robo.observe({hold['entity']!r}, evidence=cam, visibility='visible', "

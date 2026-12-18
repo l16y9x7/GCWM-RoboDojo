@@ -508,6 +508,14 @@ class ArmToolkit:
             result = {"motion_pause": self.robo._ledger.motion_pause, **result}
             self._image_return_override = None
         if self.feedback == "pure":
+            if (getattr(self.robo, "_lite_mode", False) and not getattr(self.robo, "_fit_hint_sent", True)
+                    and "episode_finished" not in result and any(
+                        r.ok and (r.tool == "held_tip" or (r.tool == "scene" and r.kwargs.get("op") == "payload"))
+                        for r in records)):
+                from .rigid_fit import HINT
+
+                result["fit_hint"] = HINT
+                self.robo._fit_hint_sent = True
             # A measured approach can be followed by a close in the same cell.
             # Keep its advice visible even when the caller did not print it.
             warnings = {}
@@ -878,6 +886,9 @@ class ArmToolkit:
             memory = extra.setdefault("scene_memory", dict(snapshot_id=self.robo._ledger.memory.version))
             memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
         extra["stdout"] = _trim(stdout.getvalue())
+        if (search and search.fit_note and getattr(self.robo, "_lite_mode", False)
+                and search.fit_note not in extra["stdout"] and "episode_finished" not in extra):
+            extra["fit_note"] = search.fit_note
         if (getattr(self.robo, "_lite_mode", False) and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra and self.robo._ledger.cell_endpoint is None):
             from .preview_diagnosis import summarize

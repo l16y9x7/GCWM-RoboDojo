@@ -65,6 +65,7 @@ class PreviewSearch:
         self.slide_goal = None
         self.slide_setup = None
         self.slide_pause = None
+        self.fit_note = None
 
     def note_scope(self, scope, results):
         """Only a single identifiable goal with no usable route counts as stalled."""

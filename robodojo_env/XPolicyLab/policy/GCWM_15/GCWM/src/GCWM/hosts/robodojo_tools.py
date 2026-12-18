@@ -1006,6 +1006,16 @@ def _grasp_note(result, arm, warning):
         result["grasp_warnings"] = {arm: warning}
 
 
+def _tip_trial(primitives, arm, specs, end, spans, scene, contact):
+    """Only the entry path and the in-place closing sweep are geometric claims."""
+    if not specs["right" if arm == "left" else "left"].get("hold") or specs[arm].get("_entry_refusal"):
+        return False
+    # The approach already passed the paired path and collision checks. Only
+    # the endpoint closing sweep is new. Never advance the route projection.
+    closure = {**spans, arm: (0., max(spans[arm]))}
+    return not _path_issue(primitives, end, end, closure, scene=scene, contact=contact, progress=(1., 1.))
+
+
 def _segment_warnings(report, row, segment):
     for arm, note in row.get("grasp_warnings", {}).items():
         warnings = report.setdefault("grasp_warnings", {})
@@ -1821,6 +1831,13 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         if issue:
             result = refused(issue, f"{a} grasp: ")
             if info:
+                if ("tip_margin_mm" in info and not misses and not handoff and a not in loads
+                        and a not in getattr(grip_state, "_uncertain_grips", {})
+                        and _tip_trial(primitives, a, specs, targets[-1], planned_spans, scene, contact)):
+                    info["fingertip_trial"] = (
+                        "Entry and closing sweep clear. If stable entry is blocked, re-preview "
+                        "grasp=dict(..., fingertip=True). Visually confirm both pads via grasp_check "
+                        "before closing, then test lift.")
                 result["grasp_constraints"] = dict(arm=a, **info)
             return result
         if warning:

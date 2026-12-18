@@ -118,7 +118,8 @@ def _failure_groups(failures):
             example["reason"] = item["reason"]
         shared["reason"] = reason
         # Initial contact and later contact have distinct prerequisites.
-        key = (_key(shared) or object(), bool(step), bool(contact), example.get("contact_note"))
+        key = (_key(shared) or object(), bool(step), bool(contact), example.get("contact_note"),
+               bool(grasp.get("fingertip_trial")))
         if key not in groups:
             group = groups[key] = dict(indices=[], **shared)
             if step:

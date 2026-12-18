@@ -1121,10 +1121,14 @@ class RobodojoRobot(RobotBase):
         Check reason on refusal. joint_targets and paired_targets exclude settling
         and retries. Read result["final_joints"] explicitly for the joint vectors.
         """
+        return self._preview_pair(left, right, contact=contact)
+
+    def _preview_pair(self, left, right, *, contact=None, check_endpoint=None):
         specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
         if contact is not None:
             specs["contact"] = contact
-        return self._preview_paths("preview_both", specs, [[{"left": left, "right": right}]])
+        return self._preview_paths("preview_both", specs, [[{"left": left, "right": right}]],
+                                   check_endpoint=check_endpoint)
 
     def preview_focus(self, target: str, purpose: str) -> None:
         """Label subsequent previews within the current milestone, e.g. object and intended contact."""
@@ -1236,30 +1240,32 @@ class RobodojoRobot(RobotBase):
                 self._ledger, record or SimpleNamespace(tool=tool, index=None), result)
         return result
 
-    def _checked_preview(self, tool, kwargs):
+    def _checked_preview(self, tool, kwargs, check_endpoint=None):
         # The host's geometric result can still be vetoed by the RGB layer.
-        if not self._ledger.audit:
-            return self._readonly(tool, kwargs)
-        start = len(self._ledger)
+        start = len(self._ledger) if self._ledger.audit else None
         try:
             result = self._readonly(tool, kwargs)
+            # Record one consistent verdict in the journal, search and history.
+            if check_endpoint and result.get("feasible") and result.get("predicted_reached"):
+                result = check_endpoint(result)
         except Exception as exc:
             self._audit_preview(tool, dict(feasible=False, predicted_reached=False, reason=str(exc)), start)
             raise
         return self._audit_preview(tool, result, start)
 
-    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True):
+    def _preview_paths(self, tool, kwargs, submitted=None, *, skill=None, search_candidates=True,
+                       check_endpoint=None):
         search = self._ledger.preview_search if search_candidates else None
         since = len(self._ledger) if search is not None else None
         layout = "layout" in kwargs
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
         if search is None:
-            result = self._checked_preview(tool, kwargs)
+            result = self._checked_preview(tool, kwargs, check_endpoint)
         else:
             search.before(len(routes), layout=layout)
             started = time.monotonic()
             try:
-                result = self._checked_preview(tool, kwargs)
+                result = self._checked_preview(tool, kwargs, check_endpoint)
             finally:
                 search.seconds += time.monotonic() - started
         if layout:
