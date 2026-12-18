@@ -37,7 +37,7 @@ class Replay:
         self.final = {}
         self.policy_key = secrets.token_hex(16)
         self.result_key = secrets.token_hex(16)
-        self.targets = []
+        self.feedback = []
         self.initial_images = {}
 
     def receive(self, body):
@@ -71,8 +71,11 @@ class Replay:
             for suffix, n in (("arm_joint_state", 6), ("ee_pose", 7), ("ee_joint_state", 1)):
                 assert len(state[side + "_" + suffix]) == n
             key = side + "_ee_joint_state"
-            if self.frames:
-                self.targets.append(abs(state[key][0] - self.actions[self.frames - 1][key][0]))
+            assert 0 <= state[key][0] <= 1
+        if self.frames:
+            self.feedback.append({
+                key: values[0] for key, values in state.items() if key.endswith("_ee_joint_state")
+            })
         self.frames += 1
         return {"sequence": seq, "accepted": True}
 
@@ -177,6 +180,45 @@ def free_mib(gpu):
     )
 
 
+def check_trace(directory, replay, wire_only):
+    """Check all commands and both feedback channels against their respective sources."""
+    records = json.loads((directory / "actions.json").read_text())
+    assert len(records) == len(replay.feedback) == len(replay.actions)
+    if not wire_only:
+        lines = (directory / "probe_targets.jsonl").read_text().splitlines()
+        targets = [json.loads(line) for line in lines]
+        assert len(targets) == len(records)
+    distances, errors = [], []
+    for step, (item, action, observed) in enumerate(
+        zip(records, replay.actions, replay.feedback), 1
+    ):
+        assert item["step"] == step and item["status"] == "executed", step
+        assert item["action"] == action, ("command changed", step)
+        if wire_only:
+            # The synthetic worker echoes its input without a physics controller.
+            committed = {key: action[key][0] for key in observed}
+        else:
+            target = targets[step - 1]
+            assert target["step"] == step
+            committed = target["targets"]
+        assert set(committed) == set(observed) == {"left_ee_joint_state", "right_ee_joint_state"}
+        for key, value in observed.items():
+            assert 0 <= value <= 1 and 0 <= committed[key] <= 1
+            error = abs(value - committed[key])
+            assert error < 1e-5, ("feedback mismatch", step, key, error)
+            errors.append(error)
+            distances.append((abs(value - action[key][0]), step, key))
+    peak, at, hand = max(distances)
+    return dict(
+        commands_verified=len(records),
+        feedback_verified=len(errors),
+        max_feedback_error=max(errors),
+        max_gripper_difference=peak,
+        largest_command_difference_at=[at, hand],
+        limited_values=sum(d >= 1e-5 for d, _, _ in distances),
+    )
+
+
 def run(a, replay):
     trace_dir = a.output.resolve()
     trace_dir.mkdir(mode=0o700, exist_ok=False)
@@ -188,22 +230,23 @@ def run(a, replay):
         "cb-replay", gpu, trace_dir / "db.sqlite3", trace_dir / "results", enabled=True
     )
     backend = DockerBackend(cfg)
-    if a.wire_only:
-        build = backend.beyond.command
+    build = backend.beyond.command
 
-        def cpu_command(*args):
-            argv = build(*args)
-            index = argv.index("--gpus")
-            worker = Path(__file__).resolve().with_name("loopback_worker.py")
-            argv[index : index + 2] = [
-                "--mount",
-                f"type=bind,src={worker},dst=/wire_check.py,readonly",
-            ]
-            assert argv[-1] == "/beyond/platform_worker.py"
-            argv[-1] = "/wire_check.py"
-            return argv
+    def probe_command(*args):
+        argv = build(*args)
+        index = argv.index("--gpus")
+        filename = "loopback_worker.py" if a.wire_only else "probe_controller.py"
+        worker = Path(__file__).resolve().with_name(filename)
+        # Retain GPU access for real physics. Only the synthetic worker is CPU-only.
+        argv[index : index + (2 if a.wire_only else 0)] = [
+            "--mount",
+            f"type=bind,src={worker},dst=/probe_worker.py,readonly",
+        ]
+        assert argv[-1] == "/beyond/platform_worker.py"
+        argv[-1] = "/probe_worker.py"
+        return argv
 
-        backend.beyond.command = cpu_command
+    backend.beyond.command = probe_command
     # Do not adopt, refresh or stop existing workers when replaying on an isolated DB.
     backend.residents.watch_existing = lambda: None
     backend.scene_layouts = lambda _: []
@@ -282,7 +325,6 @@ def run(a, replay):
         events=counts,
         frames=replay.frames,
         first_frames=replay.initial_images,
-        max_gripper_difference=max(replay.targets, default=None),
         actions=replay.sent,
         polls=replay.polls,
         videos=replay.videos,
@@ -296,7 +338,9 @@ def run(a, replay):
     assert not replay.errors and check["cleaned"]
     assert report["status"] == ("failed" if a.early else "succeeded"), report.get("reason")
     assert report["success"] is (not a.early)
-    assert max(replay.targets) < 1e-5
+    summary["trace"] = check_trace(directory, replay, a.wire_only)
+    (trace_dir / "probe.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary["trace"]), flush=True)
     assert report["executed_action_steps"] == replay.frames - 1 == len(replay.actions)
     assert replay.report["result"]["status"] == report["status"] == replay.end["status"]
     assert replay.final["videos"]["video_status"] == "complete" and len(replay.videos) == 3

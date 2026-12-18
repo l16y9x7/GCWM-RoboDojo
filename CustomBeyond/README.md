@@ -28,3 +28,18 @@
 * [浏览器检查](../console/tests/beyond_browser_smoke.cjs) 会拦截写请求。
 * [执行协议验证](tests/probe_platform.py) 使用独立数据目录、回环策略与结果端。传入 `--wire-only` 只检查通信，不启动 Isaac。
 * [常驻工作器测试](../CustomBenchmark/tests/test_shared_docker.py) 和 [评分测试](../CustomBenchmark/tests/test_memory_packing_tasks.py) 分别覆盖旧容器复用、发布校验、翻转等价与反例。
+
+### 2026-12-18 UTC 回放校验记录
+
+双臂运载的独立回放发现，X5 夹爪控制器会限制单个物理步的目标位移。大幅开合时，策略的输入指令与控制器提交给关节的目标可能不同。回放验证分别检查两份数据。
+
+1. 执行记录中的全量关节动作逐步匹配输入轨迹，核对所有步号与执行状态。
+2. [独立回放探针](tests/probe_controller.py) 读取 X5 控制器提交的目标，将其按开度与方向归一化，再与策略收到的左右爪反馈逐帧相对照。容许误差仍为 `1e-5`。探针仅挂载到独立测试实例，不向策略添加字段。通信测试仍要求夹爪指令原样回传。
+
+一次真实物理回放走完 277 步，共 278 帧，得 100 分。全部动作一致，554 个反馈值与控制器目标间的最大误差为 0，其中 12 个反馈值与输入指令存在差异。结果仅代表该条参考轨迹。可用 [6 个离线用例](tests/test_probe_platform.py) 检查错发指令、反馈丢失或错位等异常。
+
+从仓库根目录执行，使用 Python 3 且已安装 NumPy。
+
+```sh
+PYTHONPATH=CustomBenchmark/src python -B -m unittest discover -s CustomBeyond/tests -p 'test_probe_platform.py'
+```
