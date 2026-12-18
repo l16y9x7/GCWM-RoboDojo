@@ -956,7 +956,7 @@ def run_openai_agent(
                 }
             if tool["function"]["name"] == "give_up":
                 tool["function"]["description"] = (
-                    "Stop early when the task is unattainable. Both arms must return home safely."
+                    "Stop an unattainable task. This tool automatically attempts a checked return home for both arms."
                 )
     transcript = _Transcript(
         out_dir, history_image_cameras=history_image_cameras,

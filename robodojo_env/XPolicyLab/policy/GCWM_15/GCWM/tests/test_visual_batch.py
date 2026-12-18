@@ -33,12 +33,16 @@ def test_visual_batch_preserves_order_and_isolates_bad_points(world, tmp_path):
     assert rows[2]["evidence_id"] is None and rows[1]["evidence_id"] is None
     assert np.max(rows[0]["error_px"]) < 1e-6
     assert rows[3]["gap_m"] == pytest.approx(.024)
+    assert rows[3]["evidence_id"] and "measurement_id" not in rows[3]
     assert rows[4]["candidates"] is not None
     assert len(robot._show_requests) == before + 1 + int(bool(rows[4]["candidates"]))
     assert rows[0]["overlay"]["cam_head"] == [0, 1]
     assert rows[3]["overlay"] == rows[0]["overlay"]
     assert not any(record.tool == "approach_gap" for record in robot._ledger.records)
     assert not robot._held_points and scene.step_count == start
+    current = robot.approach_gap(v, args["direction"], step=step)
+    assert current["gap_m"] == pytest.approx(rows[3]["gap_m"])
+    assert type(current["measurement_id"]) is int and scene.step_count == start
 
 
 def test_bad_correspondence_never_shifts_its_neighbors(world, tmp_path):

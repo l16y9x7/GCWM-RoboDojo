@@ -21,6 +21,7 @@ def _actor(turns, feedback):
         assert body["model"] == "actor"
         tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
         assert "approval" not in tools["give_up"]["description"]
+        assert "automatically attempts a checked return home" in tools["give_up"]["description"]
         feedback[:] = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
         name, args = next(calls)
         message = {"content": "", "tool_calls": [{

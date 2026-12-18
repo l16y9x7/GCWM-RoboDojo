@@ -1,14 +1,17 @@
 """Exercise the argument snippets in the actual Lite guide without moving the robot."""
 
 import ast
+import importlib
 import inspect
 import re
 
 import pytest
 
-from GCWM.lite_prompt import API_COMMENTS
+from GCWM.lite_prompt import API_COMMENTS, MOTION, ROLE
 from GCWM.robots import get_adapter
+from GCWM.scene_memory import SceneMemory
 
+from .test_harness import episode_harness  # noqa: F401
 from .test_robodojo_colour import _insertion_views, _measured_insert_case
 from .test_robodojo_colour import world as _world
 from .test_transport_preview import _plan
@@ -21,6 +24,37 @@ world = _world
 def _example(method):
     args, = re.findall(r"`([^`]+)`", API_COMMENTS[method])
     return f"robo.{method}({args})"
+
+
+def test_lite_plan_examples_reopen_only_disturbed_outcomes(episode_harness):  # noqa: F811
+    scene = SceneMemory()
+    scene.lite_mode = True
+    ids = scene.declare(["part", "support"])
+    importlib.import_module("harness.events").bind(
+        lambda kind, _: {"verdict": "approved"} if kind == "milestone.accept" else None, scene=scene)
+    plan, verify = episode_harness.Plan(), episode_harness.Verify()
+    mid = plan.add_milestone(target="initial", refs=[ids["part"]])["id"]
+    other = plan.add_milestone(target="unrelated", refs=[ids["support"]])["id"]
+    plan.set_next(mid)
+    env = dict(plan=plan, verify=verify, mid=mid, obj=ids["part"], dest=ids["support"],
+               text="supported", why="new support", r={"reached": True})
+
+    def run(method):
+        expression, = re.findall(rf"^({re.escape(method)}\(.*?\))", ROLE, re.M)
+        return eval(expression, env)
+
+    run("plan.set_goal")
+    state = run("plan.show")
+    assert state["goal"] == "supported" and state["next_id"] == mid
+    assert run("plan.revise")["changes"]["target"] == "supported"
+    assert run("plan.mark")["status"] == "active"
+    assert run("verify.check_result")["plan_status"] == "active"
+    assert run("verify.recent")[-1]["kind"] == "primitive_result"
+    assert verify.check(mid, ok=True, evidence="resting on support")["accepted"]
+    assert verify.check(other, ok=True, evidence="clear")["accepted"]
+    assert run("plan.recheck")["reopened"] == [mid]
+    assert plan.show()["next_id"] == mid
+    assert [m["status"] for m in plan.show(compact=True)] == ["active", "completed"]
 
 
 @pytest.mark.parametrize("method", [
@@ -59,10 +93,21 @@ def test_lite_transport_example_checks_release_and_retreat(station, arm):
     robo, _, scene = station
     robo._lite_mode = True
     plan = _plan(robo, arm)
-    env = dict(robo=robo, name=plan["name"], arm=arm, closed_mm=plan["gap_mm"],
-               pre=plan["approach"][0], entry=plan["approach"][1], back=plan["retreat"][0])
-    env["lift"], env["via"], env["place"] = plan["carry"]
-    preview = eval(_example("preview_transport"), env)
+    helper, = re.findall(r"`(def seg\(.*?)`", MOTION)
+    if arm == "left":
+        helper = helper.replace("left=dict(hold=True), right=p", "right=dict(hold=True), left=p")
+    env = dict(robo=robo, name=plan["name"], arm=arm, closed_mm=plan["gap_mm"])
+    exec(helper, env)
+    example = _example("preview_transport")
+    # Start with raw single-hand poses. Only the intended contacts in the
+    # fixture need extra segment-level keywords beyond the guide example.
+    steps = [*plan["approach"], *plan["carry"], plan["retreat"][0]]
+    for key, step in zip(("pre", "entry", "lift", "via", "place", "back"), steps, strict=True):
+        env[key] = step[arm]
+        if "contact" in step:
+            env[f"{key}_contact"] = step["contact"]
+            example = example.replace(f"seg({key})", f"seg({key}, contact={key}_contact)")
+    preview = eval(example, env)
     assert preview["feasible"] and preview["predicted_reached"]
     assert [s["stage"] for s in preview["stages"]][-2:] == ["release", "retreat"]
     assert scene.step_count == 0

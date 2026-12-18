@@ -50,6 +50,23 @@ def test_lite_comments_match_every_live_method_and_property():
     assert sum("  # " in line for line in api) == len(signatures)
 
 
+def test_lite_short_guide_keeps_camera_values_and_query_scope():
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    assert "step=0 initial" in guide and "help is disabled" in guide
+    for name, terms in {
+        "observe": ("camera name only", '"visible"', '"partial"', '"hidden"'),
+        "objects": ("aliases={label:existing_id}",),
+        "segment": (".centroid", ".area_px", "no mask"),
+        "edges": ("vertical", "horizontal"),
+        "contours": ("ellipse", "rectangle"),
+        "inspect_views": ("step=s",),
+        "preview_history": ("current focus", "spans milestones"),
+        "preview_layouts": ("'left'", "'right'", "'both'"),
+        "home": ("avoid=[(min_xyz,max_xyz)]",),
+    }.items():
+        assert all(term in API_COMMENTS[name] for term in terms), name
+
+
 def test_lite_skills_distinguish_compositions_from_callable_methods():
     cls = get_adapter("robodojo_xpl_rgb").robot_cls
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
@@ -83,7 +100,8 @@ def test_lite_distinguishes_geometry_from_grasp_and_stationary_commands():
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
     assert "widest span" in guide and "per side" in guide
     assert "Geometry only" in API_COMMENTS["preview_transport"]
-    assert "Confirm the grip after closing" in API_COMMENTS["grasp_check"]
+    assert "post_close is read-only" in API_COMMENTS["grasp_check"]
+    assert "test lift" in API_COMMENTS["grasp_check"]
     assert "dict(hold=True)" in API_COMMENTS["move_both"]
     assert "gripper=robo.OPEN" in API_COMMENTS["set_gripper"]
     assert "1–4 routes of 1–4 segments" in API_COMMENTS["preview_routes"]
@@ -139,6 +157,8 @@ def test_lite_chains_only_interchangeable_free_space_moves():
     assert "feasible and predicted_reached in the same cell" in motion
     assert "Stop before contact" in motion and "slip" in motion
     assert "End the cell when you need new images" in motion
+    assert "preview_both loops" in motion and "robo.solve_moves(options,execute=True)" in motion
+    assert "selected_index (0-based)" in API_COMMENTS["solve_moves"]
     assert "selected_index" in API_COMMENTS["preview_routes"]
     assert "next_move" in API_COMMENTS["preview_routes"]
     assert "fresh RGB" in SKILLS and "stability before retreat" in SKILLS
