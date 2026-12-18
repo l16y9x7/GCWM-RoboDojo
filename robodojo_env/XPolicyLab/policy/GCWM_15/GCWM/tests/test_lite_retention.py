@@ -125,6 +125,102 @@ def test_recovered_hand_still_checks_collision_before_opening(tmp_path):
     assert scene.step_count == before
 
 
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("clear_first", [False, True])
+def test_lite_loss_survives_settling_until_fresh_separation(tmp_path, arm, clear_first):
+    robot, scene = _loss(tmp_path, arm)
+    if clear_first:
+        robot.clear_payload(arm)
+    robot.wait(10)
+    with pytest.raises(ValueError, match="delivered"):
+        _separated(robot, arm)
+    step = robot.state().step
+    robot._backend._capture.on_delivery([dict(step=step, images={"cam_head": None})])()
+    assert _separated(robot, arm, uncertain=True)["recovery"] == "uncertain"
+    assert _separated(robot, arm)["confirmed_empty"] == arm
+    if not clear_first:
+        robot.clear_payload(arm)
+    assert arm not in robot._loaded_arms()
+    assert arm not in robot._ledger.memory._holds
+    assert _separated(robot, arm)["recovery"] == "cleared"
+    robot._positioned[arm] = None  # Carry stopped short when the grip collapsed.
+    assert robot.contact_check(arm, "release")["status"] == "uncertain"
+    assert arm not in robot._precision_release_arms
+    robot.wait(1)
+    assert robot.set_gripper(arm, robot.OPEN).opening > .97
+    with pytest.raises(GraspEvidenceRequired):
+        robot.set_gripper(arm, robot.CLOSE)
+
+
+def test_repeated_separation_cannot_clear_a_new_payload(tmp_path):
+    robot, _ = _loss(tmp_path)
+    assert _separated(robot)["confirmed_empty"] == "right"
+    robot.clear_payload("right")
+    assert _separated(robot)["recovery"] == "cleared"
+    robot.payload("right", [.04] * 3)
+    assert _separated(robot)["recovery"] == "uncertain"
+    robot.clear_payload("right")
+    assert _separated(robot)["recovery"] == "uncertain"
+
+
+def test_fresh_separation_can_renew_expired_confirmation_before_cleanup(tmp_path):
+    robot, _ = _loss(tmp_path)
+    assert _separated(robot)["confirmed_empty"] == "right"
+    robot.wait(1)
+    robot.clear_payload("right")
+    assert "right" in robot._precision_release_arms
+    step = robot.state().step
+    robot._backend._capture.on_delivery([dict(step=step, images={"cam_head": None})])()
+    assert _separated(robot)["confirmed_empty"] == "right"
+    assert robot.set_gripper("right", robot.OPEN).opening > .97
+
+
+@pytest.mark.parametrize("case", [
+    "later_payload", "gap_rebounded", "no_feedback", "fresh_grasp", "new_alarm",
+    "handoff", "new_setpoint", "pending_fit", "unknown_motion", "collision",
+])
+def test_lite_delayed_loss_does_not_skip_intervening_evidence(tmp_path, case):
+    robot, scene = _loss(tmp_path)
+    if case == "later_payload":
+        robot.payload("right", [.04] * 3)
+        robot.clear_payload("right")
+    robot.wait(1)
+    last = next(r for r in reversed(robot._ledger.records) if r.stateful)
+    if case == "gap_rebounded":
+        last.summary["arms"]["right"]["gap_mm"] = .8
+    elif case == "no_feedback":
+        del last.summary["arms"]["right"]["gap_mm"]
+    elif case == "fresh_grasp":
+        robot._ledger.memory._holds["right"]["cycle"] += 1
+    elif case == "new_alarm":
+        last.summary["grasp_alerts"] = {"right": dict(kind="visual_shift")}
+    elif case == "handoff":
+        last.kwargs["handoff"] = dict(stage="close", receiver="left")
+    elif case == "new_setpoint":
+        last.tool = "move_both"
+        last.kwargs["right"] = dict(gripper=robot.CLOSE)
+    elif case == "pending_fit":
+        robot._fit_grasps.add("right")
+    elif case == "unknown_motion":
+        last.ok = False
+    robot.wait(1)
+    step = robot.state().step
+    robot._backend._capture.on_delivery([dict(step=step, images={"cam_head": None})])()
+    result = _separated(robot)
+    robot.clear_payload("right")
+    before = scene.step_count
+    if case == "collision":
+        assert result["confirmed_empty"] == "right"
+        robot.protect("other", robot.state().right.tcp_pos, [.08] * 3)
+        with pytest.raises(ToolError, match="other"):
+            robot.set_gripper("right", robot.OPEN)
+    else:
+        assert result["recovery"] == "uncertain"
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+    assert scene.step_count == before
+
+
 @pytest.mark.parametrize("shifts,alarm", [
     ((4, 6, 8), True), ((4, 6, 6), False), ((4, -6, 8), False),
     ((4, 4, 8), False), ((4, 0, 8), False), ((4, 6, 0), False),

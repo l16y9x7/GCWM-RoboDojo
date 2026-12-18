@@ -508,14 +508,12 @@ class ArmToolkit:
             result = {"motion_pause": self.robo._ledger.motion_pause, **result}
             self._image_return_override = None
         if self.feedback == "pure":
-            if (getattr(self.robo, "_lite_mode", False) and not getattr(self.robo, "_fit_hint_sent", True)
-                    and "episode_finished" not in result and any(
-                        r.ok and (r.tool == "held_tip" or (r.tool == "scene" and r.kwargs.get("op") == "payload"))
-                        for r in records)):
-                from .rigid_fit import HINT
+            if (getattr(self.robo, "_lite_mode", False) and not moved
+                    and not result.keys() & {"episode_finished", "exception", "motion_pause", "preview_search"}):
+                from .rigid_fit import fit_advice
 
-                result["fit_hint"] = HINT
-                self.robo._fit_hint_sent = True
+                if hint := fit_advice(self.robo, records):
+                    result.update(hint)
             # A measured approach can be followed by a close in the same cell.
             # Keep its advice visible even when the caller did not print it.
             warnings = {}

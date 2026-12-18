@@ -6,15 +6,137 @@ from itertools import chain
 
 import numpy as np
 
+from .gripper import joint_gap_mm
 from .hosts import robodojo_kinematics as kin
 from .hosts.robodojo_tools import batch_ik
-from .robodojo import _arm, _floats
+from .preview_search import preview_passed
+from .robodojo import _arm, _floats, _side_args
 
 
-HINT = ("Rigid alignment before contact: robo.solve_moves([dict(arm=arm, step=measurement_step, "
-        "fit=[(held_xyz, goal_xyz), ...])]). World m, 1 point keeps wrist, 2 align a line, "
-        "3 noncollinear fix pose. Optional edge_lift=outward_xyz on 2 points allows one end higher "
-        "for approach only. Inspect next_move and remeasure before insert.")
+def lateral_draft(args, result):
+    """Only the submitted single-tip hypothesis, at unchanged axial clearance."""
+    depth = result.get("estimated_depth")
+    lateral = result.get("lateral_error")
+    if (result.get("feasible") is not False or result.get("blocked") or result.get("truncated")
+            or result.get("steps_used") != 0 or depth is None or depth >= 0
+            or lateral is None or not math.isfinite(lateral) or lateral <= args["tolerance"]
+            or result.get("estimated_tip_xyz") is None):
+        return None
+    tip = np.asarray(result["estimated_tip_xyz"], float)
+    goal = np.asarray(args["entry_xyz"]) + depth * np.asarray(args["direction"])
+    if tip.shape != (3,) or not np.isfinite([tip, goal]).all():
+        return None
+    return dict(arm=args["arm"], fit=[(tip.round(8).tolist(), goal.round(8).tolist())],
+                tolerance=float(args["tolerance"]))
+
+
+def checked_correction(robot, draft, step, *, checked=None):
+    """Offer the exact checked command. Never dispatch or label a correction as insertion."""
+    state = robot._last_state
+    arm = draft["arm"]
+    hold = robot._ledger.memory._holds.get(arm)
+    tip = robot._held_points.get(arm)
+    if (state is None or state.step != step or arm in robot._slipped_grasps
+            or arm in robot._disputed_holds or arm in robot._pending_open
+            or (tip and tip.recheck)
+            or (hold and hold["status"] != "assumed")):
+        return
+    try:
+        command, local, target, residual, tol, noise, _ = next(_options(state, **draft, step=step))
+        if residual + noise > tol:
+            return
+        if checked is None:
+            # Private, read-only probe. Keep the actor's failed
+            # insert verdict, preview history and route selection intact.
+            specs = {a: _side_args(a, command[a]) for a in robot.ARMS}
+            report = robot._checked_preview("preview_both", specs)
+        else:
+            command, report = checked
+        if (not preview_passed(report) or report.get("blocked") or report.get("truncated")
+                or report.get("action_allowed") is False):
+            return
+        metrics = {}
+        _endpoint(arm, local, target, tol, metrics, report)
+        if metrics and metrics["drift"] + noise <= tol:
+            return dict(next_move=deepcopy(command), step=step, geometry_only=True,
+                        max_error_mm=round(1000 * metrics["drift"], 3))
+    except (RuntimeError, ValueError, TypeError, KeyError, np.linalg.LinAlgError):
+        # An optional probe must never turn a valid tool return into an exception.
+        return
+
+
+def measured_correction(robot, arm, measurements, axis, tolerance, *, checked=None):
+    """Only explicit, independently identified pairs in free space. Keep each axial gap."""
+    from .contact_identity import independently_visible
+
+    step = measurements[0]["step"]
+    fit = []
+    noise = 0.
+    for m in measurements:
+        if (not independently_visible(m) or m["step"] != step
+                or m.get("gap_m", 0.) < 3 * tolerance + m.get("error_m", m["position_error_m"])):
+            return
+        tip = np.asarray(m["tip_xyz"])
+        fit.append((tip, np.asarray(m["surface_xyz"]) - m["gap_m"] * axis))
+        noise = max(noise, m.get("lateral_error_m", m["position_error_m"]))
+    return checked_correction(robot, dict(arm=arm, fit=fit, tolerance=tolerance, error_m=noise),
+                              step, checked=checked)
+
+
+def fit_advice(robot, records):
+    """Offer optional alignment help near a decision, once per cue and grasp."""
+    search = robot._ledger.preview_search
+    if not search or search.fit_note or (not search.fit_draft and len(search.fit_points) < 3):
+        return
+    memory = robot._ledger.memory
+    if len(memory._holds) != 1:
+        return
+    (arm, hold), = memory._holds.items()
+    if hold["status"] == "releasing" or not hold.get("closure_stop"):
+        return
+    review = (hold["status"] != "assumed" or arm in robot._slipped_grasps
+              or arm in robot._disputed_holds)
+    inserts = [r for r in records if r.tool == "preview_insert"]
+    if inserts:
+        draft = search.fit_draft
+        if review or not draft or len(inserts) != 1 or arm != draft["arm"]:
+            return
+        kind = "lateral"
+        if robot._fit_notices.get((arm, kind)) == hold["cycle"]:
+            return
+        tip, goal = draft["fit"][0]
+        delta = np.round(1000 * np.subtract(goal, tip), 3).tolist()
+        candidate = dict(source="estimated tip", lateral_delta_mm=delta, axial_change_mm=0)
+        # Use the same free-space clearance as alignment_action. No additional
+        # contact permission, no axial progress and no pairing of anonymous points.
+        if (not search.fit_probed and search.remaining() > 0 and search.feasible_route is None
+                and (inserts[0].summary.get("estimated_depth") or 0) <= -3 * draft["tolerance"]
+                and (proposal := checked_correction(robot, draft, memory.step))):
+            candidate.update(proposal, next="Optional robo.move_both kwargs. Copy values only at this "
+                             "pose and scene. Recheck alignment before insertion.")
+        else:
+            candidate.update(preview=f"print(robo.solve_moves([{dict(draft, step=memory.step)!r}]))",
+                             next="Check next_move before changing depth. Recheck visible alignment before insertion.")
+        hint = dict(fit_candidate=candidate)
+    else:
+        if arm in robot._insert_corridors:
+            return
+        if review:
+            state = robot._last_state
+            if (state is None or state.step != memory.step
+                    or joint_gap_mm(state.arm(arm).gripper) <= .05):
+                return
+        kind = "marks"
+        hint = dict(fit_hint=dict(
+            needs=("Verify retention first. " if review else "") +
+                  "Match a current held point p to its desired position q (world m). "
+                  "Use consistent points only. Include approach clearance in q.",
+            preview=f"print(robo.solve_moves([dict(arm='{arm}', step={memory.step}, fit=[(p,q)])]))",
+            use="Try fit before hand-computing TCP. One pair preserves attitude. Add a second "
+                "to align edges (optional edge_lift), a third for full pose. Inspect next_move."))
+    if robot._fit_notices.get((arm, kind)) != hold["cycle"]:
+        robot._fit_notices[arm, kind] = hold["cycle"]
+        return hint
 
 
 class _Unresolved(ValueError):
@@ -212,6 +334,9 @@ def solve_fit(robot, candidates, *, execute, milestones):
             try:
                 options = _options(state, **spec)
                 first = next(options)
+                if robot._lite_mode and (hold := robot._ledger.memory._holds.get(arm)):
+                    robot._fit_notices[arm, "marks"] = hold["cycle"]
+                    robot._fit_notices[arm, "lateral"] = hold["cycle"]
             except _Unresolved as exc:
                 result["failure"] = dict(index=index, reason=str(exc))
                 continue

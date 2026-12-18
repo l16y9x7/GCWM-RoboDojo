@@ -66,6 +66,9 @@ class PreviewSearch:
         self.slide_setup = None
         self.slide_pause = None
         self.fit_note = None
+        self.fit_probed = False
+        self.fit_points = set()
+        self.fit_draft = None
 
     def note_scope(self, scope, results):
         """Only a single identifiable goal with no usable route counts as stalled."""
@@ -92,6 +95,8 @@ class PreviewSearch:
         self.withdrawal = None
         self.slide_setup = None
         self.slide_pause = None
+        self.fit_points.clear()
+        self.fit_draft = None
 
     def remaining(self, *, layout=False):
         """Optional alternatives must not take the caller through a search stop."""

@@ -380,7 +380,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._insert_pairs = {}
         self._insert_corridors = {}
         self._insert_options = {}
-        self._fit_hint_sent = False
+        self._fit_notices = {}
         self._changed_insert = {}
         self._seat_probes = {}
         self._seat_disputes = {}
@@ -444,11 +444,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if (self._lite_mode and relation and relation[0] == "separate_from"
                 and relation[1] in ("@left", "@right")):
             arm = relation[1][1:]
+            prior = memory._facts.get("operation/" + arm, {})
             if (changed and visibility == "visible" and not uncertain
                     and self._confirm_empty_stop(arm, report["object_id"])):
                 report.update(confirmed_empty=arm, snapshot_id=memory.version,
                               next="Protect the dropped object. Clear its payload if still registered. "
                                    "Check clearance before opening in place.")
+            elif (prior.get("status") == "lost" and prior.get("entity") == report["object_id"]
+                  and self._released_hand(arm)):
+                # Do not turn a repeated observation into a new support request.
+                report.update(recovery="cleared", next="The previous grasp ended. Check clearance before opening.")
             else:
                 report.update(recovery="uncertain", next="Check the object, grip and support before opening.")
         return report
@@ -531,7 +536,6 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 and isinstance(candidates[0], dict) and "fit" in candidates[0]):
             from .rigid_fit import solve_fit
 
-            self._fit_hint_sent = True
             result = solve_fit(self, candidates, execute=execute, milestones=milestones)
             if search := self._ledger.preview_search:
                 fit = result.get("fit") or {}
@@ -1371,31 +1375,58 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         from .grasp_review import measured_stop_after_grasp
 
         memory = self._ledger.memory
-        hold = memory._holds.get(arm, {})
-        if (not getattr(self, "_joint_feedback", False) or self._truncated or hold.get("entity") != oid
-                or hold.get("status") != "needs_review" or not hold.get("closure_stop")):
+        if not getattr(self, "_joint_feedback", False) or self._truncated:
+            return False
+        # Confirmation removes the graph hold, but opening still requires
+        # clearing the payload. A later frame may renew an expired review.
+        hold = memory._holds.get(arm)
+        prior = hold or memory._facts.get("operation/" + arm, {})
+        if hold:
+            if hold.get("status") != "needs_review" or not hold.get("closure_stop"):
+                return False
+        elif prior.get("status") != "lost" or arm not in self._supporting:
+            return False
+        loss = memory._facts.get("last_grasp_loss/" + oid, {})
+        if prior.get("entity") != oid or loss.get("arm") != arm or loss.get("cycle") != prior["cycle"]:
             return False
         records = (r for r in reversed(self._ledger.records) if r.stateful)
         motion = next(records, None)
         if not motion or motion.summary.get("step") != memory.step:
             return False
+        # A collapse only triggers once. The actor can wait for settling or
+        # move to see the object before reporting separation in a fresh view.
+        while motion.summary.get("step") != loss["step"]:
+            args, summary = motion.kwargs, motion.summary
+            jaw = summary.get("arms", {}).get(arm, {})
+            spec = (args.get(arm) or {}) if motion.tool == "move_both" else (
+                args if args.get("arm") == arm else {})
+            if (not motion.ok or summary.get("truncated") or args.get("handoff")
+                    or spec.get("gripper") or "opening" in spec or jaw.get("gap_mm") != 0
+                    or jaw.get("holding") or arm in (summary.get("grasp_alerts") or {})
+                    or arm in (summary.get("grasp_changes") or {})):
+                return False
+            motion = next(records, None)
+            if motion is None:
+                return False
         alert = (motion.summary.get("grasp_alerts") or {}).get(arm, {})
         if (alert.get("kind") != "gap_collapse" or alert.get("gap_mm") != 0
                 or alert.get("initial_gap_mm", 0) <= 3):
             return False
-        close = next((r for r in records if r.summary.get("step") == hold["start"]), None)
-        return (close is not None and measured_stop_after_grasp(arm, close, motion)
-                and self._record_loss(arm, memory.step))
+        if hold:
+            close = next((r for r in records if r.summary.get("step") == hold["start"]), None)
+            if not close or not measured_stop_after_grasp(arm, close, motion):
+                return False
+        return self._record_loss(arm, memory.step, since=motion)
 
-    def _record_loss(self, arm, step):
+    def _record_loss(self, arm, step, *, since=None):
         """Visual separation agrees with an unloaded mechanical stop."""
         state = self._latest_state()
         if state.step != step or not self._loss_at_stop(arm, state):
             return False
-        # clear_payload may have run later in the same cell before the review.
+        # A payload may have been cleared or replaced between loss and review.
         cleared = False
         for record in reversed(self._ledger.records):
-            if record.stateful:
+            if record is since or (since is None and record.stateful):
                 break
             if record.ok and record.tool == "scene" and record.kwargs.get("arm") == arm:
                 if record.kwargs.get("op") == "payload":
@@ -1450,8 +1481,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         empty = self._empty_returns.get(arm)
         if empty and empty.pre is None and empty.current(state.arm(arm)):
             return True
-        # Use the last actual stroke or measured exit. A new load or closure
+        # Use the last actual stroke, measured exit or confirmed loss. A new load or closure
         # starts a different cycle, even if the fingers still look fully open.
+        operation = self._ledger.memory._facts.get("operation/" + arm, {})
         for record in reversed(self._ledger.records):
             args = record.kwargs
             if (record.tool == "scene" and record.ok and args.get("arm") == arm
@@ -1460,6 +1492,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if not record.env_steps:
                 continue
             if arm in (record.summary.get("verified_exits") or ()):
+                return True
+            if operation.get("status") == "lost" and record.summary.get("step") == operation["step"]:
                 return True
             side = args.get(arm, {}) if record.tool == "move_both" else (
                 args if args.get("arm") == arm else {})
@@ -2039,6 +2073,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         needs its own contact check. Do not change names to resolve a slip.
         """
         arm = _arm(arm)
+        search = self._ledger.preview_search
+        if (search and search.fit_draft and search.fit_draft["arm"] == arm
+                and (views is not None or clear or feature is not None or required_pairs is not None)):
+            # A new reference (even a failed remeasurement) supersedes a queued
+            # correction. Reading the current reference does not change it.
+            search.fit_draft = None
         try:
             if not clear and self._visual_marks.is_row(views):
                 current = self.state().step
@@ -2762,6 +2802,18 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             fit = geometry.triangulate(points)
         if copied:
             fit.update(provenance="projection", projected_views=copied)
+        elif self._lite_mode and (search := self._ledger.preview_search) and len(search.fit_points) < 3:
+            import numpy as np
+
+            # Only a cue that a set of features is available. Their roles are unknown.
+            current = self._ledger.memory.step
+            if any(step in (-1, current) for _, step, _ in cameras):
+                xyz = np.asarray(fit["xyz"]).reshape(-1, 3)
+                good = np.asarray(fit["consistent"]).reshape(-1)
+                for point in xyz[good]:
+                    search.fit_points.add(tuple(point.round(6)))
+                    if len(search.fit_points) >= 3:
+                        break
         return fit
 
     def approach_gap(self, views, direction, *, step: int, pixel_error_px: float = 2.0,
@@ -3125,6 +3177,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if arm in self._alignment:
             return self._insert_stop("Remeasure the tip and entrance in current views before advancing", preview)
         result = self._insert_stroke(args, preview, candidate=candidate)
+        if direct and preview and (search := self._ledger.preview_search):
+            from .rigid_fit import lateral_draft
+
+            search.fit_draft = lateral_draft(args, result)
         if not preview:
             result["truncated"] = bool(result.get("truncated") or self._latest_state().truncated)
         # Verify.check_result otherwise treats reaching the TCP target as task evidence.
@@ -3388,9 +3444,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             return stop("Tip position needs confirmation",
                         dict(alignment="uncertain", next_action="Hold the grasp. Remeasure "
                              "the tip with held_tip in two clear, separated views."))
-        if paired and not pair_check["aligned"]:
-            return stop(pair_check["reason"], pair_check)
-        if phase == "stop":
+        offset = paired and not pair_check["aligned"]
+        if offset:
+            refusal = stop(pair_check["reason"], pair_check)
+            search = self._ledger.preview_search
+            if (not self._lite_mode or not preview or old or registration.recheck
+                    or pair_check["alignment"] != "offset" or not search or search.remaining() <= 0
+                    or search.fit_probed):
+                return refusal
+        elif phase == "stop":
             return stop(action, diagnosis if diagnosis["alignment"] != "aligned" else None)
         wrist = self._latest_state().arm(arm)
         labels = self._insert_pairs.get(arm, ())
@@ -3398,6 +3460,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             wrist, entry, axis, args["tolerance"], m["step"], labels)
         issue = validate_identities(measurements, held["xyz"], entry, axis, args["tolerance"],
                                     previous=prior, same_step=repeated)
+        if offset:
+            # Leave the rejected stroke, its history and all contact permissions unchanged.
+            if not issue:
+                from .rigid_fit import measured_correction
+
+                search.fit_probed = True
+                if proposal := measured_correction(self, arm, measurements, axis, args["tolerance"]):
+                    refusal.update(proposal)
+            return refusal
         if issue:
             self._forget_contact_evidence(arm)
             index = issue.get("pair_index", 0)
@@ -3430,6 +3501,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             pair = {a: pose if a == arm else {"hold": True} for a in self.ARMS}
             specs = {a: _side_args(a, pair[a]) for a in self.ARMS}
             result = self._preview_paths("preview_both", specs, skill="insert", search_candidates=preview)
+            if self._lite_mode and preview and phase == "align" and preview_passed(result):
+                from .rigid_fit import measured_correction
+
+                if proposal := measured_correction(self, arm, measurements, axis, args["tolerance"],
+                                                    checked=(pair, result)):
+                    result.update(proposal)
             if not preview and preview_passed(result):
                 move = self.move_both(**pair)
                 result.update(steps_used=move.steps_used, blocked=move.blocked, truncated=move.truncated,

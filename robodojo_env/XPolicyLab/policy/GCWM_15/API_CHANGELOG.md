@@ -69,6 +69,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.observe(name: str, *, evidence: str, orientation=None, relation=None, visibility=None, changed=False, uncertain=False, step=None) -> dict`
 
+- **2026-12-19 · Lite v126 Bug 修复**　同次抓持夹距实测归零后，允许先等待落稳或移开观察，再用当前可见的同一物体与手爪分离记录确认空手。此前只能识别紧挨告警的一轮。缺帧、夹距回升、再次闭爪、新载荷、交接和冲突反馈均不可沿用旧告警。已清理后再报告同一分离，返回 `recovery="cleared"`。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)、[`test_lite_delayed_loss_does_not_skip_intervening_evidence`](GCWM/tests/test_lite_retention.py)。
+
 - **2026-12-18 · Lite v125 提示**　明确 evidence 只填写相机名，列出 visible、partial、hidden 三种可见性。描述文字仍须与相机名分开。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-17 · Lite v125 精简校验**　关系中未被对象名占用的 `left`、`right` 可指手臂。允许单独报告 `changed=True` 使旧观察失效，不增加抓持或释放证据。见 [`test_lite_observation_shorthand_never_confirms_a_grasp`](GCWM/tests/test_visual_reports.py)。
@@ -158,6 +160,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.solve_moves`
 
 `robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　取消登记首个载荷即提示的时机。按手和抓持周期在多点测量后提示配对，单次直接插入预检明确横向超差时可附已预检的对齐动作。未指定对应关系时不猜配对，不派发运动。见 [`test_fit_hint_only_once_for_lite_payload`](GCWM/tests/test_rigid_fit.py)、[`test_fit_draft_on_external_miss_is_optional_and_tangential`](GCWM/tests/test_rigid_fit.py)。
 
 **2026-12-19 · Lite v126**　两点同时对齐时可能受关节限位或障碍阻挡。仅在允许绕边旋转的接近阶段选填 `edge_lift`，向量垂直于目标连线，指向远离入口的一侧，长度为允许的最大单端抬高量（米）。优先原目标，额外姿态仍需预检。返回 `fit.edge_setup` 时，`max_error_mm` 对应调整后的接近点，`nominal_miss_mm` 对应原目标。见 [`test_edge_choices_preserve_spacing_and_never_advance_past_the_requested_plane`](GCWM/tests/test_rigid_fit.py)、[`test_optional_edge_lift_rechecks_path_and_reports_nominal_error`](GCWM/tests/test_rigid_fit.py)。
 
@@ -493,6 +497,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
 
+- **2026-12-19 · Lite v126 Bug 修复**　确认掉件并清理旧载荷后，空手在原位张开沿用碰撞检查，旧支撑条件不再阻塞。未确认分离、存在有效载荷或障碍时仍按原流程处理，旧闭爪许可不复用。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)、[`test_lite_delayed_loss_does_not_skip_intervening_evidence`](GCWM/tests/test_lite_retention.py)。
+
 - **2026-12-18 · Lite v125 Bug 修复**　已撤离的空手在原地继续部分张开后，可按实测新夹距继续直退。收窄或新抓持不能复用该状态。见 [`test_lite_exit_chain_survives_stationary_widening`](GCWM/tests/test_lite_exit_continuation.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　已完成释放的空爪重复清理后可继续全开。部分松爪、交接或新一轮抓持仍按当前状态检查。闭爪时复算轻微触边并在工具回包提示。见 [`test_lite_completed_release_cleanup_is_idempotent`](GCWM/tests/test_lite_release_flow.py)。
@@ -579,6 +585,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+- **2026-12-19 · Lite v126 Bug 修复**　空手已确认并完成旧载荷清理后，即使继续查询释放证据也不会恢复旧的持物限制。没有测到支撑时复核仍可为 uncertain。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)。
+
 - **2026-12-18 · Lite v125 Bug 修复**　接触标记与预检入口不符时，随当前回包补充入口来源、相机、最近标记的偏差与允许值。相同物理状态、手和入口在引导图送达后去重。投影仅用于定位，不能填作观测。见 [`test_lite_contact_guide_is_advisory_and_deduplicated_on_delivery`](GCWM/tests/test_lite_contact_guide.py)、[`test_lite_contact_guide_does_not_skip_queued_python`](GCWM/tests/test_lite_contact_guide.py)。
 
 - **2026-12-18 · Lite v125**　`edges` 可传入批量测量的具名标点结果。按原相机与步号复核，不从间距推断接触。见 [`test_named_marks_reuse_one_source_without_inferring_contact`](GCWM/tests/test_visual_batch.py)。
@@ -620,6 +628,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.wait`
 
 `robo.wait(steps: int = 1) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　等待期间持续实测零夹距时保留同次掉件证据。等待本身不解除持物保护。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)。
 
 - **2026-12-16 · v125**　持物腕图相对位移连续同向增大时可提早提示抓持复核。保持原有夹距监测，单帧抖动不触发新增判断。见 [`test_wrist_progressive_drift_uses_three_consistent_samples`](GCWM/tests/test_lite_retention.py)。
 
@@ -939,6 +949,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.held_tip(arm, views=None, *, step=None, clear=False, required_pairs=None, feature=None) -> dict`
 
+- **2026-12-19 · Lite v126 Bug 修复**　同一单元中重新标注、清除或切换尖端时撤销该手待返回的对齐候选，即使新标注失败也不沿用。仅读取原尖端时保留。见 [`test_fit_tip_reference_change_disarms_only_the_pending_advice`](GCWM/tests/test_rigid_fit.py)。
+
 - **2026-12-18 · Lite v125 Bug 修复**　单点配合可用 `feature` 区分同一静止抓持下的不同实测点。切换点或清理未执行的同帧草案会撤销接触证据，保留运动保护。图谱按抓持周期记录点名、局部位置、误差和当前选择。运动、抓持变化或滑移疑点会阻止沿用旧选择。见 [`test_lite_named_tip_reselects_measurement_not_contact`](GCWM/tests/test_insert_options.py)、[`test_lite_feature_cache_independent_of_physical_grasp_guards`](GCWM/tests/test_insert_options.py)。
 
 - **2026-12-18 · Lite v125**　`views` 可传当前实测行，使用各相机首点。原始裸坐标仍需明确步号，不给旧图补当前时间。见 [`test_selected_marks_cannot_stamp_raw_or_old_pixels`](GCWM/tests/test_visual_batch.py)。
@@ -962,6 +974,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float | None = None, *, total_depth_m: float | None = None, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　单手持物时，单次直接插入预检在入口外发现横向超差，工具回包附 `fit_candidate`。保留估计的轴向间隙，仅在净空充足且路径、夹持点终点均通过预检时附 `next_move`，其他情况保留试算方式。模型可自行选择是否将参数交给 `move_both`。不改变原预检失败结论、接触许可或执行条件。见 [`test_fit_draft_on_external_miss_is_optional_and_tangential`](GCWM/tests/test_rigid_fit.py)、[`test_fit_draft_ignores_progress_and_unrelated_failures`](GCWM/tests/test_rigid_fit.py)、[`test_fit_advice_never_dispatches_or_promotes_an_unchecked_move`](GCWM/tests/test_rigid_fit.py)。
+- **实测对齐**　`insert(preview=True)` 的单点对齐复用原预检。明确的多点配合先验证身份和间隙，再对所有配合点校验同一个刚体动作。预检返回的 `next_move` 只对当时位姿和场景有效，`geometry_only` 不证明入座。见 [`test_fit_measured_alignment_reuses_insert_preview`](GCWM/tests/test_rigid_fit.py)、[`test_fit_paired_offset_checks_every_registered_point`](GCWM/tests/test_rigid_fit.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　重复预检只复用同一端点、机械臂、起始关节与目标位姿的直线逆解，命中返回 `kinematics_reused=True`。始终重算路径碰撞并检查当前接触证据。单点配合为相同像素换名时提示重复。见 [`test_repeated_insert_solve_rechecks_contact_and_collision`](GCWM/tests/test_insert_options.py)。
 
@@ -1086,6 +1101,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.clear_payload`
 
 `robo.clear_payload(arm: str) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　允许先清理旧载荷再确认本次掉件，或确认后再清理。清理本身不证明掉件。重新登记载荷会使旧分离证据不再适用。见 [`test_repeated_separation_cannot_clear_a_new_payload`](GCWM/tests/test_lite_retention.py)、[`test_fresh_separation_can_renew_expired_confirmation_before_cleanup`](GCWM/tests/test_lite_retention.py)。
 
 - **2026-12-17 · Lite v125 Bug 修复**　已释放的空手可先清载荷或先清尖端。仅删除保护盒不能证明处于空手状态。见 [`test_lite_completed_release_cleanup_is_idempotent`](GCWM/tests/test_lite_release_flow.py)。
 - **2026-12-17 · Lite v125 精简校验**　移除载荷不解除实测掉件保护。试松后按任一顺序清理已失效的记录均可继续原地张爪。见 [`test_lite_measured_collapse_is_not_a_trial_release`](GCWM/tests/test_lite_release_flow.py)、[`test_lite_can_finish_opening_without_another_picture`](GCWM/tests/test_lite_release_flow.py)。
@@ -1326,6 +1343,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `robo.triangulate`
 
 `robo.triangulate(observations) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　单手持物下同轮三角测量得到至少三个不同的一致点并包含当前帧时，工具回包可附一次 `fit_hint`。点的归属由主模型判断，纯历史、复制投影、双持及同轮已运动均不提示。见 [`test_fit_hint_only_once_for_lite_payload`](GCWM/tests/test_rigid_fit.py)、[`test_fit_marks_skip_unusable_contexts`](GCWM/tests/test_rigid_fit.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　复用完全相同观测的三角测量计算，每次重新核对像素来源。缓存不产生独立的接触证据。见 [`test_triangulation_recomputes_provenance_on_exact_hit`](GCWM/tests/test_visual_reuse.py)。
 
