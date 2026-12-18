@@ -90,10 +90,11 @@ class PreviewSearch:
         self.slide_setup = None
         self.slide_pause = None
 
-    def remaining(self):
+    def remaining(self, *, layout=False):
         """Optional alternatives must not take the caller through a search stop."""
+        blockers = self.layout_blockers if layout else self.blockers
         if (self.stopped or self.seconds >= self.MAX_SECONDS
-                or max(self.blockers.values(), default=0) >= self.MAX_SAME_BLOCKER):
+                or max(blockers.values(), default=0) >= self.MAX_SAME_BLOCKER):
             return 0
         return self.MAX_CANDIDATES - self.checked
 

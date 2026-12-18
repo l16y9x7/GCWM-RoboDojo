@@ -340,14 +340,16 @@ class _Transcript:
         # Use only messages already shown to the actor, never that record.
         old = self.messages[turns[0]:turns[end]]
         summary = build_summary(old, toolkit=toolkit, strategy=self.strategy_memory)
-        index = workspace_index(toolkit)
+        index = workspace_index(toolkit, old)
         header = ""
         if toolkit is not None:
             path = toolkit.workspace / f"history_R{end}.json"
             with path.open("x", encoding="utf-8") as out:
                 json.dump(_public_history(old), out, ensure_ascii=False)
-            header = (f"Recall R1–R{end} via json.load(open('{path.name}', encoding='utf-8'))['R1']"
-                      " (replace R1). Reopen delivered views with robo.show(camera, step=n).")
+            header = (f"Reload R1–R{end} (old dicts stay stale): "
+                      f"h=json.load(open('{path.name}', encoding='utf-8'))['R1'] (replace R1). "
+                      "json.loads(h['calls'][i]['arguments']) has code/optional strategy_memory, "
+                      "json.loads(h['results'][i]) has output. Views: robo.show(camera, step=n).")
         self._stage = {"role": "user", "content": "\n".join(filter(None, (summary, index, header)))}
         self._archived_turns = end
         self.compactions += 1

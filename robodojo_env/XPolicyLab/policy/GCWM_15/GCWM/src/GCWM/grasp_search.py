@@ -7,7 +7,7 @@ from copy import deepcopy
 import numpy as np
 
 from .grasp_geometry import _PAD_X_MM, _number
-from .gripper import MAX_GAP_MM
+from .gripper import MAX_GAP_MM, joint_gap_mm
 from .hosts import robodojo_kinematics as kin
 from .robodojo import _floats
 
@@ -40,6 +40,17 @@ def _rotation(pose, previous=None):
     return kin.orientation(*angles)
 
 
+def _chord(radius, x):
+    return 2 * math.sqrt(max(0., radius**2 - x**2))
+
+
+def _sweep(radius, tcp_x):
+    # A straight approach encounters its widest chord at the fingertip or
+    # the centerline, whichever comes first.
+    tip = (kin.TIP_OFFSET - kin.TCP_OFFSET) * 1000
+    return _chord(radius, min(0., tcp_x + tip))
+
+
 def _plans(robot, name, arm, profile, approach, carry, retreat, next_approach,
            *, fractions=(1., .25, .5, .125, .75, .375, .1875, .0625)):
     center, error, half, width, circular = _profile(profile)
@@ -69,11 +80,6 @@ def _plans(robot, name, arm, profile, approach, carry, retreat, next_approach,
     entry.update(gripper=robot.OPEN, xyz=(center + start * forward / 1000).tolist())
     if goal.get("gripper"):
         raise ValueError("Use KEEP for the final entry")
-    # An aligned rectangle presents its entire width at every depth. For a
-    # circle the maximum chord is at the deepest fingertip or the centerline.
-    def span(x):
-        return 2 * math.sqrt(max(0., half**2 - x**2)) if circular else width
-
     pad_front = _PAD_X_MM[1] - error - .25
     if pad_front < _PAD_X_MM[0] + error:
         return
@@ -82,8 +88,8 @@ def _plans(robot, name, arm, profile, approach, carry, retreat, next_approach,
         if contact_x + half < error:
             continue
         tcp_x = contact_x - (pad_front if fraction < 1 else min(0., pad_front))
-        held = span(contact_x)
-        swept = span(min(0., tcp_x + tip))
+        held = _chord(half, contact_x) if circular else width
+        swept = _sweep(half, tcp_x) if circular else width
         # Round up with a centering reserve. Never trade width or stated
         # uncertainty for collision clearance.
         gap = min(MAX_GAP_MM, math.ceil((swept + 2 * error + 1.5) * 10) / 10)
@@ -142,6 +148,8 @@ def _blocker_summary(failures):
 
 def search_grasps(robot, name, arm, profile, approach, carry, retreat, next_approach):
     plans = list(_plans(robot, name, arm, profile, approach, carry, retreat, next_approach))
+    if robot._lite_mode and plans:
+        robot._ledger.memory.remember_section(name, profile, _rotation(plans[0]["approach"][0][arm]))
     result = dict(geometry_only=True, grasp_verified=False, candidates=[], checked=0,
                   scope="through_carry" if retreat is None else "through_retreat")
     failures = []
@@ -212,6 +220,49 @@ def _template(attempts):
     if eligible:
         _, request, rotation = max(eligible, key=lambda row: row[0])
         return request, rotation
+
+
+def sweep_warning(request, section):
+    """Conditional width check for a hand-written approach. Never infer shape from a guard."""
+    template = _template([request])
+    if not template:
+        return
+    arm = request["arm"]
+    pre, goal = (s[arm] for s in request["approach"])
+    if (goal.get("path") != "line" or goal.get("gripper") != 0
+            or "opening" not in pre or "xyz" not in goal):
+        return
+    rotation = template[1]
+    basis, radius, width = section
+    if abs(rotation[:, 2] @ basis[:, 2]) < .9999:
+        return
+    delta = np.subtract(goal["xyz"], pre["xyz"]) @ rotation
+    if delta[0] <= 0 or np.linalg.norm(delta[1:]) > kin.IK_POS_TOL_M:
+        return
+    grasp = goal["grasp"]
+    marks = np.subtract(grasp["contacts"], goal["xyz"]) @ rotation * 1000
+    if np.ptp(marks[:, [0, 2]], axis=0).max() > kin.IK_POS_TOL_M * 1000:
+        return
+    if radius:
+        # Recover depth from this request's opposing marks, never a center
+        # from before a possible move. Assume the marks form a near chord.
+        half_chord = np.ptp(marks[:, 1]) / 2
+        if half_chord <= grasp["error_mm"] or half_chord >= radius:
+            return
+        depth = math.sqrt(radius**2 - half_chord**2) + marks[:, 0].mean()
+        width = _sweep(radius, -depth)
+        assumption = f"prior {radius:g} mm radius still applies and marks form a near chord"
+    else:
+        if abs(rotation[:, 1] @ basis[:, 1]) < .9999:
+            return
+        assumption = "prior aligned rectangular section still applies"
+    if width <= grasp["width_mm"] + 1e-6:
+        return
+    gap = joint_gap_mm(pre["opening"])
+    return dict(declared_mm=round(grasp["width_mm"], 2), swept_mm=round(width, 2),
+                entry_gap_mm=round(gap, 2), short_by_mm=round(max(0., width - gap), 2),
+                note=f"If {assumption}, compare fingertip sweep before centering/error margins. "
+                     "Recheck the section and available clearance.")
 
 
 def _trial(robot, plan, search):
@@ -303,6 +354,7 @@ def _suggest(robot, search):
         robot._last_grasp_trial = trial
         return
     profile, evidence = observed
+    memory.remember_section(name, profile, rotation)
     if direct:
         # Reuse the actor's verified entry unchanged, including the exact aperture.
         plan = dict(name=name, arm=arm, approach=approach, held_span_mm=request["gap_mm"],

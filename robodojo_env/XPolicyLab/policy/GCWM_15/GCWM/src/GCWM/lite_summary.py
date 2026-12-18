@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import ast
 import json
-
 
 # Optional metadata on the existing Lite Python call. No new tool or model turn.
 STRATEGY_FIELD = {
@@ -48,9 +48,70 @@ def _fields(item, keys):
     return {k: item[k] for k in keys.split() if k in item}
 
 
+def _code_refs(message):
+    """Pointers into the public archive only. A referenced call may never have run."""
+    measures = {"locate", "triangulate", "approach_gap", "held_tip"}
+    for call in _records(message.get("tool_calls")):
+        fn = _json(call.get("function"))
+        if fn.get("name") != "python":
+            continue
+        args = _json(fn.get("arguments"))
+        code = args.get("code")
+        if not isinstance(code, str):
+            continue
+        if isinstance(args.get("strategy_memory"), str) and args["strategy_memory"].strip():
+            yield "notes"
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            owner, method = node.func.value, node.func.attr
+            if not isinstance(owner, ast.Name):
+                continue
+            if owner.id == "robo" and method in measures:
+                yield method
+            elif (owner.id, method) in {("plan", "set_next"), ("verify", "check")}:
+                yield method
+
+
+def _current_evidence(ledger, active, step):
+    """Only reuse evidence still applicable at the live endpoint, including the verbatim suffix."""
+    from .distance_review import _problem
+    from .execution_review import current_measurements
+
+    if active is None:
+        return
+    records = ledger.records
+    fits = current_measurements(records, step=step, for_checks=True)
+    seen = set()
+    for fit in reversed(fits):
+        idx = fit["measurement_id"]
+        if records[idx].kwargs.get("goal_id") != active or _problem(fit, step):
+            continue
+        key = json.dumps(_fields(fit, "marks_rc direction"), sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = _fields(fit, "measurement_id step gap_m error_m direction")
+        yield f"Measured approach_gap M{active} " + _short(row, 260)
+        if len(seen) == 2:
+            break
+    for row in ledger.preview_history.summary(milestone_id=active):
+        if row.get("current_state") and row.get("failed"):
+            detail = _fields(row, "last_cell approach failed passed last_failed_segment")
+            if row.get("last_reason"):
+                detail["reason"] = _short(row["last_reason"], 150)
+            yield f"Route trials M{active} (preview only) " + _short(detail, 300)
+            break
+
+
 def _graph(toolkit, objects):
     """Snapshot the ledger without registering reads, consuming notices or polling the robot."""
-    memory = getattr(getattr(getattr(toolkit, "robo", None), "_ledger", None), "memory", None)
+    ledger = getattr(getattr(toolkit, "robo", None), "_ledger", None)
+    memory = getattr(ledger, "memory", None)
     if getattr(memory, "catalog", None) is not None:
         archive = memory.archive()
         active = memory.active_goal
@@ -67,12 +128,14 @@ def _graph(toolkit, objects):
 
         def goal_line(mid):
             item = goals[mid]
-            return f"Plan M{mid} {item['status']} {_short(item['refs'], 60)} {_short(item['target'], 100)}"
+            return (f"Plan M{mid} {item['status']} {_short(item['refs'], 60)} "
+                    f"{_short(item['target'], 100)}")
 
         if active in goals:
             yield goal_line(active)
         for center in memory.measured_centers(context["objects"])[:2]:
             yield "Estimated center " + _short(center)
+        yield from _current_evidence(ledger, active, memory.step)
         for key in ("recent_blocks", "strategy_history"):
             if context.get(key):
                 yield key + " " + _short(context[key], 260)
@@ -90,6 +153,7 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
     turn = 0
     objects = {}
     events = {}
+    refs = {}
 
     def add(kind, value, *, key=None, limit=190):
         text = _short(value, limit)
@@ -101,6 +165,8 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
             continue
         if msg.get("role") == "assistant":
             turn += 1
+            for label in sorted(set(_code_refs(msg))):
+                refs.setdefault(label, []).append(turn)
             continue
         if msg.get("role") == "user":
             for part in _records(msg.get("content")):
@@ -129,7 +195,8 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
                     fields = _fields(issue, "step arm action reason")
                     if issue is motion and "reason" not in fields:
                         fields["reason"] = _json(pause).get("reason")
-                    add("Blocked", fields, key=(str(issue.get("action")), str(issue.get("arm"))), limit=220)
+                    key = (str(issue.get("action")), str(issue.get("arm")))
+                    add("Blocked", fields, key=key, limit=220)
             action = _fields(motion, "step action arm reached blocked milestones holding opening "
                                      "estimated_depth lateral_error")
             add("Motion", action, key=str(motion.get("arm", "both")))
@@ -139,23 +206,30 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
             info = _json(pause)
             add("Paused", _fields(info, "reason action arm step kind") or pause,
                 key=(str(info.get("action")), str(info.get("arm"))) if info else None)
+        # No attempt counts or collision verdicts from an older pose. Keep
+        # their round numbers even after a move, for targeted retrieval.
+        if result.get("preview_search") or result.get("preview_history"):
+            if turn not in refs.get("preview", ()):
+                refs.setdefault("preview", []).append(turn)
         for preview in _records(result.get("preview_history")):
             if preview.get("failed") or preview.get("blocked"):
-                add("Preview", _fields(preview, "milestone_id approach failed blocked target "
-                                        "last_reason reason"), limit=240)
+                add("Preview", _fields(preview, "milestone_id approach failed passed blocked "
+                                        "last_reason reason target"), limit=240)
         if search := _json(result.get("preview_search")):
             add("Preview", _fields(search, "reason candidates_checked blockers last_failure"))
 
     # A note already in the verbatim suffix needs no second copy. A late
     # strategy change also supersedes every earlier note, even across rebuilds.
-    lines = [f"History through R{turn}. Later evidence takes priority. Plan and Checkpoint are actor reports."]
+    lines = [f"History through R{turn}. Later evidence takes priority. "
+             "Plan and Checkpoint are actor reports."]
     if strategy and strategy[0] <= turn:
         source, note = strategy
         text = " ".join(note.split())
         # Keep an oversized multilingual note from taking over the next window.
         if len(text.encode("utf-8", "replace")) > 3200:
             text = text.encode("utf-8", "replace")[:3160].decode("utf-8", "ignore") + " [truncated]"
-        lines.append(f"Actor strategy R{source} (unverified) " + json.dumps(text, ensure_ascii=False))
+        quoted = json.dumps(text, ensure_ascii=False)
+        lines.append(f"Actor strategy R{source} (unverified) " + quoted)
 
     # Budget graph and execution evidence independently of the actor's text.
     remaining = 3800
@@ -167,11 +241,18 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
             lines.append(line)
             remaining -= cost
     selected = []
+    if refs:
+        labels = [key + "=" + ",".join(f"R{n}" for n in rounds[-4:])
+                  for key, rounds in refs.items()]
+        add("Archive", "code/feedback refs only " + " ".join(labels), limit=285)
+    ledger = getattr(getattr(toolkit, "robo", None), "_ledger", None)
+    live_history = getattr(ledger, "preview_history", None)
     for kind, count in (("Past arms", 1), ("Blocked", 2), ("Alert", 3), ("Paused", 3),
-                        ("Motion", 3), ("Observation", 2), ("Checkpoint", 1), ("Preview", 1)):
+                        ("Archive", 1), ("Motion", 3), ("Observation", 2),
+                        ("Checkpoint", 1), ("Preview", 1)):
         latest = events.get(kind, {}).values()
         for event in sorted(latest, key=lambda v: v[0], reverse=True)[:count]:
-            if kind == "Preview" and turn - event[0] >= 9:
+            if kind == "Preview" and (live_history is not None or turn - event[0] >= 9):
                 continue
             cost = len(event[1].encode("utf-8", "replace")) + 1
             if cost <= remaining:

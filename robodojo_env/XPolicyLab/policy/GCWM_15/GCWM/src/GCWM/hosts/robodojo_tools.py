@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 import zlib
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import combinations, product
 from typing import Any
 
@@ -462,12 +464,54 @@ def _unreachable(res: kin.IKResult) -> str:
     )
 
 
+class _BatchIK:
+    """Keep the first unreachable request in the actor's preference order."""
+
+    def __init__(self):
+        self._probe = None
+        self._result = None
+
+    def record(self, arm, q, xyz, want, start_joints, check_cancelled):
+        if self._probe is None:
+            # Later segments can change the projection. Snapshot the exact IK inputs.
+            self._probe = (arm, tuple(q), tuple(map(float, xyz)), tuple(map(float, want)),
+                           {arm: tuple(start_joints[arm])}, check_cancelled)
+
+    def advice(self):
+        """Optional endpoint suggestions for a failed search. Never a verified route."""
+        if self._probe is None:
+            return None
+        if self._result is None:
+            arm, q, xyz, angles, seeds, check = self._probe
+            alts = _alternatives(arm, q, xyz, angles, seeds, check_cancelled=check)
+            self._result = dict(arm=arm, xyz=list(xyz), pitch=angles[0], yaw=angles[1],
+                                roll=angles[2], alternatives=alts)
+        return self._result
+
+
+_BATCH_IK = ContextVar("batch_ik", default=None)
+
+
+@contextmanager
+def batch_ik():
+    """Defer nearby-pose searches within one batch of synchronous host previews."""
+    batch = _BatchIK()
+    token = _BATCH_IK.set(batch)
+    try:
+        yield batch
+    finally:
+        _BATCH_IK.reset(token)
+
+
 def _alternatives(
-    arm: str, q: Sequence[float], xyz: Sequence[float], want: tuple, start_joints
+    arm: str, q: Sequence[float], xyz: Sequence[float], want: tuple, start_joints,
+    *, check_cancelled=None,
 ) -> list[str]:
     """Nearby poses that ARE reachable: a less steep pitch here, or this pose higher / lower."""
 
     def ok(p: tuple[float, float, float], angles: tuple[float, float, float]) -> bool:
+        if check_cancelled is not None:
+            check_cancelled()
         t = np.eye(4)
         t[:3, :3] = kin.orientation(*angles)
         t[:3, 3] = p
@@ -1178,7 +1222,7 @@ def move_pose(
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
     *, speed=1.0, opening=None, both_loaded=False, loaded=False, limits=(MOVE_TOL_MM, MOVE_TOL_DEG),
-    fallbacks=None, lite_mode=False,
+    fallbacks=None, lite_mode=False, defer_ik=False,
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
@@ -1221,7 +1265,9 @@ def _prepare_move(
         if ways and not preserves_approach(ways):
             why = "the path would change the requested approach orientation; try a different pre-approach"
     if why is not None:
-        if why.startswith("out of reach"):
+        if defer_ik and why.startswith("out of reach"):
+            result["_unreachable_angles"] = want
+        elif why.startswith("out of reach"):
             alts = _alternatives(arm, q, xyz, want, start_joints)
             why += (
                 "; reachable instead: " + ", or ".join(alts)
@@ -1447,6 +1493,12 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     if ((result["feasible"] and result["predicted_reached"]) or result.get("slide")
             or (result.get("collision") or {}).get("requires_remeasurement")):
         return result
+    if _BATCH_IK.get() is not None:
+        # Half-turns are suggestions, never substitutes for a requested target.
+        # Do not recursively explore them on every unreachable candidate.
+        if result.get("reason", "").startswith(("left: out of reach:", "right: out of reach:")):
+            return result
+        checks["advisory"] = True
 
     # Diagnose from the same route segment. A suggested pose must pass the paired
     # path and obstacle checks, but must never advance the caller's projection.
@@ -1638,7 +1690,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
 
 
 def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact=None,
-          projection=None, loaded_arms=()):
+          projection=None, loaded_arms=(), advisory=False):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
     close_at_target = receiver if stage == "approach" else None
@@ -1652,6 +1704,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     held = getattr(grip_state, "_holds", {})
     loads = _loads(grip_state, scene, loaded_arms)
     fallbacks = {}
+    batch = _BATCH_IK.get() if preview else None
 
     def refused(issue, prefix=""):
         reason = prefix + str(issue)
@@ -1672,9 +1725,18 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             paths[a], goals[a], grips[a], details[a] = _prepare_move(
                 state, start_joints, a, limits=limits[a], loaded=a in loads,
                 both_loaded=loads.issuperset(ARMS), fallbacks=fallbacks,
-                lite_mode=_lite_mode(primitives), **args)
+                lite_mode=_lite_mode(primitives), defer_ik=batch is not None, **args)
             if not paths[a]:
-                return refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
+                failure = refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
+                if batch is not None and not advisory:
+                    # Only a failed arm-local plan from the actual start is
+                    # independent of the other arm's proposed motion.
+                    if projection is None:
+                        failure["_batch_failed_arm"] = a
+                    if "_unreachable_angles" in details[a]:
+                        batch.record(a, start[a], spec["xyz"], details[a]["_unreachable_angles"],
+                                     start_joints, primitives._check_cancelled)
+                return failure
         else:
             paths[a] = [held[a][0] if a in held else start[a]]
             grips[a] = None if spec.get("hold") else spec.get("opening", _command(spec["gripper"]))

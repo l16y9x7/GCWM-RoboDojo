@@ -148,38 +148,55 @@ class _PrecisionGrasp:
 
 @dataclass(frozen=True)
 class _EmptyReturn:
-    """One measured entry before closure. Only its reverse may omit a new grasp."""
-    pre: ArmState
+    """Retrace an unclosed entry, or continue axially out from a cleared release."""
+    pre: ArmState | None  # A cleared release has no pregrasp waypoint.
     entry: ArmState
     previous: tuple | None = None
 
-    def current(self, wrist):
+    def at_endpoint(self, wrist):
         from .hosts import robodojo_kinematics as kin
 
         xyz, rot = self.previous or (self.entry.tcp_pos, kin.rot_from_quat(self.entry.eef_quat))
         return (math.dist(xyz, wrist.tcp_pos) <= kin.IK_POS_TOL_M
-                and kin.rotation_error(kin.rot_from_quat(wrist.eef_quat), rot) <= kin.IK_ROT_TOL_DEG
-                and abs(wrist.gripper - self.entry.gripper) <= .03)
+                and kin.rotation_error(kin.rot_from_quat(wrist.eef_quat), rot) <= kin.IK_ROT_TOL_DEG)
+
+    def current(self, wrist):
+        return self.at_endpoint(wrist) and abs(wrist.gripper - self.entry.gripper) <= .03
 
     def advance(self, spec, wrist=None):
         import numpy as np
         from .hosts import robodojo_kinematics as kin
 
+        if self.pre is None and spec.get("gripper") == -1 and "xyz" not in spec:
+            # A stationary widening can interrupt a retreat. Never extrapolate
+            # this to a squeeze, a moving opening or an unfinished stroke.
+            gap = spec.get("opening", 1.)
+            if not self.entry.gripper < gap < 1.:
+                return None
+            if wrist is not None:
+                if (wrist.gripper <= self.entry.gripper or abs(wrist.gripper - gap) > .03
+                        or not self.at_endpoint(wrist)):
+                    return None
+                gap = wrist.gripper
+            return replace(self, entry=replace(self.entry, gripper=gap))
         if (spec.get("path") != "line" or spec.get("gripper") != 0
                 or "grasp" in spec or "xyz" not in spec):
             return None
         rotation = kin.rot_from_quat(self.entry.eef_quat)
         start, current = self.previous or (self.entry.tcp_pos, rotation)
-        axis = np.subtract(self.pre.tcp_pos, self.entry.tcp_pos)
-        length = np.linalg.norm(axis)
-        if length <= kin.IK_POS_TOL_M:
-            return None
-        axis /= length
+        if self.pre is None:
+            axis, length = -rotation[:, 0], math.inf
+        else:
+            axis = np.subtract(self.pre.tcp_pos, self.entry.tcp_pos)
+            length = np.linalg.norm(axis)
+            if length <= kin.IK_POS_TOL_M:
+                return None
+            axis /= length
 
         def on_return(xyz, rot):
             delta = np.subtract(xyz, self.entry.tcp_pos)
-            # Both measured endpoints have tracking error. Do not allow an
-            # unbounded extension or let consecutive segments drift sideways.
+            # Do not extend a reversed entry past its start or let consecutive
+            # segments drift sideways from the measured axis.
             return (np.subtract(xyz, start) @ axis > 0
                     and delta @ axis <= length + 2 * kin.IK_POS_TOL_M
                     and np.linalg.norm(delta - (delta @ axis) * axis) <= kin.IK_POS_TOL_M
@@ -351,6 +368,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         from .measurements import ProjectionHistory
         from .observation_history import ObservationHistory
         from .vision_candidates import VisionCandidates
+        from .visual_batch import VisualMarks
 
         super().__init__(backend, ledger=ledger)
         if hasattr(type(backend), "bind_scene_memory"):
@@ -366,6 +384,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._observation_history = ObservationHistory()
         self._projections = ProjectionHistory()
         self._features = VisionCandidates()
+        self._visual_marks = VisualMarks()
         self._slipped_grasps = set()
         self._supporting = set()
         self._grasp_checks = {}
@@ -475,6 +494,24 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if self._ledger.preview_search:
             self._ledger.preview_search.explicit_grasp_search = True
         return search_grasps(self, name, _arm(arm), profile, approach, carry, retreat, next_approach)
+
+    def solve_moves(self, candidates: list, *, execute: bool = False, milestones=None) -> dict:
+        """Try interchangeable alternatives in preference order at the current pose.
+
+        Each candidate is a move_both dict (left, right, optional contact), one
+        preview_routes route, or complete preview_transport keyword arguments.
+        Example: solve_moves([dict(left=hold, right=p) for p in targets], execute=True).
+        The first feasible, predicted_reached candidate sets selected_index
+        (zero-based) and preview. Without execution next_move is its first segment.
+        execute=True sends that one segment to move_both with milestones and returns
+        its DualMove as motion. No automatic retry or later segment. Check motion
+        and actual task progress. A geometry preview alone cannot verify support.
+        No selection leaves motion and next_move None. Inspect failure, skipped
+        and optional ik_advice (unverified) or untested_from (search budget).
+        """
+        from .candidate_search import solve_moves
+
+        return solve_moves(self, candidates, execute=execute, milestones=milestones)
 
     def preview_transport(self, name: str, arm: str, *, held_span_mm=None, approach, carry, retreat,
                           next_approach=None, gap_mm=None) -> dict:
@@ -922,6 +959,41 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._dispute_grasp(arm)
             raise
 
+    def _post_close_report(self, arm, *, aligned, grasp):
+        """Read the live pinch cycle without issuing or revoking a close permit."""
+        memory = self._ledger.memory
+        hold = memory._holds.get(arm)
+        if hold and hold["status"] == "releasing" and arm not in self._pending_open:
+            # A partial OPEN after an empty squeeze can prepare a new Pick.
+            # Keep a deliberate re-pinch on the normal path, including a
+            # negative update that must revoke a previously accepted check.
+            check = self._grasp_checks.get(arm)
+            empty_retry = not hold.get("closure_stop") and arm not in self._precision_release_arms
+            entry = check and (check.evidence_epoch is not None or self._measured_approach(arm, check))
+            if empty_retry or entry or (aligned is True and grasp is not None):
+                return
+        if not hold:
+            # A confirmed loss is retired on opening. A bare closed joint
+            # reading alone cannot distinguish a thin object from an empty hand.
+            if (memory._facts.get("operation/" + arm, {}).get("status") != "lost"
+                    or not self._joint_feedback or not at_closed_stop(self._latest_state().arm(arm).gripper)):
+                return
+            phase, hint = "lost", "Recover the empty hand and prepare a fresh approach."
+        elif (hold["status"] == "needs_review" or arm in self._disputed_holds
+              or arm in self._slipped_grasps or aligned is False):
+            phase, hint = "needs_review", "Check current grip and object motion before carrying."
+        elif hold["status"] == "releasing":
+            phase, hint = "releasing", "Check support and separation. For a new grasp supply fresh geometry."
+        else:
+            load = memory._facts.get("load/" + arm, {})
+            if load.get("cycle") == hold["cycle"] and load.get("status") == "estimated":
+                phase, hint = "load_declared", "Check that the object follows the hand."
+            elif hold.get("closure_stop") and self._joint_feedback:
+                phase, hint = "closure_stop", "Check pad contact and whether the object follows. Width is pre-close."
+            else:
+                phase, hint = "unconfirmed", "Closure commanded. Check for a missed or thin grasp before lifting."
+        return dict(status="post_close", arm=arm, step=memory.step, phase=phase, ready=False, next=hint)
+
     @motion_command
     def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None,
                     cancel=False, grasp=None) -> dict:
@@ -946,6 +1018,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned, grasp))
         if type(cancel) is not bool or (cancel and has_evidence):
             raise ValueError("Use cancel=True on its own to abandon a precision grasp")
+        not_ready = {"ready": False} if self._lite_mode else {}
         if cancel:
             old = self._grasp_checks.pop(arm, None)
             # Cancelling a plan does not reset the physical controller setpoint.
@@ -958,7 +1031,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     opening_target=old.opening_target, at_approach=arm in self._positioned,
                     geometry_required=arm in self._positioned)
             self._preapproaches.clear()
-            return {"status": "cancelled", "arm": arm}
+            return {"status": "cancelled", "arm": arm, **not_ready}
+        if self._lite_mode:
+            report = self._post_close_report(arm, aligned=aligned, grasp=grasp)
+            if report:
+                return report
         check = self._grasp_checks.setdefault(arm, _PrecisionGrasp())
         # A measured approach already has pad geometry. Asking about it or
         # confirming it in Lite does not require two extra text descriptions.
@@ -966,7 +1043,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 and (step is None or (type(step) is int and step == self._latest_state().step))):
             current = self._latest_state().step
             warning = self._validate_grasp(arm, check, grasp, current)
-            result = dict(status="ready", arm=arm, step=current, basis="measured_geometry")
+            result = dict(status="ready", arm=arm, step=current, basis="measured_geometry", ready=True)
             if warning:
                 result["grasp_warnings"] = {arm: warning}
                 record = self._ledger.open("grasp_check", dict(arm=arm, step=current), stateful=False)
@@ -979,12 +1056,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         check.retry_on_open = False
         if not has_evidence:
             check.local_only = False
-            return {"status": "awaiting_evidence", "arm": arm}
+            return {"status": "awaiting_evidence", "arm": arm, **not_ready}
         check.at_approach = True
         if aligned is not None and type(aligned) is not bool:
             raise GraspEvidenceRequired(arm, self.state().step, "aligned must be True or False", argument_error=True)
         if aligned is not True:
-            return {"status": "needs_view", "arm": arm, "step": self.state().step}
+            return {"status": "needs_view", "arm": arm, "step": self.state().step, **not_ready}
         current_step = self.state().step
         if self._lite_mode and step is None:
             step = current_step
@@ -1026,6 +1103,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         check.evidence_epoch = self._grasp_epoch()
         record.ok = True
         record.summary = {"status": "ready", "arm": arm, "step": step}
+        if self._lite_mode:
+            record.summary["ready"] = True
         if warning:
             record.summary["grasp_warnings"] = {arm: warning}
         self._ledger.commit(record)
@@ -1069,7 +1148,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 exit_check = None
             unloading = exit_check is not None and exit_check.near_face is not None
             empty = self._empty_returns.get(arm)
-            if empty and (arm in self._loaded_arms() or not empty.current(self._latest_state().arm(arm))):
+            if empty and (arm in self._loaded_arms() or not empty.current(self._latest_state().arm(arm))
+                          or (empty.pre is None and self._handoff_active(self._latest_state().step))):
                 empty = None
             for index, segment in enumerate(checked):
                 spec = segment.get(arm, {})
@@ -1099,11 +1179,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     target = measured = spec.get("opening", 1.)
                 elif spec.get("gripper") == self.CLOSE:
                     target = measured = 0.
+                if empty:
+                    stroke = (self._opening_only(spec) if "xyz" in spec and not moving else spec)
+                    empty = empty.advance(stroke)
                 releasing = check and check.releasing and opening is None
                 if unloading:
                     exit_check = exit_check.advance(spec) if exit_check else None
                     releasing = exit_check is not None
                     if releasing and exit_check.cleared():
+                        if self._lite_mode and exit_check.push_axis is None:
+                            # Only this candidate projects a cleared hand. Execution
+                            # will independently check its measured separation.
+                            endpoint = replace(exit_check.origin, tcp_pos=exit_check.previous[0])
+                            empty = _EmptyReturn(None, endpoint, exit_check.previous)
                         exit_check = None
                 elif (releasing and moving and target is not None and 0 < target < 1
                       and not exit_check and arm not in self._supporting
@@ -1119,8 +1207,6 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if moving and opening is not None and arm in self._precision_release_arms:
                     wrist = self._latest_state().arm(arm)
                     releasing = opening > wrist.gripper and not self._pose_changes(spec, wrist)
-                if empty:
-                    empty = empty.advance(spec)
                 if (moving and target is not None and 0 < target < 1 and "grasp" not in spec
                         and not releasing and not empty):
                     # A successful route can authorize only the exact first waypoint
@@ -1148,6 +1234,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                 reason = str(ContactEvidenceRequired(
                                     arm, "release", state.step, reason, withdrawal_mm=progress
                                 ))
+                    elif (self._lite_mode and index == 0 and opening is None
+                          and arm in self._loaded_arms()):
+                        reason = (f"The {arm} hand still has a load record. Check support, separation and "
+                                  f"actual opening. If released, compare robo.home('{arm}', preview=True). "
+                                  "Only a new sized entry needs grasp geometry.")
                     else:
                         reason = (f"Supply grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) for "
                                   f"the {arm} sized entry. For a free waypoint preview it together "
@@ -1312,6 +1403,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         state = self._latest_state()
         if not self._flat_support_allowed(arm, state.step):
             return False
+        empty = self._empty_returns.get(arm)
+        if empty and empty.pre is None and empty.current(state.arm(arm)):
+            return True
         # Use the last actual stroke or measured exit. A new load or closure
         # starts a different cycle, even if the fingers still look fully open.
         for record in reversed(self._ledger.records):
@@ -1405,6 +1499,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._grasp_checks[arm] = _PrecisionGrasp(
                 opening_target=None if pushing else measured.gripper,
                 at_approach=True, geometry_required=True)
+            if self._lite_mode and not pushing:
+                self._empty_returns[arm] = _EmptyReturn(None, measured)
             return True
 
     def _pause_open(self, arm):
@@ -1458,6 +1554,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     return message
                 raise ValueError(message)
 
+    @staticmethod
+    def _opening_only(spec):
+        return {k: spec[k] for k in ("gripper", "opening") if k in spec}
+
     def _plain_open(self, arm, spec, kwargs, *, live=True):
         """Recognize in-place release without removing the pose from the physical plan."""
         contact = kwargs.get("contact")
@@ -1470,7 +1570,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if not live or not self._lite_mode or spec.get("gripper") != self.OPEN or "grasp" in spec:
             return False
         if arm not in self._loaded_arms() and (arm, "release") not in self._contact_evidence:
-            return False  # A sized pregrasp must retain its approach geometry.
+            empty = self._empty_returns.get(arm)
+            if not empty or empty.pre is not None or not empty.current(self._latest_state().arm(arm)):
+                return False  # A sized pregrasp must retain its approach geometry.
         state = self._latest_state()
         wrist = state.arm(arm)
         if (self._handoff_active(state.step) or spec.get("opening", 1.) <= wrist.gripper
@@ -1618,10 +1720,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if arm in in_place:
                     # Record an opening, not a new grasp approach. Keep the measured
                     # partial-stroke origin available for withdrawal as for grip().
-                    spec = {k: spec[k] for k in ("gripper", "opening") if k in spec}
-                if (spec.get("gripper") in (self.OPEN, self.CLOSE) or "handoff" in kwargs
+                    spec = self._opening_only(spec)
+                if (spec.get("gripper") == self.CLOSE or "handoff" in kwargs
                         or (tool in ("home", "insert") and (arm in specs or "both" in specs))):
                     self._empty_returns.pop(arm, None)
+                elif spec.get("gripper") == self.OPEN and arm in self._empty_returns:
+                    self._track_empty_return(arm, spec, None, not (
+                        payload.get("blocked") or payload.get("truncated") or payload.get("ik_error")))
                 if "xyz" in spec or (tool == "home" and (arm in specs or "both" in specs)):
                     outcome = payload.get(arm) if tool == "move_both" else payload
                     self._record_grasp_position(arm, targets.get(arm), outcome and outcome.get("reached"))
@@ -1786,7 +1891,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._pair_references.clear()
                 self._observation_history.clear()
             self._contact_evidence.clear()
-            self._empty_returns.clear()
+            if not stationary or not self._lite_mode:
+                self._empty_returns.clear()
+            else:
+                self._empty_returns = {a: path for a, path in self._empty_returns.items() if path.pre is None}
             self._reviewed_losses.clear()
             # A failed backend reply may follow partial motion with no new endpoint.
             if record is not None and record.env_steps != 0:
@@ -1873,6 +1981,13 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """
         arm = _arm(arm)
         try:
+            if not clear and self._visual_marks.is_row(views):
+                current = self.state().step
+                try:
+                    views = self._visual_marks.read(views, current, step, "tip")
+                except ValueError as exc:
+                    return dict(status="unknown", reason=str(exc))
+                step = current
             return self._held_tip(arm, views, step, clear, required_pairs)
         finally:
             # A later correct remeasurement cannot revive an interrupted command.
@@ -1935,9 +2050,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                        "preview and contact_check the visible entry before motion.")
                 views = observed
             self._require_tip_recheck(arm)
-            if (not isinstance(views, dict) or type(step) is not int
-                    or step != state.step or len(views) < 2):
-                return dict(status="unknown", reason="Mark the same point in two current views")
+            if not isinstance(views, dict):
+                return dict(status="unknown", reason="Use views={camera: (row, col), ...} "
+                            f"from at least two cameras at step={state.step}.")
+            if type(step) is not int:
+                issue = "Missing step." if step is None else "Step must be an integer."
+                return dict(status="unknown", reason=f"{issue} If these marks are from the current "
+                            f"images (step={state.step}), retry with step=robo.state().step.")
+            if step != state.step:
+                return dict(status="unknown", reason=f"Step {step} is not current. Mark the tip again "
+                            f"in two images from step={state.step} and pass that step.")
+            if len(views) < 2:
+                return dict(status="unknown", reason=f"Mark the same visible tip in at least two "
+                            f"distinct cameras at step={state.step}.")
             try:
                 if labels or arm in self._slipped_grasps:
                     self._check_insert_views(views, step)
@@ -2089,6 +2214,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             raise ContactEvidenceRequired(arm, purpose, state.step, reason,
                                           argument_error=argument_error, flat_allowed=flat_allowed)
 
+        if self._visual_marks.is_row(edges):
+            try:
+                edges, source = self._visual_marks.read(edges, state.step, step, "contact")
+            except ValueError as exc:
+                refuse(str(exc))
+            if camera is not None and camera != source:
+                refuse("Camera does not match the selected marks.")
+            camera, step = source, state.step
         if type(flat_support) is not bool:
             refuse("flat_support must be True or False", argument_error=True)
         if flat_support and not flat_allowed:
@@ -2469,6 +2602,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         result = self._measure_gap(views, direction, step=step, pixel_error_px=pixel_error_px,
                                    previous=previous, tolerance=tolerance,
                                    axial_tolerance=axial_tolerance, refine=refine, for_review=True)
+        if self._lite_mode:
+            self._visual_marks.save(result, views, error=pixel_error_px)
         if result.get("provenance") != "projection" and "precision_ok" in result and (
                 not result["precision_ok"] or result["alignment"] in ("unknown", "uncertain")):
             for observer in self.ARMS:
@@ -2584,6 +2719,19 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """
         return self._features.detect(self, "contour", roi, camera, step, limit, overlay,
                                      shape=shape)
+
+    def measure_candidates(self, candidates: list, *, step: int, overlay: bool = False) -> list:
+        """Compare current RGB hypotheses in input order, without acting or selecting.
+
+        Each dict supplies views={camera: rc or ordered rows} for triangulation,
+        plus direction for an approach_gap estimate. Optional boxes={camera:roi}
+        crop numbered overlays. Use camera and roi for edges, or camera and
+        marks={name:rc} for contact_check(edges=row). Pass one measured row to
+        held_tip (first point) or insert (tip, entrance). Use original pixels.
+        """
+        from .visual_batch import measure_candidates
+
+        return measure_candidates(self, candidates, step, overlay)
 
     def measure(self, pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict:
         """Check edge spacing or apparent contour-center distance in mm at the current step.
@@ -2706,6 +2854,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 return self._insert_stop("Use paired_views and the registered reference tip for this grasp", preview)
         elif paired_views is not None:
             return self._insert_stop("Register the reference tip and required_pairs with held_tip first", preview)
+        if paired_views is not None or self._visual_marks.is_row(views):
+            groups = paired_views if labels else {None: views}
+            try:
+                groups, step, pixel_error_px = self._visual_marks.insertion(
+                    groups, self.state().step, step, pixel_error_px)
+            except ValueError as exc:
+                return self._insert_stop(str(exc), preview)
+            if labels:
+                paired_views = groups
+            else:
+                views = groups[None]
         if arm in self._slipped_grasps and tip_offset is not None:
             registration = self._held_points.get(arm)
             guidance = ("Set use_held_tip=True for the same registered point."

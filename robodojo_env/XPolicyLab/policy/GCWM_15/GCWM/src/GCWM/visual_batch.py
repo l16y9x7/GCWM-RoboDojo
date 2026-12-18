@@ -1,0 +1,183 @@
+"""Compare visual hypotheses without recording the alternatives as observations."""
+
+from copy import deepcopy
+from secrets import token_hex
+
+import numpy as np
+
+from .measurements import measure_gap
+
+
+class VisualMarks:
+    """Keep the original pixels behind a selected result, scoped to one robot and endpoint."""
+
+    def __init__(self):
+        self.step = None
+        self._items = {}
+
+    def save(self, row, views, *, camera=None, error=None):
+        if row.get("projected_views") or row["status"] not in ("marked", "measured"):
+            return
+        if self.step != row["step"]:
+            self.step = row["step"]
+            self._items.clear()
+        key = token_hex(6)
+        self._items[key] = (deepcopy(views), camera, error)
+        row["evidence_id"] = key
+
+    @staticmethod
+    def is_row(value):
+        return isinstance(value, dict) and isinstance(value.get("status"), str) and (
+            "evidence_id" in value or "measurement_id" in value)
+
+    def read(self, row, current, step, purpose):
+        key = row.get("evidence_id")
+        if not isinstance(key, str) or key not in self._items:
+            raise ValueError("Select a measured row or supply original current marks.")
+        if (self.step != current or type(row.get("step")) is not int or row["step"] != current
+                or step is not None and (type(step) is not int or step != current)):
+            raise ValueError(f"Marks must match the current step={current}.")
+        views, camera, error = self._items[key]
+        if purpose == "contact":
+            if camera is None:
+                raise ValueError("Contact needs named marks, not an inferred contact from a gap.")
+            return deepcopy(views), camera
+        if camera is not None:
+            raise ValueError("Select corresponding points in at least two cameras.")
+        if purpose == "tip":
+            return {cam: np.atleast_2d(rc)[0].tolist() for cam, rc in views.items()}
+        if any(np.shape(rc) != (2, 2) for rc in views.values()):
+            raise ValueError("Insert needs [tip_rc, entrance_rc] in each view.")
+        return deepcopy(views), error
+
+    def insertion(self, groups, current, step, pixel_error_px):
+        """A raw neighbor never borrows the endpoint of a selected pair."""
+        if not any(map(self.is_row, groups.values())):
+            return groups, step, pixel_error_px
+        from .measurements import check_precision
+
+        check_precision(None, None, pixel_error_px)
+        resolved = {}
+        for label, item in groups.items():
+            if self.is_row(item):
+                resolved[label], error = self.read(item, current, step, "insert")
+                if error is not None:
+                    pixel_error_px = max(pixel_error_px, error)
+            elif step is None:
+                raise ValueError("Supply step for raw views mixed with selected measurements.")
+            else:
+                resolved[label] = item
+        return resolved, current, pixel_error_px
+
+
+_BAD_INPUT = (ValueError, KeyError, TypeError, IndexError, ArithmeticError, np.linalg.LinAlgError, OSError)
+
+
+def _triangulate(robot, views, step):
+    def fit(points):
+        result = robot.triangulate([(cam, rc, step) for cam, rc in points.items()])
+        status = "measured" if np.all(result["consistent"]) else "unknown"
+        if result.get("projected_views"):
+            status = "predicted"
+        return dict(status=status, **{k: v.tolist() if hasattr(v, "tolist") else v
+                                      for k, v in result.items()})
+
+    try:
+        return fit(views)
+    except _BAD_INPUT:
+        # A single out-of-view point can invalidate a vectorized solve. Keep the
+        # original correspondence indices and never shift one camera's rows.
+        sizes = {len(rc) for rc in views.values()}
+        if len(sizes) != 1 or not any(isinstance(p, (tuple, list, np.ndarray))
+                                      for rc in views.values() for p in rc):
+            raise
+        points = []
+        for i in range(sizes.pop()):
+            try:
+                points.append(fit({cam: rc[i] for cam, rc in views.items()}))
+            except _BAD_INPUT as exc:
+                points.append(dict(status="unknown", reason=str(exc)))
+        return dict(status="unknown", points=points, reason="Check individual correspondences.")
+
+
+def _candidate(robot, step, overlay, *, views=None, camera=None, marks=None, roi=None,
+               boxes=None, direction=None, limit=8, pixel_error_px=2., tolerance=None,
+               axial_tolerance=None, refine=False):
+    if views is None and marks is None:
+        result = robot.edges(roi, camera=camera, step=step, direction=direction or "any",
+                             limit=limit, overlay=overlay)
+        return dict(result, status="detected" if result["candidates"] else "unknown"), {}
+    if views is None:
+        if not isinstance(marks, dict) or not marks or not all(isinstance(k, str) and k.strip() for k in marks):
+            raise ValueError("Use named contact marks.")
+        shape = robot._view(camera, step).shape
+        rc = np.asarray(list(marks.values()), dtype=float)
+        if rc.shape != (len(marks), 2) or not np.all((rc >= 0) & (rc < shape)):
+            raise ValueError("Use original in-frame (row,col) marks.")
+        result = dict(status="marked", step=step, camera=camera, names=list(marks))
+        if robot._projections.copied(camera, rc):
+            result.update(status="predicted", projected_views=[camera])
+        robot._visual_marks.save(result, dict(zip(marks, rc.tolist())), camera=camera)
+        return result, {camera: (roi, rc)}
+    if not isinstance(views, dict) or not views or marks is not None or camera is not None:
+        raise ValueError("Use views={camera:rc,...} or camera and named marks.")
+    if direction is None:
+        result = _triangulate(robot, views, step)
+    else:
+        if type(refine) is not bool:
+            raise ValueError("refine must be a bool")
+        result = measure_gap(
+            {cam: (robot._view(cam, step), rc) for cam, rc in views.items()},
+            direction, pixel_error_px, tolerance=tolerance, axial_tolerance=axial_tolerance,
+            projections=robot._projections,
+            image_for=(lambda cam: robot.image(cam, step=step)) if refine else None)
+        result.pop("_refined_rc", None)
+    result["step"] = step
+    result.setdefault("cameras", list(views))
+    if boxes is not None and not isinstance(boxes, dict):
+        raise ValueError("Use boxes={camera:roi,...}.")
+    robot._visual_marks.save(result, views, error=pixel_error_px if direction is not None else None)
+    return result, {cam: ((boxes or {}).get(cam), rc) for cam, rc in views.items()}
+
+
+def measure_candidates(robot, candidates, step, overlay=False):
+    """Only the caller can select a hypothesis. A row is never an action or approval."""
+    if type(step) is not int or step < 0 or step != robot.state().step:
+        raise ValueError("Use the current numbered image endpoint as step.")
+    if type(overlay) is not bool:
+        raise ValueError("overlay must be a bool")
+    rows, panels = [], {}
+    for index, spec in enumerate(candidates):
+        row = dict(index=index, step=step, status="unknown", evidence_id=None)
+        rows.append(row)
+        try:
+            result, crops = _candidate(robot, step, overlay, **spec)
+        except _BAD_INPUT as exc:
+            row["reason"] = str(exc)
+            continue
+        row.update(result)
+        if overlay:
+            for cam, (box, rc) in crops.items():
+                try:
+                    key = (cam, None if box is None else tuple(box))
+                    pts = np.array(rc, dtype=float, ndmin=2)
+                    if pts.ndim != 2 or pts.shape[1] != 2 or not np.all(np.isfinite(pts)):
+                        raise ValueError("Expected finite (row,col) points.")
+                    # Shared landmarks have one label per crop. Candidate indices
+                    # still refer to the caller's original correspondence order.
+                    labels, owners = panels.setdefault(key, ({}, []))
+                    owners.append(row)
+                    row.setdefault("overlay", {})[cam] = [
+                        labels.setdefault(tuple(pt), len(labels)) for pt in pts.tolist()]
+                except _BAD_INPUT as exc:
+                    row.setdefault("overlay_errors", {})[cam] = str(exc)
+    tiles = [dict(camera=cam, step=step, bbox=box, marks=list(labels))
+             for (cam, box), (labels, _) in panels.items()]
+    for i in range(0, len(tiles), 6):
+        info = robot.inspect_views(tiles[i:i+6])
+        for issue in info.get("unavailable", ()):
+            panel = tiles[i + issue["panel"] - 1]
+            cam = panel["camera"]
+            for row in panels[cam, panel["bbox"]][1]:
+                row.setdefault("overlay_errors", {})[cam] = issue["reason"]
+    return rows

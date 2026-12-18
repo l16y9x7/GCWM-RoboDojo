@@ -137,6 +137,7 @@ class SceneMemory:
         self._introduced = False
         self._pickup_hints = set()
         self._grasp_offer = None
+        self._section_hints = {}
         self._transport_intent = None
         self._other_pickups = set()
         self.guards = {}
@@ -619,6 +620,9 @@ class SceneMemory:
             return
         arm, name = k.get("arm"), k.get("name")
         changes = {}
+        if op in ("protect", "unprotect") and name:
+            self._section_hints.pop(name, None)
+            self._notices.pop(("sweep", name), None)
         if op == "protect" and name:
             box = _box(record.summary.get("registered_box") or k)
             if not box:
@@ -1164,11 +1168,28 @@ class SceneMemory:
             trials["other_failure"] = prev["other_failure"]
         attempt["grasp_trials"] = trials
 
+    def remember_section(self, name, profile, rotation):
+        """Keep only the prior section assumption, never position or approval."""
+        if name in self.boxes:
+            radius = profile.get("radius_mm")
+            self._section_hints[name] = (rotation, float(radius) if radius else None,
+                                         None if radius else float(profile["size_mm"][1]))
+
     def transport_result(self, request, result, *, alternative=False):
         """Keep the last alternative per outcome. Geometry never proves a grasp or release."""
+        name, arm = request["object_name"], request["arm"]
+        if self.lite_mode and name in self._section_hints:
+            from .grasp_search import sweep_warning
+
+            if warning := sweep_warning(request, self._section_hints[name]):
+                result["sweep_warning"] = warning
+                # The actor may only print feasible or reason. Preserve one passing
+                # example per object in the tool reply without changing any fact.
+                if result.get("feasible") and result.get("predicted_reached"):
+                    self._notices.setdefault(("sweep", name), dict(
+                        object=name, arm=arm, sweep_warning=deepcopy(warning)))
         if self.catalog is None:
             return
-        name, arm = request["object_name"], request["arm"]
         if self.lite_mode and not alternative:
             self.remember_transport(request, self.boxes.get(name))
         oid = self.owners.get(name) or self.lookup(name, part=True)

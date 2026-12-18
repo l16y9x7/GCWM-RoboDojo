@@ -9,7 +9,33 @@ from io import StringIO
 from types import FunctionType
 from uuid import uuid4
 
+from .lite_summary import _json, _records
+
 _PRELOADED = {"robo", "np", "numpy", "math", "time", "display", "log"}
+_FUNCTION = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+
+
+def _hint(node):
+    """Summarize direct tool calls, never literals, defaults or nested definitions."""
+    pending = [node.body] if isinstance(node, ast.Lambda) else node.body[::-1]
+    calls = {}
+    fields = ""
+    while pending:
+        part = pending.pop()
+        if isinstance(part, _FUNCTION | ast.ClassDef):
+            continue
+        if isinstance(part, ast.Call):
+            fn = part.func
+            if (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                    and fn.value.id in {"robo", "plan", "verify"} and not fn.attr.startswith("_")):
+                calls[f"{fn.value.id}.{fn.attr}"] = None
+            elif isinstance(fn, ast.Name) and fn.id == "dict" and not fields:
+                fields = ",".join(k.arg for k in part.keywords[:3] if k.arg)
+        pending.extend(reversed(list(ast.iter_child_nodes(part))))
+    if calls:
+        # Long helpers often read state and run previews before the final operation.
+        return ("…," if len(calls) > 2 else "") + ",".join(list(calls)[-2:])
+    return f"dict({fields})" if fields else ""
 
 
 class CellSources:
@@ -19,6 +45,10 @@ class CellSources:
         # linecache is process-wide. Independent sessions all start at cell 1.
         self._suffix = f"@{uuid4().hex}>"
         self._sources = {}
+        self._hints = {}
+
+    def hint(self, code):
+        return self._hints.get((code.co_filename, code.co_firstlineno, code.co_name), "")
 
     def display(self, text):
         return text.replace(self._suffix, ">")
@@ -26,8 +56,13 @@ class CellSources:
     @contextmanager
     def active(self, index, code, tree):
         filename = f"<cell {index}{self._suffix}"
-        if any(isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda)
-               for node in ast.walk(tree)):
+        definitions = [n for n in ast.walk(tree) if isinstance(n, _FUNCTION)]
+        if definitions:
+            for node in definitions:
+                first = (getattr(node, "decorator_list", None) or [node])[0]
+                key = filename, first.lineno, getattr(node, "name", "<lambda>")
+                # Multiple anonymous functions can share the same source line.
+                self._hints[key] = "" if key in self._hints else _hint(node)
             lines = StringIO(code, newline=None).readlines()
             if not lines[-1].endswith("\n"):
                 lines[-1] += "\n"
@@ -76,8 +111,61 @@ def _fit(items, budget):
     return " ".join(kept)
 
 
-def workspace_index(toolkit) -> str:
-    """Show selected names only. Cell files already contain the full source."""
+def _recent(messages):
+    """Only prioritize references. A transcript alone never creates a binding."""
+    seen = {}
+    turns = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+    for i, message in enumerate(turns[-9:], 1):
+        for call in _records(message.get("tool_calls")):
+            fn = _json(call.get("function"))
+            if fn.get("name") != "python":
+                continue
+            code = _json(fn.get("arguments")).get("code")
+            if not isinstance(code, str):
+                continue
+            try:
+                tree = ast.parse(code)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            for part in ast.walk(tree):
+                if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load):
+                    seen[part.id] = i
+    return seen
+
+
+def _index(functions, variables, messages):
+    used = _recent(messages) if messages else {}
+    ordered = sorted(functions, key=lambda f: (used.get(f[1], 0), f[0]), reverse=True)
+    # Keep signatures ahead of optional call hints under the same byte ceiling.
+    remaining = 710 if messages else 510
+    selected = []
+    for number, name, params, hint in ordered:
+        text = f"{name}({params})@{number:03d}"
+        cost = len(text.encode()) + 1
+        if cost <= remaining:
+            selected.append((text, hint))
+            remaining -= cost
+    parts = []
+    for text, hint in selected:
+        suffix = f"→{hint}" if messages and hint else ""
+        cost = len(suffix.encode())
+        if cost <= min(remaining, 48):
+            text += suffix
+            remaining -= cost
+        parts.append(text)
+    helpers = " ".join(parts)
+    names = _fit(variables, min(360, (955 if messages else 740) - len(helpers.encode())))
+    lines = []
+    if helpers:
+        calls = ", → calls" if "→" in helpers else ""
+        lines.append(f"Python helpers (@NNN in cell_NNN.py{calls})  {helpers}")
+    if names:
+        lines.append(f"Python names (values may be stale)  {names}")
+    return "\n".join(lines)
+
+
+def workspace_index(toolkit, messages=None) -> str:
+    """Show live bindings with optional call hints at a Lite history cut."""
     namespace = getattr(toolkit, "_globals", None)
     if type(namespace) is not dict:
         return ""
@@ -100,16 +188,9 @@ def workspace_index(toolkit) -> str:
                 params = _parameters(value)
                 if len(params) > 120:
                     params = "..."
-                functions.append((number, f"{name}({params})@{number:03d}"))
+                hint = sources.hint(value.__code__) if sources and messages else ""
+                functions.append((number, name, params, hint))
                 continue
         variables.append(name)
-    functions.sort(key=lambda f: f[0], reverse=True)
     variables.sort(key=lambda name: name not in important)
-    helpers = _fit((signature for _, signature in functions), 510)
-    names = _fit(variables, min(360, 740 - len(helpers.encode())))
-    lines = []
-    if helpers:
-        lines.append(f"Python helpers (@NNN in cell_NNN.py)  {helpers}")
-    if names:
-        lines.append(f"Python names (values may be stale)  {names}")
-    return "\n".join(lines)
+    return _index(functions, variables, messages)
