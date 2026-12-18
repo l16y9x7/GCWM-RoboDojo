@@ -1,6 +1,7 @@
 """Same-origin web API that keeps internal service credentials server-side."""
 from __future__ import annotations
 
+import gzip
 import hmac
 import http.client
 import json
@@ -27,6 +28,59 @@ ROOT = Path(__file__).resolve().parent
 _BATCH_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _ITEM_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _POLICY_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+
+def _pick(row, names):
+    return {key: row[key] for key in names.split() if key in row}
+
+
+def _verdict(result):
+    if not isinstance(result, dict):
+        return result
+    compact = _pick(result, "state success score source error")
+    if isinstance(compact.get("error"), dict):
+        compact["error"] = _pick(compact["error"], "type code message")
+    return compact
+
+
+def _summary(payload):
+    """Project public list rows only. Older schedulers ignore the summary query."""
+    if "batches" in payload:
+        fields = "batch_id name benchmark_id benchmark_version policy_id allocation_mode state created_at updated_at item_counts"
+        return {**payload, "batches": [_pick(row, fields) for row in payload["batches"]]}
+    if "results" in payload:
+        rows = []
+        for row in payload["results"]:
+            short = _pick(row, "identity result_id task_name seed layout_id finished_at updated_at created_at "
+                               "sim_step sim_step_source step_limit step_limit_source python_calls python_call_limit "
+                               "python_budget_exhausted policy_id policy_code simulation_status video_status")
+            short["result"] = _verdict(row.get("result"))
+            short["artifacts"] = [_pick(a, "filename kind") for a in row.get("artifacts") or []]
+            rows.append(short)
+        return {**payload, "results": rows}
+    if "items" in payload:
+        # The selected batch needs per-run grades and version tags, not diagnostic bodies.
+        for item in payload["items"]:
+            item["result"] = _verdict(item.get("result"))
+            item["attempts"] = [_pick(a, "attempt_number policy_code") for a in item.get("attempts") or []]
+        return {k: v for k, v in payload.items() if k not in ("task_plan", "assignment_requests")}
+    return payload
+
+
+def _accepts_gzip(header):
+    for entry in header.lower().split(","):
+        coding, *params = entry.strip().split(";")
+        if coding.strip() != "gzip":
+            continue
+        for param in params:
+            key, _, value = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    return 0 < float(value) <= 1
+                except ValueError:
+                    return False
+        return True
+    return False
 
 
 class WebHTTPServer(ThreadingHTTPServer):
@@ -140,7 +194,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": {"code": "invalid_benchmark", "message": str(exc)}})
             return
         if path.path == "/api/results":
-            self._proxy("scheduler", "GET", f"/v1/results?{path.query or 'limit=500'}")
+            self._index(f"/v1/results?{path.query or 'limit=500'}", path.query)
             return
         if path.path == "/api/agent-result-directories":
             self._proxy("scheduler", "GET", "/v1/agent-result-directories")
@@ -148,7 +202,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path.path == "/api/batches":
             limit = urlsplit(self.path).query
             suffix = f"?{limit}" if limit else ""
-            self._proxy("scheduler", "GET", f"/v1/batches{suffix}")
+            self._index(f"/v1/batches{suffix}", path.query)
             return
         parts = [part for part in path.path.split("/") if part]
         if (len(parts) >= 5 and parts[:2] == ["api", "batches"] and parts[3] == "live-progress"
@@ -165,7 +219,9 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 store = self.server.result_store
                 try:
-                    detail = store.live_replay(batch_id, item, parse_qs(path.query).get("since", [""])[0])
+                    query = parse_qs(path.query)
+                    live = store.live_frames if query.get("view") == ["frames"] else store.live_replay
+                    detail = live(batch_id, item, query.get("since", [""])[0])
                 except FileNotFoundError:
                     # An agent can rename its output while the snapshot is being read.
                     self._json(503, {"error": {"message": "运行记录正在归档，请稍后刷新"}})
@@ -196,7 +252,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy("scheduler", "GET", f"/v1/results/{parts[2]}/{parts[3]}")
             return
         if len(parts) == 3 and parts[:2] == ["api", "batches"] and _BATCH_ID.fullmatch(parts[2]):
-            self._proxy("scheduler", "GET", f"/v1/batches/{parts[2]}")
+            self._index(f"/v1/batches/{parts[2]}", path.query)
             return
         if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
                 _BATCH_ID.fullmatch(parts[2]) and parts[3] == "live-progress"):
@@ -214,7 +270,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
                 _BATCH_ID.fullmatch(parts[2]) and parts[3] == "results"):
-            self._proxy("scheduler", "GET", f"/v1/batches/{parts[2]}/results")
+            self._index(f"/v1/batches/{parts[2]}/results", path.query)
             return
         if (len(parts) == 4 and parts[:2] == ["api", "batches"] and
                 _BATCH_ID.fullmatch(parts[2]) and parts[3] == "official-summary.zip"):
@@ -598,6 +654,16 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(status, payload or {})
 
+    def _index(self, path: str, query: str) -> None:
+        if parse_qs(query).get("summary") != ["1"]:
+            self._proxy("scheduler", "GET", path)
+            return
+        status, payload, error = self._upstream("scheduler", "GET", path)
+        if status == 200:
+            self._json(200, _summary(payload))
+        else:
+            self._json(status or 503, payload or {"error": {"message": error or "scheduler unavailable"}})
+
     def _batch_metrics(self, batch_id: str) -> None:
         path = f"/v1/batches/{batch_id}/metrics"
         status, payload, error = self._upstream("scheduler", "GET", path)
@@ -756,16 +822,28 @@ class _Handler(BaseHTTPRequestHandler):
         data = candidate.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        if candidate.suffix in content_types:
+            data = self._compress(data)
         self.send_header("Content-Length", str(len(data)))
         if candidate.suffix in {".html", ".js"}:
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
+    def _compress(self, data: bytes) -> bytes:
+        if len(data) >= 1024:
+            self.send_header("Vary", "Accept-Encoding")
+            if _accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                self.send_header("Content-Encoding", "gzip")
+                return gzip.compress(data, compresslevel=1)
+        return data
+
     def _json(self, status: int, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if status == 200 and self.command == "GET" and self.path.startswith("/api/"):
+            encoded = self._compress(encoded)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)

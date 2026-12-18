@@ -46,9 +46,13 @@ class _Handler(BaseHTTPRequestHandler):
             elif parts == ["v1", "policies"]:
                 self._json(200, {"policies": self.server.service.list_policies()})
             elif parts == ["v1", "batches"]:
-                limit = int(parse_qs(parsed.query).get("limit", ["100"])[0])
-                batches = self.server.service.list_batches(limit=limit)
-                self._json(200, {"batches": [self._batch_with_policy_errors(batch) for batch in batches]})
+                query = parse_qs(parsed.query)
+                limit = int(query.get("limit", ["100"])[0])
+                summary = query.get("summary") == ["1"]
+                batches = self.server.service.list_batches(limit=limit, summary=summary)
+                if not summary:
+                    batches = [self._batch_with_policy_errors(batch) for batch in batches]
+                self._json(200, {"batches": batches})
             elif parts == ["v1", "results"]:
                 limit = int(parse_qs(parsed.query).get("limit", ["500"])[0])
                 self._json(200, self._result_store().list_all(limit=limit))

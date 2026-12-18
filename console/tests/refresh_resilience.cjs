@@ -27,7 +27,6 @@ async function main() {
     document: {querySelector: selector => selector === '.view.active' ? {id: 'view-overview'} : null},
     captureRefreshScroll: () => ({}), restoreRefreshScroll: () => {},
     refreshDue: () => true, latestFirst: () => 0, toast: text => messages.push(text),
-    refreshResultIndex: () => {},
     renderMetrics: () => {}, renderProcesses: () => renders.push(['nodes', state.nodes.length]),
     renderBatches: () => renders.push(['batches', state.batches.length]),
     refreshQuery: url => new Promise((resolve, reject) => pending.set(url, {resolve, reject})),
@@ -36,7 +35,7 @@ async function main() {
   const refresh = context.refreshAll();
   pending.get('/nodes').resolve({nodes: [{node_id: 'sim-node-63'}]});
   pending.get('/workstation-pool').resolve({slots: [{state: 'idle'}]});
-  pending.get('/batches?limit=50').resolve({batches: [{batch_id: 'batch-ten', state: 'running'}]});
+  pending.get('/batches?limit=500&summary=1').resolve({batches: [{batch_id: 'batch-ten', state: 'running'}]});
   await new Promise(setImmediate);
   // Policy listing and every batch detail endpoint are still held open here.
   assert.deepEqual(renders, [['nodes', 1], ['batches', 1]]);
@@ -44,13 +43,13 @@ async function main() {
   assert.equal(state.selectedBatchId, 'batch-ten');
   assert.equal(state.busy, true);
   const requestCount = pending.size;
-  await context.refreshAll();
+  await context.refreshAll(false, true);
   assert.equal(pending.size, requestCount, 'refresh must not pile up parallel requests');
 
   pending.get('/policies').reject(new Error('policy listing unavailable'));
   pending.get('/policy-resources').resolve({available: true, gpus: []});
   pending.get('/health').resolve({status: 'degraded'});
-  pending.get('/batches/batch-ten').resolve({batch_id: 'batch-ten', state: 'running'});
+  pending.get('/batches/batch-ten?summary=1').resolve({batch_id: 'batch-ten', state: 'running'});
   pending.get('/batches/batch-ten/status').resolve({is_running: true});
   pending.get('/batches/batch-ten/metrics').resolve({steps: 1});
   await refresh;
@@ -58,6 +57,22 @@ async function main() {
   assert.equal(state.nodes[0].node_id, 'sim-node-63');
   assert.equal(state.batchStatuses['batch-ten'].is_running, true);
   assert.ok(messages.some(message => message.includes('policy listing unavailable')));
+  assert.ok(![...pending.keys()].some(url => url.startsWith('/results')));
+
+  pending.clear();
+  context.location = {hash: '#view=episodes&live=sim_test'};
+  context.URLSearchParams = URLSearchParams;
+  context.liveEpisode = {run: 'sim_test'};
+  context.document.querySelector = selector => selector === '.view.active' ? {id: 'view-episodes'} : null;
+  context.renderEpisodePage = () => {};
+  await context.refreshAll(false, true);
+  assert.equal(pending.size, 0, 'dashboard polling must stop during video playback');
+  context.liveEpisode.finished = true;
+  const enter = context.refreshAll(false, true);
+  assert.deepEqual([...pending.keys()].sort(), ['/batches?limit=500&summary=1', '/health']);
+  pending.get('/batches?limit=500&summary=1').resolve({batches: []});
+  pending.get('/health').resolve({status: 'ok'});
+  await enter;
 
   let timerCallback;
   let cleared = false;

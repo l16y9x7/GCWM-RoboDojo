@@ -8,7 +8,7 @@ let refreshAfterCurrent = false;
 let episodeAssetsPromise = null;
 const MAX_ITEM_ATTEMPT_COUNT = 4;
 const ACTIVE_WORKSTATION_STATES = new Set(['reserved', 'preparing', 'scene_ready', 'running', 'cleaning']);
-const REFRESH_TTL = {policies: 15000, policyResources: 15000, health: 30000, results: 20000};
+const REFRESH_TTL = {batches: 30000, policies: 15000, policyResources: 15000, health: 30000, results: 20000};
 
 function refreshDue(key, now = Date.now()) {
   return now - (state.refreshAt[key] || 0) >= (REFRESH_TTL[key] || 0);
@@ -86,11 +86,6 @@ function showView(name, {pushHistory = true} = {}) {
   document.getElementById('crumb-current').textContent = labels[name] || name;
   if (name === 'results') renderResults();
   if (name === 'episodes') renderEpisodePage();
-  if (name === 'episodes' && new URLSearchParams(location.hash.slice(1)).get('source') !== 'archive') {
-    loadEpisodeAssets().then(() => {
-      if (document.getElementById('view-episodes').classList.contains('active') && state.selectedEpisodeReplay) updateEpisodeReplay();
-    }).catch(() => {});
-  }
   if (name === 'policies') refreshPolicyCatalog();
   if (name === 'batches') {
     renderWorkstationProfiles();
@@ -98,10 +93,7 @@ function showView(name, {pushHistory = true} = {}) {
     if (!pushHistory && requested && /^[\w.-]+\/[\w.-]+$/.test(requested)) changeBenchmark(requested);
   }
   if (name === 'batches' && !state.taskCatalogLoaded) refreshTaskCatalog();
-  if ((name === 'results' || name === 'episodes') && Date.now() - state.resultsAt > 5000) {
-    if (state.busy) refreshAfterCurrent = true;
-    else refreshAll();
-  }
+  if (state.lastRefreshView && state.lastRefreshView !== name) refreshAll();
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
 
@@ -1078,7 +1070,7 @@ function renderBatches() {
       ? costs.reduce((sum, value) => sum + value, 0) / costs.length : null;
     const variants = [...new Set(items.map(item => item.task_name))].sort().map(name => {
       const rows = items.filter(item => item.task_name === name);
-      const hasRecords = recordedTasks.has(name) || rows.some(item => activeEpisodeStates.has(item.state) || item.result_id);
+      const hasRecords = recordedTasks.has(name) || rows.some(item => activeEpisodeStates.has(item.state) || item.result_id || (itemTerminal(item) && item.simulation_run_id));
       return {name, label: name?.endsWith('_random') ? 'random' : '普通',
         grades: rows.length === items.length ? grades : taskGrades(rows), hasRecords};
     });
@@ -1241,27 +1233,11 @@ function isOptimisticallyDeleted(result) {
 
 function setResultIndex(response) {
   state.results = (response.results || []).filter(result => !isOptimisticallyDeleted(result));
+  state.resultIndexKeys = new Set(state.results.map(episodeKey));
   state.resultsTruncated = Boolean(response.has_more);
   state.fullResultBatch = null;
   state.resultsAt = Date.now();
   state.refreshAt.results = state.resultsAt;
-}
-
-async function refreshResultIndex() {
-  if (state.resultsLoading) return;
-  state.resultsLoading = true;
-  try {
-    const response = await api('/results?limit=500');
-    setResultIndex(response);
-    const view = document.querySelector('.view.active')?.id;
-    if (view === 'view-overview') renderBatches();
-    if (view === 'view-results') renderResults();
-    if (view === 'view-episodes') renderEpisodePage();
-  } catch {
-    // The next foreground refresh retries this index without blocking the shell.
-  } finally {
-    state.resultsLoading = false;
-  }
 }
 
 function showEpisodeDeleteDialog(kind, batchId, resultId = '') {
@@ -1326,6 +1302,8 @@ function confirmEpisodeDelete() {
   }).catch(error => {
     if (deletingBatch) state.optimisticDeletedBatches.delete(batchId);
     else state.optimisticDeletedRecords.delete(`${batchId}/${resultId}`);
+    state.fullResultBatch = null;
+    state.refreshAt.results = 0;
     toast(`删除失败，记录已恢复：${error.message}`, true);
     const reload = () => state.busy ? setTimeout(reload, 150) : refreshAll();
     reload();
@@ -1509,6 +1487,8 @@ function playEpisodeFrames(player) {
       active.animationFrame = requestAnimationFrame(advance);
       return;
     }
+    const frames = state.episodeFramePlayers.get(player.dataset.framePlayer)?.[player.querySelector('[data-frame-camera]')?.value];
+    if (!frames?.length) return pauseEpisodeVideos();
     const current = Number(seek.value);
     if (current >= frames.length - 1) return pauseEpisodeVideos();
     const next = current + 1;
@@ -1518,7 +1498,6 @@ function playEpisodeFrames(player) {
     if (decoded) await decoded;
     if (activeEpisodeFramePlayer !== active || !player.isConnected) return;
     updateEpisodeFrame(player, next);
-    if (next >= frames.length - 1) return pauseEpisodeVideos();
     active.animationFrame = requestAnimationFrame(advance);
   };
   active.animationFrame = requestAnimationFrame(advance);
@@ -1635,81 +1614,76 @@ async function refreshQuery(path) {
   }
 }
 
-async function refreshAll(showMessage = false) {
-  if (state.busy) return;
+async function refreshAll(showMessage = false, periodic = false) {
+  const activeView = document.querySelector('.view.active')?.id?.replace('view-', '') || 'overview';
+  if (state.busy) {
+    if (!periodic) refreshAfterCurrent = true;
+    return;
+  }
+  const now = Date.now();
+  const needsDetails = activeView === 'overview' || activeView === 'batches';
+  const needsNodes = needsDetails || activeView === 'settings';
+  const needsResults = activeView === 'results';
+  const archive = activeView === 'episodes' && new URLSearchParams(location.hash.slice(1)).get('source') === 'archive';
+  const loadBatches = activeView !== 'policies' && !archive && (!periodic || refreshDue('batches', now) || !state.batchDataFresh);
+  const loadPolicies = (needsDetails || activeView === 'policies') && refreshDue('policies', now);
+  const loadPolicyResources = ['overview', 'policies'].includes(activeView) && refreshDue('policyResources', now);
+  const loadHealth = refreshDue('health', now);
+  const loadResults = needsResults && (!periodic || refreshDue('results', now));
+  // The active player polls its own frame cursor, independent of dashboard refreshes.
+  if (periodic && activeView === 'episodes' && ((liveEpisode && !liveEpisode.finished) || archive || !loadBatches)) return;
   state.busy = true;
+  state.lastRefreshView = activeView;
   const previousPoolSnapshot = state.workstationPool;
   const scrollSnapshot = captureRefreshScroll();
   try {
-    const activeView = document.querySelector('.view.active')?.id?.replace('view-', '') || 'overview';
-    const needsResults = activeView === 'results' || activeView === 'episodes';
-    const now = Date.now();
-    const loadPolicies = refreshDue('policies', now);
-    const loadPolicyResources = refreshDue('policyResources', now);
-    const loadHealth = refreshDue('health', now);
-    const loadResults = needsResults && refreshDue('results', now);
     const auxiliaryRequest = Promise.allSettled([
-      loadPolicies ? refreshQuery('/policies') : Promise.resolve(null),
-      loadPolicyResources ? refreshQuery('/policy-resources') : Promise.resolve(null),
-      loadResults ? refreshQuery('/results?limit=500') : Promise.resolve(null),
-      loadHealth ? refreshQuery('/health') : Promise.resolve(null),
+      loadPolicies ? refreshQuery('/policies') : null,
+      loadPolicyResources ? refreshQuery('/policy-resources') : null,
+      loadResults ? refreshQuery('/results?limit=500&summary=1') : null,
+      loadHealth ? refreshQuery('/health') : null,
     ]);
     const [nodesResult, workstationPoolResult, batchesResult] = await Promise.allSettled([
-      refreshQuery('/nodes'), refreshQuery('/workstation-pool'), refreshQuery('/batches?limit=50'),
+      needsNodes ? refreshQuery('/nodes') : null,
+      needsNodes ? refreshQuery('/workstation-pool') : null,
+      loadBatches ? refreshQuery('/batches?limit=500&summary=1') : null,
     ]);
     const errors = [];
-    if (nodesResult.status === 'fulfilled') state.nodes = nodesResult.value.nodes || [];
-    else errors.push(`节点: ${nodesResult.reason.message}`);
+    if (nodesResult.value) state.nodes = nodesResult.value.nodes || [];
+    else if (nodesResult.status === 'rejected') errors.push(`节点: ${nodesResult.reason.message}`);
     if (activeView === 'batches') updateSuiteSupport();
-    if (workstationPoolResult.status === 'fulfilled') {
+    if (workstationPoolResult.value) {
       if (!savingPoolSize && state.workstationPool === previousPoolSnapshot) state.workstationPool = workstationPoolResult.value;
-    } else errors.push(`工位池: ${workstationPoolResult.reason.message}`);
-    if (batchesResult.status === 'fulfilled') {
+    } else if (workstationPoolResult.status === 'rejected') errors.push(`工位池: ${workstationPoolResult.reason.message}`);
+    if (batchesResult.value) {
+      const previous = state.batches.find(batch => batch.batch_id === state.selectedBatchId);
       state.batches = (batchesResult.value.batches || [])
-        .filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id));
+        .filter(batch => !state.optimisticDeletedBatches.has(batch.batch_id))
+        .map(batch => previous?.batch_id === batch.batch_id ? {...previous, ...batch} : batch)
+        .sort(latestFirst);
       state.batchDataFresh = true;
       state.batchDataError = '';
-    } else {
+      state.refreshAt.batches = Date.now();
+    } else if (batchesResult.status === 'rejected') {
       state.batchDataFresh = false;
       state.batchDataError = `批次列表暂不可用：${batchesResult.reason.message}`;
       errors.push(`批次: ${batchesResult.reason.message}`);
     }
-    state.batches.sort(latestFirst);
     if (!state.batches.some(batch => batch.batch_id === state.selectedBatchId)) {
       state.selectedBatchId = state.batches.find(batch => ['running', 'queued', 'stopping'].includes(batch.state))?.batch_id || state.batches[0]?.batch_id || null;
     }
-    state.batchStatuses = {};
-    // Show scheduler data as soon as it arrives. Policy recovery, GPU sampling,
-    // and result metrics must not keep the entire overview on its empty shell.
-    if (activeView === 'overview') { renderMetrics(); renderProcesses(); renderBatches(); }
-    if (activeView === 'batches') { renderWorkstationProfiles(); renderBatches(); }
+    if (activeView === 'overview') { renderMetrics(); renderProcesses(); }
+    if (needsDetails && loadBatches) renderBatches();
+    if (activeView === 'batches') renderWorkstationProfiles();
     if (activeView === 'settings') renderNodes();
-    const detailRequest = state.selectedBatchId ? Promise.allSettled([
-      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}`),
-      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}/status`),
-      refreshQuery(`/batches/${encodeURIComponent(state.selectedBatchId)}/metrics`),
-    ]) : Promise.resolve([]);
-    const [[policiesResult, policyResourcesResult, resultsResult, healthResult],
-      [detailResult, statusResult, metricsResult]] = await Promise.all([auxiliaryRequest, detailRequest]);
-    if (policiesResult.status === 'fulfilled' && policiesResult.value) {
-      state.policies = policiesResult.value.policies || [];
-      state.refreshAt.policies = Date.now();
-    } else if (policiesResult.status === 'rejected') errors.push(`策略: ${policiesResult.reason.message}`);
-    if (policyResourcesResult.status === 'fulfilled' && policyResourcesResult.value) {
-      state.policyGpuResources = policyResourcesResult.value.gpus || [];
-      state.policyGpuError = policyResourcesResult.value.error || '';
-      if (!policyResourcesResult.value.available && !state.policyGpuError) state.policyGpuError = '策略节点未返回 GPU 资源样本';
-      state.refreshAt.policyResources = Date.now();
-    } else if (policyResourcesResult.status === 'rejected') {
-      state.policyGpuError = policyResourcesResult.reason.message;
-    }
-    if (needsResults && resultsResult.status === 'fulfilled' && resultsResult.value) {
-      setResultIndex(resultsResult.value);
-    } else if (needsResults && resultsResult.status === 'rejected') {
-      errors.push(`结果: ${resultsResult.reason.message}`);
-    }
-    else if (Date.now() - state.resultsAt > 30000) refreshResultIndex();
-    if (state.selectedBatchId) {
+    if (activeView === 'episodes' && !archive) renderEpisodePage();
+    const detailBatchId = needsDetails ? state.selectedBatchId : null;
+    const [detailResult, statusResult, metricsResult] = detailBatchId ? await Promise.allSettled([
+      refreshQuery(`/batches/${encodeURIComponent(detailBatchId)}?summary=1`),
+      refreshQuery(`/batches/${encodeURIComponent(detailBatchId)}/status`),
+      refreshQuery(`/batches/${encodeURIComponent(detailBatchId)}/metrics`),
+    ]) : [];
+    if (detailBatchId && detailBatchId === state.selectedBatchId && !state.optimisticDeletedBatches.has(detailBatchId)) {
       const detail = detailResult?.status === 'fulfilled' ? detailResult.value : null;
       if (detailResult?.status === 'rejected') {
         const error = detailResult.reason;
@@ -1730,12 +1704,32 @@ async function refreshAll(showMessage = false) {
       if (metricsResult?.status === 'rejected') errors.push(`运行指标: ${metricsResult.reason.message}`);
       if (metrics) state.batchMetrics[state.selectedBatchId] = metrics;
     }
-    if (activeView === 'overview') { renderMetrics(); renderProcesses(); renderBatches(); }
+    if (needsDetails) renderBatches();
+    if (activeView === 'overview') { renderMetrics(); renderProcesses(); }
+    const [policiesResult, policyResourcesResult, resultsResult, healthResult] = await auxiliaryRequest;
+    if (policiesResult.status === 'fulfilled' && policiesResult.value) {
+      state.policies = policiesResult.value.policies || [];
+      state.refreshAt.policies = Date.now();
+    } else if (policiesResult.status === 'rejected') errors.push(`策略: ${policiesResult.reason.message}`);
+    if (policyResourcesResult.status === 'fulfilled' && policyResourcesResult.value) {
+      state.policyGpuResources = policyResourcesResult.value.gpus || [];
+      state.policyGpuError = policyResourcesResult.value.error || '';
+      if (!policyResourcesResult.value.available && !state.policyGpuError) state.policyGpuError = '策略节点未返回 GPU 资源样本';
+      state.refreshAt.policyResources = Date.now();
+    } else if (policyResourcesResult.status === 'rejected') {
+      state.policyGpuError = policyResourcesResult.reason.message;
+    }
+    if (needsResults && resultsResult.status === 'fulfilled' && resultsResult.value) {
+      setResultIndex(resultsResult.value);
+    } else if (needsResults && resultsResult.status === 'rejected') {
+      errors.push(`结果: ${resultsResult.reason.message}`);
+    }
+    if (activeView === 'overview' && (loadPolicies || loadPolicyResources)) {
+      renderMetrics(); renderProcesses();
+    }
     if (activeView === 'policies') renderPolicyLists();
-    if (activeView === 'batches') { renderWorkstationProfiles(); renderBatches(); }
-    if (activeView === 'settings') renderNodes();
-    if (activeView === 'results') renderResults();
-    if (activeView === 'episodes') renderEpisodePage();
+    if (activeView === 'batches' && loadPolicies) { renderWorkstationProfiles(); renderBatches(); }
+    if (needsResults && loadResults) renderResults();
     if (healthResult.status === 'fulfilled' && healthResult.value) {
       state.apiHealth = healthResult.value;
       state.refreshAt.health = Date.now();
@@ -1752,9 +1746,7 @@ async function refreshAll(showMessage = false) {
   } finally {
     state.busy = false;
     restoreRefreshScroll(scrollSnapshot);
-    const shouldRefreshCurrentPage = refreshAfterCurrent && ['results', 'episodes'].includes(
-      document.querySelector('.view.active')?.id?.replace('view-', ''),
-    );
+    const shouldRefreshCurrentPage = refreshAfterCurrent;
     refreshAfterCurrent = false;
     if (shouldRefreshCurrentPage) queueMicrotask(() => refreshAll());
   }
@@ -2004,16 +1996,8 @@ document.addEventListener('click', async event => {
   if (episodeTask) {
     resetEpisodeSelection(episodeTask.dataset.episodeBatch || null);
     state.selectedEpisodeTask = episodeTask.dataset.episodeTask || '';
-    const first = episodeTaskRecords()[0];
-    if (first) openEpisode(episodeKey(first));
-    else {
-      state.selectedEpisodeKey = null;
-      state.selectedEpisodeData = null;
-      state.selectedEpisodeReplay = null;
-      showView('episodes');
-      episodeRoute({replace: true});
-      renderEpisodePage();
-    }
+    showView('episodes');
+    episodeRoute({replace: true});
     return;
   }
   const liveRun = event.target.closest('[data-live-run]');
@@ -2089,7 +2073,7 @@ document.addEventListener('click', async event => {
     return;
   }
   const batchButton = event.target.closest('[data-batch]');
-  if (batchButton) { state.selectedBatchId = batchButton.dataset.batch; renderBatches(); return; }
+  if (batchButton) { state.selectedBatchId = batchButton.dataset.batch; refreshAll(); return; }
   const batchOpen = event.target.closest('[data-batch-open]');
   if (batchOpen) {
     state.selectedBatchId = batchOpen.dataset.batchOpen;
@@ -2246,34 +2230,12 @@ document.addEventListener('change', event => {
     state.resultsPage = 1;
     renderResults();
   }
-  if (event.target.id === 'episode-batch') {
-    resetEpisodeSelection(event.target.value || null);
-    const first = !episodeBatchIsActive() && episodeRecords()[0];
-    if (first) {
-      state.selectedEpisodeTask = first.task_name || '';
-      openEpisode(episodeKey(first));
-    }
-    else {
-      episodeRoute();
-      renderEpisodePage();
-    }
-  }
-  if (event.target.id === 'episode-task') {
-    if (liveEpisode) resetEpisodeSelection(state.selectedEpisodeBatchId);
-    state.selectedEpisodeTask = event.target.value || '';
-    state.episodePage = 1;
-    const first = (state.selectedEpisodeTask || !episodeBatchIsActive()) && episodeTaskRecords()[0];
-    if (first) openEpisode(episodeKey(first));
-    else {
-      state.episodeRequest?.abort();
-      state.selectedEpisodeKey = null;
-      state.selectedEpisodeData = null;
-      state.selectedEpisodeReplay = null;
-      state.episodeLoading = false;
-      state.episodeError = '';
-      episodeRoute();
-      renderEpisodePage();
-    }
+  if (event.target.id === 'episode-batch' || event.target.id === 'episode-task') {
+    const task = event.target.id === 'episode-task';
+    resetEpisodeSelection(task ? state.selectedEpisodeBatchId : event.target.value || null);
+    if (task) state.selectedEpisodeTask = event.target.value || '';
+    episodeRoute();
+    renderEpisodePage();
     return;
   }
   if (event.target.id === 'current-policy-select') state.selectedPolicyId = event.target.value || null;
@@ -2304,7 +2266,7 @@ setInterval(() => {
   if (document.hidden) return;
   if (document.getElementById('view-episodes').classList.contains('active') &&
       new URLSearchParams(location.hash.slice(1)).get('source') !== 'archive') refreshEpisodeLive();
-  refreshAll();
+  refreshAll(false, true);
 }, 5000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshAll();

@@ -78,7 +78,9 @@ function refreshEpisodeLive() {
   if (liveEpisode?.batch === id) refreshLiveEpisode(liveEpisode);
   if (episodeLive.batchId !== id) episodeLive = {batchId: id, requestedAt: 0};
   const live = episodeLive;
-  if (live.pending || Date.now() - live.requestedAt < 3000) return;
+  // The video has its own cursor. Other runs in the picker need less frequent updates.
+  const interval = liveEpisode?.batch === id && !liveEpisode.finished ? 30000 : 3000;
+  if (live.pending || Date.now() - live.requestedAt < interval) return;
   live.pending = true;
   live.requestedAt = Date.now();
   api(`/batches/${encodeURIComponent(id)}/live-progress`).then(data => {
@@ -150,7 +152,8 @@ function renderEpisodeLive() {
     const open = row.simulation_run_id ? `<button class="text-link" data-live-run="${escapeHtml(row.simulation_run_id)}">查看记录</button>` : '—';
     return `<tr><td>${escapeHtml(row.task_name)}</td><td>${escapeHtml(row.layout_id ?? '—')} / ${escapeHtml(row.seed ?? '—')}</td><td>${escapeHtml(workstationLabel(row))}</td><td>${tag(row.state)}</td><td>${step}</td><td>${escapeHtml(row.tool || '—')}${phase ? ' · ' + phase : ''}</td><td>${open}</td></tr>`;
   }).join('');
-  const html = `<div class="episode-panel-head"><h2>实时执行进度</h2><span>${error ? '进度刷新失败 · ' + escapeHtml(error) : '每 5 秒刷新'}</span></div><div class="table-scroll"><table><thead><tr><th>任务</th><th>布局 / Seed</th><th>工位</th><th>阶段</th><th>仿真步 / 上限</th><th>最近动作</th><th>执行记录</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  const refreshText = liveEpisode && !liveEpisode.finished ? '画面每 5 秒刷新 · 列表每 30 秒刷新' : '每 5 秒刷新';
+  const html = `<div class="episode-panel-head"><h2>实时执行进度</h2><span>${error ? '进度刷新失败 · ' + escapeHtml(error) : refreshText}</span></div><div class="table-scroll"><table><thead><tr><th>任务</th><th>布局 / Seed</th><th>工位</th><th>阶段</th><th>仿真步 / 上限</th><th>最近动作</th><th>执行记录</th></tr></thead><tbody>${body}</tbody></table></div>`;
   if (panel._html !== html) { panel.innerHTML = html; panel._html = html; }
 }
 
@@ -163,7 +166,10 @@ function renderEpisodePicker() {
     if (id) counts.set(id, (counts.get(id) || 0) + 1);
   }
   if (state.selectedEpisodeBatchId && !counts.has(state.selectedEpisodeBatchId)) counts.set(state.selectedEpisodeBatchId, 0);
-  const options = `<option value="">请选择批次</option>${[...counts].map(([id, count]) => `<option value="${escapeHtml(id)}">${escapeHtml(episodeBatchName(id))} · ${count} 条</option>`).join('')}`;
+  const options = `<option value="">请选择批次</option>${[...counts].map(([id, count]) => {
+    const total = id === state.fullResultBatch ? ` · ${count} 条` : '';
+    return `<option value="${escapeHtml(id)}">${escapeHtml(episodeBatchName(id))}${total}</option>`;
+  }).join('')}`;
   if (select._options !== options) { select.innerHTML = options; select._options = options; }
   select.value = state.selectedEpisodeBatchId || '';
   const allRecords = episodeRecords();
@@ -186,17 +192,19 @@ function renderEpisodePicker() {
   const first = (state.episodePage - 1) * pageSize;
   const pageRecords = records.slice(first, first + pageSize);
   const list = document.querySelector('[data-slot="episode-record-list"]');
+  const status = state.selectedEpisodeBatchId && episodeIndex.batchId === state.selectedEpisodeBatchId
+    ? episodeIndex.error || (episodeIndex.pending ? '正在读取本批次记录…'
+      : liveEpisode && !liveEpisode.finished ? '播放实时画面时暂停刷新已结束记录。' : '') : '';
   const html = pageRecords.map(row => {
     const key = episodeKey(row);
     const selected = key === state.selectedEpisodeKey;
     const verdict = resultVerdict(row.result);
-    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><span class="episode-record-meta">仿真步 / 上限 ${escapeHtml(episodeStepUsage(row))}</span>${pythonUsageLine(row)}<small class="episode-command-badge" data-snapshot-badge="${escapeHtml(key)}">正在检查命令记录…</small></button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
-  }).join('') || `<div class="episode-empty">${!state.selectedEpisodeBatchId ? '选择批次后，在这里选择任务。' : !state.selectedEpisodeTask ? '选择任务后查看已有记录。' : '这个任务在所选批次中暂无结果记录。'}</div>`;
+    return `<div class="episode-record-row${selected ? ' selected' : ''}"><button class="episode-record${selected ? ' selected' : ''}" data-episode-open="${escapeHtml(key)}" aria-pressed="${selected}" title="${escapeHtml(row.result_id)}"><span class="episode-record-title"><strong>Seed ${escapeHtml(row.seed ?? '—')}${row.layout_id == null ? '' : ' · 布局 ' + escapeHtml(row.layout_id)}</strong>${tag(verdict)}</span><span class="episode-record-meta"><span>${escapeHtml(row.result_id || row.identity?.simulation_run_id || '运行记录')}</span><time>${escapeHtml(fmtTime(row.finished_at || row.updated_at))}</time></span><span class="episode-record-meta">仿真步 / 上限 ${escapeHtml(episodeStepUsage(row))}</span>${pythonUsageLine(row)}</button><button class="episode-record-delete" data-delete-episode="${escapeHtml(key)}" aria-label="删除 Seed ${escapeHtml(row.seed ?? '—')} 记录" title="删除任务记录">×</button></div>`;
+  }).join('') || `<div class="episode-empty">${escapeHtml(status || (!state.selectedEpisodeBatchId ? '选择批次后，在这里选择任务。' : !state.selectedEpisodeTask ? '本批次暂无结果记录。' : '这个任务在所选批次中暂无结果记录。'))}</div>`;
   if (list._html !== html) { list.innerHTML = html; list._html = html; }
-  updateCommandBadges(list);
   if (list._selectedKey !== state.selectedEpisodeKey) {
-    list._selectedKey = state.selectedEpisodeKey;
     const selected = list.querySelector('.selected');
+    list._selectedKey = selected ? state.selectedEpisodeKey : null;
     if (selected) {
       const listRect = list.getBoundingClientRect();
       const selectedRect = selected.getBoundingClientRect();
@@ -204,7 +212,7 @@ function renderEpisodePicker() {
     }
   }
   document.querySelector('[data-slot="episode-record-count"]').textContent = state.selectedEpisodeBatchId ? `${taskNames.length} 个任务 · ${records.length} 条记录` : '';
-  document.querySelector('[data-delete-batch-open]').disabled = !state.selectedEpisodeBatchId;
+  document.querySelector('[data-delete-batch-open]').disabled = !state.selectedEpisodeBatchId || state.fullResultBatch !== state.selectedEpisodeBatchId;
   const last = Math.min(first + pageSize, records.length);
   document.querySelector('[data-slot="episode-position"]').textContent = records.length
     ? `第 ${state.episodePage} / ${pageCount} 组 · ${first + 1}–${last} 条`
@@ -213,21 +221,52 @@ function renderEpisodePicker() {
   document.querySelector('[data-episode-page="1"]').disabled = state.episodePage >= pageCount;
 }
 
+// The results tab has its own global index. A live view only needs this batch.
+let episodeIndex = {};
+
+function selectEpisodeRow(key) {
+  const selected = state.results.find(row => episodeKey(row) === key);
+  if (!selected) return;
+  state.selectedEpisodeTask = selected.task_name || '';
+  const position = episodeTaskRecords().findIndex(row => episodeKey(row) === key);
+  if (position >= 0) state.episodePage = Math.floor(position / 10) + 1;
+}
+
 async function loadOlderEpisodes(batchId) {
-  // The global index only contains the newest 500 runs. Fetch all attempts
-  // for the selected batch, including retries that fell outside that window.
-  if (!batchId || !state.resultsTruncated || state.fullResultBatch === batchId) return;
-  const index = state.results;
-  state.fullResultBatch = batchId;
-  try {
-    const data = await api(`/batches/${encodeURIComponent(batchId)}/results`);
-    if (state.results !== index || state.fullResultBatch !== batchId) return;
-    state.results = index.filter(r => r.identity?.batch_id !== batchId)
-      .concat((data.results || []).filter(r => !isOptimisticallyDeleted(r)));
-    if (state.selectedEpisodeBatchId === batchId) renderEpisodePage();
-  } catch {
-    if (state.results === index && state.fullResultBatch === batchId) state.fullResultBatch = null;
+  if (episodeIndex.batchId !== batchId) {
+    episodeIndex.pending?.abort();
+    episodeIndex = {batchId};
   }
+  const index = episodeIndex;
+  if (!batchId || index.pending || (liveEpisode?.batch === batchId && !liveEpisode.finished)) return;
+  const batch = state.batches.find(row => row.batch_id === batchId);
+  const progress = JSON.stringify([batch?.state, batch?.item_counts]);
+  const ttl = episodeBatchIsActive() ? 20000 : 120000;
+  if (!index.error && state.fullResultBatch === batchId && index.progress === progress && Date.now() - index.at < ttl) return;
+  if (index.error && Date.now() - index.at < 5000) return;
+  const request = new AbortController();
+  const timer = setTimeout(() => request.abort(), 12000);
+  index.pending = request;
+  index.error = '';
+  try {
+    const data = await api(`/batches/${encodeURIComponent(batchId)}/results?summary=1`, {signal: request.signal});
+    if (index !== episodeIndex || state.selectedEpisodeBatchId !== batchId ||
+        !document.getElementById('view-episodes').classList.contains('active')) return;
+    if (!Array.isArray(data.results)) throw new Error('任务记录列表不完整');
+    const rows = data.results.filter(row => row.identity?.batch_id === batchId && !isOptimisticallyDeleted(row));
+    state.results = state.results.filter(row => row.identity?.batch_id !== batchId && state.resultIndexKeys?.has(episodeKey(row))).concat(rows);
+    if (state.fullResultBatch !== batchId && state.selectedEpisodeKey) selectEpisodeRow(state.selectedEpisodeKey);
+    state.fullResultBatch = batchId;
+    index.progress = progress;
+  } catch {
+    index.error = '本批次记录暂时无法读取，稍后自动重试。';
+  } finally {
+    clearTimeout(timer);
+    index.pending = null;
+    index.at = Date.now();
+  }
+  if (index === episodeIndex && state.selectedEpisodeBatchId === batchId &&
+      document.getElementById('view-episodes').classList.contains('active')) renderEpisodePicker();
 }
 
 function renderEpisodePage() {
@@ -257,14 +296,6 @@ function renderEpisodePage() {
   renderEpisodePicker();
   renderEpisodeLive();
   if (liveEpisode?.batch === state.selectedEpisodeBatchId) return;
-  if (!state.selectedEpisodeKey && (state.selectedEpisodeTask || !episodeBatchIsActive())) {
-    const firstRecord = episodeTaskRecords()[0];
-    if (firstRecord) {
-      openEpisode(episodeKey(firstRecord), false);
-      episodeRoute({replace: true});
-      return;
-    }
-  }
   const main = document.querySelector('[data-slot="episode-content"]');
   const info = document.querySelector('[data-slot="episode-info"]');
   if (state.episodeLoading || state.episodeError || !state.selectedEpisodeData) {
@@ -292,15 +323,12 @@ async function openEpisode(key, pushHistory = true) {
   pauseEpisodeVideos();
   const request = new AbortController();
   state.episodeRequest = request;
+  loadEpisodeAssets().then(() => {
+    if (state.episodeRequest === request && state.selectedEpisodeReplay) updateEpisodeReplay();
+  }).catch(() => {});
   const [batchId, resultId] = key.split('/', 2);
-  const records = state.results.filter(row => row.identity?.batch_id === batchId &&
-      (!state.selectedEpisodeTask || row.task_name === state.selectedEpisodeTask))
-    .sort((a, b) => latestFirst({updated_at: a.finished_at || a.updated_at}, {updated_at: b.finished_at || b.updated_at}));
-  const recordIndex = records.findIndex(row => episodeKey(row) === key);
-  if (recordIndex >= 0) state.episodePage = Math.floor(recordIndex / 10) + 1;
   state.selectedEpisodeBatchId = batchId;
-  const selected = state.results.find(row => episodeKey(row) === key);
-  if (selected?.task_name) state.selectedEpisodeTask = selected.task_name;
+  selectEpisodeRow(key);
   state.selectedEpisodeKey = key;
   const cached = state.episodeCache.get(key);
   if (cached && Date.now() - cached.at < 30000) {
@@ -352,15 +380,29 @@ async function openEpisode(key, pushHistory = true) {
 function openLiveEpisode(batch, run, pushHistory = true) {
   resetEpisodeSelection(batch);
   const item = episodeLiveItems().find(row => row.simulation_run_id === run);
-  const live = {batch, run, item, revision: '', frames: [], requestedAt: 0};
+  const live = {batch, run, item, revision: '', frames: [], requestedAt: 0, replay: false, finished: false};
   liveEpisode = live;
   state.selectedEpisodeTask = item?.task_name || '';
   const main = document.querySelector('[data-slot="episode-content"]');
   main._result = null;
   main._placeholder = null;
-  main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真画面</h2><span>截至当前的相机观测</span></div>${framePlayerMarkup(0)}</section>
-    <section class="episode-panel episode-tui-panel"><div class="episode-panel-head"><h2 data-live-title>策略执行记录</h2><span data-live-status role="status"></span></div><div class="episode-tui-content" tabindex="0"><div class="episode-tui-stream" data-live-entries></div></div></section>`;
+  main.innerHTML = `<section class="episode-panel"><div class="episode-panel-head"><h2>仿真画面</h2><span data-live-status role="status"></span></div>${framePlayerMarkup(0)}</section>
+    <section class="episode-panel episode-tui-panel"><div class="episode-panel-head"><h2 data-live-title>策略执行记录</h2><button type="button" class="text-link" data-live-replay aria-expanded="false">查看策略记录</button></div><div class="episode-tui-content" data-live-history hidden tabindex="0"><div class="episode-tui-stream" data-live-entries></div></div></section>`;
   main.querySelector('.episode-frame-placeholder').textContent = '等待工位首帧';
+  const toggle = main.querySelector('[data-live-replay]');
+  toggle.addEventListener('click', () => {
+    if (liveEpisode !== live || live.finished) return;
+    live.replay = !live.replay;
+    toggle.setAttribute('aria-expanded', String(live.replay));
+    toggle.textContent = live.replay ? '收起策略记录' : '查看策略记录';
+    main.querySelector('[data-live-history]').hidden = !live.replay;
+    if (live.replay) loadEpisodeAssets().catch(() => {});
+    live.request?.abort();
+    live.request = null;
+    live.revision = '';
+    live.requestedAt = 0;
+    refreshLiveEpisode(live);
+  });
   document.querySelector('[data-slot="episode-info"]').replaceChildren();
   if (pushHistory) episodeRoute();
   showView('episodes', {pushHistory: false});
@@ -368,24 +410,40 @@ function openLiveEpisode(batch, run, pushHistory = true) {
 }
 
 async function refreshLiveEpisode(live) {
-  if (live.request || Date.now() - live.requestedAt < 4000) return;
+  if (live.finished || live.request || Date.now() - live.requestedAt < 4000) return;
   live.requestedAt = Date.now();
-  live.request = new AbortController();
   const panel = document.querySelector('[data-slot="episode-content"]');
   const status = panel.querySelector('[data-live-status]');
-  if (!status) { live.request = null; return; }
+  if (!status) return;
+  const request = new AbortController();
+  live.request = request;
+  const timeout = setTimeout(() => request.abort(), live.replay ? 60000 : 15000);
   try {
-    const url = `/batches/${encodeURIComponent(live.batch)}/live-progress/${encodeURIComponent(live.run)}?since=${encodeURIComponent(live.revision)}`;
-    const data = await api(url, {signal: live.request.signal});
-    if (liveEpisode !== live) return;
+    const url = `/batches/${encodeURIComponent(live.batch)}/live-progress/${encodeURIComponent(live.run)}?since=${encodeURIComponent(live.revision)}${live.replay ? '' : '&view=frames'}`;
+    const data = await api(url, {signal: request.signal});
+    if (liveEpisode !== live || live.request !== request) return;
     const item = data.item;
     panel.querySelector('[data-live-title]').textContent = `${item.task_name} · 布局 ${item.layout_id ?? '—'} · Seed ${item.seed ?? '—'}`;
+    if (Array.isArray(data.frames)) {
+      // The last observation may still be growing. Older servers always send a full timeline.
+      live.frames = data.replace_from > 0
+        ? live.frames.filter(frame => frame.observation_step < data.replace_from).concat(data.frames)
+        : data.frames;
+      applyEpisodeFrames(panel.querySelector('[data-frame-player]'), live.frames, true);
+    }
     const published = data.registered && ['complete', 'none', 'partial', 'failed'].includes(data.video_status);
     if (published) {
       const key = `${live.batch}/${live.run}`;
+      live.finished = true;
       state.episodeCache.delete(key);
-      openEpisode(key, false);
-      episodeRoute({replace: true});
+      status.textContent = '已归档';
+      const toggle = panel.querySelector('[data-live-replay]');
+      toggle.dataset.episodeOpen = key;
+      toggle.textContent = '已归档，查看完整回放';
+      toggle.removeAttribute('aria-expanded');
+      if (!live.frames.length) panel.querySelector('.episode-frame-placeholder').textContent = '仿真已结束，点击下方查看完整回放';
+      state.fullResultBatch = null;
+      loadOlderEpisodes(live.batch);
       return;
     }
     status.textContent = activeEpisodeStates.has(item.state) ? stateText(item.state)
@@ -394,9 +452,10 @@ async function refreshLiveEpisode(live) {
       const seconds = Math.max(0, Math.floor(Date.now() / 1000 - data.pending_request.started_at));
       status.textContent = `等待第 ${data.pending_request.request} 次模型回复 · ${seconds} 秒`;
     }
-    if (!data.replay) return;
-    live.frames = data.frames || [];
-    applyEpisodeFrames(panel.querySelector('[data-frame-player]'), live.frames, true);
+    if (!live.replay || !data.replay) {
+      if (data.revision) live.revision = data.revision;
+      return;
+    }
     const stream = panel.querySelector('[data-live-entries]');
     const groups = replayGroups(data.replay.events || []);
     const firstPrompt = groups.findIndex(row => row.type === 'user');
@@ -421,9 +480,10 @@ async function refreshLiveEpisode(live) {
     }
     live.revision = data.revision;
   } catch (error) {
-    if (liveEpisode === live && !live.request.signal.aborted) status.textContent = `刷新失败，正在重试 · ${error.message}`;
+    if (liveEpisode === live && live.request === request) status.textContent = `刷新失败，正在重试 · ${error.message}`;
   } finally {
-    live.request = null;
+    clearTimeout(timeout);
+    if (live.request === request) live.request = null;
   }
 }
 

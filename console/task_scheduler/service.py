@@ -1302,16 +1302,28 @@ class SchedulerService:
         if batch_id in self._batch_maintenance:
             raise SchedulerError("batch_maintenance", "batch artifact cleanup is still in progress", 409)
 
+    def _item_counts_by_batch(self, batch_ids: list[str]) -> dict[str, dict[str, int]]:
+        """Read only item state columns while the caller holds the scheduler lock."""
+        counts: dict[str, dict[str, int]] = {bid: {} for bid in batch_ids}
+        if batch_ids:
+            placeholders = ",".join("?" for _ in batch_ids)
+            for bid, state, count in self._db.execute(
+                f"SELECT batch_id,state,COUNT(*) FROM items WHERE batch_id IN ({placeholders}) "
+                "GROUP BY batch_id,state", batch_ids,
+            ):
+                counts[bid][state] = count
+        return counts
+
     def batch_status(self, batch_id: str) -> dict[str, Any]:
         with self._lock:
-            batch = self.get_batch(batch_id)
+            batch = self._batch_row(batch_id)
+            counts = self._item_counts_by_batch([batch_id])[batch_id]
             active = self._db.execute(
                 "SELECT COUNT(*) FROM assignments WHERE batch_id=? AND state!='released'", (batch_id,),
             ).fetchone()[0]
-        counts = batch["item_counts"]
         finished = (counts.get(ItemState.SUCCEEDED.value, 0) + counts.get(ItemState.FAILED.value, 0)
                     + counts.get(ItemState.EXCEPTION.value, 0))
-        total = len(batch["items"])
+        total = sum(counts.values())
         if batch["state"] in {BatchState.QUEUED.value, BatchState.RUNNING.value, BatchState.STOPPING.value}:
             status = "running"
         elif total and finished == total:
@@ -2761,14 +2773,30 @@ class SchedulerService:
                     "updated_at": row["updated_at"], "items": items, "item_counts": counts,
                     "assignment_requests": requests}
 
-    def list_batches(self, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_batches(self, *, limit: int = 100, summary: bool = False) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
             raise SchedulerError("invalid_request", "limit must be between 1 and 500")
         with self._lock:
             rows = self._db.execute(
-                "SELECT batch_id FROM batches ORDER BY updated_at DESC LIMIT ?", (limit,),
+                "SELECT batch_id,state,created_at,updated_at,config_json FROM batches "
+                "ORDER BY updated_at DESC LIMIT ?", (limit,),
             ).fetchall()
-        return [self.get_batch(row["batch_id"]) for row in rows]
+            if summary:
+                counts = self._item_counts_by_batch([row["batch_id"] for row in rows])
+        if not summary:
+            return [self.get_batch(row["batch_id"]) for row in rows]
+
+        summaries = []
+        for row in rows:
+            config = json.loads(row["config_json"])
+            summaries.append({
+                "batch_id": row["batch_id"], "state": row["state"],
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+                "name": config.get("name"), "policy_id": config.get("policy_id"),
+                "allocation_mode": config.get("allocation_mode"), **benchmark_identity(config),
+                "item_counts": counts[row["batch_id"]],
+            })
+        return summaries
 
     def list_nodes(self) -> list[dict[str, Any]]:
         with self._lock:

@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.request
 import urllib.error
 
@@ -58,6 +59,32 @@ class SchedulerHTTPSmokeTests(unittest.TestCase):
                 return batch
             time.sleep(0.03)
         self.fail(f"batch did not complete: {batch}")
+
+    def test_batch_summary_and_status_skip_execution_details(self):
+        self.assertEqual(self.client.request("GET", "/v1/batches?summary=1")["batches"], [])
+        for name in ("first", "second"):
+            created = self.client.request("POST", "/v1/batches", {
+                "name": name, "policy_id": "thin-smoke", "allocation_mode": "auto",
+                "task_plan": [{"task_name": "stack_blocks", "seed": 1, "repeat_count": 2}],
+            })
+        bid = created["batch_id"]
+        self.client.request("POST", f"/v1/batches/{bid}/start", {})
+        self._wait_batch(bid)
+        full = self.client.request("GET", "/v1/batches")["batches"]
+        self.assertEqual(full[0]["batch_id"], bid)
+        self.assertTrue(full[0]["items"][0]["attempts"])
+        fields = {"batch_id", "name", "created_at", "updated_at", "state", "policy_id",
+                  "allocation_mode", "benchmark_id", "benchmark_version", "item_counts"}
+        expected = [{key: row[key] for key in fields} for row in full]
+        with patch.object(self.service, "get_batch") as detail, \
+                patch.object(self.server.RequestHandlerClass, "_batch_with_policy_errors") as enrich:
+            self.assertEqual(self.client.request("GET", "/v1/batches?summary=1&limit=50")["batches"], expected)
+            self.assertEqual(self.client.request("GET", "/v1/batches?limit=1&summary=1")["batches"], expected[:1])
+            status = self.client.request("GET", f"/v1/batches/{bid}/status")
+            self.assertEqual(status["item_counts"], {"succeeded": 2})
+            self.assertEqual(status["total_items"], status["finished_items"])
+            detail.assert_not_called()
+            enrich.assert_not_called()
 
     def test_http_auto_dispatch_memory_gate_and_station_release(self):
         self.client.request("POST", "/v1/workstation-pool", {"size": 2})

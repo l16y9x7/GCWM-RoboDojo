@@ -25,22 +25,23 @@ function runCommandList(batch, run) {
   return response;
 }
 
-function updateCommandBadges(list) {
-  for (const badge of list.querySelectorAll('[data-snapshot-badge]')) {
-    if (Date.now() - Number(badge.dataset.checked || 0) < 45000) continue;
-    badge.dataset.checked = Date.now();
-    const [batch, run] = badge.dataset.snapshotBadge.split('/');
-    Promise.all([runCommandList(batch, run), savedCommandJobs().catch(() => [])]).then(([data, jobs]) => {
-      const saved = new Set(jobs.filter(job => job.batch === batch && job.run === run && job.status === 'completed').map(job => job.cell));
-      badge.textContent = data.commands.length ? '可回放 · ' + data.commands.length + ' 条命令'
-        : data.reason?.includes('缺少 actions.json') ? '无动作快照' : '暂无可回放命令';
-      if (saved.size) badge.textContent += ' · 已保存 ' + saved.size + ' 个快照';
-      badge.title = data.reason || badge.textContent;
-    }).catch(() => { badge.textContent = '快照状态读取失败'; });
+function mountCommandSnapshots(parent, source, batch = '', run = '') {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (source === 'run' && !params.has('job')) {
+    const load = snapshotElement('button', '查看命令快照');
+    load.type = 'button';
+    load.className = 'button secondary';
+    load.addEventListener('click', () => {
+      load.remove();
+      showCommandSnapshots(parent, source, batch, run, params);
+    }, {once: true});
+    parent.append(load);
+    return;
   }
+  showCommandSnapshots(parent, source, batch, run, params);
 }
 
-function mountCommandSnapshots(parent, source, batch = '', run = '') {
+function showCommandSnapshots(parent, source, batch, run, params) {
   parent.append(snapshotPanel);
   snapshotPanel.hidden = false;
   snapshotPanel.dataset.source = source;
@@ -48,7 +49,6 @@ function mountCommandSnapshots(parent, source, batch = '', run = '') {
   snapshotPanel.dataset.run = run;
   snapshotForm.hidden = source !== 'archive';
   snapshotPanel.querySelector('details').hidden = source !== 'archive';
-  const params = new URLSearchParams(location.hash.slice(1));
   const key = source === 'run' ? source + '/' + batch + '/' + run : source + '/' + params.toString();
   if (key === snapshotLocation) return;
   snapshotLocation = key;
@@ -145,11 +145,6 @@ async function observeSnapshot(job) {
           if (observedJob === job) {
             for (const group of document.querySelectorAll('#snapshot-records [data-command-cell]')) {
               addSavedButton(group, jobs, batch, run, Number(group.dataset.commandCell));
-            }
-            const list = document.querySelector('[data-slot="episode-record-list"]');
-            if (list) {
-              for (const badge of list.querySelectorAll('[data-snapshot-badge]')) badge.dataset.checked = '0';
-              updateCommandBadges(list);
             }
           }
         }

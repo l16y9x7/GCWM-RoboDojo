@@ -564,17 +564,66 @@ class ResultStore:
         return self._build_replay(batch_id, result_id, manifest, resolve,
                                   lambda name: f"/api/results/{batch_id}/{result_id}/artifacts/{name}")
 
-    def live_replay(self, batch_id, item, since=""):
+    def _live_context(self, batch_id, item):
         run = item["simulation_run_id"]
         current = {key: item.get(key) for key in ("task_name", "seed", "layout_id", "state", "workstation_id",
                                                    "simulation_run_id", "execution_id", "last_error")}
         response = {"item": current}
         directory = self.history.live_directory(batch_id, run) if self.history else None
         if not directory:
-            return response
+            return response, None
         metadata = read_json(directory / "batch_runtime.json")
         if any(metadata.get(key) != item.get(key) for key in ("item_id", "execution_id")):
+            return response, None
+        return response, directory
+
+    def live_frames(self, batch_id, item, since=""):
+        """Read only the frame manifests. The writer can still extend its newest observation."""
+        response, directory = self._live_context(batch_id, item)
+        if not directory:
             return response
+        steps = directory / "steps"
+        if steps.is_symlink() or not steps.is_dir():
+            return response
+        names = sorted((p.name for p in steps.iterdir() if p.name.isdecimal()
+                        and not p.is_symlink() and p.is_dir()), key=int)
+        if not names:
+            return response
+
+        # Include the prefix hash so a reset or change in an earlier observation
+        # invalidates the client's cached prefix. Never use a cursor as a path.
+        version = hashlib.sha256(f"{item.get('execution_id')}:{steps.stat().st_ino}".encode())
+        start = 0
+        for index, name in enumerate(names):
+            cursor = f"{name}-{version.hexdigest()[:24]}-"
+            if since.startswith(cursor):
+                start = index
+            folder = steps / name
+            for path in (folder, folder / "frames.json", folder / "final"):
+                if path.is_symlink() or not path.exists():
+                    continue
+                stat = path.stat()
+                version.update(f"{name}/{path.name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+        response["revision"] = cursor + version.hexdigest()[:24]
+        if response["revision"] == since:
+            return response
+
+        run = item["simulation_run_id"]
+
+        def image_url(relative):
+            path = directory / relative
+            if not path.parent.is_symlink() and not path.is_symlink() and path.is_file():
+                return f"/api/batches/{batch_id}/live-progress/{run}/images/{quote(relative)}"
+
+        response["replace_from"] = int(names[start]) if start else 0
+        response["frames"] = self._live_timeline(directory, names[start:], image_url)
+        return response
+
+    def live_replay(self, batch_id, item, since=""):
+        response, directory = self._live_context(batch_id, item)
+        if not directory:
+            return response
+        run = item["simulation_run_id"]
         latest = max((directory / "model_io").glob("request_*/attempt_*/metadata.json"), default=None)
         if latest and contained(latest, directory):
             request = read_json(latest)
@@ -607,13 +656,19 @@ class ResultStore:
         # A step can already have intermediate head-camera frames before the
         # primitive returns its final observations. Show both in recording order.
         images = {a["source_relative_path"]: image_url(a["filename"]) for a in artifacts if a["kind"] == "image"}
+        names = sorted({p.split("/")[1] for p in images if re.match(r"^steps/\d+/", p)}, key=int)
+        response["frames"] = self._live_timeline(directory, names, images.get)
+        return response
+
+    @staticmethod
+    def _live_timeline(directory, names, image_url):
         timeline = []
-        for step in sorted({p.split("/")[1] for p in images if re.match(r"^steps/\d+/", p)}, key=int):
+        for step in names:
             folder = directory / "steps" / step
             def add_frame(relative, sim_step=None):
                 cameras = {}
                 for camera in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
-                    url = images.get(f"steps/{step}/{relative}{camera}.png")
+                    url = image_url(f"steps/{step}/{relative}{camera}.png")
                     if url:
                         cameras[camera] = url
                 if cameras:
@@ -628,8 +683,7 @@ class ResultStore:
                     if isinstance(frame, dict) and re.fullmatch(r"sim_\d+", str(frame.get("name", ""))):
                         add_frame(frame["name"] + "/", frame.get("sim_step"))
             add_frame("final/" if (folder / "final").is_dir() else "")
-        response["frames"] = timeline
-        return response
+        return timeline
 
     def _build_replay(self, batch_id, result_id, manifest, artifact_path, artifact_url, *, live=False):
         registered = {row.get("filename") for row in manifest.get("artifacts", [])}

@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import socket
@@ -78,6 +79,25 @@ class WebAPITests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=3) as response:
             raw = response.read()
             return response.status, json.loads(raw) if raw else {}
+
+    def test_dashboard_projection_works_with_legacy_scheduler_and_optional_gzip(self):
+        data = {"batches": [{"batch_id": f"batch_{i}", "name": "test", "state": "running",
+                             "item_counts": {"running": 1}, "items": [{"attempts": ["large"]}]}
+                            for i in range(35)]}
+        with patch("web.server._Handler._upstream", return_value=(200, data, None)):
+            _, legacy = self.request("GET", "/api/batches?limit=50")
+            self.assertEqual(legacy, data)
+            url = "/api/batches?limit=500&summary=1"
+            _, plain = self.request("GET", url, headers={"Accept-Encoding": "gzip;q=0, identity"})
+            self.assertEqual(plain["batches"][0]["item_counts"], {"running": 1})
+            self.assertNotIn("items", plain["batches"][0])
+            request = urllib.request.Request(self.base + url, headers={"Accept-Encoding": "br, gzip"})
+            with urllib.request.urlopen(request, timeout=3) as response:
+                self.assertEqual(response.headers["Content-Encoding"], "gzip")
+                self.assertEqual(response.headers["Vary"], "Accept-Encoding")
+                raw = response.read()
+                self.assertEqual(int(response.headers["Content-Length"]), len(raw))
+                self.assertEqual(json.loads(gzip.decompress(raw)), plain)
 
     def test_browser_api_keeps_tokens_server_side_and_connects_policy_batch_flows(self):
         status, health = self.request("GET", "/api/health")
