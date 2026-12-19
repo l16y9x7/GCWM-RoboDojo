@@ -786,7 +786,23 @@ def _tool_result_text(result: ArmResult) -> str:
         if isinstance(payload.get(key), str):
             payload[key] = compact_display(payload[key])
     text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+    if len(text) > MAX_TEXT_CHARS:
+        # A long printout must not displace compact action feedback.
+        first = ("motion_pause", "motion", "lift_observation", "placement_check", "handoff_hint")
+        if any(k in payload for k in first):
+            payload = {k: payload[k] for k in first if k in payload} | payload
+            text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+    if (result.handoff_notice and not _includes_handoff(text[:MAX_TEXT_CHARS], result.handoff_notice)
+            and not payload.keys() & {"motion_pause", "episode_finished", "exception", "error"}):
+        # A full print can also be shortened by compaction or the wire cap.
+        payload = {"handoff_hint": result.handoff_notice[1], **payload}
+        text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
     return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + "\n[truncated]"
+
+
+def _includes_handoff(text, notice):
+    # The object name in a tool message may contain JSON escapes.
+    return json.dumps(notice[1], ensure_ascii=False)[1:-1] in text
 
 
 def _execute_with_deadline(
@@ -1019,6 +1035,7 @@ def run_openai_agent(
         out_dir, history_image_cameras=history_image_cameras,
         history_milestones_only=history_milestones_only, lite_mode=lite_mode,
     )
+    pending_handoffs: dict[str, tuple[str, str]] = {}
     started = time.perf_counter()
 
     def event(kind: str, **fields: Any) -> None:
@@ -1695,6 +1712,15 @@ def run_openai_agent(
             )
             if ok:
                 transcript.publish()
+                if pending_handoffs:
+                    # Only acknowledge complete advice in this turn's delivered tool messages.
+                    for msg in reversed(body["messages"]):
+                        if msg.get("role") == "assistant":
+                            break
+                        notice = pending_handoffs.get(msg.get("tool_call_id"))
+                        if notice and _includes_handoff(msg.get("content") or "", notice):
+                            arm_toolkit.robo._exchange_notices.add(notice[0])
+                    pending_handoffs.clear()
                 request_latency.append(round(latency, 3))
                 return payload
             message = f"request {requests} attempt {attempt}: HTTP {code}: {str(payload)[:500]}"
@@ -1951,6 +1977,8 @@ def run_openai_agent(
                                          ("cell", "motion", "stdout", "error", "exception")})
                     del lite_history[:-6]
                 transcript.add({"role": "tool", "tool_call_id": call_id, "content": feedback_text})
+                if result.handoff_notice:
+                    pending_handoffs[call_id] = result.handoff_notice
                 # A truncated tool message cannot stand in for the full image caption.
                 if len(feedback_text) <= MAX_TEXT_CHARS:
                     reported_reviews.extend(result.result.get("milestone_reviews", []))

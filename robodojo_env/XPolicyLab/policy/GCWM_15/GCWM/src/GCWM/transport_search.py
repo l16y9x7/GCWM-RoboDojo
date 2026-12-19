@@ -57,15 +57,18 @@ def suggest_exchange(robot, request, result, search):
     if search and search.handoff_hint:
         return
     hint = (
-        "Changing hands? Compare direct robo.transfer first if grips are separate and secure. "
+        f"Changing hands? Compare direct robo.transfer for {name} ({giver} to {receiver}) "
+        "first if grips are separate and secure. "
         "Preview both legs with next_approach=dict(mode='transfer', held_span_mm=..., "
         "approach=..., carry=..., retreat=...) for receiver. End giver carry in air. "
         f"Approach {giver}_payload, withdraw from {receiver}_payload. "
         "Otherwise use mode='stage' after set-down and retreat. Check full pad sweep."
     )
-    robot._exchange_notices.add(name)
     result["handoff_hint"] = hint
     if search:
+        # The caller may discard the candidate or print a prefix only.
+        # Suppress repeats within this cell, not across requests until delivery.
+        search.handoff_object = name
         search.handoff_hint = hint
 
 

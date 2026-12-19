@@ -67,6 +67,8 @@ class ArmResult:
     # An observed execution issue and the composite image that shows it.
     review_images: dict[int, str] = field(default_factory=dict)
     preview_stall: dict | None = None
+    # Delivery metadata only, separate from the tool's public return fields.
+    handoff_notice: tuple[str, str] | None = None
 
     def drop_sole_contact_guide(self) -> None:
         """An unsolicited illustration must not stop a queued call or outlive its target."""
@@ -267,6 +269,7 @@ class ArmToolkit:
         self.turn_budget_exhausted = False
         self.images = images
         self._image_return_override: str | None = None
+        self._placement_retry: dict = {}
         self._reviewed_steps: set[int] = set()
         self._sent_contact_guides: set[tuple] = set()
         self._reviewed_grasps: dict[tuple[str, int], tuple[int, str | None]] = {}
@@ -797,6 +800,19 @@ class ArmToolkit:
                 except Exception as exc:  # Preserve the actual contact decision.
                     result.setdefault("image_warnings", []).append(
                         f"Contact guide step {guide[0]}: {exc}")
+        if (actions and getattr(self.robo, "_lite_mode", False) and getattr(self, "feedback", None) == "pure"
+                and (self._placement_retry or any(r.summary.get("release_observation") for r in actions))):
+            retry, self._placement_retry = getattr(self, "_placement_retry", None), {}
+            if endpoint_frame and not (pause or "episode_finished" in result or "exception" in result):
+                try:
+                    from .placement_feedback import spacing_after_release
+
+                    checks, self._placement_retry = spacing_after_release(
+                        self.robo, actions, endpoint_frame, retry)
+                    if checks:
+                        result["placement_check"] = checks
+                except Exception as exc:  # Optional vision must never change a motion result.
+                    result.setdefault("image_warnings", []).append(f"Placement check: {type(exc).__name__}")
         # Share the overview's exact endpoint. An original can survive image
         # filtering alone, so its delivery callback grants just that camera.
         for camera in getattr(ledger, "endpoint_views", ()):
@@ -921,12 +937,12 @@ class ArmToolkit:
             memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
         extra["stdout"] = _trim(stdout.getvalue())
         if (search and getattr(self.robo, "_lite_mode", False)
-                and not self.robo._ledger.motion_pause and self.robo._ledger.cell_endpoint is None
+                and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra and "exception" not in extra):
-            printed = extra["stdout"] + extra.get("value", "")
-            if search.handoff_hint and search.handoff_hint not in printed:
+            if search.handoff_hint and not any(
+                    search.handoff_hint in extra.get(k, "") for k in ("stdout", "value")):
                 extra["handoff_hint"] = search.handoff_hint
-            if search.pace_option:
+            if search.pace_option and self.robo._ledger.cell_endpoint is None:
                 extra["pace_option"] = dict(
                     search.pace_option, use="Optional speed='auto' on this move only. "
                     "Keep contact speeds. Check load stability before faster carries.")
@@ -959,7 +975,10 @@ class ArmToolkit:
                 extra = {"withdrawal_recommendation": recommendation, **extra}
         extra["stderr"] = _trim(stderr.getvalue())
         extra["elapsed_s"] = round(time.perf_counter() - started, 2)
-        return self._feedback(before, extra)
+        reply = self._feedback(before, extra)
+        if search and search.handoff_hint:
+            reply.handoff_notice = (search.handoff_object, search.handoff_hint)
+        return reply
 
 
 INTERACTION_PROTOCOL = """\

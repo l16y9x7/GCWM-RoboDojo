@@ -567,6 +567,27 @@ def measure_outlines(
     return result
 
 
+def _face_window(view, center, size, *, round_face):
+    """Search near an estimated proxy. Observed edges still come from RGB."""
+    z = center[2] + size[2] / 2 if round_face else center[2]
+    scale = 0.8 if round_face else 0.5
+    corners = center[:2] + scale * size[:2] * np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]])
+    r, c, depth = view.project(np.column_stack((corners, np.full(4, z))))
+    if min(depth) <= 0:
+        return
+    # Leave background around silhouettes even for a 40% span underestimate.
+    pad = 0 if round_face else max(4, int(np.ceil(.2 * max(np.ptp(r), np.ptp(c)))))
+    return [int(c.min()) - pad, int(r.min()) - pad, int(c.max()) + 1 + pad, int(r.max()) + 1 + pad], z
+
+
+def _compatible_rim(src, prior, width):
+    return (
+        not src["enclosed_by_rectangle"]
+        and 0.85 * width <= 2 * src["radius_mm"] / 1000 <= 1.15 * width
+        and np.linalg.norm(prior - src["center_xy_m"]) <= 0.5 * width
+    )
+
+
 def round_face_spacing(robot, refs, step, limits):
     """Find two compatible outer rims. Proxies define search windows, not observed edges."""
     memory = robot._ledger.memory
@@ -582,21 +603,15 @@ def round_face_spacing(robot, refs, step, limits):
         center, size = np.asarray(box["center"]), np.asarray(box["size"])
         if min(size[:2]) < 0.8 * max(size[:2]) or "recheck_offset" in box:
             return
-        z = center[2] + size[2] / 2
-        corners = center[:2] + 0.8 * size[:2] * np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]])
-        r, c, depth = view.project(np.column_stack((corners, np.full(4, z))))
-        if min(depth) <= 0:
+        window = _face_window(view, center, size, round_face=True)
+        if not window:
             return
-        roi = [int(c.min()), int(r.min()), int(c.max()) + 1, int(r.max()) + 1]
+        roi, z = window
         specs.append(dict(roi=roi, shape="circle", z=z, z_error_mm=box.get("margin", 0) * 1000))
         expected.append((center[:2], size[:2].mean()))
     result = measure_outlines(robot, step, specs, limits_mm=limits)
     for src, (prior, width) in zip(result["sources"], expected, strict=True):
-        if (
-            src["enclosed_by_rectangle"]
-            or not 0.85 * width <= 2 * src["radius_mm"] / 1000 <= 1.15 * width
-            or np.linalg.norm(prior - src["center_xy_m"]) > 0.5 * width
-        ):
+        if not _compatible_rim(src, prior, width):
             return
     other = result.get("second_view")
     if result["containment"] != "outside" or (

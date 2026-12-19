@@ -54,6 +54,7 @@ class PreviewSearch:
         self.transport_failure = None
         self.transport_passed = False
         self.handoff_hint = None
+        self.handoff_object = None
         self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers = Counter()
@@ -87,7 +88,8 @@ class PreviewSearch:
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
-        self.handoff_hint = None
+        # Keep the cell's conditional handoff advice. Only the route and
+        # its timing depend on the old pose.
         self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers.clear()

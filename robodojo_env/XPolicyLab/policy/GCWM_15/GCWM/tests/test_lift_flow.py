@@ -58,6 +58,10 @@ def _replay(agent, arm, condition=""):
         samples[2] = None
     if condition == "static":
         samples[2] = samples[1]
+    if condition == "far_hidden":
+        # The only texture visible across the lift is close to the pinch.
+        col = round(_project(sight.head_view(), np.array([-.28, -.11, .78]))[0])
+        samples[2][:, col + 20:] = 128
     if condition == "bad_bytes":
         samples[2] = b"corrupt"
     if condition == "turn":
@@ -92,6 +96,18 @@ def test_trial_lag_is_visible_after_another_action_and_never_pauses(robot, tmp_p
     hint = motion.summary["lift_observation"][arm]
     assert robot._ledger.memory.pace_uncertain(arm)
     assert hint["lift_mm"] == 35.0 and hint["lag_px"] > 4 and hint["tracks"] >= 3
+    assert "known support" in hint["recovery"] and "confirm support before release" in hint["recovery"]
+    assert "balance point" in hint["recovery"] and "short lift" in hint["recovery"]
+    assert "both ends" in hint["recovery"]
+    assert "next_move" not in hint
+    # Points are delivered in row/column order. The far tip moves less than
+    # the features by the pinch on either arm.
+    feature = hint["far_feature_rc"]
+    sign = -1 if arm == "left" else 1
+    pinch = _project(sight.head_view(), np.array([sign * .28, -.11, .78]))
+    row, col = feature["close"]
+    assert abs(row - pinch[1]) < 9 and sign * (pinch[0] - col) > 35
+    assert np.linalg.norm(np.subtract(feature["close"], feature["lift"])) < np.linalg.norm(hint["near_xy_px"])
     call(robot._ledger, "wait", {"steps": 1}, dict(step=3), n=1)
     result = json.loads(_tool_result_text(tools._feedback((0, 0), {})))
     assert result["lift_observation"][arm] == hint
@@ -103,7 +119,7 @@ def test_trial_lag_is_visible_after_another_action_and_never_pauses(robot, tmp_p
 
 @pytest.mark.parametrize("condition", [
     "follows", "static", "untextured", "missing", "bad_bytes", "turn", "short", "thick",
-    "stale", "cleared",
+    "stale", "cleared", "far_hidden",
 ])
 def test_weak_or_irrelevant_evidence_is_silent(robot, condition):  # noqa: F811
     motion = _replay(robot, "left", condition)

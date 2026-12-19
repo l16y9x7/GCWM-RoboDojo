@@ -1,13 +1,16 @@
 """Two-hand plans are hypothetical, including the receiving contact and load."""
 
+import json
 from copy import deepcopy
 
 import numpy as np
 import pytest
 
 from GCWM._backend import ToolError
+from GCWM.arms import ArmResult, ArmToolkit
 from GCWM.hosts import robodojo_kinematics as kin
 from GCWM.hosts.transport_preview import _grip_envelope
+from GCWM.openai_runtime import MAX_TEXT_CHARS, _tool_result_text, run_openai_agent
 
 from .test_strategy_memory import _activate
 from .test_transport_preview import _plan, _step, station  # noqa: F401
@@ -150,6 +153,70 @@ def test_legacy_approach_unchanged_and_lite_invitation_once(station):
     classic = robot.preview_transport(**dict(plan, next_approach=plan["next_approach"]["approach"]))
     assert classic["next_approach_checked"] and "receiver_transport_checked" not in classic
     assert not env.step_count
+
+
+@pytest.mark.parametrize("giver,printout", [
+    ("left", "print(p['handoff_hint'][:24])"),
+    ("right", "print(p['handoff_hint'])"),
+])
+def test_exchange_advice_survives_same_cell_motion_until_delivered(station, tmp_path, giver, printout):
+    robot, _, env = station
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    cells = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    plan = dict(stage(robot, giver), next_approach=None)
+    plan["approach"][0][giver]["speed"] = .35
+    preview = f"p=robo.preview_transport(**{plan!r})"
+    # Like a short printed preview followed by a move in the same cell.
+    code = f"{preview}\n{printout}\nr=robo.move_both(**{plan['approach'][0]!r})"
+    sent = []
+
+    def transport(_url, body, _timeout):
+        tools = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        sent.append((tools, set(robot._exchange_notices)))
+        if len(sent) == 2:
+            return 503, "retry"
+        if len(tools) == 2:
+            robot._reported_success = lambda: True
+            return 200, {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+        fn = {"name": "python", "arguments": json.dumps({"code": preview if tools else code})}
+        calls = [{"id": str(len(tools)), "function": fn}]
+        return 200, {"choices": [{"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}
+
+    run_openai_agent("scene", [], cells, model="test", base_url="http://localhost/v1", api_key=None,
+                     max_turns=4, budget_s=30, out_dir=tmp_path, lite_mode=True, transport=transport,
+                     nudges=0, retries=1, sleep=lambda _: None)
+    assert len(sent) == 4 and sent[1] == sent[2] and env.step_count > 0
+    assert [s[1] for s in sent] == [set(), set(), set(), {"part"}]
+    first, second = sent[-1][0]
+    assert first.count("Check full pad sweep.") == 1 and "robo.transfer" in first
+    assert f"for part ({giver} to " in first
+    assert "motion" in json.loads(first) and "pace_option" not in json.loads(first)
+    assert "motion_pause" not in first and "robo.transfer" not in second
+
+
+def test_undelivered_exchange_hint_does_not_consume_future_notice(station, tmp_path):
+    robot, _, _ = station
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    cells = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    plan = dict(stage(robot), next_approach=None)
+    preview = f"p=robo.preview_transport(**{plan!r})"
+    failed = cells.execute_tool("python", {"code": preview + "\n1/0"})
+    assert "exception" in failed.result and "handoff_hint" not in failed.result
+    assert not robot._exchange_notices
+    retry = cells.execute_tool("python", {"code": preview})
+    assert retry.result["handoff_hint"] in _tool_result_text(retry)
+
+
+def test_long_wire_output_keeps_action_checks_and_complete_handoff():
+    hint = "Changing hands? Check full pad sweep."
+    reply = ArmResult(dict(stdout="x" * MAX_TEXT_CHARS + hint,
+                           motion={"step": 20}, placement_check={"status": "unknown"},
+                           lift_observation={"left": "check"}), handoff_notice=("part", hint))
+    text = _tool_result_text(reply)
+    assert text.endswith("[truncated]") and text.count(hint) == 1
+    assert all(k in text for k in ("motion", "placement_check", "lift_observation"))
+    # The audit record still holds the original unmodified printout.
+    assert "handoff_hint" not in reply.result and reply.result["stdout"].endswith(hint)
 
 
 def test_handoff_history_preserves_exchange_and_receiver_destination(station):

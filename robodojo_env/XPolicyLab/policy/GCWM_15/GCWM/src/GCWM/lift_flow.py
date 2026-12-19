@@ -85,12 +85,29 @@ def _lag(cv, first, last, box, poses):
     if (lag.sum() < max(3, .7 * far.sum()) or np.max(np.ptp(old[lag], axis=0)) < 8
             or np.median(np.linalg.norm(observed[lag], axis=1)) < .75):
         return None
+    # Give the actor one real correspondence to inspect. The centroid of
+    # sparse features may lie in empty space, e.g. between two prongs.
+    observed_xy = np.median(observed[lag], axis=0)
+    visible = lag & ((now >= 0) & (now <= np.asarray(view.shape[::-1]) - 1)).all(axis=1)
+    reference = None
+    if visible.any():
+        deviation = np.linalg.norm(observed[visible] - observed_xy, axis=1)
+        index = np.flatnonzero(visible)[np.argmin(deviation)]
+        reference = dict(close=old[index, ::-1].round().astype(int).tolist(),
+                         lift=now[index, ::-1].astype(float).round(1).tolist())
     return dict(
         camera="cam_head", lift_mm=round(float(tcp[2] - origin[2]) * 1000, 1),
+        near_xy_px=np.median(observed[anchor], axis=0).astype(float).round(1).tolist(),
         expected_xy_px=np.median(expected[lag], axis=0).round(1).tolist(),
-        observed_xy_px=np.median(observed[lag], axis=0).astype(float).round(1).tolist(),
+        observed_xy_px=observed_xy.astype(float).round(1).tolist(),
         lag_px=round(float(np.median(along[lag])), 1), tracks=int(lag.sum()),
-        note="Far end may be pivoting or dragging. Compare both ends before carrying across.",
+        far_feature_rc=reference,
+        note="Far end may be pivoting or dragging. Compare both ends in the two frames. "
+             "Reference pixels are for inspection only.",
+        recovery="If still held and unstable, prefer returning to known support over lifting higher. "
+                 "Check clearance and confirm support before release. Regrasp nearer the balance point "
+                 "to reduce overhang or support the far end with a free arm. "
+                 "Try a short lift and verify both ends rise together before carrying.",
     )
 
 
