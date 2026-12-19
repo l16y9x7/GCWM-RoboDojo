@@ -390,6 +390,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         self._features = VisionCandidates()
         self._visual_marks = VisualMarks()
         self._slipped_grasps = set()
+        self._exchange_notices = set()
         self._supporting = set()
         self._grasp_checks = {}
         self._refresh_after_motion = False
@@ -556,17 +557,28 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         Specify the expected held_span_mm between contacts (legacy gap_mm).
         Set wider entry_gap_mm on the approach with OPEN.
         Carry with KEEP to placement and assume a full opening there. After retreat, next_approach
-        checks either hand's approach against the placed box, not a second pickup.
+        as a route checks either hand against the placed box. To project a full
+        handoff, supply the other arm's transport dict in next_approach with
+        held_span_mm, approach, carry and retreat. Default mode='stage' assumes
+        a set-down and giver retreat first. In mode='transfer' finish carry in
+        air, approach the giver's payload, check the receiver's closure before
+        giver release, then withdraw the giver from the receiver's payload.
         Supply contact exceptions on the relevant segments.
         For a sized first waypoint supply grasp on the next KEEP entry. A passing
         chain shares its fit check with that exact waypoint only. Recheck the
         real grasp, support, release and contacts as you go.
         """
+        from .transport_search import receiver_plan, suggest_exchange
+
         span = held_width_mm(held_span_mm=held_span_mm, gap_mm=gap_mm)
         kwargs = dict(object_name=name, arm=_arm(arm), gap_mm=span,
                       approach=self._parse_route(approach)[0], carry=self._parse_route(carry)[0],
                       retreat=None if retreat is None else self._parse_route(retreat)[0],
-                      next_approach=None if next_approach is None else self._parse_route(next_approach)[0])
+                      next_approach=receiver_plan(self, name, arm, next_approach))
+        if retreat and isinstance(next_approach, dict) and next_approach.get("mode") == "transfer":
+            raw = retreat["segments"] if isinstance(retreat, dict) else retreat
+            if "path" not in raw[0][arm]:
+                kwargs["retreat"][0][arm]["path"] = "line"  # Match transfer(..., 'withdraw').
         search = self._ledger.preview_search
         if search:
             search.before(1, layout=True)
@@ -585,7 +597,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if self._lite_mode and scope[0] == plan[0] and not search.explicit_grasp_search:
                     if preview_passed(result):
                         search.transport_passed = True
-                    elif ((result.get("failed_stage") in ("approach", "close")
+                    elif not isinstance(kwargs["next_approach"], dict) and (
+                          (result.get("failed_stage") in ("approach", "close")
                            and (result.get("grasp_constraints") or {}).get("arm") == kwargs["arm"])
                           or (result.get("failed_stage") in ("carry", "release", "retreat")
                               and kwargs["retreat"] and not kwargs["next_approach"]
@@ -599,6 +612,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         if result["failed_stage"] in ("carry", "release", "retreat"):
                             search.transport_failure = (search.grasp_attempts[-1], deepcopy(result))
             ledger.memory.transport_result(kwargs, result, alternative=scope[0] != plan[0])
+            if self._lite_mode and not (search and search.explicit_grasp_search):
+                if search:
+                    search.note_pace(result, f"preview {search.checked}")
+                suggest_exchange(self, kwargs, result, search)
             return result
         finally:
             if search:
@@ -717,6 +734,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         if preview_passed(preview):
                             preview["geometry_feasible"] = True
                         preview[readiness] = False
+                        preview.pop("pace_option", None)
                         preview.update(feasible=False, predicted_reached=False, approximate=False, reason=issue)
                         if transport:
                             preview.update(failed_stage="approach", failed_segment=index)

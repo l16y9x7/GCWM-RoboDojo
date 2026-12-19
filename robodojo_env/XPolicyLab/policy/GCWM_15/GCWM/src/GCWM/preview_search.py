@@ -53,6 +53,8 @@ class PreviewSearch:
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
+        self.handoff_hint = None
+        self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers = Counter()
         self.layout_blockers = Counter()
@@ -85,6 +87,8 @@ class PreviewSearch:
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
+        self.handoff_hint = None
+        self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers.clear()
         self.layout_blockers.clear()
@@ -157,10 +161,18 @@ class PreviewSearch:
             if all(isinstance(v, str) and v for v in key):
                 blockers[key] += 1
 
+    def note_pace(self, result, source):
+        option = result.get("pace_option")
+        if (option and preview_passed(result)
+                and option["saved_targets"] > (self.pace_option or {}).get("saved_targets", 0)):
+            self.pace_option = dict(option, source=source)
+
     def record(self, results, routes, submitted, skill):
         self.count_collisions(results)
         for index, result in enumerate(results):
             if preview_passed(result):
+                if not skill:
+                    self.note_pace(result, f"preview {self.checked - len(results) + index + 1}")
                 if skill == "withdrawal":
                     # An optional exit has separate, revocable evidence. Never echo
                     # it as a submitted route (or a public skill) on a budget stop.

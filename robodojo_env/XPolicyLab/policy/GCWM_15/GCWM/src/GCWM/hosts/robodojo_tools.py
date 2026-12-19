@@ -38,7 +38,7 @@ from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
     _grip_args, _move_tolerances, _speed, _wait_steps,
 )
-from . import preview_ik
+from . import motion_pace, preview_ik
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 from . import slide_guard
@@ -1051,6 +1051,9 @@ def _tip_trial(primitives, arm, specs, end, spans, scene, contact):
 
 
 def _segment_warnings(report, row, segment):
+    if (option := row.get("pace_option")) and option["saved_targets"] > (
+            report.get("pace_option", {}).get("saved_targets", 0)):
+        report["pace_option"] = dict(option, segment=segment)
     for arm, note in row.get("grasp_warnings", {}).items():
         warnings = report.setdefault("grasp_warnings", {})
         warnings[arm] = f"{warnings.get(arm, '')} {segment}: {note}".strip()
@@ -1190,6 +1193,9 @@ def move_pose(
         state, start_joints, arm, xyz, gripper, pitch, yaw, roll, path, speed=speed,
         opening=opening, limits=limits, loaded=arm in loads, both_loaded=loads.issuperset(ARMS),
         fallbacks=fallbacks, lite_mode=_lite_mode(primitives),
+        pace_context=(primitives, scene, contact, False, dict(grasp=grasp,
+                      _approach_grasp=_approach_grasp, gripper=gripper, opening=opening), loads)
+        if speed == "auto" else None,
     )
     if not ways:
         return result
@@ -1293,7 +1299,7 @@ def move_pose(
 def _prepare_move(
     state, start_joints, arm, xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto",
     *, speed=1.0, opening=None, both_loaded=False, loaded=False, limits=(MOVE_TOL_MM, MOVE_TOL_DEG),
-    fallbacks=None, lite_mode=False, defer_ik=False,
+    fallbacks=None, lite_mode=False, defer_ik=False, pace_context=None,
 ):
     """Plan without advancing either arm. Both planners use the same starting observation."""
     grip = _command(gripper) if opening is None else _grip_args(gripper, opening)["opening"]
@@ -1363,7 +1369,26 @@ def _prepare_move(
         detail = dict(result, path=mode)
         if message:
             detail["note"] = message
-        return _timed_path(q, path, speed), detail
+        requested = speed
+        if pace_context:
+            owner, scene, contact, coupled, spec, loads = pace_context
+            opening_now = _opening(state, arm, default=math.nan)
+            command = grip if grip is not None else _keep(owner, state, arm)
+            memory = getattr(owner, "_scene_memory", None)
+            suspect = getattr(memory, "pace_uncertain", None)
+            phase, rate = motion_pace.phase(
+                arm, q, path, spec=spec, scene=scene, contact=contact, coupled=coupled,
+                loads=loads, opening=opening_now, command=command,
+                uncertain=arm in getattr(owner, "_uncertain_grips", {}) or (suspect and suspect(arm)))
+            if speed == "auto":
+                requested = rate
+                detail["pace"] = dict(phase=phase, speed=rate)
+            elif (phase in ("free", "carry") and float(speed) < rate and not message
+                  and math.ceil(len(path) / float(speed)) - math.ceil(len(path) / rate) >= 4):
+                # Only a preview can ask for an alternative. The original
+                # numerical speed and all original waypoints remain intact.
+                detail["_faster"] = (phase, rate, _timed_path(q, path, rate))
+        return _timed_path(q, path, requested), detail
 
     if fallbacks is not None and loaded:
         fallbacks[arm] = (prepared(route, mode, message) for route, mode, error, message in plans
@@ -1493,6 +1518,7 @@ def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
 class _RouteProjection:
     def __init__(self, primitives, state):
         # Only replace these fields; scene estimates and camera frames are never copied.
+        self._scene_memory = getattr(primitives, "_scene_memory", None)
         self.state = dict(state)
         self._slides = dict(getattr(primitives, "_slides", {}))
         self._holds = dict(getattr(primitives, "_holds", {}))
@@ -1755,6 +1781,8 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
         if _slide_goal is not None and summary["predicted_reached"]:
             summary["edge_checked"] = (summary.get("slide_segments") == [2] and
                 slide_guard.checked_edge(route, endpoints, scene, measured_joints(primitives._last_obs), _slide_goal))
+        if not summary["predicted_reached"]:
+            summary.pop("pace_option", None)
         results.append(summary)
     if layout is not None:
         return {"routes": results, "layout_geometry": geometry}
@@ -1795,10 +1823,15 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             args.pop("_approach_grasp", None)
             limits[a] = _move_tolerances(args.pop("position_tol_mm", MOVE_TOL_MM),
                                          args.pop("angle_tol_deg", MOVE_TOL_DEG))
+            speed = args.get("speed", 1.)
+            pace_context = None
+            if (speed == "auto" or (preview and not advisory and _lite_mode(primitives)
+                                    and _speed(speed) < 1 and not contact and not handoff and len(acting) == 1)):
+                pace_context = (grip_state, scene, contact, bool(handoff or len(acting) > 1), spec, loads)
             paths[a], goals[a], grips[a], details[a] = _prepare_move(
                 state, start_joints, a, limits=limits[a], loaded=a in loads,
                 both_loaded=loads.issuperset(ARMS), fallbacks=fallbacks,
-                lite_mode=_lite_mode(primitives), defer_ik=batch is not None, **args)
+                lite_mode=_lite_mode(primitives), defer_ik=batch is not None, pace_context=pace_context, **args)
             if not paths[a]:
                 failure = refused(f"{a}: {details[a].get('reason') or details[a]['ik_error']}")
                 if batch is not None and not advisory:
@@ -1887,6 +1920,20 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                       paired_targets=len(targets), **errors)
         if warnings:
             result["grasp_warnings"] = warnings
+        if paces := {a: d["pace"] for a, d in details.items() if "pace" in d}:
+            result["pace"] = paces
+        if not (misses or warnings or handoff or contact or stroke) and len(acting) == 1:
+            side = acting[0]
+            if alternative := details.get(side, {}).get("_faster"):
+                phase, rate, faster = alternative
+                # Re-sweep with the same opposing arm, box margins and
+                # gripper spans. Neither geometry nor projection is changed.
+                trial, blocked = _checked_segment(
+                    primitives, start, {**paths, side: faster}, {}, {}, planned_spans, scene, None)
+                if not blocked:
+                    result["pace_option"] = dict(
+                        arm=side, phase=phase, speed=rate, paired_targets=len(trial),
+                        saved_targets=len(targets) - len(trial))
         if misses:
             result["reason"] = " | ".join(misses)
         if projection is None:

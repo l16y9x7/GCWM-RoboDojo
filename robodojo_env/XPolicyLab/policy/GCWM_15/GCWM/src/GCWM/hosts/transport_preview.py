@@ -4,11 +4,11 @@ from copy import deepcopy
 
 import numpy as np
 
-from ..grasp_geometry import grasp_bounds
+from ..grasp_geometry import _PAD_HALF_Z_MM, grasp_bounds
 from ..gripper import opening_for_gap
 from . import robodojo_kinematics as kin
 from . import robodojo_tools as tools
-from .layout_geometry import attach_pickup
+from .layout_geometry import attach_pickup, world_payload
 
 
 def _validate(stages, arm, occupied):
@@ -36,13 +36,18 @@ def _validate(stages, arm, occupied):
                     raise ValueError("Keep the opening fixed on a loaded arm")
 
 
-def _pick_issue(state, arm, pose, box, opening, grasp=None):
+def _pick_issue(state, arm, pose, box, opening, grasp=None, *, axes=None):
     """Check the assumed held span at the contact locations on the validated entry pads."""
     if opening > tools._opening(state, arm):
         return "held_span_exceeds_gap", "The entry jaws are narrower than the assumed held width."
     gap_mm = tools.joint_gap_mm(opening)
     tcp, axis = kin.tcp(pose), pose[:3, 1]
     limit = np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M
+
+    def outside(points):
+        offset = points - box["center"]
+        return np.any(abs(offset if axes is None else offset @ axes) > limit)
+
     if grasp is not None and "surface_mm" not in grasp:
         # _pair checked the final FK pose, entry gap, depth and transverse
         # support. Preserve depth and height when projecting onto the pad faces.
@@ -56,14 +61,14 @@ def _pick_issue(state, arm, pose, box, opening, grasp=None):
                 f"{span:.2f} ± {error:.2f} mm along the closing axis. "
                 "Use the expected held span. Set the wider entry gap via "
                 "entry_gap_mm on the approach.")
-        if np.any(abs(marks - box["center"]) > limit):
+        if outside(marks):
             return "contacts_outside_box", (
                 "Measured pad contacts lie outside the protected pickup box. Recheck the marks and box.")
         pads = marks + (np.sign(along) * (gap_mm / 2000) - along)[:, None] * axis
     else:
         # No unique point pair (including contact strips). Keep the original test.
         pads = tcp + np.array([[-1.], [1.]]) * (gap_mm / 2000) * axis
-    if np.any(abs(pads - box["center"]) > limit):
+    if outside(pads):
         return "pads_outside_box", "The assumed pad contacts lie outside the protected pickup box."
 
 
@@ -97,6 +102,44 @@ def _placed_box(source, load, start_rotation, end_pose):
     return dict(source, center=center.tolist(), size=size.tolist())
 
 
+def _grip_envelope(box, axes, pose, grasp, gap, span):
+    """Bound width inside the final finger band, without estimating object shape.
+
+    For any two box points under these pads, their transverse separation dz
+    cannot exceed the pad width. Bound the closing span dy by
+    |dy - a*dz| + |a|*pad_width. Its piecewise-linear upper bound is tightest
+    at zero or at one of the three slope breaks. Unlike projecting the entire
+    box, this doesn't mistake a long, diagonal object for a very wide grip.
+    """
+    closing, transverse = (axes.T @ pose[:3, col] for col in (1, 2))
+    size = np.asarray(box["size"]) * 1000
+    slopes = [0., *(y / z for y, z in zip(closing, transverse, strict=True) if abs(z) > 1e-8)]
+    bound = min(abs(closing - a * transverse) @ size + abs(a) * 2 * _PAD_HALF_Z_MM for a in slopes)
+    detail = dict(entry_gap_mm=gap, held_span_mm=span, pad_band_bound_mm=round(float(bound), 2),
+                  declared_width_mm=grasp["width_mm"] if grasp else None,
+                  local_sweep_verified=False)
+    if gap < detail["pad_band_bound_mm"]:
+        detail["advice"] = (
+            "The box bound at the pads exceeds the opening. Check local width across "
+            "the finger sweep, including widening near the marks, or compare another section.")
+    return detail
+
+
+def _validate_exchange(follow, giver, receiver, retreat, occupied):
+    stages = {k: follow[k] for k in ("approach", "carry", "retreat")}
+    _validate(stages, receiver, occupied)
+    if follow["mode"] == "transfer":
+        # The giver must stay fixed until release. Withdraw without moving
+        # the newly loaded receiver. No implicit broad contact exceptions.
+        if (any(not leg[giver].get("hold") for leg in stages["approach"])
+                or any(not leg[receiver].get("hold") for leg in retreat)
+                or stages["approach"][-1][receiver].get("gripper")
+                or "xyz" not in retreat[0][giver] or retreat[0][giver].get("gripper")):
+            raise ValueError("For direct exchange keep the other hand still. Approach and withdraw with KEEP.")
+    elif follow["mode"] != "stage":
+        raise ValueError("Expected mode 'stage' or 'transfer'")
+
+
 def preview_transport(
     primitives,
     start_joints,
@@ -121,7 +164,8 @@ def preview_transport(
         stages["retreat"] = retreat
     elif next_approach is not None:
         raise ValueError("next_approach needs a retreat after the hypothetical release")
-    if next_approach is not None:
+    follow = next_approach if isinstance(next_approach, dict) else None
+    if next_approach is not None and follow is None:
         stages["next_approach"] = next_approach
     occupied = tools._loads(primitives, scene, loaded_arms)
     occupied.update(getattr(primitives, "_uncertain_grips", {}) or {})
@@ -143,8 +187,14 @@ def preview_transport(
     if retreat is None:
         report.update(scope="through_carry", release_checked=False, retreat_checked=False)
     other = "left" if arm == "right" else "right"
+    direct = follow is not None and follow["mode"] == "transfer"
+    if follow is not None:
+        _validate_exchange(follow, arm, other, retreat, occupied)
+        report.update(scope="direct_transfer" if direct else "staged_transfer", receiver=other,
+                      next_approach_checked=False, receiver_transport_checked=False)
 
     def stop(stage, index, reason, **details):
+        report.pop("pace_option", None)
         info = details.get("grasp_constraints")
         if info and info["arm"] == arm and stage in ("approach", "close"):
             info["held_span_mm"] = round(float(gap_mm), 3)
@@ -169,12 +219,21 @@ def preview_transport(
                 )
             # Same checks as _preview_pair, without its single-segment suggestions.
             # A different wrist angle would invalidate the downstream payload.
+            handoff = None
+            if direct:
+                phase = {"next_close": "close", "release": "release"}.get(stage)
+                if stage == "next_approach" and i == len(route) - 1:
+                    phase = "approach"
+                if stage == "retreat" and i == 0:
+                    phase = "withdraw"
+                if phase:
+                    handoff = dict(stage=phase, receiver=other)
             row = tools._pair(
                 primitives,
                 start_joints,
                 **segment,
                 scene=trial,
-                handoff=None,
+                handoff=handoff,
                 preview=True,
                 projection=projected,
                 loaded_arms=loaded_arms,
@@ -205,27 +264,47 @@ def preview_transport(
         report["stages"].append(dict(stage=stage, paired_targets=count))
         return True
 
+    state = projected.state
+
+    def close(side, peer, grasp_pose, entry, span, box, *, axes=None):
+        first = side == arm
+        stage = "close" if first else "next_close"
+        grasp = entry.get("grasp")
+        gap = round(float(tools.joint_gap_mm(tools._opening(state, side))), 3)
+        if not first:
+            report["receiver_grip"] = _grip_envelope(
+                box, axes, grasp_pose, grasp, gap, follow["gap_mm"])
+        issue = _pick_issue(state, side, grasp_pose, box, span, grasp, axes=axes)
+        if issue:
+            code, reason = issue
+            info = dict(arm=side, entry_gap_mm=gap, held_span_mm=round(float(tools.joint_gap_mm(span)), 3))
+            if grasp:
+                grasp_bounds(grasp, kin.tcp(grasp_pose), grasp_pose[:3, :3], diagnostics=info)
+            info["code"] = code
+            return stop(stage, 0, reason, grasp_constraints=info)
+        target = object_name if first or not direct else arm + "_payload"
+        contact = dict(arm=side, body="gripper", obstacle=target, start=0.0)
+        if not check(stage, [{side: {"gripper": 1}, peer: {"hold": True}, "contact": contact}]):
+            return False
+        # Check the full closing sweep above, then assume contact stops the jaws.
+        joints = {a: tools._joints(state, a) for a in kin.ARMS}
+        projected.advance(joints, {side: span, peer: None}, (side,))
+        return True
+
+    def release(side, peer, carry_end):
+        segment = {side: {"gripper": -1}, peer: {"hold": True}}
+        last = carry_end.get("contact") or {}
+        if direct and side == arm:
+            segment["contact"] = dict(arm=other, body="gripper", obstacle=arm + "_payload", start=0.)
+        elif last.get("arm") == side and last.get("body") == "payload":
+            segment["contact"] = dict(last, start=0.0)
+        return check("release" if side == arm else "next_release", [segment])
+
     if not check("approach", approach):
         return report
-    state = projected.state
     pose = kin.fk(arm, tools._joints(state, arm))
-    grasp = approach[-1][arm].get("grasp")
-    issue = _pick_issue(state, arm, pose, source, opening, grasp)
-    if issue:
-        code, reason = issue
-        info = dict(arm=arm, entry_gap_mm=round(float(tools.joint_gap_mm(tools._opening(state, arm))), 3))
-        if grasp:
-            grasp_bounds(grasp, kin.tcp(pose), pose[:3, :3], diagnostics=info)
-        info["code"] = code
-        stop("close", 0, reason, grasp_constraints=info)
+    if not close(arm, other, pose, approach[-1][arm], opening, source):
         return report
-    contact = dict(arm=arm, body="gripper", obstacle=object_name, start=0.0)
-    close = {arm: {"gripper": 1}, other: {"hold": True}, "contact": contact}
-    if not check("close", [close]):
-        return report
-    # Check the full closing sweep above, then assume contact stops the jaws.
-    joints = {a: tools._joints(state, a) for a in kin.ARMS}
-    projected.advance(joints, {arm: opening, other: None}, (arm,))
     attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
     projected._slides.pop(object_name, None)
     if not check("carry", carry):
@@ -234,18 +313,59 @@ def preview_transport(
         # The destination can be a staging pose. Do not simulate opening in air.
         return report
 
-    release = {arm: {"gripper": -1}, other: {"hold": True}}
-    last = carry[-1].get("contact") or {}
-    if last.get("arm") == arm and last.get("body") == "payload":
-        release["contact"] = dict(last, start=0.0)
-    if not check("release", [release]):
-        return report
     end = kin.fk(arm, tools._joints(state, arm))
-    box = _placed_box(source, trial["payloads"].pop(arm), pose[:3, :3], end)
-    trial["obstacles"][object_name] = box
-    report["predicted_box"] = box
-    if check("retreat", retreat):
-        report["next_approach_checked"] = next_approach is not None
-        if next_approach is not None:
-            check("next_approach", next_approach)
+    box = _placed_box(source, trial["payloads"][arm], pose[:3, :3], end)
+    if not direct:
+        if not release(arm, other, carry[-1]):
+            return report
+        trial["payloads"].pop(arm)
+        trial["obstacles"][object_name] = box
+        report["exchange_box" if follow is not None else "predicted_box"] = box
+        if not check("retreat", retreat):
+            return report
+        if follow is None:
+            report["next_approach_checked"] = next_approach is not None
+            if next_approach is not None:
+                check("next_approach", next_approach)
+            return report
+
+    # Reuse the exact projected state, including the giver's retreat and
+    # both commanded gaps. Never grant permissions for hypothetical closure.
+    report.update(exchange_box=box, next_approach_checked=True)
+    if not check("next_approach", follow["approach"]):
+        return report
+    at_pick = kin.fk(other, tools._joints(state, other))
+    axes = end[:3, :3] @ pose[:3, :3].T
+    # The exchange AABB is conservative for collision. Do not count a point
+    # in an empty corner as grip support or rotate the enlarged AABB again.
+    if not close(other, arm, at_pick, follow["approach"][-1][other], opening_for_gap(follow["gap_mm"]),
+                 dict(source, center=box["center"]), axes=axes):
+        return report
+    if direct:
+        if not release(arm, other, carry[-1]):
+            return report
+        trial["payloads"].pop(arm)
+    else:
+        trial["obstacles"].pop(object_name)
+    load = world_payload(box["center"], source["size"], source["margin"], kin.tcp(at_pick), at_pick[:3, :3])
+    load["axes"] = (at_pick[:3, :3].T @ axes).tolist()
+    trial["payloads"][other] = load
+    if direct and not check("retreat", retreat):
+        return report
+    if not check("next_carry", follow["carry"]) or not release(other, arm, follow["carry"][-1]):
+        return report
+    final = kin.fk(other, tools._joints(state, other))
+    placed = _placed_box(source, trial["payloads"].pop(other), np.asarray(load["axes"]).T, final)
+    trial["obstacles"][object_name] = placed
+    report["predicted_box"] = placed
+    if check("next_retreat", follow["retreat"]):
+        report.update(receiver_transport_checked=True,
+                      next="Geometry only. Verify pad sweep, retention and support at handover.")
+        if direct:
+            report["transfer_contact"] = dict(
+                arm=other, body="gripper", obstacle=arm + "_payload", start=0.)
+            report["next"] = (
+                "Use transfer_contact on robo.transfer close and release only after checking the "
+                "approach. Verify receiver support before giver release and update the payload arm "
+                "before withdrawal.")
     return report

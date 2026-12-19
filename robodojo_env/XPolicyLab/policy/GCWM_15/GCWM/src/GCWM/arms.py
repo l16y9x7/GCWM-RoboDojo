@@ -549,6 +549,13 @@ class ArmToolkit:
                 result["grasp_warnings"] = warnings
             actions = [r for r in records if r.stateful]
             if actions:
+                # A second action may end this same cell. Keep the source steps
+                # so an earlier lift is not mistaken for the current pose.
+                lift = {}
+                for record in actions:
+                    lift.update(record.summary.get("lift_observation") or {})
+                if lift:
+                    result = {"lift_observation": lift, **result}
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
                 if (getattr(self.robo, "_lite_mode", False)
                         and not result.keys() & {"motion_pause", "exception", "episode_finished"}
@@ -913,6 +920,16 @@ class ArmToolkit:
             memory = extra.setdefault("scene_memory", dict(snapshot_id=self.robo._ledger.memory.version))
             memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
         extra["stdout"] = _trim(stdout.getvalue())
+        if (search and getattr(self.robo, "_lite_mode", False)
+                and not self.robo._ledger.motion_pause and self.robo._ledger.cell_endpoint is None
+                and "episode_finished" not in extra and "exception" not in extra):
+            printed = extra["stdout"] + extra.get("value", "")
+            if search.handoff_hint and search.handoff_hint not in printed:
+                extra["handoff_hint"] = search.handoff_hint
+            if search.pace_option:
+                extra["pace_option"] = dict(
+                    search.pace_option, use="Optional speed='auto' on this move only. "
+                    "Keep contact speeds. Check load stability before faster carries.")
         if (search and search.fit_note and getattr(self.robo, "_lite_mode", False)
                 and search.fit_note not in extra["stdout"] and "episode_finished" not in extra):
             extra["fit_note"] = search.fit_note

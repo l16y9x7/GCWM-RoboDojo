@@ -29,6 +29,7 @@ import io
 import json
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -342,6 +343,8 @@ class NativeToolkit:
         self._capture_lock = threading.Lock()
         self._capture_step: int | None = None
         self._capture_tool: str | None = None
+        self._frame_writer: ThreadPoolExecutor | None = None
+        self._frame_write: Future[None] | None = None
         self._primitives._last_obs = obs
         start = {arm: tools._joints(obs.get("state") or {}, arm) for arm in tools.ARMS}
         # One toolkit per episode. Never share visual estimates across stations.
@@ -374,10 +377,32 @@ class NativeToolkit:
             self._frame_unsubscribe = bridge.unsubscribe_frames
 
     def _record_bridge_frame(self, event: dict[str, Any]) -> None:
+        # The bridge already owns an independent snapshot. Do not hold its
+        # observation lock while compressing three PNGs. At most one frame may
+        # still be writing when the next observation arrives.
         with self._capture_lock:
             step = self._capture_step
-            if step is not None:
-                self.state.record_sim_frame(step, event, tool=self._capture_tool)
+            if step is None:
+                return
+            if self._frame_write is not None and self._frame_write.exception() is not None:
+                # Deliver the error on the tool thread, never break the feedback handshake.
+                return
+            if self._frame_writer is None:
+                self._frame_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcwm-frame")
+            self._frame_write = self._frame_writer.submit(
+                self.state.record_sim_frame, step, event, tool=self._capture_tool
+            )
+
+    def _finish_capture(self) -> None:
+        """Publish all frames before the endpoint, even on early returns and cancellation."""
+        with self._capture_lock:
+            self._capture_step = self._capture_tool = None
+            if self._frame_writer is not None:
+                self._frame_writer.shutdown(wait=True)
+                self._frame_writer = None
+            last, self._frame_write = self._frame_write, None
+            if last is not None:
+                last.result()
 
     def _status(self) -> dict[str, Any]:
         try:
@@ -469,9 +494,6 @@ class NativeToolkit:
             except Cancelled:
                 payload = {"interrupted": True, "code": "tool_cancelled"}
             except (TypeError, ValueError) as exc:
-                with self._capture_lock:
-                    self._capture_step = None
-                    self._capture_tool = None
                 return {"error": f"{name}: {exc}"}
             finally:
                 for key in supplemental:
@@ -479,9 +501,7 @@ class NativeToolkit:
                 for key in compared:
                     self._scene["obstacles"].get(key, {}).pop("recheck_offset", None)
                 if capture_step is not None:
-                    with self._capture_lock:
-                        self._capture_step = None
-                        self._capture_tool = None
+                    self._finish_capture()
             if name not in STATEFUL:
                 return payload
             step = self._record_endpoint()
@@ -513,6 +533,7 @@ class NativeToolkit:
             if bridge is not None:
                 bridge.unsubscribe_frames(self._record_bridge_frame)
             self._frame_unsubscribe = None
+        self._finish_capture()
 
 
 class NativeBackend:

@@ -5,9 +5,68 @@ from itertools import product
 
 import numpy as np
 
-from .gripper import opening_for_gap
+from .gripper import held_width_mm, opening_for_gap
 from .hosts import robodojo_kinematics as kin
 from .hosts.layout_geometry import attach_pickup
+
+
+def receiver_plan(robot, name, giver, follow):
+    """Pass ordinary approach routes through unchanged. Opt in with a second transport."""
+    if follow is None:
+        return
+    if not isinstance(follow, dict) or "approach" not in follow:
+        return robot._parse_route(follow)[0]
+    receiver = "right" if giver == "left" else "left"
+    args = dict(follow)
+    if args.pop("name", name) != name or args.pop("arm", receiver) != receiver:
+        raise ValueError("Use the same object and the other arm for a second transport")
+    mode = args.pop("mode", "stage")
+    if mode not in ("stage", "transfer"):
+        raise ValueError("Use mode='transfer' for a direct exchange or 'stage' for a set-down")
+    gap = held_width_mm(held_span_mm=args.pop("held_span_mm", None),
+                        gap_mm=args.pop("gap_mm", None))
+    if args.pop("next_approach", None) is not None or set(args) != {"approach", "carry", "retreat"}:
+        raise ValueError("Second transport needs approach, carry and retreat for the receiving arm")
+    routes = {key: robot._parse_route(value) for key, value in args.items()}
+    if mode == "transfer":
+        # Transfer defaults to a straight final approach, unlike move_both.
+        parsed, original = routes["approach"]
+        if "path" not in original[-1][receiver]:
+            parsed[-1][receiver]["path"] = "line"
+    return dict(mode=mode, gap_mm=gap, **{key: pair[0] for key, pair in routes.items()})
+
+
+def suggest_exchange(robot, request, result, search):
+    """Once per object, at an unlinked move into the shared region. No extra IK calls."""
+    if request["next_approach"] is not None or request["retreat"] is None:
+        return
+    giver, name = request["arm"], request["object_name"]
+    receiver = "right" if giver == "left" else "left"
+    if name in robot._exchange_notices or receiver in robot._loaded_arms():
+        return
+    box = result.get("predicted_box")
+    if not box or not result.get("predicted_reached"):
+        return
+    base, peer = (np.asarray(kin.BASES[a][0]) for a in (giver, receiver))
+    vector = peer - base
+    entry = request["approach"][-1][giver]["xyz"]
+    far_edge = (np.subtract(box["center"], (base + peer) / 2) @ vector
+                + np.asarray(box["size"]) @ abs(vector) / 2)
+    if far_edge < 0 or np.subtract(box["center"], entry) @ vector <= 0:
+        return
+    if search and search.handoff_hint:
+        return
+    hint = (
+        "Changing hands? Compare direct robo.transfer first if grips are separate and secure. "
+        "Preview both legs with next_approach=dict(mode='transfer', held_span_mm=..., "
+        "approach=..., carry=..., retreat=...) for receiver. End giver carry in air. "
+        f"Approach {giver}_payload, withdraw from {receiver}_payload. "
+        "Otherwise use mode='stage' after set-down and retreat. Check full pad sweep."
+    )
+    robot._exchange_notices.add(name)
+    result["handoff_hint"] = hint
+    if search:
+        search.handoff_hint = hint
 
 
 def _single_arm_carry(route, arm):

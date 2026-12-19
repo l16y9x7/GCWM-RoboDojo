@@ -67,13 +67,8 @@ def _shift(before, after, width):
         return round(distance, 1)
 
 
-def lift_warning(capture, actions, arm, start, step, initial, current):
-    """Check a straight test lift once, using recorded poses and two existing RGBs."""
-    if current is None or abs(initial - current) > .03:
-        return None
-    width = closure_width_m(initial, measured=capture.records[start].get("joint_feedback", False))
-    if not width:
-        return None
+def _straight_lift(capture, actions, arm, start, step):
+    """First near-vertical lift in one grasp, from measured end-effector poses."""
     origin = None
     dz = 0.
     for index in actions:
@@ -97,6 +92,20 @@ def lift_warning(capture, actions, arm, start, step, initial, current):
             return None
     if dz < .012:
         return None
+    return origin, orientation, tcp, rotation
+
+
+def lift_warning(capture, actions, arm, start, step, initial, current):
+    """Check a straight test lift once, using recorded poses and two existing RGBs."""
+    if current is None or abs(initial - current) > .03:
+        return None
+    width = closure_width_m(initial, measured=capture.records[start].get("joint_feedback", False))
+    if not width:
+        return None
+    poses = _straight_lift(capture, actions, arm, start, step)
+    if poses is None:
+        return None
+    dz = poses[2][2] - poses[0][2]
     camera = f"cam_{arm}_wrist"
     first, last = (capture.snapshot(i).get(camera) for i in (start, step))
     if first is None or last is None:

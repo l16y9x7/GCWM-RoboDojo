@@ -68,7 +68,7 @@ def _failure(index, outcome, arm):
     detail = {k: outcome[k] for k in (
         "reason", "failed_stage", "failed_segment", "collision", "grasp_constraints",
         "withdrawal_option", "release_ready", "insert_ready",
-        "scope", "release_checked", "retreat_checked",
+        "scope", "release_checked", "retreat_checked", "receiver", "receiver_transport_checked", "receiver_grip",
     ) if k in outcome}
     if arm:
         detail.update(failed_arm=arm, change=f"Revise {arm} path or target first.")

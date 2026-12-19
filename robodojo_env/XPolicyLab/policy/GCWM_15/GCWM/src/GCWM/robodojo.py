@@ -433,7 +433,10 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
         if spec["gripper"] == 1:
             raise ValueError("Enter with the jaws open. Check the grasp before closing in place.")
         spec["grasp"] = normalize_grasp(grasp)
-    speed = _speed(speed)
+    # Only ordinary moves have phase-aware timing. Insert keeps its own
+    # numeric speed and contact corridor.
+    if not (isinstance(speed, str) and speed == "auto"):
+        speed = _speed(speed)
     if speed != 1.0:
         spec["speed"] = speed
     position_tol_mm, angle_tol_deg = _move_tolerances(position_tol_mm, angle_tol_deg)

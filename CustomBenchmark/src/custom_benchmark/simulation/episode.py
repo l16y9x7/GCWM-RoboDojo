@@ -91,6 +91,7 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
         return None
 
     def observe():
+        started_observation = time.perf_counter()
         observation = native.observation()
         if (observation.get("additional_info") or {}).get("custom_benchmark", {}).get("phase") == "preview":
             # Deliver the actual opening image before starting the timer. Camera frames are
@@ -102,9 +103,15 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
             native.finish_preview(seconds)
             time.sleep(max(0.0, deadline - time.monotonic()))
             event("preview_finished", step=native.actions_executed, duration_seconds=seconds)
+            started_observation = time.perf_counter()
             observation = native.observation()
+        rendered = time.perf_counter()
         recorder.capture(observation, native.actions_executed)
+        recorded = time.perf_counter()
         policy.update_obs(observation)
+        return {"observation": rendered - started_observation,
+                "capture": recorded - rendered,
+                "update_obs": time.perf_counter() - recorded}
 
     try:
         if (config.benchmark_id, config.benchmark_version) != ("custom10", "0.1.0"):
@@ -183,14 +190,28 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
                     result.update(status=reason, reason=reason)
                     break
                 step = native.actions_executed + 1
-                recorder.begin_action(action, step, native.physics_time())
+                started_step = time.perf_counter()
+                clock_before = native.physics_time()
+                before_record = time.perf_counter()
+                recorder.begin_action(action, step, clock_before)
+                before_apply = time.perf_counter()
                 diagnostic = native.apply_action(action)
-                recorder.finish_action(diagnostic, native.physics_time())
+                applied = time.perf_counter()
+                clock_after = native.physics_time()
+                before_finish = time.perf_counter()
+                recorder.finish_action(diagnostic, clock_after)
+                timing = {"physics_clock": before_record - started_step + before_finish - applied,
+                          "begin_action": before_apply - before_record,
+                          "apply_action": applied - before_apply,
+                          "finish_action": time.perf_counter() - before_finish}
                 result.update(executed_action_steps=native.actions_executed, score=diagnostic["score"])
                 # Final feedback is delivered too, so an asynchronous tool call can finish.
-                observe()
+                timing.update(observe())
+                # Native observation rendering checks that physics has not advanced.
+                # Reusing the post-action clock avoids a redundant Kit thread round trip.
                 event("execution_progress", step=native.actions_executed,
-                      physics_time_seconds=native.physics_time())
+                      physics_time_seconds=clock_after,
+                      timing_ms={k: round(1000 * v, 3) for k, v in timing.items()})
                 if diagnostic["success"]:
                     result.update(success=True, status="succeeded", reason="environment_success")
                     break

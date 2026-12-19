@@ -223,6 +223,16 @@ def changed_grasp(capture, records, step, reviewed):
     for arm, start in starts.items():
         if start >= step:
             continue
+        # Head-view lag is a measurement hint only. It must never append a
+        # GraspChange, suppress a jaw warning or invalidate a previous check.
+        from .lift_flow import lift_observation
+
+        try:
+            hint = lift_observation(capture, records, actions, arm, start, step)
+        except (ValueError, TypeError, OSError, IndexError, KeyError, AttributeError):
+            hint = None
+        if hint:
+            actions[step].summary.setdefault("lift_observation", {})[arm] = hint
         if arm in (actions[step].summary.get("grasp_alerts") or {}):
             changed[arm] = start
             reasons.append(f"{arm} retention alert during motion, verify the held object")

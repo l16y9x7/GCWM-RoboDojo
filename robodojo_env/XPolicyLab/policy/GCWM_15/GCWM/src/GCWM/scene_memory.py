@@ -354,6 +354,12 @@ class SceneMemory:
         # Capture the observation endpoint before the underlying computation.
         self._measurements[record.index] = (self.physical_epoch, self.step, record.started_at)
 
+    def pace_uncertain(self, arm):
+        """Do not recommend speeding up the current grasp after a suspect lift."""
+        hold = self._holds.get(arm)
+        return bool(hold and (hold.get("lift_observation") or hold.get("identity_uncertain")
+                              or hold["status"] in ("releasing", "needs_review")))
+
     def watched_arms(self):
         """Watch a positive closure even before the actor has fitted a payload.
 
@@ -1083,6 +1089,7 @@ class SceneMemory:
             strategy.append({k: deepcopy(item[k]) for k in (
                 "geometry_only", "entity", "arm", "pickup", "destination", "scope", "status",
                 "failed_stage", "reason", "next_approach_checked", "blocked_by",
+                "exchange", "receiver", "receiver_transport_checked",
                 "held_span_mm", "grasp_constraints", "grasp_trials",
             ) if k in item})
         return dict(
@@ -1262,6 +1269,11 @@ class SceneMemory:
             pickup={k: entry[k] for k in ("xyz", "pitch", "yaw", "roll") if k in entry},
             destination=request["carry"][-1][arm].get("xyz"),
         )
+        if result.get("receiver") and isinstance(request.get("next_approach"), dict):
+            receiver = result["receiver"]
+            attempt.update(receiver=receiver, exchange=attempt["destination"],
+                           receiver_transport_checked=result["receiver_transport_checked"],
+                           destination=request["next_approach"]["carry"][-1][receiver]["xyz"])
         if "next_approach_checked" in result:
             attempt["next_approach_checked"] = result["next_approach_checked"]
         if not passed:
@@ -1797,6 +1809,11 @@ class SceneMemory:
                              "or removing its protection. Keep neighbours protected.",
                     )
             hold = self._holds.get(arm)
+            if hold and (lag := (s.get("lift_observation") or {}).get(arm)):
+                # Keep a weak visual finding local to this grasp. It does not
+                # change grasp status, release permission or collision geometry.
+                hold["lift_observation"] = deepcopy(lag)
+                changes["holds/" + arm] = hold.copy()
             if not hold and previous and previous["status"] == "withdrawn":
                 if arm in alerts or not record.ok or spec.get("gripper") == 1:
                     self._operation(changes, arm, previous, "needs_review")
