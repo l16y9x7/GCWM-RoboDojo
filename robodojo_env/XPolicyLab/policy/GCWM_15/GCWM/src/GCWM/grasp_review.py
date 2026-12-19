@@ -34,6 +34,77 @@ def _moved(record):
     return record.summary.get("steps_used", getattr(record, "env_steps", None)) != 0
 
 
+def cleared_after_collapse(records, arm, hold, step, *, measured, visible_separation=False):
+    """Return the fresh whole-object proxy name, or None if recovery lacks evidence.
+
+    The limited command is not a physical gap. Require a retained load on an earlier
+    motion, a separate KEEP alarm for that pickup, then an explicit payload removal.
+    A failed milestone additionally requires a new proxy at this camera endpoint.
+    """
+    cleared = False
+    proxies = set()
+    actions = (r for r in reversed(records) if r.stateful or (r.ok and r.tool == "scene"))
+    for motion in actions:
+        if motion.stateful:
+            break
+        args = motion.kwargs
+        if args.get("arm") == arm:
+            if args.get("op") == "payload":
+                return None
+            cleared |= args.get("op") == "clear_payload"
+        if args.get("op") == "protect":
+            proxies.add(args["name"])
+    else:
+        return None
+    args, summary = motion.kwargs, motion.summary
+    side = (args.get(arm) or {}) if motion.tool == "move_both" else (
+        args if args.get("arm") == arm else {})
+    jaw = summary.get("arms", {}).get(arm, {})
+    if (not cleared or not motion.ok or not motion.env_steps or summary.get("step") != step
+            or summary.get("truncated") or summary.get("collision") or args.get("handoff")
+            or side.get("gripper") or "opening" in side or jaw.get("holding")
+            or arm not in (args.get("loaded_arms") or ())
+            or (summary.get("grasp_changes") or {}).get(arm) != hold["start"]):
+        return None
+    if measured:
+        # A measured collapse itself interrupts the motion and marks it blocked.
+        alert = (summary.get("grasp_alerts") or {}).get(arm, {})
+        if jaw.get("gap_mm") != 0 or alert.get("kind") != "gap_collapse":
+            return None
+    elif summary.get("blocked") or jaw.get("opening") != 0 or "gap_mm" in jaw:
+        return None
+    proxy = None
+    retained = False
+    loaded = False
+    for record in actions:
+        if not record.stateful:
+            if record.kwargs.get("arm") == arm:
+                if record.kwargs.get("op") == "clear_payload":
+                    return None
+                loaded |= record.kwargs.get("op") == "payload"
+            continue
+        s = record.summary
+        if s.get("step") == hold["start"]:
+            contact = record.kwargs.get("contact")
+            if not isinstance(contact, dict) or contact.get("arm") != arm or contact.get("body") != "gripper":
+                return None
+            proxy = contact.get("obstacle")
+            break
+        if not _moved(record):
+            continue
+        if (not record.ok or s.get("truncated") or record.kwargs.get("handoff")
+                or arm in (s.get("grasp_changes") or {})
+                or arm in (s.get("grasp_alerts") or {})):
+            return None
+        opening = s.get("arms", {}).get(arm, {}).get("opening")
+        if opening is None or closure_width_m(opening, measured=measured) is None:
+            return None
+        retained = True
+    if loaded and retained and (visible_separation or proxy in proxies):
+        return proxy
+    return None
+
+
 def _active_grasps(actions):
     # CLOSE on a carry move maintains the existing grasp. A new explicit
     # pinch starts a new attempt. A rejected zero-step command changes neither.

@@ -128,7 +128,11 @@ def _graph(toolkit, objects):
 
         def goal_line(mid):
             item = goals[mid]
-            return (f"Plan M{mid} {item['status']} {_short(item['refs'], 60)} "
+            tag = ""
+            if completion := item.get("completion"):
+                from .completion_memory import label
+                tag = f" [{label(completion)}]"
+            return (f"Plan M{mid} {item['status']}{tag} {_short(item['refs'], 60)} "
                     f"{_short(item['target'], 100)}")
 
         if active in goals:

@@ -54,7 +54,8 @@ class VisionCandidates:
     def _draw(self, robot, batch, image, selected=()):
         from .vision_overlay import draw_candidates
 
-        png, _ = draw_candidates(image, batch["roi"], batch["candidates"], selected=selected)
+        png, _ = draw_candidates(image, batch["roi"], batch["candidates"],
+                                 selected=selected, guide_rc=batch.get("guide_rc"))
         self._drawing += 1
         label = f"features_{batch['step']}_{batch['camera']}_{self._drawing}.png"
         robot._show_requests.append((label, None, png))
@@ -79,6 +80,9 @@ class VisionCandidates:
         image = robot.image(camera, step=index)
         box = _roi(roi, image)
         detect = detect_edges if kind == "edge" else detect_contours
+        boundaries = []
+        if kind == "contour":
+            opts["boundaries"] = boundaries
         items = detect(image, box, limit=int(limit), **opts)
         for item in items:
             self._serial += 1
@@ -87,10 +91,19 @@ class VisionCandidates:
         if items:
             if overlay:
                 batch["overlay"] = self._draw(robot, batch, image)
-            self._batches.append(batch)
+            paths = {}
+            if boundaries:
+                paths = {c["id"]: rc for c, rc in zip(items, boundaries, strict=True)}
+            self._batches.append(dict(batch, boundaries=paths))
         else:
             batch["reason"] = "No matching features. Check the crop, filter or view."
         return deepcopy(batch)
+
+    def boundary(self, name, step):
+        for batch in reversed(self._batches):
+            if batch["step"] == step and name in batch.get("boundaries", {}):
+                return batch["camera"], batch["boundaries"][name]
+        raise ValueError("Select a current retained contour ID, not an edge or stale detection.")
 
     def measure(self, robot, pairs, plane, pixel_error_px, overlay, record):
         from .vision_geometry import measure_features
@@ -132,6 +145,12 @@ class VisionCandidates:
                 selections.append((views[camera], left, right))
             selected.update(k for pair in group for k in pair)
             result.update(measure_features(selections, plane=plane, pixel_error_px=pixel_error_px))
+            if (len(group) == 1 and plane is not None and getattr(robot, "_lite_mode", False)
+                    and all(item["kind"] == "contour" for item in selections[0][1:])):
+                from .outline_vision import on_common_plane
+
+                result["outline"] = on_common_plane(
+                    self, group[0], step, selections[0][0], plane, pixel_error_px)
             return result
 
         if compare:

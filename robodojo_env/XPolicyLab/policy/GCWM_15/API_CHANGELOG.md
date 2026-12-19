@@ -98,6 +98,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-19 · Lite v126**　旧卡片只保留完成结论，后续轮廓矛盾容易丢失。图谱在 `goal/M*` 分开保存完成来源、数值支持和时刻明确的轮廓估计。仅匹配唯一的物体对和间距要求，重复警告合并，旧快照不变。见 [`test_later_outline_warning_survives_plan_sync_and_compression_without_mutating_old_claim`](GCWM/tests/test_completion_memory.py)、[`test_no_association_by_proximity_or_repeated_limits`](GCWM/tests/test_completion_memory.py)。
+
+- **2026-12-19 · Lite v126**　通过唯一物体关联的双视角测量可在 `outline/<ID>` 回查。记录当前平面、尺寸、时刻和误差。换位或保护盒位置、尺寸变化时撤销旧平面。已知基准的相对高度可随新支撑面换算，基准矛盾时保留可信平面、舍弃有冲突的尺寸。见 [`test_only_real_base_evidence_transfers_height_after_a_move`](GCWM/tests/test_outline_memory.py)、[`test_base_hypotheses_resolve_per_dimension_independent_of_order`](GCWM/tests/test_outline_memory.py)。
+
 **2026-12-19 · Lite v126**　单次夹距归零可能被泛化到其他抓法。图谱将掉件证据绑定物体、手臂和抓持周期，区分入位指令与闭爪实测。上下文压缩保留这一记录，同一只手换目标后不沿用原入位参数。见 [`test_loss_feedback_carries_measured_gap_and_command_separately`](GCWM/tests/test_lite_grasp_scope.py)、[`test_entry_cannot_be_transferred_to_another_subject`](GCWM/tests/test_lite_grasp_scope.py)。
 
 - **2026-12-18 · Lite v125 完整搬运**　同一目标、物体和手臂可用先前的落位意图重算当前路线。换目标或改目标描述后不继续沿用。实时 `transport_options` 只提供条件、预估保护盒和可复检参数副本，历史快照不提供行动许可。见 [`test_placement_history_is_scoped_to_actor_goal_and_item`](GCWM/tests/test_transport_search.py)。
@@ -327,6 +331,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 #### `run_openai_agent`
 
+- **2026-12-19 · Lite v126 Bug 修复**　常规 HTTP 入口按同机用户、网关地址、模型及凭据隔离短时限流状态。429 后错峰，默认过载窗口内最多同时 5 路，`GCWM_OVERLOAD_CONCURRENCY=0` 关闭共享调度。优先遵守 `Retry-After`，无明确要求时第三次起可根据后发请求成功提早结束长退避。正常期不额外排队，不更换模型或修改消息。见 [`test_lite_retry_after_resends_identical_body_and_reports_header`](GCWM/tests/test_gateway_pacing.py)、[`test_lite_long_backoff_yields_only_after_third_429`](GCWM/tests/test_gateway_pacing.py)、[`test_lite_queue_cannot_outlive_deadline`](GCWM/tests/test_gateway_pacing.py)。
+
 - **2026-12-18 · Lite v125 历史回查**　早期摘要难以定位旧决策，旧字典也不会随归档增长。现在按轮次标记策略、测量与验收代码和历史预检反馈，提示重新读取最新文件。代码索引只提供查找线索。当前间距沿用账本的目标、端点、精度和冲突检查，路线统计只取当前几何。最近 9 轮和阶段内固定前缀保留。见 [`test_recall_latest_archive_matches_live_python_and_frozen_prefix`](GCWM/tests/test_lite_recall.py)、[`test_recall_code_refs_are_bounded_not_claims_or_replacement_strategy`](GCWM/tests/test_lite_recall.py)、[`test_recall_only_keeps_current_trials_and_preserves_the_archive_pointer`](GCWM/tests/test_lite_recall.py)、[`test_recall_drops_prior_fit_after_dispute_or_motion`](GCWM/tests/test_lite_recall.py)。
 
 - **2026-12-18 · Lite v125**　`lite_milestone_reviews` 限定每局可发起的独立关键目标验收次数。Lite 部署默认值由 3 改为 0，未配置也关闭，保留本地自验。显式启用时每个目标最多一次，不附主模型结论。仅同端点的有效新测量或实际状态变化可替代原反证。见 [`test_lite_deployment_keeps_independent_checks_opt_in`](GCWM/tests/test_lite_milestone_review.py)、[`test_zero_limit_leaves_the_single_actor_path_unchanged`](GCWM/tests/test_lite_milestone_review.py)、[`test_only_positive_critical_after_local_checks_and_capped`](GCWM/tests/test_lite_milestone_review.py)、[`test_same_endpoint_revision_and_unknown_do_not_override_counterevidence_but_new_fit_can`](GCWM/tests/test_lite_milestone_review.py)。
@@ -497,6 +503,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
 
+- **2026-12-19 · Lite v126 Bug 修复**　无实测夹距时按同一次抓持、保持期间开度突降、清载和当前分离证据核实掉件，空手张爪仍检查完整行程碰撞。见 [`test_corroborated_controller_drop_clears_only_this_pickup`](GCWM/tests/test_lite_cleared_loss.py)、[`test_cleared_drop_preserves_opening_collision_checks`](GCWM/tests/test_lite_cleared_loss.py)。
+
 - **2026-12-19 · Lite v126 Bug 修复**　确认掉件并清理旧载荷后，空手在原位张开沿用碰撞检查，旧支撑条件不再阻塞。未确认分离、存在有效载荷或障碍时仍按原流程处理，旧闭爪许可不复用。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)、[`test_lite_delayed_loss_does_not_skip_intervening_evidence`](GCWM/tests/test_lite_retention.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　已撤离的空手在原地继续部分张开后，可按实测新夹距继续直退。收窄或新抓持不能复用该状态。见 [`test_lite_exit_chain_survives_stationary_widening`](GCWM/tests/test_lite_exit_continuation.py)。
@@ -585,6 +593,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contact_check(arm, purpose, *, step=None, camera=None, edges=None, flat_support=False) -> dict`
 
+- **2026-12-19 · Lite v126 Bug 修复**　确认掉件后沿用已脱手回包，不再要求给空手补支撑点。没有分离证据的保留原复核。见 [`test_corroborated_controller_drop_clears_only_this_pickup`](GCWM/tests/test_lite_cleared_loss.py)。
+
 - **2026-12-19 · Lite v126 Bug 修复**　空手已确认并完成旧载荷清理后，即使继续查询释放证据也不会恢复旧的持物限制。没有测到支撑时复核仍可为 uncertain。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　接触标记与预检入口不符时，随当前回包补充入口来源、相机、最近标记的偏差与允许值。相同物理状态、手和入口在引导图送达后去重。投影仅用于定位，不能填作观测。见 [`test_lite_contact_guide_is_advisory_and_deduplicated_on_delivery`](GCWM/tests/test_lite_contact_guide.py)、[`test_lite_contact_guide_does_not_skip_queued_python`](GCWM/tests/test_lite_contact_guide.py)。
@@ -628,6 +638,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.wait`
 
 `robo.wait(steps: int = 1) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　完全张爪或撤离后的动作反馈可附 `settle_option`，由调用者选择短等再看新帧。等待时仅复用已释放、全开且静止的空手指与原保护盒的既有重叠，每步复检，手掌、另一障碍、载荷和新行程照常检查。见 [`test_settle_option_and_new_frame_via_lite`](GCWM/tests/test_lite_settle.py)、[`test_wait_keeps_other_collision_checks`](GCWM/tests/test_lite_settle.py)、[`test_released_static_wait_does_not_authorize_motion`](GCWM/tests/test_lite_settle.py)。
 
 - **2026-12-19 · Lite v126 Bug 修复**　等待期间持续实测零夹距时保留同次掉件证据。等待本身不解除持物保护。见 [`test_lite_loss_survives_settling_until_fresh_separation`](GCWM/tests/test_lite_retention.py)。
 
@@ -975,6 +987,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.insert(target, direction, depth: float | None = None, *, total_depth_m: float | None = None, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
 
+- **2026-12-19 · Lite v126 Bug 修复**　单点预检即使在调用者指定的容差内，也可根据明确点对、横偏相对测量误差、轴向间隙和预检改善量给出可选的 `fit_candidate.next_move`。已有通过或拒绝结论、接触许可与执行阈值均保持不变。见 [`test_optional_centering_preserves_original_verdict`](GCWM/tests/test_optional_centering.py)、[`test_optional_centering_from_independent_marks`](GCWM/tests/test_optional_centering.py)、[`test_optional_centering_suppresses_no_improvement`](GCWM/tests/test_optional_centering.py)。
+
 - **2026-12-19 · Lite v126 Bug 修复**　单手持物时，单次直接插入预检在入口外发现横向超差，工具回包附 `fit_candidate`。保留估计的轴向间隙，仅在净空充足且路径、夹持点终点均通过预检时附 `next_move`，其他情况保留试算方式。模型可自行选择是否将参数交给 `move_both`。不改变原预检失败结论、接触许可或执行条件。见 [`test_fit_draft_on_external_miss_is_optional_and_tangential`](GCWM/tests/test_rigid_fit.py)、[`test_fit_draft_ignores_progress_and_unrelated_failures`](GCWM/tests/test_rigid_fit.py)、[`test_fit_advice_never_dispatches_or_promotes_an_unchecked_move`](GCWM/tests/test_rigid_fit.py)。
 - **实测对齐**　`insert(preview=True)` 的单点对齐复用原预检。明确的多点配合先验证身份和间隙，再对所有配合点校验同一个刚体动作。预检返回的 `next_move` 只对当时位姿和场景有效，`geometry_only` 不证明入座。见 [`test_fit_measured_alignment_reuses_insert_preview`](GCWM/tests/test_rigid_fit.py)、[`test_fit_paired_offset_checks_every_registered_point`](GCWM/tests/test_rigid_fit.py)。
 
@@ -1213,6 +1227,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.contours(roi=None, camera='cam_head', *, step=-1, shape='auto', limit=8, overlay=True) -> dict`
 
+- **2026-12-19 · Lite v126**　将高密度外沿保留在当前图像对应的候选批次中。回包仍为简化显示点，历史编号不能用于新端点。见 [`test_contour_ids_keep_dense_boundary_private_and_scoped_to_frame`](GCWM/tests/test_outline_vision.py)。
+
 - **2026-12-18 · Lite v125 提示**　列出自动、轮廓、椭圆和矩形四种形状，支持直接指定拟合类型。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-17 · Lite v125 精简校验**　与 `edges` 共用候选上限处理。请求超过 12 个时返回前 12 个。见 [`test_lite_large_limit_returns_the_same_bounded_candidates`](GCWM/tests/test_vision_api.py)。
@@ -1225,6 +1241,24 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
 
+- **2026-12-19 · Lite v126**　当前双视角不足时，可在未移动的物体上复用已交付的历史腕图，记录来源和时刻。接触、轮廓变化或当前视角冲突时跳过。旧头图受机械臂遮挡的估计只供参考。有间距范围时 `spacing_review` 汇总各假设覆盖的区间、限制和未确认项，保留原始测量与候选，不产生动作授权。见 [`test_stable_boundary_uses_real_delivered_history_once_per_batch`](GCWM/tests/test_outline_history.py)、[`test_unsafe_history_has_no_estimate_or_new_approval`](GCWM/tests/test_outline_history.py)、[`test_explicit_spacing_range_reports_limits_without_overriding_geometry`](GCWM/tests/test_outline_spacing_review.py)。
+
+- **2026-12-19 · Lite v126**　轮廓可指定已登记的 `object_id` 并省略 `z`，像素与对象不符时不代入。保留显式平面，用 `graph_check` 独立列出重算值及来源。保护盒估计不视作实测。给出 `base_z`（米）和 `base_error_mm` 时可将双视角结果关联到支撑面。没有区域内界时只提供物体信息。见 [`test_explicit_id_never_replaces_observed_identity_or_user_supplied_plane`](GCWM/tests/test_outline_memory.py)、[`test_missing_destination_keeps_reusable_source_without_inventing_inside`](GCWM/tests/test_outline_memory.py)。
+
+- **2026-12-19 · Lite v126**　头图能定位轮廓但第二视角不足或判定临界时，每批最多推荐一个 `observer_option.move_both`。只建议空闲腕，沿用现有碰撞预检，预估覆盖率不代表实拍可见。无候选时仍返回原测量。见 [`test_observer_move_is_preflighted_without_actor_search_or_motion`](GCWM/tests/test_outline_observer.py)、[`test_one_option_per_batch_and_no_learning_between_candidates`](GCWM/tests/test_outline_memory.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　对每条图像轮廓，沿原标点射线试算不同高度，在同一步其他 RGB 图上检查边缘匹配。可信时附 `second_view`，按 A、B 列出支持测高的相机、`z`、`z_error_mm` 和覆盖率，并按新高度重算间距或包含余量。保留原结果及误差预算。视差不足、重复边缘或视角相互矛盾时保留原高度。见 [`test_height_matches_plane_on_either_side_of_the_initial_hypothesis`](GCWM/tests/test_outline_stereo.py)、[`test_disagreeing_witness_cameras_do_not_select_a_winner`](GCWM/tests/test_outline_stereo.py)、[`test_stereo_is_separate_and_height_error_is_retained`](GCWM/tests/test_outline_regions.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　当前包含目标已有唯一内界时，可传 `outlines=[物体轮廓]` 并省略 `axis` 和 `limits_mm`。内界可来自此前提交的世界坐标多边形，或明确登记的可用区域。提交的边界仅在同一步、同一目标、同一物体与区域且物理、几何状态未变时复用。多个冲突内界不会按最有利结果选取。见 [`test_reuse_only_at_bound_endpoint_and_goal`](GCWM/tests/test_outline_regions.py)、[`test_competing_regions_never_select_a_favorable_candidate`](GCWM/tests/test_outline_regions.py)。
+
+- **2026-12-19 · Lite v126 提示**　固定 Prompt 在观察段增加轮廓调用示例（+45 tokens）。`robo.measure_candidates([dict(camera=cam,outlines=[A,B],axis=[dx,dy],limits_mm=[lo_mm,hi_mm])],step=s)[0]` 返回 A 到 B 的有向间距判定 `spacing`。A、B 各自给出 `roi`、`shape`、`z` 和 `z_error_mm`。核对包含关系时用 `B=dict(xy=inner_polygon_m,error_mm=e)`，省略 `axis` 和 `limits_mm`，读取 `containment`。见 [`test_lite_outline_examples_measure_spacing_and_whole_region_fit`](GCWM/tests/test_lite_prompt.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　原结果只给出指定高度下的间距与误差。新增 `height_sensitivity`，按 A、B 顺序返回固定标点下各自升高 1 mm 的平面位移上界 `max_xy_mm_per_mm`，指定轴时另给有符号的间距变化 `axis_gap_mm_per_mm`。固定 `xy` 的变化为零。省略 `z_error_mm` 时提示该项按零计，已提供的高度误差仍只计一次。见 [`test_fixed_marks_predict_each_height_effect_without_changing_the_error`](GCWM/tests/test_outline_vision.py)、[`test_explicit_height_error_counts_once_and_world_xy_does_not_move`](GCWM/tests/test_outline_vision.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　新增 `center_margin_mm` 表示 A 的面积质心相对 B 的有符号余量。质心在内但整圈越界或仍处于误差带时，`containment_note` 说明差异。仅用 `containment_margin_mm` 和 `error_mm` 判定整圈是否在内，保留原有执行条件。见 [`test_centroid_is_only_a_diagnostic_and_ignores_vertex_density`](GCWM/tests/test_outline_geometry.py)。
+
+- **2026-12-19 · Lite v126**　批量行支持 `outlines=[物体, 参照]`。按各自的 `z` 和 `z_error_mm` 投影轮廓，可用 `axis` 和 `limits_mm` 比较有向间距，也可提供世界坐标 `xy` 区域查询带符号的最小余量。结果仅作参考，不签发证据编号。见 [`test_boundary_crosses_despite_interior_center_and_overlay_only_changes_display`](GCWM/tests/test_outline_vision.py)、[`test_compare_different_planes_and_propagate_axis_uncertainty`](GCWM/tests/test_outline_vision.py)。
+
 - **2026-12-18 · Lite v125 提示**　原说明仅在接口清单末尾。现在观察段给出多组点和区域的批量入口，接口注释区分整行复用、具名接触标记以及验收所需的编号。见 [`test_lite_batch_example_reuses_selected_pixels_across_python_calls`](GCWM/tests/test_visual_batch.py)。
 
 - **2026-12-18 · Lite v125**　每项可给 `views={camera:rc}` 或同序多点以求三维位置和重投影误差，追加 `direction` 测量点对间距。也可给 `camera,roi` 搜索候选边，或 `camera,marks={name:rc}` 登记具名标点。按原顺序返回，同一相机和区域的标点共图编号。
@@ -1233,6 +1267,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.measure`
 
 `robo.measure(pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict`
+
+- **2026-12-19 · Lite v126 Bug 修复**　共同平面上的 `outline` 同步区分面积质心余量与完整轮廓余量。质心在内时仍报告跨界及临界情况，保留原始中心距。见 [`test_centroid_is_only_a_diagnostic_and_ignores_vertex_density`](GCWM/tests/test_outline_geometry.py)。
+
+- **2026-12-19 · Lite v126**　单视角两条轮廓指定共同平面时，额外在 `outline` 返回最近边界点、边距、包含余量和误差。原中心距离含义不变。见 [`test_contour_ids_keep_dense_boundary_private_and_scoped_to_frame`](GCWM/tests/test_outline_vision.py)。
 
 - **2026-12-16 · Lite**　增加按编号比较候选的能力。每个相机选一对同类特征，用同序配对列表跨视角验证，用字典并列比较不同方案。支持高亮复看。仅保留最近 16 组非空检测，旧端点不可用于当前测量。单视角需给出世界坐标平面。误差只计像素与拟合影响。
 - **回归约束**　默认不选优、不写图谱。仅单个有效方案可显式登记为参考。证据冲突不得自动更新保护盒或授权运动。见 [`test_lite_actor_selects_features_across_python_calls`](GCWM/tests/test_vision_api.py)、[`test_feature_memory_retains_conflict_without_granting_geometry`](GCWM/tests/test_vision_api.py)。
@@ -1475,6 +1513,16 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='', checks=None)`
 
+- **2026-12-19 · Lite v126**　动态完成卡片标出自报、缺少实测、数值触边或数值达标。里程碑简写时可从任务中关联单一明确的间距用于提示。自报仍可通过，原有验收与执行条件不变。见 [`test_lite_next_request_marks_unmeasured_actor_claim_without_rejecting_it`](GCWM/tests/test_completion_memory.py)、[`test_measured_and_borderline_claims_are_not_equally_supported`](GCWM/tests/test_completion_memory.py)。
+
+- **2026-12-19 · Lite v126**　轮廓建议透传几何对照和可选的观察腕预检结果，不改变 `accepted`、接触授权或碰撞保护。见 [`test_circle_requires_visible_rim_and_proxies_do_not_authorize_spacing`](GCWM/tests/test_outline_vision.py)、[`test_observer_keeps_collision_guard_without_pause`](GCWM/tests/test_outline_observer.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　对指明物体和目标区域的包含关系，`outline_advice` 优先复用当前唯一的轮廓测量。已有区域内界时也可按登记范围寻找当前 RGB 中的完整轮廓，同时返回 `containment_margin_mm`、`center_margin_mm` 和 `error_mm`。不从容器外框或碰撞余量推断内界。轮廓缺失或视角冲突时仅提示不确定，验收与执行条件不变。见 [`test_automatic_contour_fit_uses_actual_rgb_not_the_padded_proxy`](GCWM/tests/test_outline_regions.py)、[`test_outer_proxies_are_not_inner_regions`](GCWM/tests/test_outline_regions.py)、[`test_distinct_subject_hypotheses_with_one_region_do_not_pick_a_winner`](GCWM/tests/test_outline_regions.py)。
+
+- **2026-12-19 · Lite v126**　自报完成时可返回 `outline_advice`，用当前可见圆形外沿提示临界间距或建议按内边界复核包含关系。保持验收结论和调用次数不变。见 [`test_lite_containment_notice_preserves_actor_decision_and_request_count`](GCWM/tests/test_outline_vision.py)、[`test_circle_requires_visible_rim_and_proxies_do_not_authorize_spacing`](GCWM/tests/test_outline_vision.py)。
+
+- **2026-12-19 · Lite v126 Bug 修复**　失败自验只触发关联抓持的复查。核对图像端点、目标、抓持周期、开度异常、清载和同一物体保护盒与手指扫掠范围的分离，单凭文字不撤销载荷。验收仍报告失败。见 [`test_rejected_milestone_does_not_discard_unresolved_load`](GCWM/tests/test_lite_cleared_loss.py)。
+
 - **2026-12-18 · Lite v125 提示**　为避免误用候选行的 `evidence_id`，明确选定当前点对后用 `approach_gap` 取得 `measurement_id`，横向字段放入单条检查字典。验收计算不变。见 [`test_citing_unusable_evidence_does_not_make_it_a_measurement`](GCWM/tests/test_lite_numeric_checks.py)。
 
 - **2026-12-18 · Lite v125**　只有首次提交关键目标完成且通过本地检查时才考虑独立复核。明确反证退回当前完成声明，证据不足保留自验并返回 `advisory`、`reason` 与 `next_check`，请求异常也不新增运动限制。见 [`test_advisory_and_full_reason_reach_verify_result_in_current_python_cell`](GCWM/tests/test_lite_milestone_review.py)、[`test_independent_advice_never_upgrades_a_failed_host_condition`](GCWM/tests/test_lite_milestone_review.py)。
@@ -1570,6 +1618,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `finish`
 
 `finish(status: success, summary: string)`
+
+- **2026-12-19 · Lite v126 Bug 修复**　最终保持与显式等待共用逐步检查。已释放的空手出现微小反馈偏差时，在原保持位置的碰撞采样精度内保持当前关节，避免反向追踪旧目标。保留原终态复查。见 [`test_wait_resamples_only_stationary_released_hand`](GCWM/tests/test_lite_settle.py)。
 
 - **2026-12-16 · v123 Bug 修复**　兼容的 failure、stuck 与 give_up 一样，Lite 归位受阻时返回 blocked，不写入放弃或成功。见 [`test_lite_give_up_still_requires_safe_home`](GCWM/tests/test_lite_review.py)。
 

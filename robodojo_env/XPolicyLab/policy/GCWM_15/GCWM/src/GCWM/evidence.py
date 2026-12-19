@@ -220,8 +220,13 @@ class MilestoneRecorder:
                 verification = {"ok": True, "evidence": payload.get("note", ""), "acceptance": item["acceptance"]}
         decision = (verification or {}).get("acceptance")
         independent = decision and decision.get("source") != "policy_self_check"
+        mid = item.get("id") or (record or {}).get("milestone_id")
+        completion = None
+        if status == "completed" and getattr(self.robo, "_lite_mode", False):
+            completion = self.robo._ledger.memory._goals.get(mid, {}).get("completion")
         return {
-            "id": item.get("id") or (record or {}).get("milestone_id"),
+            "id": mid,
+            **({"completion": deepcopy(completion)} if completion else {}),
             **({"refs": item["refs"]} if item.get("refs") else {}),
             "name": name,
             "goal": str(plan.get("goal") or payload.get("goal") or ""),
@@ -250,11 +255,10 @@ class MilestoneRecorder:
                 return {"verdict": "insufficient_evidence", "reason": "Review unavailable; retry verification."}
             decision = self.review_completion(payload)
             item = payload["milestone"]
-            if (decision.get("source") == "policy_self_check" and decision.get("spacing_warning")
-                    and self.review_notice is not None):
+            notices = {k: decision[k] for k in ("spacing_warning", "outline_advice") if decision.get(k)}
+            if (decision.get("source") == "policy_self_check" and notices and self.review_notice is not None):
                 # Surface uncertainty even when the actor does not print the return value.
-                self.review_notice({"milestone_id": item["id"],
-                                    "spacing_warning": decision["spacing_warning"]})
+                self.review_notice({"milestone_id": item["id"], **notices})
             self._maintain.pop(item["id"], None)
             if decision.get("verdict") == "approved" and decision.get("maintain"):
                 fields = tuple(decision["maintain"])
@@ -328,6 +332,11 @@ class MilestoneRecorder:
                 self.robo._ledger.pause_motion(kind, reason, checkpoint["source"]["native_step"])
                 if getattr(self.robo, "_lite_mode", False) and kind == "plan.mark":
                     self.robo._ledger.memory.reported_issue(milestone["id"])
+                elif (kind == "verify.check" and not capture_error and milestone["evidence"]
+                      and (milestone.get("verification") or {}).get("ok") is False
+                      and not milestone["verification"].get("acceptance")
+                      and (review := getattr(self.robo, "_review_failed_grasp", None))):
+                    review(milestone, step)
             public_source = {k: v for k, v in checkpoint["source"].items() if k != "image_ref"}
             public_source["image_id"] = image_name if preview is not None else None
             public = dict(checkpoint, source=public_source)

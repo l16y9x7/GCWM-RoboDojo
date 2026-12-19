@@ -15,6 +15,62 @@ from .slide_observation import _track
 
 # Keep travel lengths, part dimensions and insertion depths out of placement review.
 _SPACING = re.compile(r"\b(?:gaps?|clearances?|spacing|distances?|separation|apart)\b|间距|间隙|净空|相隔", re.I)
+_EDGE_GAP = re.compile(
+    r"\b(?:edges?|rims?|boundaries|boundary|perimeters?|outlines?)\b|边缘|边界|外沿", re.I)
+_OTHER_METRIC = re.compile(
+    r"\b(?:vertical|height|depth|z[- ]axis|cent(?:er|re)[- ]"
+    r"(?:to[- ]cent(?:er|re)|spacing|distance))\b"
+    r"|高度|竖直|垂直|中心距", re.I)
+
+
+def outline_advice(robot, item, task, step):
+    """Extra evidence for Lite self-reports only. Never supplies a verification ID."""
+    refs = item.get("refs") or ()
+    from .outline_regions import containment_advice, containment_goal
+    if containment_goal(item):
+        try:
+            if result := containment_advice(robot, item, step):
+                return result
+        except Exception:
+            # Missing optional geometry cannot change a self-report verdict.
+            pass
+        return ("Inner boundary or unambiguous outline missing. Optional "
+                "robo.measure_candidates([dict(camera=cam,outlines=[dict(roi=box,z=top),"
+                "dict(xy=region,error_mm=err)])],step=" + str(step) + "). Use world XY metres.")
+    limit = edge_requirement(item, task)
+    if not limit:
+        return
+    try:
+        from .outline_vision import round_face_spacing
+
+        return round_face_spacing(robot, refs, step, limit)
+    except Exception:
+        # An optional decoder or detector failure must never change the verdict.
+        return
+
+
+def edge_requirement(item, task):
+    """Single planar edge constraint for advisory comparisons, in millimetres."""
+    refs = item.get("refs") or ()
+    target = item.get("target") or item.get("name") or ""
+    if (len(refs) != 2 or not all(isinstance(ref, str) for ref in refs)
+            or refs[0] == refs[1] or _OTHER_METRIC.search(target)):
+        return
+    if not (_SPACING.search(target) or re.search(
+            r"\b(?:behind|beyond|beside|apart|(?:left|right) of)\b|后方|旁边", target, re.I)):
+        return
+    limits = distance_limits(item, task)
+    if not limits and _SPACING.search(task or ""):
+        # Some shortened goals omit the gap. This lookup is advisory only and
+        # cannot add a numeric requirement to the original acceptance check.
+        limits = distance_limits(dict(item, target=target + " edge gap"), task)
+    if len(limits) != 1:
+        return
+    criterion = limits[0]["criterion"]
+    if (_OTHER_METRIC.search(criterion) or not _EDGE_GAP.search(criterion)
+            or not _SPACING.search(criterion)):
+        return
+    return [None if v is None else 1000*v for v in (limits[0]["min_m"], limits[0]["max_m"])]
 
 
 def _interval_status(measurement, limit):

@@ -50,6 +50,31 @@ def test_lite_comments_match_every_live_method_and_property():
     assert sum("  # " in line for line in api) == len(signatures)
 
 
+def test_lite_outline_examples_measure_spacing_and_whole_region_fit():
+    """Exercise the examples in the delivered guide on the public measurement API."""
+    from .test_outline_vision import BLOCK, REGION, circles, face
+
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    source = re.search(r"`(dict\(roi=.*?\))`", guide).group(1)
+    query = re.search(r"`r=(robo\.measure_candidates\(.*?)`", guide).group(1)
+    region = re.search(r"B=(dict\(xy=.*?\))", guide).group(1)
+    camera, specs, _ = circles()
+    scope = dict(__builtins__={}, dict=dict, robo=camera, cam="cam_head", s=0,
+                 dx=1, dy=0, lo_mm=20, hi_mm=60, inner_polygon_m=REGION, e=1)
+    for name, spec in zip(("A", "B"), specs):
+        x0, y0, x1, y1 = spec["roi"]
+        scope[name] = eval(source, scope, dict(x0=x0, y0=y0, x1=x1, y1=y1, z=spec["z"]))
+    gap = eval(query, scope)
+    assert gap["spacing"] == "within" and gap["axis_gap_mm"] == pytest.approx(40, abs=5)
+    assert "height_sensitivity" in guide and "height_sensitivity" in gap
+
+    scope.update(A=face(camera, BLOCK + [0.04, 0]), B=eval(region, scope))
+    fit = eval(query.replace(",axis=[dx,dy],limits_mm=[lo_mm,hi_mm]", ""), scope)
+    assert fit["center_margin_mm"] > 0
+    assert fit["containment"] == "outside" and fit["containment_margin_mm"] < 0
+    assert fit["advisory"] and fit["evidence_id"] is None
+
+
 def test_transport_compatibility_preserves_compact_call_form():
     cls = get_adapter("robodojo_xpl_rgb").robot_cls
     compact = _signatures(cls, "robo", compact=True, include_on_demand=True)

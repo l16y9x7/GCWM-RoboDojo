@@ -68,7 +68,7 @@ def _leader(draw, start, end, color):
     draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=color, outline=BG)
 
 
-def draw_candidates(image, roi, candidates, *, selected=()):
+def draw_candidates(image, roi, candidates, *, selected=(), guide_rc=None):
     """Return PNG bytes and [width, height] for a half-open original xyxy crop.
 
     Paths are in original (row, col) pixels. Only the display copy is scaled
@@ -92,7 +92,12 @@ def draw_candidates(image, roi, candidates, *, selected=()):
     canvas = Image.new("RGB", (width + 2 * px, height + 2 * py), BG)
     crop = Image.fromarray(image[y0:y1, x0:x1])
     resample = Image.Resampling.NEAREST if zoom >= 1 else Image.Resampling.LANCZOS
-    canvas.paste(crop.resize((cw, ch), resample), (px + left, py + top))
+    crop = crop.resize((cw, ch), resample)
+    if guide_rc is not None:
+        # Clip a projected reference polygon to the display crop, never the source.
+        guide = [((c - x0 + .5) * cw / w, (r - y0 + .5) * ch / h) for r, c in guide_rc]
+        ImageDraw.Draw(crop).line(guide + guide[:1], _COLORS["edge"], width=3, joint="curve")
+    canvas.paste(crop, (px + left, py + top))
     draw = ImageDraw.Draw(canvas, "RGBA")
 
     def pixel(rc):

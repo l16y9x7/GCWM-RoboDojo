@@ -10,27 +10,48 @@ from .gripper import joint_gap_mm
 from .hosts import robodojo_kinematics as kin
 from .hosts.robodojo_tools import batch_ik
 from .preview_search import preview_passed
-from .robodojo import _arm, _floats, _side_args
+from .robodojo import MOVE_TOL_MM, _arm, _floats, _side_args
 
 
-def lateral_draft(args, result):
+def lateral_draft(args, result, *, tip_error=None, measurement=None):
     """Only the submitted single-tip hypothesis, at unchanged axial clearance."""
     depth = result.get("estimated_depth")
     lateral = result.get("lateral_error")
-    if (result.get("feasible") is not False or result.get("blocked") or result.get("truncated")
+    if (result.get("blocked") or result.get("truncated")
             or result.get("steps_used") != 0 or depth is None or depth >= 0
-            or lateral is None or not math.isfinite(lateral) or lateral <= args["tolerance"]
+            or lateral is None or not math.isfinite(lateral)
             or result.get("estimated_tip_xyz") is None):
         return None
     tip = np.asarray(result["estimated_tip_xyz"], float)
     goal = np.asarray(args["entry_xyz"]) + depth * np.asarray(args["direction"])
     if tip.shape != (3,) or not np.isfinite([tip, goal]).all():
         return None
-    return dict(arm=args["arm"], fit=[(tip.round(8).tolist(), goal.round(8).tolist())],
-                tolerance=float(args["tolerance"]))
+    draft = dict(arm=args["arm"], fit=[(tip.round(8).tolist(), goal.round(8).tolist())],
+                 tolerance=float(args["tolerance"]))
+    if lateral > args["tolerance"]:
+        return draft if result.get("feasible") is False and measurement is None else None
+
+    # A permissive stroke tolerance says nothing about the value of centering.
+    # Only consider an explicit correspondence in free space. A large mismatch
+    # can be a feature change, and a sub-resolution offset has no reliable sign.
+    if tip_error is None or not (preview_passed(result) or result.get("geometry_feasible")):
+        return None
+    axial = noise = tip_error
+    if measurement is not None:
+        from .contact_identity import independently_visible
+
+        if not independently_visible(measurement):
+            return None
+        axial = measurement.get("error_m", measurement["position_error_m"])
+        noise = measurement.get("lateral_error_m", measurement["position_error_m"])
+    if (not kin.IK_POS_TOL_M + noise < lateral <= MOVE_TOL_MM / 1000
+            or -depth < 3 * lateral + axial
+            or not math.isclose(math.dist(tip, goal), lateral, abs_tol=1.e-6)):
+        return None
+    return dict(draft, centering=True, error_m=noise)
 
 
-def checked_correction(robot, draft, step, *, checked=None):
+def checked_correction(robot, draft, step, *, checked=None, centering=False):
     """Offer the exact checked command. Never dispatch or label a correction as insertion."""
     state = robot._last_state
     arm = draft["arm"]
@@ -57,6 +78,12 @@ def checked_correction(robot, draft, step, *, checked=None):
             return
         metrics = {}
         _endpoint(arm, local, target, tol, metrics, report)
+        if centering and metrics:
+            # The expected improvement must survive both measurement bounds
+            # and IK resolution, even if the original stroke tolerance is loose.
+            before = math.dist(*draft["fit"][0]) - noise
+            if metrics["drift"] + max(noise, kin.IK_POS_TOL_M) >= before:
+                return
         if metrics and metrics["drift"] + noise <= tol:
             return dict(next_move=deepcopy(command), step=step, geometry_only=True,
                         max_error_mm=round(1000 * metrics["drift"], 3))
@@ -101,7 +128,9 @@ def fit_advice(robot, records):
         draft = search.fit_draft
         if review or not draft or len(inserts) != 1 or arm != draft["arm"]:
             return
-        kind = "lateral"
+        draft = draft.copy()
+        centering = draft.pop("centering", False)
+        kind = "centering" if centering else "lateral"
         if robot._fit_notices.get((arm, kind)) == hold["cycle"]:
             return
         tip, goal = draft["fit"][0]
@@ -110,10 +139,18 @@ def fit_advice(robot, records):
         # Use the same free-space clearance as alignment_action. No additional
         # contact permission, no axial progress and no pairing of anonymous points.
         if (not search.fit_probed and search.remaining() > 0 and search.feasible_route is None
-                and (inserts[0].summary.get("estimated_depth") or 0) <= -3 * draft["tolerance"]
-                and (proposal := checked_correction(robot, draft, memory.step))):
+                and (centering or (inserts[0].summary.get("estimated_depth") or 0) <= -3 * draft["tolerance"])
+                and (proposal := checked_correction(robot, draft, memory.step, centering=centering))):
             candidate.update(proposal, next="Optional robo.move_both kwargs. Copy values only at this "
                              "pose and scene. Recheck alignment before insertion.")
+            if centering:
+                if draft["error_m"]:
+                    candidate["point_error_mm"] = round(1000 * draft["error_m"], 3)
+                candidate.update(within_tolerance=True,
+                                 next="Within nominal lateral tolerance. Optional centering here only. "
+                                      "Error prediction is FK only. Insertion and contact checks unchanged.")
+        elif centering:
+            return
         else:
             candidate.update(preview=f"print(robo.solve_moves([{dict(draft, step=memory.step)!r}]))",
                              next="Check next_move before changing depth. Recheck visible alignment before insertion.")

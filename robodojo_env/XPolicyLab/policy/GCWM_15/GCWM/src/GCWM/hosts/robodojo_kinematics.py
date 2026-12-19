@@ -404,6 +404,12 @@ def _hand_hits_table(pose, boxes):
 # Upper bound on distance from each joint axis to a point on the hand.
 # Sum downstream link lengths plus the furthest padded hand corner.
 _REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1])])[::-1]
+SWEEP_RESOLUTION_M = .0005
+
+
+def same_hold_sample(anchor, current):
+    """Bound the whole empty hand's drift by one collision refinement interval."""
+    return _REACH @ np.abs(np.subtract(anchor, current)) <= SWEEP_RESOLUTION_M
 _CORNERS = np.array(list(product((-1., 1.), repeat=3)))
 
 
@@ -453,7 +459,7 @@ def _hand_path_issue(poses, boxes, q, delta, travel, protected=None, rising=()):
         reason = "arms may come too close at the hands. Change the approach or expose more of the object"
         if _hands_overlap(left, boxes["left"], right, boxes["right"]):
             return reason
-    if not reason or max(travel.values()) <= .0005:
+    if not reason or max(travel.values()) <= SWEEP_RESOLUTION_M:
         return reason
     half = {a: travel[a] / 2 for a in ARMS}
     step = {a: delta[a] / 2 for a in ARMS}
@@ -665,7 +671,7 @@ class _SceneSweep:
         hit = self._hit(chain, links, travel, t0)
         if hit is None:
             return None
-        if max(travel.values()) <= .0005:
+        if max(travel.values()) <= SWEEP_RESOLUTION_M:
             arm, body, name, gap = hit.arm, hit.body, hit.obstacle, hit.gap
             alternate = hit.alternate
             advice = " Recheck the measured boundary before moving." if alternate else ""

@@ -55,6 +55,7 @@ from ._backend import EVIDENCE_PAUSES
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_display, compact_feedback_output
+from .gateway_pacing import GatewayPacer, retry_after_seconds
 from .execution_review import (
     GIVE_UP_PROMPT, STATIONARY_REVIEW_PROMPT, MILESTONE_PROMPT, FailedApproaches,
     blocked_home_evidence, compact_review_context, current_measurements,
@@ -167,6 +168,8 @@ def httpx_transport(api_key: str | None) -> Transport:
                 response = client.send(request)
             finally:
                 trace["prompt_page"] = request.extensions.get("robodojo_prompt_page")
+            if response.status_code == 429:
+                trace["retry_after_s"] = retry_after_seconds(response.headers.get("retry-after"))
             for header in ("x-request-id", "request-id", "openai-request-id", "x-dmxapi-request-id",
                            "x-oneapi-request-id", "x-new-api-request-id"):
                 if response.headers.get(header):
@@ -214,10 +217,14 @@ def _milestone_caption(context: dict[str, Any], reported_reviews: Sequence[dict[
         lines.append(f"Check — {issue}")
     verification = milestone.get("verification") or {}
     decision = verification.get("acceptance") or {}
+    if completion := milestone.get("completion"):
+        from .completion_memory import label
+
+        lines[0] += f" [{label(completion)}]"
     if decision.get("source") == "policy_self_check" and decision.get("verdict") == "approved":
         # The actor's own claim is already the evidence. Never label it as an expert review.
         decision = {}
-    evidence_label = "Claim" if decision else ("Evidence" if verification else "Criterion")
+    evidence_label = "Claim" if decision or completion else ("Evidence" if verification else "Criterion")
     fields = [
         ("Target", milestone.get("target")),
         (evidence_label, verification.get("evidence") or milestone.get("evidence")),
@@ -966,6 +973,8 @@ def run_openai_agent(
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     post = transport or httpx_transport(api_key)
+    pacer = (GatewayPacer.create(url, (extra_body or {}).get("model", model), api_key)
+             if lite_mode and transport is None else None)
     if lite_mode:
         execution_reviewer = False
         if type(lite_milestone_reviews) is not int or lite_milestone_reviews < 0:
@@ -1292,13 +1301,20 @@ def run_openai_agent(
                     "source": "policy_self_check"}
         if state.get("truncated") or over() or remaining() <= 0:
             return {**decision, "verdict": "insufficient_evidence", "reason": "Episode ended."}
-        from .placement import check_outcome
+        from .placement import check_outcome, edge_requirement
 
         robo = arm_toolkit.robo
         item = payload["milestone"]
         task = current_plan().get("task_instruction") or robo.task
         mid, step = item["id"], state["step"]
         local = check_outcome(robo._ledger, item, task, step, payload.get("checks"))
+        if local["verdict"] == "approved" and (limits := edge_requirement(item, task)):
+            local["edge_limits_mm"] = limits
+        if local["verdict"] == "approved" and local["evidence_source"] == "self_report":
+            from .placement import outline_advice
+
+            if note := outline_advice(robo, item, task, step):
+                local["outline_advice"] = note
         decision = {**decision, "reason": payload.get("claim", ""), **local}
         if not (lite_milestone_reviews and item.get("critical", True) and decision["verdict"] == "approved"):
             return decision
@@ -1621,12 +1637,23 @@ def run_openai_agent(
         attempt = 0
         transport_attempt = 0
         limited = 0
+        failed_at = retry_at = queued = 0.
         image_block_retried = False
         while True:
-            attempt += 1
             left = remaining()
             if left <= 0 or over():
                 return None
+            if pacer:
+                delay = pacer.reserve(min(request_timeout_s, left), failed_at, retry_at)
+                if delay:
+                    queued += min(delay, left)
+                    wait(min(delay, left))
+                    continue
+                left = remaining()
+                if left <= 0 or over():
+                    pacer.complete(0, 0.)
+                    return None
+            attempt += 1
             transport_attempt += 1
             with request_log_path.open("a", encoding="utf-8") as handle:
                 handle.write(
@@ -1639,11 +1666,18 @@ def run_openai_agent(
                 handle.flush()
             t0 = time.perf_counter()
             trace = {}
+            if queued:
+                trace["pacing_wait_s"] = round(queued, 3)
+            failed_at = retry_at = queued = 0.
+            code = 0
             try:
                 code, payload = send(body, min(request_timeout_s, left), "main", trace, transport_attempt)
             except Exception as exc:  # noqa: BLE001 - transport errors are retried
                 code, payload = 0, f"{type(exc).__name__}: {exc}"
-            latency = time.perf_counter() - t0
+            finally:
+                latency = time.perf_counter() - t0
+                if pacer:
+                    pacer.complete(code, trace.get("retry_after_s", 0.))
             requests += 1
             ok = code == 200 and isinstance(payload, dict) and payload.get("choices")
             event(
@@ -1671,7 +1705,17 @@ def run_openai_agent(
                 limited += 1
                 attempt -= 1
                 pause = min(RATE_LIMIT_MAX_WAIT_S, 5.0 * 2.0 ** min(limited - 1, 5))
-                wait(max(0.0, min(pause * (0.5 + random.random()), remaining())))
+                pause *= .5 + random.random()
+                hint = trace.get("retry_after_s", 0.)
+                if hint:
+                    pause = max(hint + random.uniform(.05, .5), pause)
+                elif pacer and limited >= 3 and pause > 10.:
+                    # After the first ten seconds, let a successful peer retry
+                    # shorten a long backoff. Never bypass an explicit Retry-After.
+                    failed_at = time.monotonic()
+                    retry_at = failed_at + pause
+                    pause = 10.
+                wait(max(0.0, min(pause, remaining())))
                 continue
             retryable = code in (0, 408, 409, 425) or code >= 500
             # Replay the unchanged request once for this specific image-processing error.

@@ -780,22 +780,56 @@ def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene,
     return targets, block
 
 
-def wait(primitives, steps=1, *, scene=None, loaded_arms=()):
+def _settle_contact(issue, arms):
+    """Only the already overlapping fingers of a released hand, never a load or link."""
+    candidate = getattr(issue, "contact_candidate", None)
+    if (candidate and candidate["arm"] in arms and candidate["body"] == "gripper"
+            and candidate["start"] == 0 and issue.details.get("hand_section", "").startswith("finger_")):
+        return candidate
+
+
+def wait(primitives, steps=1, *, scene=None, loaded_arms=(), released_arms=()):
     steps = _wait_steps(steps)
     state = _obs(primitives)["state"]
     joints, grips = _hold_targets(primitives, state)
     status = getattr(primitives.env, "get_status", lambda: {})() or {}
     start = status.get("step")
     used = 0
-    watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms))
+    loads = _loads(primitives, scene, loaded_arms)
+    watch = _carry_watch(primitives, state, loads)
+    idle = set(released_arms) if not loads and not getattr(primitives, "_uncertain_grips", {}) else set()
+    initial_contact, clearance = None, 0.
     while used < steps and not _spent(status):
         primitives._check_cancelled()
+        targets = joints
         if _needs_sweep(state, scene):
             issue = _observed_issue(primitives, state, joints, grips, scene)
+            if idle:
+                idle = {a for a in idle if _opening(state, a) == grips[a] == 1.
+                        and kin.same_hold_sample(joints[a], _joints(state, a))}
+                hit = getattr(issue, "details", {})
+                arm = hit.get("arm")
+                # Keep a valid hold unchanged. If jitter would pull an empty
+                # hand back into a box, check and send a truly stationary pose.
+                if (arm in idle and hit.get("body") == "gripper"
+                        and not np.array_equal(joints[arm], _joints(state, arm))):
+                    targets = {**joints, arm: _joints(state, arm)}
+                    issue = _observed_issue(primitives, state, targets, grips, scene)
+            if issue and idle and (candidate := _settle_contact(issue, idle)):
+                if not used:
+                    initial_contact = candidate
+                    clearance = issue.details["clearance_mm"]
+                # A second obstacle, a new contact, or increasing penetration
+                # still stops the wait. No exception survives into a move.
+                if (candidate == initial_contact and
+                        issue.details["clearance_mm"] >= clearance - 1000 * kin.SWEEP_RESOLUTION_M):
+                    issue = _observed_issue(primitives, state, targets, grips, scene, contact=candidate)
+            else:
+                initial_contact = None
             if issue:
                 return dict(error=str(issue), reason=str(issue), blocked=True, steps_used=used,
                             **_collision(issue))
-        state, status = _act(primitives, state, joints, grips, acting=())
+        state, status = _act(primitives, state, targets, grips, acting=())
         used += 1
         if not _spent(status) and (reason := _retention_issue(watch, state, used)):
             return dict(steps_used=used, truncated=False, blocked=True, reason=reason, grasp_alerts=watch.alerts)

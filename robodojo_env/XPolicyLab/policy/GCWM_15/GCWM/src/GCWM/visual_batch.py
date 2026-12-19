@@ -172,9 +172,34 @@ def _triangulate(robot, views, step):
         return dict(status="unknown", points=points, reason="Check individual correspondences.")
 
 
-def _candidate(robot, step, overlay, *, views=None, camera=None, marks=None, roi=None,
+def _candidate(robot, step, overlay, images, *, views=None, camera=None, marks=None, roi=None,
                boxes=None, direction=None, limit=8, pixel_error_px=2., tolerance=None,
-               axial_tolerance=None, refine=False):
+               axial_tolerance=None, refine=False, outlines=None, axis=None, limits_mm=None,
+               _pending=None):
+    if outlines is not None:
+        from .outline_vision import measure_outlines
+
+        incompatible = (views, marks, roi, boxes, direction, tolerance, axial_tolerance)
+        if any(v is not None for v in incompatible) or refine:
+            raise ValueError("Use a separate row for outlines, with optional axis and limits_mm.")
+        try:
+            if isinstance(outlines, (tuple, list)) and len(outlines) == 1 and axis is limits_mm is None:
+                from .outline_regions import current_area
+                try:
+                    region = current_area(robot, step)
+                except ValueError as exc:
+                    from .outline_memory import single_face
+
+                    return single_face(robot, step, outlines[0], camera, pixel_error_px,
+                                       images, _pending, str(exc)), {}
+                outlines = [outlines[0], region]
+            return measure_outlines(
+                robot, step, outlines, camera=camera, axis=axis, limits_mm=limits_mm,
+                pixel_error_px=pixel_error_px, overlay=overlay, images=images, pending=_pending), {}
+        except ImportError as exc:
+            raise ValueError("Outline detector unavailable") from exc
+    if axis is not None or limits_mm is not None:
+        raise ValueError("axis and limits_mm belong to an outlines row.")
     if views is None and marks is None:
         result = robot.edges(roi, camera=camera, step=step, direction=direction or "any",
                              limit=limit, overlay=overlay)
@@ -218,16 +243,19 @@ def measure_candidates(robot, candidates, step, overlay=False):
         raise ValueError("Use the current numbered image endpoint as step.")
     if type(overlay) is not bool:
         raise ValueError("overlay must be a bool")
-    rows, panels = [], {}
+    rows, panels, images, observations = [], {}, {}, []
     for index, spec in enumerate(candidates):
         row = dict(index=index, step=step, status="unknown", evidence_id=None)
         rows.append(row)
         try:
-            result, crops = _candidate(robot, step, overlay, **spec)
+            pending = []
+            result, crops = _candidate(robot, step, overlay, images, _pending=pending, **spec)
         except _BAD_INPUT as exc:
             row["reason"] = str(exc)
             continue
         row.update(result)
+        if pending:
+            observations.append((row, pending[0]))
         if overlay:
             for cam, (box, rc) in crops.items():
                 try:
@@ -252,4 +280,22 @@ def measure_candidates(robot, candidates, step, overlay=False):
             cam = panel["camera"]
             for row in panels[cam, panel["bbox"]][1]:
                 row.setdefault("overlay_errors", {})[cam] = issue["reason"]
+    if isinstance(candidates, (tuple, list)) and any(
+        isinstance(spec, dict) and spec.get("outlines") is not None for spec in candidates
+    ):
+        from .outline_regions import remember_regions
+        from .outline_memory import finish_batch
+
+        try:
+            finish_batch(robot, step, observations)
+        except Exception:
+            # Optional graph/observer services cannot invalidate a measurement.
+            pass
+        try:
+            remember_regions(robot, step, candidates, rows)
+        except (AttributeError, *_BAD_INPUT):
+            # No graph or malformed optional context must not change the
+            # per-row result or let a previous request supply the answer.
+            if hasattr(robot, "_outline_region"):
+                robot._outline_region = None, None, None
     return rows

@@ -181,6 +181,31 @@ def _motion_issue(record) -> bool:
     return motion_failure(record) is not None
 
 
+def _settle_option(record):
+    """A new frame requires physics to advance. Offer it at release/exit, never run it."""
+    s = record.summary
+    if (record.tool not in ("grip", "move_both", "move_pose") or not record.ok
+            or not record.env_steps or _motion_issue(record) or s.get("truncated")
+            or s.get("grasp_changes") or s.get("grasp_alerts")):
+        return None
+    for arm, state in s.get("arms", {}).items():
+        if (state.get("opening") or 0) < .97:
+            continue
+        side = record.kwargs.get(arm, {}) if record.tool == "move_both" else (
+            record.kwargs if record.kwargs.get("arm") == arm else {})
+        observed = (s.get("release_observation") or {}).get(arm, {})
+        if observed.get("status") == "contradicted":
+            continue
+        prior = state.get("opening_before", s.get("opening_before"))
+        opened = (side.get("gripper") == -1 and side.get("opening", 1.) == 1.
+                  and (observed or (prior is not None and prior < .97)))
+        exited = arm in (s.get("verified_exits") or ()) or (observed and "xyz" in side)
+        if opened or exited:
+            return (f"If clear, robo.wait({FINISH_HOLD_STEPS}) then robo.show() to check settling. "
+                    "Same-step images cannot show further motion.")
+    return None
+
+
 def _motion_outcome(record, *, measurements: bool) -> dict:
     summary = record.summary
     outcome = {"action": record.tool}
@@ -525,6 +550,10 @@ class ArmToolkit:
             actions = [r for r in records if r.stateful]
             if actions:
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
+                if (getattr(self.robo, "_lite_mode", False)
+                        and not result.keys() & {"motion_pause", "exception", "episode_finished"}
+                        and (option := _settle_option(actions[-1]))):
+                    result["motion"]["settle_option"] = option
                 # The hand can reach its target even if the object stalls. Keep
                 # the latest slide observation when another action ends the cell.
                 previous_slide = next((r for r in reversed(actions[:-1]) if r.summary.get("slide")), None)

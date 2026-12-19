@@ -122,6 +122,7 @@ class SceneMemory:
         self._holds = {}
         self._entry_pose = {}
         self._reported_issues = set()
+        self._recent_spacing = {}
         self._cycle = 0
         self._risks = {}
         self._object_risks = {}
@@ -221,6 +222,12 @@ class SceneMemory:
         return any(hold.get("entity") in refs and hold.get("closure_stop")
                    and hold["status"] == "assumed" for hold in self._holds.values())
 
+    def review_spacing(self, rows):
+        if self.lite_mode and self._goals and rows:
+            from .completion_memory import compare
+
+            compare(self, rows)
+
     def sync_plan(self, plan):
         """Keep the verdict and any explicit numeric receipts on the goal, separate from object state."""
         if self.catalog is None:
@@ -247,6 +254,19 @@ class SceneMemory:
                             if isinstance(row, dict) and "status" in row]
                 if receipts:
                     goals[mid]["checks"] = receipts
+            if self.lite_mode and item["status"] == "completed":
+                from .completion_memory import completion, pair
+
+                info = goals[mid]["completion"] = completion(item, review)
+                prior = self._goals.get(mid, {})
+                if (prior.get("refs") == refs and prior.get("target") == goals[mid]["target"]
+                        and prior.get("completion", {}).get("step") == info["step"]
+                        and "outline" in prior.get("completion", {})):
+                    info["outline"] = deepcopy(prior["completion"]["outline"])
+                elif (note := self._recent_spacing.get(pair(goals[mid]))) and note["step"] == self.step:
+                    info["outline"] = deepcopy(note)
+            elif self.lite_mode:
+                self._notices.pop(("completion", mid), None)
         changes = {
             f"goal/M{mid}": goals.get(mid)
             for mid in sorted(self._goals.keys() | goals.keys())
@@ -657,6 +677,9 @@ class SceneMemory:
             oid = self.entity(name, part=True)
             self.boxes[name] = box
             self.owners.setdefault(name, oid)
+            prior = self._facts.get("outline/" + self.owners[name])
+            if prior and prior.get("pose_current") and prior["anchor"] != [box["center"], box["size"]]:
+                self._expire_plane(self.owners[name], changes)
             if self._removed:
                 self._written.add(name)
             changes["proxy/" + name] = dict(entity=self.owners[name], status="estimated", **box)
@@ -1441,8 +1464,17 @@ class SceneMemory:
                 **({"other": fact["other"]} if "other" in fact else {}),
             )
 
+    def _expire_plane(self, oid, changes):
+        key = "outline/" + oid
+        if (fact := self._facts.get(key)) and fact.get("pose_current"):
+            # Dimensions can still be compared, but the old world plane cannot.
+            changes[key] = dict(entity=oid, status=fact["status"], step=fact["step"],
+                                dimensions=fact["dimensions"], pose_current=False,
+                                previous=fact["relation_id"])
+
     def _expire_extents(self, oid, changes):
         """Keep the collision boxes, withdraw their use as current grasp estimates."""
+        self._expire_plane(oid, changes)
         if not self.catalog:
             return
         for name, box in self.boxes.items():
@@ -1642,6 +1674,7 @@ class SceneMemory:
             return
         self._end_edits()
         self.physical_epoch += 1
+        self._recent_spacing.clear()
         self._reported_issues.clear()
         self._notices.pop("grasp_search", None)
         decision = (
@@ -1927,6 +1960,7 @@ class SceneMemory:
         capture = self._measurements.pop(record.index, None)
         if self.geometry != geometry:
             self._clear_entry_hints()
+            self._recent_spacing.clear()
         self.geometry = geometry
         if record.stateful:
             self._motion(record)

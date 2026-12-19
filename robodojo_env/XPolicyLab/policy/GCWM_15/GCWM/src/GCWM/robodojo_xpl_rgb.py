@@ -1370,13 +1370,74 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 and self._flat_support_allowed(arm, state.step) and not self._explicit_hold(arm)
                 and abs(state.arm(arm).gripper * STROKE_MM - OVERTRAVEL_MM) <= .05)
 
-    def _confirm_empty_stop(self, arm, oid):
-        """Corroborate a fresh Lite separation report with a measured hold and collapse."""
+    def _review_failed_grasp(self, milestone, step):
+        """A negative check scopes a review. Never interpret its free text as proof."""
+        if not self._lite_mode or self._truncated:
+            return
+        memory = self._ledger.memory
+        capture = getattr(self._backend, "_capture", None)
+        if (step != memory.step or capture is None or capture.index(-1) != step
+                or not capture.delivered_endpoint_cameras(step)):
+            return
+        for arm, hold in tuple(memory._holds.items()):
+            oid = hold.get("entity")
+            if (oid and oid in milestone.get("refs", ()) and hold.get("mid") == milestone["id"]
+                    and milestone["verification"].get("arm") in (None, arm)):
+                self._confirm_empty_stop(arm, oid, visible_separation=False)
+
+    def _review_cleared_load(self, arm, oid, *, visible_separation):
+        """Retire stale release evidence only for a corroborated, unloaded pickup."""
+        from .grasp_review import cleared_after_collapse
+
+        memory = self._ledger.memory
+        hold = memory._holds.get(arm)
+        if (not hold or hold.get("entity") != oid or hold.get("status") != "needs_review"
+                or not hold.get("closure_stop") or arm not in self._disputed_holds
+                or arm not in self._supporting or arm in self._pending_open
+                or not self._flat_support_allowed(arm, memory.step)
+                or self._explicit_hold(arm) or any(h is not hold and h.get("entity") == oid
+                                                   for h in memory._holds.values())):
+            return False
+        proxy = cleared_after_collapse(self._ledger.records, arm, hold, memory.step,
+                                       measured=self._joint_feedback, visible_separation=visible_separation)
+        if not proxy:
+            return False
+        state = self._latest_state()
+        if state.step != memory.step:
+            return False
+        wrist = state.arm(arm)
+        if not visible_separation:
+            # A generic failure may concern something else. Require the same object
+            # re-registered beyond the full finger sweep, including its margins.
+            import numpy as np
+            from .hosts import robodojo_kinematics as kin
+
+            box = memory.boxes.get(proxy)
+            if (not box or memory.owners.get(proxy) != oid or memory.lookup(proxy) != oid
+                    or any(owner == oid and key != proxy for key, owner in memory.owners.items())
+                    or proxy in memory.guards or "recheck_offset" in box):
+                return False
+            centers, extents = kin._hand_boxes((0., 1.))
+            bounds = np.abs(centers[4:] - [kin.TCP_OFFSET, 0., 0.]) + extents[4:]
+            gap = np.abs(np.subtract(box["center"], wrist.tcp_pos)) - np.asarray(box["size"]) / 2 - box["margin"]
+            if np.linalg.norm(np.maximum(gap, 0.)) <= np.linalg.norm(bounds, axis=1).max():
+                return False
+        return self._joint_feedback or wrist.gripper == 0
+
+    def _confirm_empty_stop(self, arm, oid, *, visible_separation=True):
+        """Match a scoped separation report to a specific grasp cycle and feedback source."""
         from .grasp_review import measured_stop_after_grasp
 
         memory = self._ledger.memory
-        if not getattr(self, "_joint_feedback", False) or self._truncated:
+        if self._truncated or not hasattr(self, "_joint_feedback"):
             return False
+        if not self._joint_feedback or not visible_separation:
+            if not self._review_cleared_load(arm, oid, visible_separation=visible_separation):
+                return False
+            if not self._joint_feedback:
+                memory.loss(arm, memory.step)
+                self._forget_lost_grasp(arm)
+                return True
         # Confirmation removes the graph hold, but opening still requires
         # clearing the payload. A later frame may renew an expired review.
         hold = memory._holds.get(arm)
@@ -1442,6 +1503,9 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         epoch = self._reviewed_losses.pop(arm, None)
         if epoch is None or epoch != self._grasp_epoch() or not self._loss_at_stop(arm, self._latest_state()):
             return
+        self._forget_lost_grasp(arm)
+
+    def _forget_lost_grasp(self, arm):
         self._supporting.discard(arm)
         self._finish_release(arm)
         # No former geometry, pad check or close permission survives a drop.
@@ -1923,6 +1987,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         try:
             if tool in ("move_pose", "move_both", "grip", "wait") and (loaded := self._loaded_arms()):
                 kwargs = {**kwargs, "loaded_arms": sorted(loaded)}
+            elif tool == "wait" and self._lite_mode and before is not None:
+                # Derive this here, never from a contact exception supplied by the caller.
+                released = [a for a in ("left", "right") if self._released_hand(a)]
+                if released:
+                    kwargs = {**kwargs, "released_arms": released}
             result = super()._stateful(tool, kwargs, update, milestones=milestones)
             summary = motion_record().summary
             for arm in set(summary.get("grasp_alerts") or ()) | set(summary.get("grasp_changes") or ()):
@@ -2961,6 +3030,27 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         crop numbered overlays. Use camera and roi for edges, or camera and
         marks={name:rc} for contact_check(edges=row). Pass one measured row to
         held_tip (first point) or insert (tip, entrance). Use original pixels.
+
+        For planar spacing use an advisory row like dict(camera='cam_head',
+        outlines=[dict(roi=box_a,z=za,shape='circle'),dict(id='C2',z=zb)],
+        axis=[0,1], limits_mm=[lo,hi]). Choose a tight ROI around one whole
+        face with a small border. shape is contour, rectangle, ellipse, circle
+        (horizontal rim) or silhouette (one object on a contrasting background).
+        z is that boundary's world height in m, z_error_mm optional. For
+        containment put the object first and a closed region second, e.g.
+        dict(xy=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],error_mm=err) in world m.
+        Ordered rc vertices plus z also work. axis measures signed separation
+        from first to second. Without it, spacing uses nearest boundary distance.
+        Positive containment_margin_mm means inside. Only compare footprints
+        of the intended faces. A cropped or hidden side can invalidate the result.
+        second_view compares the same pixels at independently supported plane
+        heights. A null entry keeps its original z. For a containment goal,
+        outlines=[object_face] can reuse its current inner XY polygon or named
+        placement zone. Optional object_id on a face uses its current graph
+        plane if z is omitted. graph_check compares priors separately. A proxy
+        top is an estimate. base_z (m) with base_error_mm allows a stereo face
+        height relative to that support. observer_option proposes a preflighted
+        move_both for a clearer view. All footprint comparisons are advisory.
         """
         from .visual_batch import measure_candidates
 
@@ -2978,6 +3068,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         After choosing, repeat a single proposal with record=(object_id, 'width')
         to retain advisory evidence in memory until motion. No box or grip is changed.
+        Lite also reports outline clearance and containment for two contour IDs
+        on one explicit plane. Center distance retains its original meaning.
         """
         return self._features.measure(self, pairs, plane, pixel_error_px, overlay, record)
 
@@ -3180,7 +3272,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if direct and preview and (search := self._ledger.preview_search):
             from .rigid_fit import lateral_draft
 
-            search.fit_draft = lateral_draft(args, result)
+            # A text detection or an implicit TCP is not an explicit point match.
+            tip_error = None
+            if not isinstance(target, str) and (registration or tip_offset is not None):
+                tip_error = registration.error_m if registration else 0.
+            search.fit_draft = lateral_draft(args, result, tip_error=tip_error)
         if not preview:
             result["truncated"] = bool(result.get("truncated") or self._latest_state().truncated)
         # Verify.check_result otherwise treats reaching the TCP target as task evidence.
@@ -3495,6 +3591,12 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             args.update(entry_xyz=m["surface_xyz"], tip_offset=(m["tip_xyz"] - tcp).tolist())
             self._remember_insertion_path(args, measurements=measurements)
             result = self._insert_stroke(args, preview, measurements=measurements)
+            if (preview and self._lite_mode and not paired and not old
+                    and (search := self._ledger.preview_search)):
+                from .rigid_fit import lateral_draft
+
+                search.fit_draft = lateral_draft(args, result, tip_error=registration.error_m,
+                                                 measurement=m)
         else:
             pose = dict(xyz=(tcp + action).tolist(), path="line", speed=args["speed"],
                         position_tol_mm=min(1000 * args["tolerance"], MOVE_TOL_MM))

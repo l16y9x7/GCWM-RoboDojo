@@ -171,7 +171,7 @@ def _shape(contour, area):
     return "contour"
 
 
-def detect_contours(image, roi, *, shape="auto", limit=8):
+def detect_contours(image, roi, *, shape="auto", limit=8, boundaries=None):
     """Propose closed outlines in descending area order. Retain nested boundaries."""
     import cv2
 
@@ -219,6 +219,9 @@ def detect_contours(image, roi, *, shape="auto", limit=8):
             points = cv2.approxPolyDP(c, tolerance, True)
         if len(points) < 3:
             continue
+        if boundaries is not None:
+            # Keep the observed contour separate from the compact display polygon.
+            boundaries.append(c[:, 0, ::-1].copy() + [y0, x0])
         kept.append((bounds, area))
         m = cv2.moments(c)
         center = [round(y0 + m["m01"] / m["m00"], 2), round(x0 + m["m10"] / m["m00"], 2)]

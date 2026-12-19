@@ -36,16 +36,16 @@ plan.set_next(mid)
 Reuse IDs and nonempty refs. For prerequisites add
 `before=mid, critical=False` to plan.add_milestone.
 Optional:
-plan.set_goal(text) overall goal.
-plan.show() full plan with next_id, compact=True for list.
-plan.revise(mid,reason=why,target=text,refs=[obj,dest]) pass changed fields plus reason.
-plan.mark(mid,'blocked',note=text) or 'failed' logs issue, keeps active.
-plan.recheck([mid],reason=why) reopens disturbed goals.
+plan.set_goal(text)
+plan.show() includes next_id, compact=True lists.
+plan.revise(mid,reason=why,target=text,refs=[obj,dest]) reason + changes.
+plan.mark(mid,'blocked',note=text) or 'failed' keeps active.
+plan.recheck([mid],reason=why) reopens goals.
 verify.check_result(mid,r,arm='left') action only, arm optional.
-verify.recent(n=5) latest verification and action records.
+verify.recent(n=5) latest checks.
 
-Observe from fresh RGB. Check outcomes after release and retreat.
-For required gaps use current g=robo.approach_gap(V,axis,step=s). If measured, pass verify.check
+Verify from fresh RGB after release and retreat.
+Point gaps: g=robo.approach_gap(V,axis,step=s). If measured, pass verify.check
 checks=[dict(measurement_id=g["measurement_id"], min_m=lo, max_m=hi)]
 max_m alone bounds magnitude. Add field="lateral_offset_m" inside dict for transverse error.
 Report loss with ok=False.
@@ -56,17 +56,19 @@ if v["accepted"]: plan.set_next(next_id)  # if any
 else: print(v)  # resolve first
 ```
 
-`finish` requires goals and hand states. If impossible, `give_up` takes the blocker and attempts homing.
+`finish` needs goals and hand states. If impossible, `give_up` takes blocker and tries home.
 
 # Observe
 RGB only: cam_head, cam_left_wrist, cam_right_wrist.
 Originals: step=0 initial, -1 latest. s=robo.state().step. rc=(row,col) from top left.
 Recheck after motion or slip. Match V[camera]=[tip_rc,surface_rc] in two views.
-Unknown cannot establish a fit. Batch point matches or ROIs with measure_candidates.
-Compare edge/contour IDs in roi=(x0,y0,x1,y1):
-`robo.measure({"A":[("E1","E2"),("E5","E6")], "B":[("E1","E3"),("E5","E7")]})["alternatives"]`.
-Check order in RGB. Single-view measure needs plane=dict(point=xyz,normal=n).
-Estimates are advisory."""
+For XY gaps or fit, measure full outlines before verify. A,B each `dict(roi=(x0,y0,x1,y1),shape="circle",z=z,z_error_mm=e)` with own plane z (m) and error (mm). Also rectangle/silhouette.
+`r=robo.measure_candidates([dict(camera=cam,outlines=[A,B],axis=[dx,dy],limits_mm=[lo_mm,hi_mm])],step=s)[0]`
+Read spacing A→B. For containment omit axis/limits_mm, B=dict(xy=inner_polygon_m,error_mm=e).
+Check height_sensitivity. Unknown or center alone cannot prove fit.
+Compare IDs:
+`robo.measure({"A":[("E1","E2"),("E5","E6")],"B":pairs})["alternatives"]`.
+Check RGB order. Single view needs plane=dict(point=xyz,normal=n). Advisory only."""
 
 
 MOTION = """\
@@ -95,7 +97,7 @@ End the cell when you need new images. Report partial progress and failures."""
 
 SKILLS = """\
 # Skills
-Combine skills for the same milestone. Separate goals: move_both with
+Combine for the same milestone. Separate goals: move_both with
 `milestones=dict(left=left_id,right=right_id)`.
 
 - Slide on support. Push near side or pull far edge. Keep protected. Check sweep with
@@ -124,25 +126,25 @@ Combine skills for the same milestone. Separate goals: move_both with
 
 API_HELP = """\
 # Python API
-Transport and insert previews need feasible and predicted_reached.
-Use inspect.getdoc(method). help is disabled."""
+Transport/insert previews need feasible and predicted_reached.
+inspect.getdoc(method). help is disabled."""
 
 # Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
 API_COMMENTS = {
-    "task": "Read instructions.",
-    "state": "Read both arms.",
-    "image": "Read delivered RGB.",
-    "sim_frames": "Read in-motion frames.",
+    "task": "Instructions.",
+    "state": "Both arm states.",
+    "image": "Delivered RGB.",
+    "sim_frames": "In-motion frames.",
     "show": "Queue original RGB.",
-    "artifact": "Read endpoint PNG bytes.",
-    "camera_meta": "Read camera calibration.",
+    "artifact": "Endpoint PNG bytes.",
+    "camera_meta": "Camera geometry.",
     "demo": "View an official demo.",
     "segment": "If found use .centroid, .area_px (no mask).",
     "edges": "Number lines: any/vertical/horizontal.",
     "contours": "Number outlines: auto/contour/ellipse/rectangle.",
-    "measure": "Edge or center spacing (mm). Save via record=(obj,label).",
+    "measure": "Edge/center mm. record=(obj,label) saves.",
     "measure_candidates": ("`[dict(views=V,direction=axis),dict(camera=cam,roi=roi)],step=s` → gap, edges. "
-                           "Current measured row → held_tip/insert. Named marks → contact_check(edges=row). "
+                           "Fresh measured row → held_tip/insert. Marks → contact_check(edges=row). "
                            "evidence_id ≠ measurement_id."),
     "back_project": "Pixel to world point.",
     "locate": "Estimate geometry from RGB.",
@@ -169,8 +171,8 @@ API_COMMENTS = {
     "memory": "Recall history or record position.",
     "preview_transport": ("Geometry only. `name,arm,held_span_mm=closed_mm,approach=[seg(pre),seg(entry)],"
                           "carry=[seg(lift),seg(via),seg(place)],retreat=[seg(back)]`. OPEN wider via entry_gap_mm. "
-                          "retreat=None stops at carry."),
-    "preview_grasps": ("Two approach poses, fixed pitch/yaw/roll. "
+                          "retreat=None ends at carry."),
+    "preview_grasps": ("Two poses, fixed pitch/yaw/roll. "
                        "profile=dict(center_xyz=p,error_mm=e,radius_mm=r) or size_mm=[depth,width]."
                        " Reuse candidates via preview_transport(**c)."),
     "payload_world": "Attach a world-space box.",
@@ -180,7 +182,7 @@ API_COMMENTS = {
                       "'release' marks optional. "
                       "status='ready' alone cannot prove support."),
     "contact_view": "Preview free wrist view.",
-    "intrinsics": "Camera calibration.",
+    "intrinsics": "Intrinsics.",
     "project": "World to rc.",
     "intersect_plane": "Ray–plane hit.",
     "triangulate": "Stationary points [(cam1, rc1, step), (cam2, rc2, step)].",
@@ -198,12 +200,12 @@ def lite_guide(robot_cls: type, *, images: str, feedback: str) -> str:
     methods = [f"{sig}  # {API_COMMENTS[name]}" for name, sig in signatures.items()]
     api = "\n".join([*_constants(robot_cls, "robo"), *methods])
     image_note = (
-        "Overview: head left, left wrist upper right, right wrist lower right. sim frame = sim_step.\n"
-        "Failure/slip: up to six ordered views, possibly L/R openings. Did the object follow? When did it slip?"
+        "Overview: head left, wrists L/R upper/lower right. sim frame = sim_step.\n"
+        "Failure/slip: ≤6 ordered views, possible L/R openings. When did it slip?"
         if images == "on-sim-step" else IMAGE_NOTES[images].format(show_examples="robo.show('cam_head')")
     )
     feedback_note = (
-        "Python: stdout, errors, last expression and last action. motion.arms may give tcp_xyz (m), "
+        "Python: stdout, errors, last expression/action. motion.arms may give tcp_xyz (m), "
         "opening (0–1). Read motion_pause.reason."
         if feedback == "pure" else FEEDBACK_NOTES[feedback]
     )
