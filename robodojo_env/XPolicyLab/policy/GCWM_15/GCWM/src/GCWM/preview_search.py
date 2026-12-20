@@ -53,6 +53,7 @@ class PreviewSearch:
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
+        self.transport_checks = []
         self.handoff_hint = None
         self.handoff_object = None
         self.pace_option = None
@@ -61,6 +62,7 @@ class PreviewSearch:
         self.layout_blockers = Counter()
         self.last_failure = None
         self.feasible_route = None
+        self.pair_draft = None
         self.feasible_skill = None
         self.withdrawals_checked = set()
         self.withdrawal = None
@@ -88,6 +90,7 @@ class PreviewSearch:
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
+        self.transport_checks.clear()
         # Keep the cell's conditional handoff advice. Only the route and
         # its timing depend on the old pose.
         self.pace_option = None
@@ -96,6 +99,7 @@ class PreviewSearch:
         self.layout_blockers.clear()
         self.last_failure = None
         self.feasible_route = None
+        self.pair_draft = None
         self.feasible_skill = None
         self.withdrawals_checked.clear()
         self.withdrawal = None
@@ -172,6 +176,10 @@ class PreviewSearch:
     def record(self, results, routes, submitted, skill):
         self.count_collisions(results)
         for index, result in enumerate(results):
+            if not skill and self.pair_draft is None and self.feasible_route is None:
+                segment = routes[index][0]
+                if all("xyz" in segment.get(side, {}) for side in ("left", "right")):
+                    self.pair_draft = deepcopy(segment)
             if preview_passed(result):
                 if not skill:
                     self.note_pace(result, f"preview {self.checked - len(results) + index + 1}")

@@ -237,6 +237,56 @@ def _candidate(robot, step, overlay, images, *, views=None, camera=None, marks=N
     return result, {cam: ((boxes or {}).get(cam), rc) for cam, rc in views.items()}
 
 
+def _containment_review(row):
+    """Summarize full-boundary fits without promoting one favorable plane."""
+    fits = [row] + [row[k] for k in ("second_view", "graph_check") if k in row]
+    # Keep the verdicts calculated before rounding. The span is for display.
+    states = {fit["containment"] for fit in fits}
+    low = min(f["containment_margin_mm"] - f["error_mm"] for f in fits)
+    high = max(f["containment_margin_mm"] + f["error_mm"] for f in fits)
+    return dict(status=row["containment"] if states in ({"inside"}, {"outside"}) else "uncertain",
+                margin_range_mm=[round(low, 3), round(high, 3)])
+
+
+def outline_display(row):
+    """Show one advisory conclusion. Keep the raw fields accessible with dict(row)."""
+    if row.get("status") != "conditional" or "containment_margin_mm" not in row:
+        return dict(row)
+    if not isinstance(row, _OutlineResult):
+        row = _OutlineResult(row)
+    fields = ["index", "step", "advisory"]
+    if "axis_gap_mm" in row:
+        fields += ["spacing_review", "axis_gap_mm", "axis_error_mm", "axis"]
+    elif "spacing_review" in row:
+        fields += ["spacing_review", "edge_gap_mm", "error_mm"]
+    else:
+        fields += ["containment_review", "containment_margin_mm", "error_mm"]
+        # Two camera outlines without limits can also ask for nearest distance.
+        if not row.get("sources") or row["sources"][-1].get("source") != "supplied_xy":
+            fields.append("edge_gap_mm")
+    fields += ["observer_option", "height_sensitivity", "assumption", "overlay_note", "overlays"]
+    shown = {k: row[k] for k in fields if k in row}
+    if "assumption" in row.get("graph_check", {}):
+        shown["graph_check"] = {"assumption": row["graph_check"]["assumption"]}
+    return shown
+
+
+class _OutlineResult(dict):
+    """Only change routine Lite prints, including rows inside a list."""
+
+    def __init__(self, row):
+        super().__init__(row)
+        if "axis_gap_mm" not in row and "spacing_review" not in row:
+            self["containment_review"] = _containment_review(row)
+        self._fields = frozenset(self)
+
+    def __repr__(self):
+        # A caller adding or removing keys has explicitly composed a new output.
+        if self.keys() != self._fields:
+            return dict.__repr__(self)
+        return repr(outline_display(self))
+
+
 def measure_candidates(robot, candidates, step, overlay=False):
     """Only the caller can select a hypothesis. A row is never an action or approval."""
     if type(step) is not int or step < 0 or step != robot.state().step:
@@ -298,4 +348,6 @@ def measure_candidates(robot, candidates, step, overlay=False):
             # per-row result or let a previous request supply the answer.
             if hasattr(robot, "_outline_region"):
                 robot._outline_region = None, None, None
+    if getattr(robot, "_lite_mode", False):
+        rows = [_OutlineResult(r) if "containment_margin_mm" in r else r for r in rows]
     return rows

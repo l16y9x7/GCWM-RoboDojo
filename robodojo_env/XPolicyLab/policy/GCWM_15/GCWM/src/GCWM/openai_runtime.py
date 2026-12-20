@@ -55,6 +55,7 @@ from ._backend import EVIDENCE_PAUSES
 from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
 from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_display, compact_feedback_output
+from .lite_feedback import prioritize
 from .gateway_pacing import GatewayPacer, retry_after_seconds
 from .execution_review import (
     GIVE_UP_PROMPT, STATIONARY_REVIEW_PROMPT, MILESTONE_PROMPT, FailedApproaches,
@@ -354,9 +355,13 @@ class _Transcript:
         index = workspace_index(toolkit, old)
         header = ""
         if toolkit is not None:
+            from .lite_history import HistoryIndex
+
             path = toolkit.workspace / f"history_R{end}.json"
+            public = _public_history(old)
             with path.open("x", encoding="utf-8") as out:
-                json.dump(_public_history(old), out, ensure_ascii=False)
+                json.dump(public, out, ensure_ascii=False)
+            toolkit._history_index = HistoryIndex(public)
             header = (f"Reload R1–R{end} (old dicts stay stale): "
                       f"h=json.load(open('{path.name}', encoding='utf-8'))['R1'] (replace R1). "
                       "json.loads(h['calls'][i]['arguments']) has code/optional strategy_memory, "
@@ -755,7 +760,7 @@ def _compact_python_error(text: str) -> str:
     return _FILE_PATH.sub("<path>", text)
 
 
-def _tool_result_text(result: ArmResult) -> str:
+def _tool_result_text(result: ArmResult, *, lite=False) -> str:
     """Send compact feedback. The event log keeps the original tool payload."""
     payload = dict(result.result)
     payload.pop("cell", None)
@@ -782,11 +787,13 @@ def _tool_result_text(result: ArmResult) -> str:
             payload[key] = _compact_python_error(payload[key])
     if result.images:
         payload.pop("images", None)
+    if lite:
+        payload = prioritize(payload, result.handoff_notice)
     for key in ("stdout", "value"):
         if isinstance(payload.get(key), str):
             payload[key] = compact_display(payload[key])
     text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
-    if len(text) > MAX_TEXT_CHARS:
+    if not lite and len(text) > MAX_TEXT_CHARS:
         # A long printout must not displace compact action feedback.
         first = ("motion_pause", "motion", "lift_observation", "placement_check", "handoff_hint")
         if any(k in payload for k in first):
@@ -1971,7 +1978,7 @@ def run_openai_agent(
                 audit_ledger = getattr(getattr(arm_toolkit, "robo", None), "_ledger", None)
                 if getattr(audit_ledger, "audit", None):
                     audit_ledger.audit.reply(audit_ledger, requests, call_id, name, arguments or {}, result)
-                feedback_text = _tool_result_text(result)
+                feedback_text = _tool_result_text(result, lite=lite_mode)
                 if lite_mode and lite_milestone_reviews and name == "python":
                     lite_history.append({k: result.result.get(k) for k in
                                          ("cell", "motion", "stdout", "error", "exception")})

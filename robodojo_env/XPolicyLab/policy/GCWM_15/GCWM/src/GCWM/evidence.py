@@ -330,6 +330,12 @@ class MilestoneRecorder:
             if issue := review_reason(milestone):
                 reason = milestone["note"] or milestone["evidence"] or issue
                 self.robo._ledger.pause_motion(kind, reason, checkpoint["source"]["native_step"])
+                if getattr(self.robo, "_lite_mode", False):
+                    # A new verification can follow an older plan note. Preserve the
+                    # current observation as an actor report, never as a physical fact.
+                    observation = milestone["evidence"] if kind == "verify.check" else reason
+                    memory = self.robo._ledger.memory
+                    memory.deferred_goals.report(memory, milestone["id"], observation or issue)
                 if getattr(self.robo, "_lite_mode", False) and kind == "plan.mark":
                     self.robo._ledger.memory.reported_issue(milestone["id"])
                 elif (kind == "verify.check" and not capture_error and milestone["evidence"]

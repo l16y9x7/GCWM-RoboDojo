@@ -140,6 +140,12 @@ def _validate_exchange(follow, giver, receiver, retreat, occupied):
         raise ValueError("Expected mode 'stage' or 'transfer'")
 
 
+def self_contact_error(i, object_name, arm):
+    return (f"carry[{i}]: {object_name!r} is now the {arm} payload. "
+            "Remove self-contact. For intentional contact name the external surface "
+            f"or use '{arm}_payload' with the opposite gripper.")
+
+
 def preview_transport(
     primitives,
     start_joints,
@@ -228,16 +234,24 @@ def preview_transport(
                     phase = "withdraw"
                 if phase:
                     handoff = dict(stage=phase, receiver=other)
-            row = tools._pair(
-                primitives,
-                start_joints,
-                **segment,
-                scene=trial,
-                handoff=handoff,
-                preview=True,
-                projection=projected,
-                loaded_arms=loaded_arms,
-            )
+            try:
+                row = tools._pair(
+                    primitives,
+                    start_joints,
+                    **segment,
+                    scene=trial,
+                    handoff=handoff,
+                    preview=True,
+                    projection=projected,
+                    loaded_arms=loaded_arms,
+                )
+            except ValueError as exc:
+                contact = segment.get("contact") or {}
+                if (stage == "carry" and isinstance(contact, dict)
+                        and contact.get("obstacle") == object_name
+                        and str(exc) == f"unknown protected object {object_name!r}"):
+                    raise ValueError(self_contact_error(i, object_name, arm)) from exc
+                raise
             if not (row["feasible"] and row["predicted_reached"]):
                 detail = {k: row[k] for k in ("collision", "left", "right", "grasp_constraints") if k in row}
                 reason = row["reason"]

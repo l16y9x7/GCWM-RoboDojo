@@ -42,7 +42,7 @@ def _project(view, points):
     return np.stack([cols, rows], axis=-1)
 
 
-def _lag(cv, first, last, box, poses):
+def _lag(cv, first, last, box, poses, assessment=None):
     origin, rotation, tcp, final = poses
     view = sight.head_view()
     center = origin + rotation @ np.asarray(box.get("offset", [0., 0., 0.]))
@@ -75,8 +75,18 @@ def _lag(cv, first, last, box, poses):
     valid = projected & (signal >= 5.) & np.isfinite(now).all(axis=1)
     anchor = valid & (distance <= 16.) & (np.linalg.norm(residual, axis=1) <= 3.)
     far = valid & (distance >= far_radius)
+    if assessment is not None:
+        assessment.update(near_tracks=int(anchor.sum()), far_tracks=int(far.sum()))
     if anchor.sum() < 2 or far.sum() < 3:
         return None
+    if assessment is not None:
+        # Positive evidence is deliberately narrower than absence of a lag.
+        # Demand distributed tracks on both ends, not just the moving fingers.
+        # This checks apparent motion only, never absolute pose or retention.
+        agrees = far & (np.linalg.norm(residual, axis=1) <= np.minimum(2.5, .3 * signal))
+        if (agrees.sum() >= max(3, .8 * far.sum())
+                and np.max(np.ptp(old[agrees], axis=0)) >= 8):
+            assessment["status"] = "motion_consistent"
     # Require a distributed majority to miss over half their projected travel
     # in the same direction. A static textured table is not a tracked load.
     along = np.sum(residual * expected, axis=1) / np.maximum(signal, 1.)
@@ -95,6 +105,8 @@ def _lag(cv, first, last, box, poses):
         index = np.flatnonzero(visible)[np.argmin(deviation)]
         reference = dict(close=old[index, ::-1].round().astype(int).tolist(),
                          lift=now[index, ::-1].astype(float).round(1).tolist())
+    if assessment is not None:
+        assessment["status"] = "possible_lag"
     return dict(
         camera="cam_head", lift_mm=round(float(tcp[2] - origin[2]) * 1000, 1),
         near_xy_px=np.median(observed[anchor], axis=0).astype(float).round(1).tolist(),
@@ -111,7 +123,7 @@ def _lag(cv, first, last, box, poses):
     )
 
 
-def lift_observation(capture, records, actions, arm, start, step):
+def lift_observation(capture, records, actions, arm, start, step, *, assessment=None):
     """A fresh payload belongs to the current close. Never infer a release or pause."""
     from .lift_review import _straight_lift
 
@@ -120,6 +132,8 @@ def lift_observation(capture, records, actions, arm, start, step):
     poses = _straight_lift(capture, actions, arm, start, step)
     if poses is None:
         return None
+    if assessment is not None:
+        assessment.update(status="not_checked", close_step=start, lift_step=step, camera="cam_head")
     for record in reversed(records):
         if record is actions[start]:
             break
@@ -136,7 +150,9 @@ def lift_observation(capture, records, actions, arm, start, step):
         if first is None or last is None:
             return None
         try:
-            advice = _lag(cv2, first, last, record.kwargs, poses)
+            if assessment is not None:
+                assessment["status"] = "insufficient_evidence"
+            advice = _lag(cv2, first, last, record.kwargs, poses, assessment)
         except cv2.error:
             return None
         return dict(close_step=start, lift_step=step, **advice) if advice else None

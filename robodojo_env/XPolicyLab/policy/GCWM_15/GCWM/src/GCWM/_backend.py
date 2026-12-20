@@ -243,6 +243,7 @@ class Ledger:
         self.audit = None
         self._context: dict[str, Any] = {}
         self.cell_endpoint: int | None = None
+        self.pinch_reviews: dict[str, int] = {}  # advisory, scoped to one Python call
         self.endpoint_views: list[str] = []
         self.motion_pause: dict[str, Any] | None = None
         self.contact_guide: tuple | None = None
@@ -270,6 +271,7 @@ class Ledger:
         self._context = {key: value for key, value in context.items() if value is not None}
         self.memory.begin_cell()
         self.cell_endpoint = None
+        self.pinch_reviews.clear()
         self.endpoint_views.clear()
         self.preview_search = PreviewSearch() if self.current_cell is not None else None
         self._preview_notice = None

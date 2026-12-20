@@ -115,6 +115,11 @@ class State:
     right: ArmState
     truncated: bool
 
+    @property
+    def frame_step(self) -> int:
+        """Index to pass as step= to camera and measurement calls."""
+        return self.step
+
     def arm(self, name: str) -> ArmState:
         if name == "left":
             return self.left
@@ -215,6 +220,17 @@ class Gripper:
     steps_used: int
     step: int | None
     truncated: bool
+
+    @property
+    def total_sim_steps(self) -> int | None:
+        """Cumulative native actions. The legacy step attribute has the same value."""
+        return self.step
+
+    def __repr__(self) -> str:
+        # Also applies inside a DualMove. This number cannot index a camera frame.
+        return (f"Gripper(arm={self.arm!r}, commanded={self.commanded!r}, opening={self.opening!r}, "
+                f"holding={self.holding!r}, width_m={self.width_m!r}, steps_used={self.steps_used!r}, "
+                f"total_sim_steps={self.total_sim_steps!r}, truncated={self.truncated!r})")
 
 
 @dataclass(frozen=True)

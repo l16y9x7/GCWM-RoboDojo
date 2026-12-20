@@ -34,6 +34,7 @@ from typing import Any
 
 from ._backend import EVIDENCE_PAUSES, EpisodeFinished, MotionPaused, VisualEvidenceRequired, motion_failure
 from ._robot import RobotBase
+from .lite_feedback import action_note, earlier_review, history_excerpt
 from .lite_workspace import CellSources
 from .milestone_status import review_reason
 from .preview_search import PreviewSearchStopped
@@ -560,6 +561,13 @@ class ArmToolkit:
                 if lift:
                     result = {"lift_observation": lift, **result}
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
+                if getattr(self.robo, "_lite_mode", False):
+                    if follow := actions[-1].summary.get("lift_follow"):
+                        result["lift_follow"] = follow
+                    if earlier_grip := earlier_review(
+                        getattr(self.robo._ledger, "pinch_reviews", {}), actions[-1].summary.get("step")
+                    ):
+                        result["earlier_grip_review"] = earlier_grip
                 if (getattr(self.robo, "_lite_mode", False)
                         and not result.keys() & {"motion_pause", "exception", "episode_finished"}
                         and (option := _settle_option(actions[-1]))):
@@ -575,7 +583,17 @@ class ArmToolkit:
                     result["motion"]["earlier_issues"] = earlier[-3:]
                     if len(earlier) > 3:
                         result["motion"]["earlier_issue_count"] = len(earlier)
-            return self._attach_images(result, moved, {}, records)
+            reply = self._attach_images(result, moved, {}, records)
+            if (actions or result.get("motion_pause")) and getattr(self.robo, "_lite_mode", False):
+                note = action_note(
+                    reply.result, actions[-1] if actions else None,
+                    precision_arms=getattr(self.robo, "_precision_release_arms", ()),
+                    handoff_contact=getattr(self.robo, "_handoff_contact", None),
+                    handoff_release=getattr(self.robo, "_handoff_release", None),
+                )
+                if note:
+                    reply.result["decision"] = note
+            return reply
         steps_after = self.robo._backend.env_steps()
         result["primitive_calls"] = [
             {
@@ -935,10 +953,19 @@ class ArmToolkit:
                 and search.slide_goal == self.robo._ledger.memory._current):
             memory = extra.setdefault("scene_memory", dict(snapshot_id=self.robo._ledger.memory.version))
             memory.setdefault("updates", []).append(dict(slide_setup=search.slide_setup))
-        extra["stdout"] = _trim(stdout.getvalue())
+        output = stdout.getvalue()
+        if getattr(self.robo, "_lite_mode", False):
+            output = history_excerpt(output, archive=getattr(self, "_history_index", None))
+        extra["stdout"] = _trim(output)
         if (search and getattr(self.robo, "_lite_mode", False)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra and "exception" not in extra):
+            from .transport_search import stationary_option, transport_comparison
+
+            if option := stationary_option(self.robo, search):
+                extra["stationary_option"] = option
+            if comparison := transport_comparison(search.transport_checks, handoff=bool(search.handoff_hint)):
+                extra["transport_comparison"] = comparison
             if search.handoff_hint and not any(
                     search.handoff_hint in extra.get(k, "") for k in ("stdout", "value")):
                 extra["handoff_hint"] = search.handoff_hint

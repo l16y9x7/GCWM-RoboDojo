@@ -1040,21 +1040,31 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             if (memory._facts.get("operation/" + arm, {}).get("status") != "lost"
                     or not self._joint_feedback or not at_closed_stop(self._latest_state().arm(arm).gripper)):
                 return
-            phase, hint = "lost", "Recover the empty hand and prepare a fresh approach."
+            phase = "lost"
         elif (hold["status"] == "needs_review" or arm in self._disputed_holds
               or arm in self._slipped_grasps or aligned is False):
-            phase, hint = "needs_review", "Check current grip and object motion before carrying."
+            phase = "needs_review"
         elif hold["status"] == "releasing":
-            phase, hint = "releasing", "Check support and separation. For a new grasp supply fresh geometry."
+            phase = "releasing"
         else:
             load = memory._facts.get("load/" + arm, {})
             if load.get("cycle") == hold["cycle"] and load.get("status") == "estimated":
-                phase, hint = "load_declared", "Check that the object follows the hand."
+                phase = "load_declared"
             elif hold.get("closure_stop") and self._joint_feedback:
-                phase, hint = "closure_stop", "Check pad contact and whether the object follows. Width is pre-close."
+                phase = "closure_stop"
             else:
-                phase, hint = "unconfirmed", "Closure commanded. Check for a missed or thin grasp before lifting."
-        return dict(status="post_close", arm=arm, step=memory.step, phase=phase, ready=False, next=hint)
+                phase = "unconfirmed"
+        from .lite_feedback import post_close_status
+
+        latest = next((r for r in reversed(self._ledger.records) if r.stateful), None)
+        follow = (latest.summary.get("lift_follow") or {}).get(arm) if latest and hold else None
+        if follow and (follow["close_step"] != hold["start"] or follow["lift_step"] != memory.step):
+            follow = None
+        report = post_close_status(arm, memory.step, phase, follow)
+        if (self._ledger.current_cell is not None and report["review_first"]
+                and phase not in ("lost", "releasing")):
+            self._ledger.pinch_reviews[arm] = memory.step
+        return report
 
     @motion_command
     def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None,
@@ -2820,6 +2830,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return {
             "shape": [view.shape[0], view.shape[1], 3],
             "intrinsic_matrix": k,
+            **({"extrinsic_direction": "camera_to_world"} if getattr(self, "_lite_mode", False) else {}),
             "extrinsic_matrix": [[float(v) for v in row] for row in view.pose],
         }
 

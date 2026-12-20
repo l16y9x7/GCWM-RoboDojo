@@ -1,5 +1,6 @@
 """Optional placement alternatives. The unmodified transport preflight is authoritative."""
 
+import time
 from copy import deepcopy
 from itertools import product
 
@@ -8,6 +9,142 @@ import numpy as np
 from .gripper import held_width_mm, opening_for_gap
 from .hosts import robodojo_kinematics as kin
 from .hosts.layout_geometry import attach_pickup
+
+
+def hold_advice(sides):
+    """Offer an independent alternative before the actor builds its next batch."""
+    arms = set(sides)
+    if len(arms) == 1 and arms <= {"left", "right"}:
+        side = arms.pop()
+        peer = "right" if side == "left" else "left"
+        return (
+            f"If {peer} can work independently, preview {side}=dict(hold=True) "
+            f"with that {peer} move first. Don't move a shared load this way."
+        )
+    return ""
+
+
+def stationary_draft(pair, holds, summary, frame):
+    """Keep only a proposed independent peer motion at the actual warning endpoint."""
+    if (not pair or pair.get("contact") or pair.get("handoff") or summary.get("step") != frame
+            or summary.get("blocked") or summary.get("truncated")):
+        return
+    arms = ("left", "right")
+    if any("xyz" not in pair[a] or pair[a].get("gripper") or pair[a].get("grasp") for a in arms):
+        return
+    suspect = set(summary.get("grasp_changes") or ())
+    suspect.update(a for a, lag in (summary.get("lift_observation") or {}).items()
+                   if lag.get("lift_step") == frame)
+    if len(suspect) != 1 or not suspect.issubset(arms):
+        return
+    side = suspect.pop()
+    other = "left" if side == "right" else "right"
+    hold, peer = holds.get(side), holds.get(other)
+    evidence = (summary.get("arms") or {}).get(side, {})
+    if (not hold or hold.get("status") not in ("assumed", "needs_review")
+            or not hold.get("closure_stop") or (evidence.get("gap_mm") or 0) <= 0
+            or evidence.get("holding") is False or summary.get("grasp_alerts")):
+        return
+    # Unlabelled or shared loads could require a coordinated two-arm motion.
+    if peer and (hold.get("identity_uncertain") or not peer.get("closure_stop")
+                 or peer.get("status") != "assumed" or peer.get("lift_observation")
+                 or peer.get("identity_uncertain") or not peer.get("entity")
+                 or not hold.get("entity") or peer["entity"] == hold["entity"]):
+        return
+    return {side: {"hold": True}, other: deepcopy(pair[other])}
+
+
+def stationary_option(robot, search):
+    """One optional preview after the actor finished, never in the dispatch loop."""
+    pair = search.feasible_route[0] if search.feasible_route else search.pair_draft
+    if (not pair or search.feasible_skill or search.remaining() <= 0
+            or getattr(robot, "_stop_reason", None) is not None
+            or robot._ledger.cell_endpoint is not None or robot._ledger.motion_pause):
+        return
+    memory = robot._ledger.memory
+    if (not memory._holds or robot._handoff_active(memory.step)
+            or robot._loaded_arms().difference(memory._holds)):
+        return
+    last = next((r for r in reversed(robot._ledger.records) if r.stateful), None)
+    if not last or not last.ok:
+        return
+    draft = stationary_draft(pair, memory._holds, last.summary, memory.step)
+    if not draft:
+        return
+    # The actor's chosen command, observed contacts and preview history are
+    # preserved. A failed extra check contributes no fallback motion.
+    search.before(1)
+    start = time.monotonic()
+    try:
+        row = robot._checked_preview("preview_both", deepcopy(draft))
+    except (RuntimeError, TypeError, ValueError, KeyError, OSError, np.linalg.LinAlgError):
+        return
+    finally:
+        search.seconds += time.monotonic() - start
+    if (row.get("feasible") is True and row.get("predicted_reached") is True
+            and not row.get("interrupted") and row.get("code") != "tool_cancelled"
+            and not row.get("blocked") and not row.get("truncated")
+            and row.get("action_allowed") is not False):
+        return dict(frame_step=memory.step, geometry_only=True, next_move=draft,
+                    paired_targets=row.get("paired_targets"),
+                    next="Only for independent work. Check both loads first. No motion sent.")
+
+
+def _coverage(request):
+    follow = request.get("next_approach")
+    if isinstance(follow, dict):
+        return "direct_transfer" if follow.get("mode") == "transfer" else "staged_transfer"
+    if follow:
+        return "through_next_approach"
+    return "through_retreat" if request.get("retreat") else "through_carry"
+
+
+def transport_comparison(rows, *, handoff=False):
+    """Compare only actual checks at this endpoint. Never rank a prefix against a relay."""
+    groups = {}
+    for index, request, report in rows:
+        scope = request.get("scope") or _coverage(request)
+        key = request["object_name"], request["arm"], scope
+        obj, arm, scope = key
+        relay = scope in ("direct_transfer", "staged_transfer")
+        row = groups.setdefault(key, dict(object=obj, giver=arm, scope=scope, checked=0, passed=0))
+        row["checked"] += 1
+        if (report.get("feasible") is True and report.get("predicted_reached") is True
+                and (not relay or report.get("receiver_transport_checked") is True)):
+            row["passed"] += 1
+            count = report.get("paired_targets")
+            if type(count) is int and count < row.get("paired_targets", float("inf")):
+                row.update(preview_no=index, paired_targets=count)
+        elif stage := report.get("failed_stage"):
+            row["last_failure"] = stage
+    if not groups:
+        return
+    scopes = {key[-1] for key in groups}
+    relay_checked = bool(scopes.intersection(("direct_transfer", "staged_transfer")))
+    if not handoff and len(scopes) == 1 and not relay_checked:
+        return
+    # Do not let a long list of unrelated first legs hide a checked relay.
+    variants = sorted(groups.values(), key=lambda g: not g["scope"].endswith("_transfer"))
+    result = dict(geometry_only=True, variants=variants[:4])
+    if len(variants) > 4:
+        result["more_groups"] = len(variants) - 4
+    if any("paired_targets" in g for g in result["variants"]):
+        result["cost"] = ("Fewest planned targets per scope (preview_no starts at 1 in this cell). "
+                          "Compare only equivalent destinations and support changes.")
+    if not relay_checked:
+        result["next"] = (
+            "Receiver transport untested. Keep a direct route if it reaches the goal. "
+            "For a relay compare both legs before occupying the receiver."
+        )
+    elif any(g["scope"].endswith("_transfer") and g["passed"] for g in variants):
+        result["next"] = (
+            "Full relay geometry passed. Grasp, support and placement remain unverified."
+        )
+    else:
+        result["next"] = (
+            "No complete relay passed. Revisit the failed stage before committing either hand."
+        )
+    return result
 
 
 def receiver_plan(robot, name, giver, follow):
@@ -38,9 +175,24 @@ def receiver_plan(robot, name, giver, follow):
 
 def suggest_exchange(robot, request, result, search):
     """Once per object, at an unlinked move into the shared region. No extra IK calls."""
+    giver, name = request["arm"], request["object_name"]
+    if search:
+        # Keep immutable scalar values only. Returned dicts are writable by the actor.
+        search.transport_checks.append((
+            search.checked,
+            dict(object_name=name, arm=giver, scope=_coverage(request)),
+            {k: result[k] for k in ("feasible", "predicted_reached", "paired_targets",
+                                    "failed_stage", "receiver_transport_checked") if k in result},
+        ))
+        # A comparison supersedes the first leg's "receiver route untested"
+        # notice, even if the linked route failed. Keep the first leg intact.
+        if any(p["object_name"] == name and p["scope"].endswith("_transfer")
+               for _, p, _ in search.transport_checks):
+            if search.handoff_object == name:
+                search.handoff_hint = search.handoff_object = None
+            return
     if request["next_approach"] is not None or request["retreat"] is None:
         return
-    giver, name = request["arm"], request["object_name"]
     receiver = "right" if giver == "left" else "left"
     if name in robot._exchange_notices or receiver in robot._loaded_arms():
         return
@@ -56,20 +208,24 @@ def suggest_exchange(robot, request, result, search):
         return
     if search and search.handoff_hint:
         return
-    hint = (
-        f"Changing hands? Compare direct robo.transfer for {name} ({giver} to {receiver}) "
-        "first if grips are separate and secure. "
-        "Preview both legs with next_approach=dict(mode='transfer', held_span_mm=..., "
-        "approach=..., carry=..., retreat=...) for receiver. End giver carry in air. "
-        f"Approach {giver}_payload, withdraw from {receiver}_payload. "
-        "Otherwise use mode='stage' after set-down and retreat. Check full pad sweep."
-    )
+    hint = exchange_hint(name, giver, receiver)
     result["handoff_hint"] = hint
     if search:
         # The caller may discard the candidate or print a prefix only.
         # Suppress repeats within this cell, not across requests until delivery.
         search.handoff_object = name
         search.handoff_hint = hint
+
+
+def exchange_hint(name, giver, receiver):
+    return (
+        "Optional, receiver route untested. If changing hands, compare direct robo.transfer "
+        f"for {name} ({giver} to {receiver}) with staging before occupying the other hand. "
+        "Preview both legs with next_approach=dict(mode='transfer', held_span_mm=..., "
+        "approach=..., carry=..., retreat=...) for receiver. End giver carry in air. "
+        f"Approach {giver}_payload, withdraw from {receiver}_payload. "
+        "Otherwise use mode='stage' after set-down and retreat. Check full pad sweep."
+    )
 
 
 def _single_arm_carry(route, arm):

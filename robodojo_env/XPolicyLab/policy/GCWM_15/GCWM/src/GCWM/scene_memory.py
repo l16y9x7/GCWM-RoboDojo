@@ -10,6 +10,7 @@ from copy import deepcopy
 from math import dist, isfinite
 from time import time
 
+from .deferred_goals import DeferredGoals
 from .gripper import MAX_GAP_MM
 from .milestone_status import lite_goal_id
 from .scene_catalog import SceneCatalog, SceneInputError
@@ -122,6 +123,7 @@ class SceneMemory:
         self._holds = {}
         self._entry_pose = {}
         self._reported_issues = set()
+        self.deferred_goals = DeferredGoals()
         self._recent_spacing = {}
         self._cycle = 0
         self._risks = {}
@@ -280,6 +282,7 @@ class SceneMemory:
                                  and goals[mid]["status"] == "active"
                                  and goals[mid]["refs"] == self._goals[mid]["refs"]}
         self._goals = goals
+        self.deferred_goals.prune(goals)
         if changes:
             self._write("plan", changes)
         if previous != self._current and self._current in goals:
@@ -539,6 +542,8 @@ class SceneMemory:
 
     def notice(self):
         # Publish the inventory in the declaring tool reply. Prior replies stay immutable.
+        if self.lite_mode:
+            self.deferred_goals.publish(self)
         if self._notices or self._catalog_delta:
             report = dict(snapshot_id=self.version, **deepcopy(self._catalog_delta))
             if self._notices:

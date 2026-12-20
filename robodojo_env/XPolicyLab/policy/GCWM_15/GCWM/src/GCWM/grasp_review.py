@@ -227,10 +227,15 @@ def changed_grasp(capture, records, step, reviewed):
         # GraspChange, suppress a jaw warning or invalidate a previous check.
         from .lift_flow import lift_observation
 
+        assessment = {}
         try:
-            hint = lift_observation(capture, records, actions, arm, start, step)
+            hint = lift_observation(
+                capture, records, actions, arm, start, step, assessment=assessment
+            )
         except (ValueError, TypeError, OSError, IndexError, KeyError, AttributeError):
             hint = None
+        if assessment:
+            actions[step].summary.setdefault("lift_follow", {})[arm] = assessment
         if hint:
             actions[step].summary.setdefault("lift_observation", {})[arm] = hint
         if arm in (actions[step].summary.get("grasp_alerts") or {}):

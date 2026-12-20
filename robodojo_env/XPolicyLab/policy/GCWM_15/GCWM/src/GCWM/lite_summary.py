@@ -132,6 +132,8 @@ def _graph(toolkit, objects):
             if completion := item.get("completion"):
                 from .completion_memory import label
                 tag = f" [{label(completion)}]"
+            elif condition := memory.deferred_goals.pending(mid):
+                tag = f" [actor deferred, revisit {condition}]"
             return (f"Plan M{mid} {item['status']}{tag} {_short(item['refs'], 60)} "
                     f"{_short(item['target'], 100)}")
 
@@ -194,6 +196,10 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
             elif (item.get("status") == "contradicted" or item.get("closure") == "unconfirmed"
                     or any(item.get(k) for k in ("invalidated", "conflicts", "recovery"))):
                 add("Alert", item)
+            elif "return_when" in item or "revisit_once" in item:
+                # The current graph owns live conditions. Past prompts can outlive
+                # the report they refer to, including after a target was revised.
+                continue
             elif any(k in item for k in ("effect", "withdrawal", "deferred", "repeated")):
                 add("Observation", {k: v for k, v in item.items() if k != "next"})
         pause = result.get("motion_pause")
