@@ -155,8 +155,9 @@ def _fit(grasp, tcp, rotation, gap_mm, phase, *, edge_notes=None, diagnostics=No
         return reject(
             "insufficient_gap",
             f"Jaw gap {available:.2f} mm needs at least {required:.2f} mm "
-            f"(offset {bias:.2f} mm, error {error:.2f} mm per side). "
-            "Recenter, widen or choose another grasp. Never narrow to pass collision checks.", required)
+            f"(offset {bias:.2f} mm, error {error:.2f} mm per side). " +
+            ("Recenter, widen or compare a different grasp." if edge_notes is not None else
+             "Recenter, widen or choose another grasp. Never narrow to pass collision checks."), required)
     lo, hi = _PAD_X_MM
     depth_issue = None
 
@@ -176,10 +177,11 @@ def _fit(grasp, tcp, rotation, gap_mm, phase, *, edge_notes=None, diagnostics=No
         # for each pad). Still validate both axes before offering a range.
         if depth_issue is None and outside(i + 1, "depth", x[i], lo, hi,
                                            check_upper=strip is None and phase == "entry"):
-            depth_issue = (
-                f"Contact {i + 1} depth {x[i]:.2f} ± {error:.2f} mm from TCP "
-                f"exceeds the stable pad zone [{lo:g}, {hi:g}] mm. "
-                "Recheck entry depth and clearance before closing.")
+            depth = f"Contact {i + 1} depth {x[i]:.2f} ± {error:.2f} mm"
+            zone = f"[{lo:g}, {hi:g}] mm"
+            depth_issue = (f"{depth} outside {zone}." if edge_notes is not None else
+                           f"{depth} from TCP exceeds the stable pad zone {zone}. "
+                           "Recheck entry depth and clearance before closing.")
         if outside(i + 1, "transverse", z[i], -_PAD_HALF_Z_MM, _PAD_HALF_Z_MM):
             return reject(
                 "transverse",
@@ -243,14 +245,14 @@ def grasp_required_gap_mm(grasp, tcp, rotation):
 
 
 def assess_grasp(grasp, tcp, rotation, gap_mm, *, phase="entry", lite_mode=False, diagnostics=None):
-    """Return a blocking reason or an advisory, after checking both contacts."""
+    """Separate failed fit from uncertain margins. In Lite both are advisory."""
     if diagnostics is not None:
         diagnostics.clear()
     notes = [] if lite_mode else None
     _, window, issue = _fit(grasp, tcp, rotation, gap_mm, phase, edge_notes=notes, diagnostics=diagnostics)
     if not issue and lite_mode and phase == "entry" and grasp.get("fingertip"):
-        return None, ("Fingertip trial only. Confirm both pads and overlap in the current view via "
-                      "grasp_check. After closing, test a short lift and check object following before carrying.")
+        return None, ("Fingertip trial only. Check both pads and overlap in the current view. "
+                      "After closing, test a short lift and check object following before carrying.")
     if issue and diagnostics is not None and math.isfinite(gap_mm):
         diagnostics["entry_gap_mm"] = round(float(gap_mm), 3)
     if not issue and notes:
@@ -263,8 +265,9 @@ def assess_grasp(grasp, tcp, rotation, gap_mm, *, phase="entry", lite_mode=False
             if diagnostics is not None:
                 diagnostics.update(tcp_shift_mm=[low, high], axis=direction,
                                    checked_tcp_xyz=[round(float(v), 6) for v in tcp])
-            issue += (f" Pad fit only: TCP shift [{low:g}, {high:g}] mm along world axis "
-                      f"{direction} from the checked pose. Recheck path and clearance.")
+            shift = f"TCP shift [{low:g}, {high:g}] mm along world axis {direction}"
+            issue += (f" Optional {shift}." if lite_mode else
+                      f" Pad fit only: {shift} from the checked pose. Recheck path and clearance.")
     return issue, None
 
 

@@ -27,6 +27,37 @@ def protect(host, height, name="part", **changes):
 TARGET = dict(left=dict(hold=True), right=dict(xyz=[.25, 0., .95], pitch=45))
 
 
+def test_lite_prior_extent_is_advisory_but_current_shape_blocks(host):
+    robot = RobodojoOfficialColourRobot(NativeBackend(host))
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    protect(host, .12)
+    assert host.execute_tool("preview_both", TARGET)["collision"]["obstacle"] == "part"
+    protect(host, .02)
+    assert host.execute_tool("preview_both", TARGET)["feasible"]
+    memory = robot._ledger.memory
+    assert memory._notices["bounds_edit"]["former_bounds"] == ["part"]
+    assert "_prior_bounds" not in host._scene
+    protect(host, .12, name="real")
+    assert host.execute_tool("preview_both", TARGET)["collision"]["obstacle"] == "real"
+
+
+def test_lite_candidate_only_updates_the_notice():
+    memory = SceneMemory()
+    memory.lite_mode = True
+    oid = memory.entity("part", part=True)
+    memory.boxes["part"] = dict(center=[0., 0., .8], size=[.08, .08, .04], margin=.001)
+    memory.owners["part"] = oid
+    fact = dict(status="candidate", center=[.018, 0., .8], error_mm=2.,
+                cameras=["cam_head", "cam_left_wrist"], event_id="E1")
+    memory._facts["candidate/" + oid] = fact
+    memory._reconcile("part", {})
+    memory._check_center("part")
+    assert oid in memory._notices and memory.projection_key() == ({}, {})
+    memory._facts["position/" + oid] = dict(fact, status="measured", extent=[.08, .08, .04], event_id="E2")
+    memory._reconcile("part", {})
+    assert memory.boxes["part"]["recheck_offset"] == pytest.approx([.018, 0., 0.])
+
+
 def test_only_a_change_to_the_effective_prior_revises_the_plan(host):
     robot = RobodojoOfficialColourRobot(NativeBackend(host))
     ledger = robot._ledger

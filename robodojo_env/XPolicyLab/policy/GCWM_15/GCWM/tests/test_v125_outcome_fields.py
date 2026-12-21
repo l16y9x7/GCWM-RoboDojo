@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired
 from GCWM.arms import ArmToolkit
 from GCWM.feedback import compact_display, compact_feedback_output
 from GCWM.layout import layout_report
@@ -77,14 +76,9 @@ def test_contact_and_seating_evidence_are_reported_independently(placement, verd
     assert result["seating_confirmed"] is confirmed
     assert result["seat"] == seat
     assert robot._ledger.records[-1].summary == result
-    if confirmed is False:
-        assert result["status"] == "needs_verification"
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-        assert scene.step_count == 0
-    else:
-        assert result["status"] == "ready"
-        assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
+    assert result["status"] == ("needs_verification" if confirmed is False else "ready")
+    assert scene.step_count == 0
+    assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
 def test_contact_fields_reach_the_agent_with_compact_feedback(placement, tmp_path):

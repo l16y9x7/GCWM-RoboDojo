@@ -141,6 +141,7 @@ def test_lite_strategy_pairs_safe_moves_and_allows_local_recovery():
 def test_lite_distinguishes_geometry_from_grasp_and_stationary_commands():
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
     assert "widest span" in guide and "per side" in guide
+    assert "Fit warnings are advice" in guide and "Optional" in API_COMMENTS["grasp_check"]
     assert "Geometry only" in API_COMMENTS["preview_transport"]
     assert "post_close is read-only" in API_COMMENTS["grasp_check"]
     assert "test lift" in API_COMMENTS["grasp_check"]

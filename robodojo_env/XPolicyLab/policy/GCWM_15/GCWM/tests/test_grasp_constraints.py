@@ -55,24 +55,34 @@ def test_preview_sweep_retains_segment_origin_and_obstruction_in_both_interfaces
 
 
 @pytest.mark.parametrize("arm", kin.ARMS)
-def test_lite_transport_failure_reaches_memory_without_creating_live_evidence(station, arm):  # noqa: F811
+@pytest.mark.parametrize("lite", [False, True])
+def test_lite_transport_failure_reaches_memory_without_creating_live_evidence(station, arm, lite):  # noqa: F811
     robot, _, env = station
     memory = _activate(robot)
-    robot._lite_mode = memory.lite_mode = True
+    robot._lite_mode = memory.lite_mode = lite
     plan = _sized_pick(robot, arm)
     entry = plan["approach"][-1][arm]
     for row in entry["grasp"]["contacts"]:
         row[2] -= .015
     outcome = robot.preview_transport(**plan)
     info = deepcopy(outcome["grasp_constraints"])
-    assert outcome["failed_stage"] == "approach" and info["code"] == "pad_depth"
+    assert info["code"] == "pad_depth"
+    if lite:
+        assert outcome["predicted_reached"] and not outcome["grasp_verified"]
+        assert "depth" in outcome["grasp_warnings"][arm]
+    else:
+        assert outcome["failed_stage"] == "approach"
     assert info["entry_gap_mm"] == 54 and info["held_span_mm"] == 40
     assert info["required_gap_mm"] == pytest.approx(42, abs=.2)
     assert robot._ledger.records[-1].summary["grasp_constraints"] == info
     snapshot = memory.version
-    key = f"transport/O1/{arm}/blocked"
+    key = f"transport/O1/{arm}/" + ("passed" if lite else "blocked")
     first = robot.memory("part")["facts"][key]
-    assert len(first["reason"]) == 150 and first["grasp_constraints"] == info
+    if lite:
+        assert "reason" not in first and first["grasp_warnings"] == outcome["grasp_warnings"]
+    else:
+        assert len(first["reason"]) == 150
+    assert first["grasp_constraints"] == info
     assert first["geometry_only"] and "measured_gap_mm" not in first
     outcome["grasp_constraints"].clear()
     context = memory.review_context(1)["strategy_history"][0]
@@ -85,14 +95,22 @@ def test_lite_transport_failure_reaches_memory_without_creating_live_evidence(st
     plan["gap_mm"] = 51
     for _ in range(2):
         result = robot.preview_transport(**plan)
-        assert result["failed_stage"] == "close"
+        if lite:
+            assert result["predicted_reached"] and not result["grasp_verified"]
+            assert "held_span_mm" in result["grasp_warnings"][arm]
+        else:
+            assert result["failed_stage"] == "close"
         current = result["grasp_constraints"]
         assert current["code"] == "held_span_mismatch" and current["held_span_mm"] == 51
         assert current["contact_span_mm"] == pytest.approx(40, abs=.1)
         assert "tcp_shift_mm" not in current
-    trials = robot.memory("part")["facts"][key]["grasp_trials"]
-    assert trials["count"] == 3 and trials["other_failure"]["tcp_shift_mm"] == info["tcp_shift_mm"]
-    assert trials["min_max"] == dict(entry_gap_mm=[54, 54], held_span_mm=[40, 51], declared_width_mm=[40, 40])
+    if lite:
+        assert "grasp_trials" not in robot.memory("part")["facts"][key]
+        assert f"transport/O1/{arm}/blocked" not in robot.memory("part")["facts"]
+    else:
+        trials = robot.memory("part")["facts"][key]["grasp_trials"]
+        assert trials["count"] == 3 and trials["other_failure"]["tcp_shift_mm"] == info["tcp_shift_mm"]
+        assert trials["min_max"] == dict(entry_gap_mm=[54, 54], held_span_mm=[40, 51], declared_width_mm=[40, 40])
     assert memory.read("part", snapshot)["facts"][key] == first
     robot.protect("stand", [0., .18, .85], [.02] * 3)
     robot.preview_transport(**plan)

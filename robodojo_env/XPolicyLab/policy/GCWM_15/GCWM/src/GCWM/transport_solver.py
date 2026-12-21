@@ -2,15 +2,17 @@
 
 import math
 from copy import deepcopy
-from itertools import chain, zip_longest
+from itertools import chain, islice, zip_longest
 
 import numpy as np
 
 from .grasp_geometry import _PAD_HALF_Z_MM, _PAD_X_MM, _number, normalize_grasp
 from .gripper import MAX_GAP_MM
 from .hosts import robodojo_kinematics as kin
+from .hosts.robodojo_scene import box_axes, world_size
 from .hosts.robodojo_tools import batch_ik
 from .robodojo import MOVE_TOL_MM, _floats
+from .transport_search import _coverage, _goal, placement_rank
 
 
 MODES = ("direct", "transfer", "stage")
@@ -137,6 +139,8 @@ def _route(context, site, mode, index):
     name = plan["name"]
     air = mode == "transfer"
     center = np.asarray(source["center"])
+    axes = box_axes(source)
+    padded_half = np.asarray(source["size"]) / 2 + source["margin"]
     points = np.asarray(site["contacts"])
     midpoint = points.mean(axis=0)
     gap = math.dist(*points) * 1000
@@ -200,14 +204,14 @@ def _route(context, site, mode, index):
     exchange = shared.copy()
     exchange[0] -= (give_offset[0] + take_offset[0]) / 2
     exchange[1] += backoff
-    exchange[2] += source["size"][2] / 2
+    exchange[2] += world_size(source)[2] / 2
     if opposing:
         # Centre both grasp sites in the common workspace, not the guard.
         exchange = shared + [0., kin.TCP_OFFSET, .13] - (give_offset + swap @ (midpoint-center)) / 2
     elif air:
         exchange[2] += .105 if index % 2 == 0 else .075
     else:
-        extent = np.abs(swap) @ source["size"] / 2 + source["margin"]
+        extent = np.abs(swap @ axes) @ padded_half
         if any(not (bounds[0]+extent[k] <= exchange[k] <= bounds[1]-extent[k])
                for k, bounds in enumerate((kin.TABLE_X, kin.TABLE_Y))):
             return
@@ -248,8 +252,8 @@ def _route(context, site, mode, index):
     # The fingers enter the near face of the *rotated* load before their
     # centre reaches the grasp. Limit the contact declaration to that part
     # of the final straight segment and only this gripper/object pair.
-    reach_depth = (np.abs(recv[:, 0]) @ source["size"] / 2 + offset @ recv[:, 0]
-                   + source["margin"] + kin.TIP_OFFSET - kin.TCP_OFFSET + kin.IK_POS_TOL_M)
+    reach_depth = (np.abs(axes.T @ recv[:, 0]) @ padded_half + offset @ recv[:, 0]
+                   + kin.TIP_OFFSET - kin.TCP_OFFSET + kin.IK_POS_TOL_M)
     run_in = max(kin.TCP_OFFSET if opposing else .085, reach_depth + .025)
     start = min(.85, max(0., 1 - (reach_depth + .010)/run_in))
     approach = [
@@ -275,7 +279,7 @@ def _context(plan, source, robot):
     arm = plan["arm"]
     pose = plan["approach"][-1][arm]
     if any(pose.get(key) is None for key in ("pitch", "yaw", "roll")):
-        wrist = getattr(robot.state(), arm)
+        wrist = robot._latest_state().arm(arm)
         initial = kin.orientation(wrist.pitch, wrist.yaw, wrist.roll)
     else:
         initial = np.eye(3)
@@ -308,17 +312,48 @@ def _candidates(context, sites, mode):
         yield mode, plan
 
 
+def _terminal_probe(arm, plan, joints):
+    """Seed-only placement and exit IK. This cannot certify reach, contact or collision."""
+    target = np.eye(4)
+    for stage, segment in (("placement", plan["carry"][-1]), ("exit", plan["retreat"][0])):
+        pose = segment[arm]
+        if "xyz" not in pose or any(pose.get(k) is None for k in ("pitch", "yaw", "roll")):
+            return
+        target[:3, 3] = pose["xyz"]
+        target[:3, :3] = _wrist(target[:3, :3], pose)
+        end = kin.solve(arm, target, joints, iterations=32)
+        if (not end.ok or end.collides or end.pos_err_m * 1000 > pose.get("position_tol_mm", MOVE_TOL_MM)
+                or end.rot_err_deg > pose.get("angle_tol_deg", kin.IK_ROT_TOL_DEG)):
+            return stage
+        joints = end.q
+
+
+def _screened(context, sites, mode, peer, robot):
+    """Use the same limited sample. A seed miss goes last, never vetoes a full route."""
+    candidates = list(islice(_candidates(context, sites, mode), 6))
+    if len(candidates) > 1:
+        joints = robot._latest_state().arm(peer).joints
+        def order(item):
+            miss = _terminal_probe(peer, item[1]["next_approach"], joints)
+            return {None: 0, "exit": 1, "placement": 2}[miss]
+        candidates.sort(key=order)
+    yield from candidates
+
+
 def summary(name, result):
     """A small, detached explanation even when Python only prints a Boolean."""
     modes = {}
     for mode, row in result["options"].items():
-        modes[mode] = {k: row[k] for k in ("feasible", "paired_targets", "last_failure",
+        modes[mode] = {k: row[k] for k in ("feasible", "paired_targets", "center_error_mm", "last_failure",
                                            "exchange_geometry_passed") if k in row}
+        if mode == result["recommended"] and row.get("grasp_warnings"):
+            modes[mode]["grasp_warnings"] = deepcopy(row["grasp_warnings"])
         if row.get("reason"):
             modes[mode]["reason"] = row["reason"][:155]
         if (row.get("receiver_grip") or {}).get("advice"):
             modes[mode]["sweep"] = "Check local width along the finger path."
     return dict(object=name, modes=GUIDE, geometry_only=True, options=modes,
+                goal_center_xyz=list(result["goal_center_xyz"]),
                 recommended=result["recommended"], next=result["next"])
 
 
@@ -362,7 +397,7 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
             or (last.get("contact") and (last["contact"].get("arm") != arm
                                          or last["contact"].get("body") != "payload"))):
         disabled.update(transfer="paired route or special contact", stage="paired route or special contact")
-    if peer in robot._loaded_arms() or peer in scene.get("payloads", {}):
+    if peer in robot._transport_arms() or peer in scene.get("payloads", {}):
         disabled.update(transfer="receiver occupied", stage="receiver occupied")
     zones = _sites(receiver_grasp_zone, grasp)
     if not zones:
@@ -375,7 +410,7 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
         disabled.setdefault("stage", "Need grasp contacts to plan the second pickup.")
     for mode, why in disabled.items():
         options[mode]["reason"] = why
-    extras = [_candidates(context, sites, mode) for mode, sites in
+    extras = [_screened(context, sites, mode, peer, robot) for mode, sites in
               (("transfer", zones), ("stage", stage_sites)) if mode not in disabled]
     paired = (item for pair in zip_longest(*extras) for item in pair if item)
     target_tol = last[arm].get("position_tol_mm", MOVE_TOL_MM)
@@ -407,7 +442,8 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
                 if err > target_tol:
                     passed = False
                     report = dict(report, failed_stage="placement", reason=f"Predicted object offset {err:.2f} mm")
-            if passed and report["paired_targets"] < row.get("paired_targets", math.inf):
+            if passed and placement_rank(round(err, 3), report["paired_targets"]) < placement_rank(
+                    row.get("center_error_mm"), row.get("paired_targets", math.inf)):
                 options[mode] = dict(feasible=True, checked=row["checked"],
                                      paired_targets=report["paired_targets"], center_error_mm=round(err, 3))
                 if mode == "transfer":
@@ -422,6 +458,10 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
                 if progress >= row.get("_progress", (0, 0)):
                     row.update(feasible=False, _progress=progress, last_failure=report.get("failed_stage"),
                                reason=report.get("reason"))
+                    if "failed_segment" in report:
+                        row["failed_segment"] = report["failed_segment"]
+                    else:
+                        row.pop("failed_segment", None)
                     row.pop("collision", None)
                     if report.get("collision"):
                         row["collision"] = report["collision"]
@@ -434,14 +474,34 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
         if not row["checked"]:
             row.setdefault("reason", "Preview budget exhausted." if output.get("budget_limited")
                            else "No compatible contact pair in sampled sites.")
-    best = min(plans, key=lambda k: options[k]["paired_targets"], default=None)
+    best = min(plans, key=lambda k: placement_rank(options[k]["center_error_mm"],
+                                                   options[k]["paired_targets"]), default=None)
     if best:
         robot._preapproaches.extend(staged[best])
+    if robot._lite_mode and budget and options["direct"]["checked"]:
+        # Speculative receiver routes must not replace the actor's destination.
+        # Commit the best complete route or, if none passed, the direct failure.
+        focus = robot._ledger._current_preview_scope()
+        memory = robot._ledger.memory
+        if memory._current is not None and budget.scope == focus:
+            direct = dict(plan, object_name=name)
+            memory.remember_transport(direct, memory.boxes.get(name))
+            chosen = dict(plans[best], object_name=name) if best else direct
+            key, _ = _goal(chosen, memory.boxes.get(name), robot._last_state)
+            scope = _coverage(chosen)
+            row = options[best or "direct"]
+            evidence = dict(failed_stage=row.get("last_failure"))
+            if "failed_segment" in row:
+                evidence["failed_segment"] = row["failed_segment"]
+            if hit := row.get("collision"):
+                evidence["obstacle"] = hit.get("obstacle")
+            memory.note_delivery(chosen, (focus, name, arm, key, scope), scope, evidence, bool(best))
     if "transfer" in plans and "stage" in plans:
         output["transfer_saves_targets_vs_stage"] = (options["stage"]["paired_targets"]
                                                     - options["transfer"]["paired_targets"])
-    advice = ("No complete route found in this sample. Inspect the reported stage or missing inputs."
-              if not best else "plans[recommended] contains the checked route. Verify grip, support and placement.")
+    advice = ("No complete route found in this sample. Compare another grasp or layout at the same goal."
+              if not best else "plans[recommended] prioritizes center accuracy, then cost within IK precision. "
+              "Verify grip, support and placement.")
     if "transfer" in plans:
         advice += " For air exchange use robo.transfer, verify receiver before release and update payload."
     output.update(recommended=best, next_move=deepcopy(plans[best]["approach"][0]) if best else None,

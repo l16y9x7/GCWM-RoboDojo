@@ -4,6 +4,7 @@ import numpy as np
 
 from ..gripper import joint_gap_mm
 from . import robodojo_kinematics as kin
+from .robodojo_scene import box_axes, solids, uses_local_geometry
 
 
 def _poses(arm, start, targets):
@@ -50,7 +51,9 @@ def clear_retraction(arm, start, targets, spans, box, scene, *, joint_feedback):
     forward, closing = pose[:3, 0], pose[:3, 1]
     origin = kin.tcp(pose)
     radius = np.asarray(box["size"]) / 2
-    offset = np.asarray(box["center"]) - origin
+    axes = box_axes(box)
+    offset = (np.asarray(box["center"]) - origin) @ axes
+    closing = closing @ axes
     half_gap = joint_gap_mm(min(spans[arm])) / 2000
     if abs(offset @ closing) + radius @ np.abs(closing) >= half_gap:
         return False
@@ -77,6 +80,25 @@ def clear_retraction(arm, start, targets, spans, box, scene, *, joint_feedback):
     return True
 
 
+def _separating(pose, poses, fingers, pieces):
+    """Separate from initially touched surfaces without entering a neighbouring wall."""
+    def gaps(hand):
+        return np.hstack([kin._box_gaps(hand, fingers, frame, shape) for _, frame, shape in pieces])
+
+    initial = previous = gaps(pose)
+    touching = initial <= kin.IK_POS_TOL_M
+    if not touching.any():
+        touching.flat[initial.argmin()] = True
+    for hand in poses:
+        if kin.rotation_error(pose[:3, :3], hand[:3, :3]) > kin.IK_ROT_TOL_DEG:
+            return False
+        distance = gaps(hand)
+        if np.any(distance[touching] < previous[touching] - 1e-6) or np.any(distance[~touching] <= 0):
+            return False
+        previous = distance
+    return bool(np.all(previous[touching] > initial[touching] + 1e-6))
+
+
 def withdrawing(arm, start, targets, span, box, *, joint_feedback, prior):
     """Follow the original outward face of each contacting finger throughout the path.
 
@@ -92,6 +114,9 @@ def withdrawing(arm, start, targets, span, box, *, joint_feedback, prior):
     reference = center.copy()
     if prior is not None:
         reference[:2] = prior.center + kin.tcp(pose)[:2] - prior.origin[:2]
+    if uses_local_geometry(box):
+        pieces = solids(dict(box, center=reference), padded=False)
+        return _separating(pose, _poses(arm, start, targets), (centers, half), pieces)
 
     def sections(t):
         rotation = t[:3, :3].T

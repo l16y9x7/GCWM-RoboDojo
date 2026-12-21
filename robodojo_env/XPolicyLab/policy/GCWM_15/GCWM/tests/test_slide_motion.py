@@ -68,6 +68,23 @@ def _segment(y):
                 contact=dict(arm="right", body="gripper", obstacle="panel", start=0))
 
 
+def test_lite_nonplanar_contact_is_not_a_required_slide(slide_rig):
+    robot, scene = slide_rig
+    _setup(robot)
+    cmd = _segment(-.25)
+    cmd["right"]["xyz"][2] += .006
+    before = scene.step_count
+    assert "level line" in robot.preview_both(**cmd)["reason"]
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    assert robot.preview_both(**cmd)["feasible"]
+    robot.protect("wall", [.04, -.20, .785], [.02] * 3, margin=0)
+    assert "wall" in robot.preview_both(**cmd)["reason"]
+    assert not robot.move_both(**cmd).steps_used and scene.step_count == before
+    robot.unprotect("wall")
+    assert robot.move_both(**cmd).reached
+    assert "panel" not in robot._backend.toolkit._primitives._slides
+
+
 def _panel(robot, y=-.231, margin=0):
     robot.protect("panel", [.2, y, .785], [.64, .04, .04], margin=margin)
 

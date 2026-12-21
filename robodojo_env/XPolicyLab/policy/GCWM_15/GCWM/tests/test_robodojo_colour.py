@@ -34,6 +34,7 @@ from GCWM.hosts import robodojo_tools as tools
 from GCWM.hosts import xpolicylab_bridge as xb
 from GCWM.hosts.sam3_local import RemoteSam3, Segmented
 from GCWM.prompt import api_reference, knowledge_text
+from GCWM.robodojo import ObjectPose, RobodojoRobot
 from GCWM.robodojo_xpl_rgb import ObjectSight, RobodojoOfficialColourRobot, SeenPoint
 from GCWM.robots import get_adapter
 
@@ -151,6 +152,7 @@ def test_locate_measures_from_colour_images_when_there_is_no_depth(world):
     scene, sam3, prim = world
     out = tools.locate(prim, "the cube")
     assert out["found"] and out["views"] == 2 and "geometry_error" not in out
+    assert "long_axis_deg" in out and "grasp_yaw" not in out
     assert _off(out["center_xyz"], CUBE) < 0.003
     assert out["height_m"] == pytest.approx(0.035, abs=0.004)
     assert "height_guess" not in out
@@ -176,6 +178,7 @@ def test_a_height_two_cameras_agreed_on_is_kept_for_when_one_sees_the_object(wor
     scene.step_count += 1
     cube = tools.locate(prim, "the cube")
     assert cube["views"] == 1 and "guess" in cube["height_guess"]
+    assert "from above" not in cube["height_guess"]
     assert _off(cube["center_xyz"], CUBE) < 0.006
 
 
@@ -707,6 +710,7 @@ def test_the_colour_robot_reads_the_same_api_without_depth(world, tmp_path):
     assert robo.task == "put the cube in the bowl"
     seen = robo.locate("the cube")
     assert isinstance(seen, ObjectSight) and seen.views == 2 and seen.note is None
+    assert seen.long_axis_deg is not None and not hasattr(seen, "grasp_yaw")
     assert _off(seen.center_xyz, CUBE) < 0.003
     # The synthetic segmenter provides no box. The returned crop must still
     # enclose exactly the visible mask, in original camera pixels.
@@ -2123,6 +2127,18 @@ def test_paired_insert_release_and_subsequent_single_tip_slip(paired_insert):
     assert "same registered point" in stale["reason"] and "After slip" not in stale["reason"]
     current = robot.insert(**args, use_held_tip=True, preview=True)
     assert current["feasible"] and current["estimated_tip_xyz"] == pytest.approx(tip)
+
+
+def test_locate_describes_geometry_without_prescribing_a_grasp():
+    knowledge = knowledge_text(get_adapter("robodojo_xpl_rgb").knowledge)
+    for robot, pose in ((RobodojoRobot, ObjectPose), (RobodojoOfficialColourRobot, ObjectSight)):
+        assert "grasp_yaw" not in pose.__dataclass_fields__
+        assert "grasp_yaw" not in robot.SUMMARY_KEYS
+        assert robot.SUMMARY_KEYS.count("long_axis_deg") == 1
+        docs = "\n".join((knowledge, api_reference(robot), robot.locate.__doc__, pose.__doc__))
+        assert "long_axis_deg" in docs
+        for hint in ("grasp_yaw", "For a top grasp", "top_z +", "locate it again from above"):
+            assert hint not in docs
 
 
 def test_the_reference_and_the_knowledge_of_the_colour_robot_promise_no_depth():

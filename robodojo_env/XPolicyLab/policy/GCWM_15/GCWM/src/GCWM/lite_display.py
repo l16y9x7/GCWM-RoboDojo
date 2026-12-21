@@ -16,11 +16,11 @@ from .lite_preview_display import group_previews, project_history, project_previ
 
 @cache
 def _schemas():
-    from .robodojo import DualMove, Move, State
+    from .robodojo import DualMove, Home, Move, State
     from .robodojo_xpl_rgb import ObjectSight
 
     return {cls.__name__: tuple(f.name for f in fields(cls))
-            for cls in (DualMove, Move, ObjectSight, State)}
+            for cls in (DualMove, Home, Move, ObjectSight, State)}
 
 
 def _kind(node):
@@ -35,8 +35,46 @@ def _constant(node):
     return node.value if isinstance(node, ast.Constant) else None
 
 
-def _records(root, opening):
-    """Byte edits on complete result reprs only. Keep all non-empty diagnostics."""
+def physical_reason(reason, collision=None):
+    """Summarize physical stops only. Do not relabel telemetry or API errors."""
+    if not isinstance(reason, str):
+        return
+    if reason.startswith("suspected drop: "):
+        return reason
+    message = re.sub(r"^(?:line \d+ \| )?(?:[\w.]+\.)?ToolError: "
+                     r"(?:grip|move_pose|move_both|home|wait|insert): ", "", reason)
+    message = re.sub(r"^(?:planned|return) step \d+: ", "", message)
+    side = message.partition(": ")[0]
+    arm = side + ": " if side in ("left", "right") else ""
+    message = message[len(arm):]
+    if message.startswith("the line leaves the arm's reach") and "target itself is reachable" in message:
+        return arm + "line out of reach (endpoint reachable)"
+    if message.startswith(("out of reach", "the line leaves the arm's reach", "unreachable pose")):
+        return arm + "out of reach"
+    if message.startswith("IK cannot reach"):
+        return arm + "out of reach"
+    if message.startswith("the line passes a singular pose"):
+        return arm + "singular pose"
+    if "joint limit" in message.lower() or re.match(r"joint \d+ .*limit", message, re.I):
+        return arm + message.partition(". ")[0].partition(";")[0]
+    if isinstance(collision, dict) and all(collision.get(k) for k in ("arm", "body", "obstacle")):
+        return f"collision: {collision['arm']} {collision['body']} with {collision['obstacle']}"
+    if slide := re.fullmatch(r"Slide of (.+) blocked by (.+)\. Change the route\.", message):
+        return f"collision: {slide[1]} with {slide[2]}"
+    if hit := re.match(r"(left|right) (.+?) may intersect (?:the )?(.+?)(?: \(|\. |$)", message):
+        obstacle = hit[3].strip("'\"")
+        return f"collision: {hit[1]} {hit[2]} with {obstacle}"
+    if message.startswith(("the line takes the arm into the table", "every solution puts part of the arm into the table",
+                           "the joint-space swing to this pose passes through the table")):
+        return arm + "collision: arm with table"
+    if message.startswith("arms may come too close at the hands"):
+        return "collision: left hand with right hand"
+    if message.startswith("arms may come too close"):
+        return "collision: " + message.partition(". ")[0]
+
+
+def _records(root, opening, pause_reason=None):
+    """Byte edits on complete result reprs only. Never rewrite an actor's explicit field print."""
     shared = {}
     for node in ast.walk(root):
         kind = _kind(node)
@@ -44,10 +82,25 @@ def _records(root, opening):
             continue
         args = {kw.arg: kw.value for kw in node.keywords}
         omit = set()
-        if kind in ("Move", "DualMove"):
+        if kind in ("Move", "DualMove", "Home"):
             for k in ("ik_error", "note", "reason", "collision"):
                 if k in args and isinstance(args[k], ast.Constant) and args[k].value is None:
                     omit.add(k)
+            if _constant(args["blocked"]) is True or _constant(args["reached"]) is False:
+                seen = {pause_reason}
+                hit = args.get("collision")
+                collision = ({_constant(k): _constant(v) for k, v in zip(hit.keys, hit.values)}
+                             if isinstance(hit, ast.Dict) else None)
+                for key in ("reason", "ik_error"):
+                    value = args.get(key)
+                    if short := physical_reason(_constant(value), collision if key == "reason" else None):
+                        if short in seen:
+                            omit.add(key)
+                        else:
+                            yield value.col_offset, value.end_col_offset, repr(short).encode()
+                            seen.add(short)
+                        if key == "reason" and short.startswith("collision:"):
+                            omit.add("collision")
             if kind == "DualMove":
                 for arm in ("left", "right"):
                     shared[args[arm]] = args
@@ -63,7 +116,7 @@ def _records(root, opening):
         elif kind == "ObjectSight" and _constant(args["found"]) is False:
             # A missing mask gets a default views=1, not a corroborating view.
             for k in ("top_z", "height_m", "length_m", "width_m", "long_axis_deg",
-                      "grasp_yaw", "bbox", "centroid", "score", "note"):
+                      "bbox", "centroid", "score", "note"):
                 if isinstance(args.get(k), ast.Constant) and args[k].value is None:
                     omit.add(k)
             if (isinstance(args["center_xyz"], ast.Constant) and args["center_xyz"].value is None
@@ -172,6 +225,41 @@ def _verification(row, notices):
     return shown
 
 
+def _short_failure(row, pause_reason):
+    """On a failed preview retain candidate identity, actual stage and useful geometric differences."""
+    if not isinstance(row, dict):
+        return row
+    if isinstance(row.get("routes"), list) and {"selected_index", "next_move"} <= row.keys():
+        return dict(row, routes=[_short_failure(item, pause_reason) for item in row["routes"]])
+    if row.get("selected_index", -1) is None and "checked" in row and isinstance(row.get("failure"), dict):
+        return dict(row, failure=_short_failure(row["failure"], pause_reason))
+    if "index" in row and isinstance(row.get("groups"), list):
+        row = dict(row, groups=[_short_failure(item, pause_reason) for item in row["groups"]])
+    # A selected field or a custom dict printed by the caller is not a complete report.
+    if not ((row.get("feasible") is False and row.get("predicted_reached") is False
+             and ("paired_targets" in row or "approximate" in row)) or "indices" in row or "groups" in row):
+        return row
+    hit = row.get("collision")
+    reason = physical_reason(row.get("reason"), hit)
+    if not reason:
+        return row
+    shown = dict(row, reason="see motion_pause.reason" if reason == pause_reason else reason)
+    if isinstance(hit, dict) and reason.startswith("collision:"):
+        info = {k: hit[k] for k in ("clearance_mm", "path_progress", "hand_section",
+                                    "hand_section_width_mm", "part") if k in hit}
+        if info:
+            shown["collision"] = info
+        else:
+            del shown["collision"]
+        constraints = row.get("grasp_constraints")
+        if (isinstance(constraints, dict) and constraints.get("code") == "blocked_before_contact"
+                and all(constraints.get(k) == hit.get(k) for k in ("arm", "obstacle"))):
+            shown["grasp_constraints"] = {k: constraints[k] for k in (
+                "code", "entry_gap_mm", "required_gap_mm", "blocked_at_mm", "pad_advance_mm", "fingertip_trial"
+            ) if k in constraints}
+    return shown
+
+
 def _project(row, notices, warnings, insert):
     if "acceptance" in row:
         return _verification(row, notices)
@@ -184,6 +272,14 @@ def _project(row, notices, warnings, insert):
     for project in (project_phase, project_measurement, project_preview, project_history):
         view = project(row)
         if view is not row:
+            if project is project_preview and "common_to_routes" not in row and "common_to_routes" in view:
+                common = view["common_to_routes"]
+                for key in ("reason", "failed_segment"):
+                    first = view["routes"][0].get(key)
+                    if first is not None and all(r.get(key) == first for r in view["routes"]):
+                        common[key] = first
+                        for r in view["routes"]:
+                            del r[key]
             return view
     return row
 
@@ -191,6 +287,8 @@ def _project(row, notices, warnings, insert):
 def _motion_display(motion):
     """Suppress empty tracker reports, keeping the motion outcome and any recovery."""
     shown = motion.copy()
+    if short := physical_reason(motion.get("reason")):
+        shown["reason"] = short
     for key in ("slide", "previous_slide"):
         track = motion.get(key)
         if (isinstance(track, dict) and track.get("status") == "uncertain"
@@ -205,7 +303,7 @@ def _motion_display(motion):
     return shown
 
 
-def compact_feedback(payload):
+def compact_feedback(payload, *, stopped_before_motion=False):
     """Return a display copy, never change the ledger's original feedback."""
     result = dict(payload)
     changes = payload.get("release_change")
@@ -227,6 +325,47 @@ def compact_feedback(payload):
         result["scene_memory"] = dict(memory, updates=remaining)
     if isinstance(payload.get("motion"), dict):
         result["motion"] = _motion_display(payload["motion"])
+    pause = payload.get("motion_pause") or {}
+    if isinstance(pause, dict) and (short := physical_reason(pause.get("reason"))):
+        result["motion_pause"] = dict(pause, reason=short)
+        for field in ("exception", "error"):
+            message = payload.get(field)
+            if physical_reason(message) == short and "ToolError: " in message:
+                if stopped_before_motion:
+                    result.pop(field)
+                else:
+                    result[field] = message.partition("ToolError: ")[0] + "ToolError"
+        motion = result.get("motion") or {}
+        if short.startswith("suspected drop: ") and (alerts := motion.get("grasp_alerts")):
+            # The stop and current measurements are already on the motion.
+            # Keep the affected object's identity, not a presumed recovery plan.
+            scene = result.get("scene_memory") or {}
+            updates = []
+            for row in scene.get("updates", ()):
+                if (isinstance(row, dict) and row.get("arm") in alerts
+                        and row.keys() <= {"arm", "next", "lost_pick", "recovery"}):
+                    if lost := row.get("lost_pick"):
+                        updates.append(dict(arm=row["arm"], entity=lost["entity"]))
+                else:
+                    updates.append(row)
+            if scene.get("updates"):
+                result["scene_memory"] = dict(scene, updates=updates)
+        if motion.get("action") == pause.get("action") and motion.get("step") == pause.get("step"):
+            if motion.get("reason") == short:
+                motion.pop("reason")
+            if motion.get("arms"):
+                motion["arms"] = {
+                    arm: {k: v for k, v in data.items() if k != "ik_error"}
+                    if physical_reason(data.get("ik_error")) in (short, short.removeprefix(arm + ": "))
+                    else data for arm, data in motion["arms"].items()
+                }
+            if (stopped_before_motion and not motion.get("reached")
+                    and motion.keys() <= {"action", "arm", "step", "reached", "blocked", "arms",
+                                           "milestones", "dist_to_target_m", "opening", "opening_before"}
+                    and all("ik_error" not in row for row in motion.get("arms", {}).values())):
+                # motion_pause already names the operation and the cause. Never
+                # discard observations, earlier issues or the endpoint of a partial move.
+                result.pop("motion", None)
     if isinstance(payload.get("lift_follow"), dict):
         tracks = {
             side: track for side, track in payload["lift_follow"].items()
@@ -300,10 +439,20 @@ def _batch_kind(row):
             return "routes"
 
 
-def project_output(text, notices=(), warnings=None, insert=None):
+def project_output(text, notices=(), warnings=None, insert=None, pause_reason=None):
     """Project only recognized prints, before line references are assigned."""
     lines = text.split("\n")
-    parsed = [_printed(line) for line in lines]
+    parsed = []
+    for line in lines:
+        item = _printed(line)
+        if item:
+            prefix, raw = item
+            brief = ([_short_failure(row, pause_reason) for row in raw]
+                     if isinstance(raw, list) else _short_failure(raw, pause_reason))
+            if raw != brief:
+                lines[len(parsed)] = prefix + repr(brief)
+                item = prefix, brief
+        parsed.append(item)
     output = []
     i = 0
     while i < len(lines):
@@ -338,11 +487,13 @@ def project_output(text, notices=(), warnings=None, insert=None):
     return "\n".join(output)
 
 
-def compact_print(text, opening="", *, notices=(), warnings=None, insert=None):
+def compact_print(text, opening="", *, notices=(), warnings=None, insert=None, pause=None,
+                  stopped_before_motion=False):
     """Compact complete single-line expressions without executing user code."""
     if len(text) < 80:
         return text
-    text = project_output(text, notices, warnings, insert)
+    pause_reason = physical_reason(pause.get("reason")) if isinstance(pause, dict) else None
+    text = project_output(text, notices, warnings, insert, pause_reason)
     seen = {}
     notices = {}
     last_reason = None
@@ -361,7 +512,7 @@ def compact_print(text, opening="", *, notices=(), warnings=None, insert=None):
             prefix = match[0]
             line = line[len(prefix):]
             lines[i] = prefix + _repeat_failure(line, i+1, notices)
-        if not line.startswith(("DualMove(", "Move(", "State(", "ObjectSight(", "{", "[", "(")):
+        if not line.startswith(("DualMove(", "Move(", "Home(", "State(", "ObjectSight(", "{", "[", "(")):
             continue
         try:
             root = ast.parse(line, mode="eval").body
@@ -369,16 +520,26 @@ def compact_print(text, opening="", *, notices=(), warnings=None, insert=None):
             continue
         if not isinstance(root, (ast.Dict, ast.List, ast.Tuple)) and not _kind(root):
             continue
+        if stopped_before_motion and pause_reason and not prefix and _kind(root) in ("Move", "DualMove", "Home"):
+            values = {kw.arg: _constant(kw.value) for kw in root.keywords}
+            if (values.get("steps_used") == 0 and not values.get("reached")
+                    and any(physical_reason(values.get(key)) == pause_reason for key in ("reason", "ik_error"))):
+                # A complete zero-step echo repeats the stop. Preserve explicit
+                # fields and anything else the caller printed in the same cell.
+                lines[i] = ""
+                continue
         if isinstance(root, ast.Dict):
             header = {_constant(k): _constant(v) for k, v in zip(root.keys, root.values)}
             message = header.get("reason")
             if header.get("feasible") is False and isinstance(message, str) and len(message) > 46:
                 last_reason = message
-        edits = list(_records(root, opening))
+        edits = list(_records(root, opening, pause_reason))
         # A repeated message can refer only to an earlier, intact value in
         # this very printout. Keep each candidate's identity and collision data.
         counts = {}
         for key, node in sorted(_diagnostics(root), key=lambda kv: kv[1].col_offset):
+            if any(start <= node.col_offset < end for start, end, _ in edits):
+                continue
             counts[key] = counts.get(key, 0) + 1
             ref = seen.get((key, node.value))
             if ref is None:

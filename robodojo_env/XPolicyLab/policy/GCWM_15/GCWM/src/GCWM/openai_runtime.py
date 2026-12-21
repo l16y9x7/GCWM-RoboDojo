@@ -831,6 +831,8 @@ def _tool_result_text(result: ArmResult, *, lite=False, opening="") -> str:
 
         # Cross-reference exact duplicates only inside this same reply.
         references = dict(notices=payload.get("milestone_notices") or (),
+                          stopped_before_motion=result.stopped_before_motion,
+                          pause=payload.get("motion_pause"),
                           warnings=payload.get("grasp_warnings"),
                           insert=payload.get("insert_observation"))
 
@@ -843,7 +845,12 @@ def _tool_result_text(result: ArmResult, *, lite=False, opening="") -> str:
                     payload[key] = short
                     continue
             payload[key] = compact_print(payload[key], opening, **references)
-        payload = prioritize(compact_feedback(payload), result.handoff_notice)
+        if result.stopped_before_motion:
+            for key in ("stdout", "value"):
+                if isinstance(payload.get(key), str) and not payload[key].strip():
+                    del payload[key]
+        payload = prioritize(compact_feedback(payload, stopped_before_motion=result.stopped_before_motion),
+                             result.handoff_notice)
     for key in ("stdout", "value"):
         if isinstance(payload.get(key), str):
             payload[key] = compact_display(payload[key])

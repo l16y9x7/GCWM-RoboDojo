@@ -88,6 +88,7 @@ class GraspEvidenceRequired(VisualEvidenceRequired):
     purpose = "grasp"
 
     def __init__(self, arm: str, step: int, reason: str, *, argument_error: bool = False):
+        self.reason = reason
         if argument_error:
             hint = (f"Reuse the delivered step {step} view if both contacts and their depth are clear. "
                     "Otherwise keep the jaws open and inspect or realign.")
@@ -246,6 +247,7 @@ class Ledger:
         self.pinch_reviews: dict[str, int] = {}  # advisory, scoped to one Python call
         self.endpoint_views: list[str] = []
         self.motion_pause: dict[str, Any] | None = None
+        self.drop_interrupted = False
         self.contact_guide: tuple | None = None
         self.preview_search: PreviewSearch | None = None
         self.preview_history = PreviewHistory()
@@ -273,9 +275,10 @@ class Ledger:
         self.cell_endpoint = None
         self.pinch_reviews.clear()
         self.endpoint_views.clear()
-        self.preview_search = PreviewSearch() if self.current_cell is not None else None
+        self.preview_search = PreviewSearch(lite_mode=self.memory.lite_mode) if self.current_cell is not None else None
         self._preview_notice = None
         self.motion_pause = None
+        self.drop_interrupted = False
         self.contact_guide = None
         self._check_motion = check_motion
         self.bind_action = bind_action if self.current_cell is not None else None
@@ -336,7 +339,7 @@ class Ledger:
             if repeated and (mid is not None or target):
                 self._preview_notice = scope
         if check_pickup:
-            self.memory.pickup_options(plan[0], routes)
+            self.memory.pickup_options(plan[0], routes, focus=self._current_preview_scope(plan))
 
     def finish_previews(self, *, eligible: bool) -> dict | None:
         """Request one diagnosis per streak of three blocked, motionless Python calls."""
@@ -479,6 +482,13 @@ class Ledger:
             self.cell_endpoint = record.summary.get("step")
             self.endpoint_views.clear()
             reason = motion_failure(record)
+            if self.memory.lite_mode and not record.error:
+                # A missed accuracy target is feedback. Keep the physical
+                # failure latch for collisions, missing IK and controller stalls.
+                outcomes = [record.summary, *(record.summary.get("arms") or {}).values()]
+                if not any(o.get("blocked") or o.get("ik_error") or o.get("collision")
+                           or o.get("feasible") is False for o in outcomes if o):
+                    reason = None
             # A command failure and a change in the opposite jaw can coincide.
             # Preserve the original pause and retain both causes for attribution.
             if self._check_motion is not None:
@@ -486,9 +496,17 @@ class Ledger:
                 if isinstance(issue, GraspChange):
                     record.summary["grasp_changes"] = issue.starts
                     issue = issue.reason
-                reason = reason or issue
+                if not self.memory.lite_mode:
+                    reason = reason or issue
             if reason:
                 self.pause_motion(record.tool, reason, record.summary.get("step"))
+        if (record.stateful and self.memory.lite_mode and record.summary.get("grasp_alerts")
+                and self._context.get("tool") in ("python", "finish", "give_up")):
+            # A final hold or return home can also be interrupted outside a Python cell.
+            self.drop_interrupted = True
+            if self.motion_pause is None:
+                self.motion_pause = dict(action=record.tool, reason=record.summary["reason"],
+                                         step=record.summary.get("step"))
         guards = self.memory.projection_key() if record.tool == "locate" else None
         self.memory.commit(record, self.preview_history.geometry_version)
         if guards is not None and (guards != self.memory.projection_key() or record.summary.get("slide_proxy")

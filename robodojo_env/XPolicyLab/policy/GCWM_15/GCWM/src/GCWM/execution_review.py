@@ -426,7 +426,7 @@ def current_measurements(records: list[CallRecord], *, step: int | None = None,
             found.append({"tool": record.tool, "measurement_id": record.index, **values})
         elif record.tool == "locate" and locations < 3:
             values = {k: record.summary[k] for k in ("found", "views", "score", "bbox", "centroid_rc",
-                      "center_xyz", "top_z", "width_m", "grasp_yaw") if k in record.summary}
+                      "center_xyz", "top_z", "width_m", "long_axis_deg") if k in record.summary}
             found.append({"object": record.kwargs.get("text_prompt"), "camera": record.kwargs.get("camera"), **values})
             locations += 1
     # Resolve contradictions in chronological order on an isolated copy before

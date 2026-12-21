@@ -8,6 +8,7 @@ from ..gripper import at_closed_stop, joint_gap_mm, measured_joints
 from ..slide_observation import matches_stroke, observe_slide, slide_outcome
 from . import robodojo_kinematics as kin
 from .layout_geometry import shifted_scene
+from .robodojo_scene import solids, uses_local_geometry, world_size
 from .slide_contact import clear_retraction, withdrawing
 from .slide_geometry import finger_gap, finger_gaps, long_contact_entry, sweep_issue
 from .slide_pose import SlidePose, merge_pose, update_pose
@@ -28,8 +29,8 @@ def _edge_gap(pose, fingers, box):
     # Only for estimating contact. All route collision checks retain the full margins.
     centers, half = fingers
     raw = centers[4:], half[4:] - kin._HAND_MARGIN
-    fixed = np.asarray([box["center"]]), np.asarray([box["size"]]) / 2
-    return kin._box_gaps(pose, raw, np.eye(4), fixed).min()
+    return min(kin._box_gaps(pose, raw, frame, shape).min()
+               for _, frame, shape in solids(box, padded=False))
 
 
 def edge_routes(primitives, scene, contact, specs, start, spans):
@@ -108,6 +109,25 @@ def _tcp(arm, joints):
     return kin.tcp(kin.fk(arm, joints[arm]))
 
 
+def _from_contact(arm, start, targets, span, box, measured):
+    """Separate a free approach from the part that could actually push the object."""
+    previous = start
+    for i, target in enumerate(targets):
+        delta = np.subtract(target[arm], previous[arm])
+        # Bound finger travel between samples by the same contact tolerance.
+        n = max(1, int(np.ceil(kin._REACH @ np.abs(delta) / kin.IK_POS_TOL_M)))
+        for j in range(1, n + 1):
+            q = previous[arm] + (j / n) * delta
+            if finger_gap(arm, q, span, box, joint_feedback=measured) > kin.IK_POS_TOL_M:
+                continue
+            if j == n:
+                return target, targets[i + 1:]
+            contact = {a: previous[a] + (j / n) * np.subtract(target[a], previous[a]) for a in kin.ARMS}
+            return contact, targets[i:]
+        previous = target
+    return previous, []
+
+
 @dataclass
 class Stroke:
     """One planned stroke. Only a real dispatch can change the episode's history."""
@@ -125,6 +145,8 @@ class Stroke:
     advice: str | None = None
     projected: bool = False
     registered_xy: np.ndarray | None = None
+    lite: bool = False
+    approaching: bool = False
 
     @property
     def verified(self):
@@ -161,8 +183,15 @@ class Stroke:
         # Either arm can lag its command. Check the interval from measured joints.
         position = _tcp(self.arm, actual)[:2]
         xy = scene["obstacles"][self.name]["center"][:2]
+        if self.approaching and (position - self.origin[:2]) @ self.delta < 0.:
+            actual, remaining = _from_contact(self.arm, actual, [target], spans[self.arm],
+                                              scene["obstacles"][self.name], self.measured)
+            if not remaining:
+                return None
+            position = _tcp(self.arm, actual)[:2]
         current, _ = shifted_scene(scene, self.name, self.center - xy + position - self.origin[:2])
-        _, sweep = shifted_scene(current, self.name, _tcp(self.arm, target)[:2] - position)
+        _, sweep = shifted_scene(current, self.name, _tcp(self.arm, target)[:2] - position,
+                                  allow_departure=self.lite)
         if not sweep["clear"]:
             return _blocked(self.name, sweep)
         return sweep_issue(self.arm, current["obstacles"][self.name], actual, [target],
@@ -190,7 +219,7 @@ class Stroke:
         report = {"object": self.name, "status": "uncertain"}
         self.completed = bool(result.get("reached") and not result.get("blocked"))
         if self.completed and before is not None:
-            view_box = dict(box, center=[*self.center, box["center"][2]])
+            view_box = dict(box, center=[*self.center, box["center"][2]], size=world_size(box).tolist())
             report.update(observe_slide(before, _head(obs), view_box, self.delta,
                                         states=(state, obs["state"])))
         self.status = report["status"]
@@ -251,10 +280,17 @@ class Stroke:
             self.status = "stalled" if np.linalg.norm(travel) < .003 else "drift"
             self.observed_center = None
             return
-        self.pose = SlidePose(tuple(np.maximum(size, dims)), self.pose.margin, heading)
+        if uses_local_geometry(box):
+            # An observed principal axis only fixes heading modulo 180 degrees.
+            # Apply the small correction, retaining component identity and offsets.
+            box, self.pose = update_pose(box, (0., 0.), yaw, self.pose)
+            placed = dict(box, size=np.maximum(size, dims).tolist())
+        else:
+            self.pose = SlidePose(tuple(np.maximum(size, dims)), self.pose.margin, heading)
+            placed = dict(box, size=self.pose.world_size())
         self.observed_center = xyz.copy()
         self.status = "followed"
-        scene["obstacles"][self.name] = dict(box, center=xyz.tolist(), size=self.pose.world_size())
+        scene["obstacles"][self.name] = dict(placed, center=xyz.tolist())
 
 
 def observe_location(primitives, scene, result):
@@ -358,6 +394,7 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     measured = measured_joints(primitives._last_obs)
     gaps = finger_gaps(arm, start[arm], spans[arm], box, joint_feedback=measured)
     gap = float(gaps.min())
+    lite = getattr(getattr(primitives, "_scene_memory", None), "lite_mode", False) is True
     # Short steps back through the old box do not establish a new contact.
     same_edge = at_endpoint or (prior is not None and prior.arm == arm and gap <= kin.IK_POS_TOL_M)
     continuing = at_endpoint and prior.delta @ delta > 0
@@ -367,11 +404,12 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
     if vertical > kin.IK_POS_TOL_M and vertical >= length:
         return None, None
     approaching = vertical > kin.IK_POS_TOL_M and not same_edge and gap > kin.IK_POS_TOL_M
-    if approaching or (float(contact["start"]) > 0 and (not continuing or layout is not None)):
+    if (not lite or layout is not None) and (approaching or (
+            float(contact["start"]) > 0 and (not continuing or layout is not None))):
         if layout is not None or not long_contact_entry(
                 arm, start, targets, spans[arm], box, _APPROACH_OVERRUN_M, joint_feedback=measured):
             return None, None
-        if gap > kin.IK_POS_TOL_M:
+        if not lite and gap > kin.IK_POS_TOL_M:
             return None, EdgeRequired(f"Slide of {name!r}: fingers start clear and traverse the box. "
                                       "Approach the edge first, then slide with start=0.")
         # A late contact declaration cannot exempt an existing edge from the sweep.
@@ -382,6 +420,16 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
             arm, start, targets, spans[arm], box, joint_feedback=measured,
             prior=prior if same_edge else None):
         return None, None
+    free_approach = lite and gap > kin.IK_POS_TOL_M and layout is None
+    if free_approach:
+        # Don't invent an obstacle translation while the fingers are clear.
+        # The ordinary arm, jaw and static-scene sweep still covers the entire approach.
+        start, targets = _from_contact(arm, start, targets, spans[arm], box, measured)
+        if not targets:
+            return None, None
+        initial = _tcp(arm, start)
+        delta = np.subtract(spec["xyz"][:2], initial[:2])
+        length = np.linalg.norm(delta)
     if layout is not None:
         delta = np.asarray(row["shift_xy"])
         if not np.any(delta):
@@ -389,10 +437,10 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
         sweep = row["sweep"]
         sweep["slide"] = True
     else:
-        _, sweep = shifted_scene(scene, name, delta)
+        _, sweep = shifted_scene(scene, name, delta, allow_departure=lite)
     if not sweep["clear"]:
         return None, _blocked(name, sweep)
-    if gap > kin.IK_POS_TOL_M:
+    if not lite and gap > kin.IK_POS_TOL_M:
         return None, EdgeRequired(f"Slide of {name!r}: finger envelope starts {gap * 1000:.2f} mm clear of the box. "
                       f"Guard gaps {gaps[0]*1000:.2f}/{gaps[1]*1000:.2f} mm. "
                       "If the margin blocks entry, preview a short retreat and re-approach the edge "
@@ -403,7 +451,7 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
         if layout is not None:
             sweep.update(clear=False, blockers=[issue.details["arm"] + "_" + issue.details["body"]])
         return None, issue
-    if same_edge and not (prior.projected or prior.unanchored or prior.matches_box(box)):
+    if not lite and same_edge and not (prior.projected or prior.unanchored or prior.matches_box(box)):
         advice = prior.recovery(primitives)
         if not prior.completed:
             issue = "previous stroke incomplete or reply missing"
@@ -425,18 +473,23 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
         return (abs(kin.tcp(pose)[2] - initial[2]) <= kin.IK_POS_TOL_M and
                 kin.rotation_error(initial_rotation, pose[:3, :3]) <= kin.IK_ROT_TOL_DEG)
 
-    if np.linalg.norm(motion[:2] - delta) > kin.IK_POS_TOL_M or not all(map(level, targets)):
+    # A declared finger contact can also be a pivot or a retreat. Always
+    # check the sweep, but infer planar travel only for a matching path.
+    planar = np.linalg.norm(motion[:2] - delta) <= kin.IK_POS_TOL_M and all(map(level, targets))
+    if not planar and not lite:
         return None, "Slide needs a level line with fixed wrist. Check the predicted endpoint."
     # A nearly tangential path may clip a corner even if the ideal shift clears it.
     current = scene
     previous = initial[:2]
     for q in targets:
         position = _tcp(arm, q)[:2]
-        current, sweep = shifted_scene(current, name, position - previous)
+        current, sweep = shifted_scene(current, name, position - previous, allow_departure=lite)
         if not sweep["clear"]:
             return None, _blocked(name, sweep)
         previous = position
+    if not planar:
+        return None, None
     pose = (prior.pose if prior is not None else None) or SlidePose(
-        tuple(box["size"]), box["margin"])
+        tuple(box["size"]), box["margin"], box.get("yaw_deg", 0.))
     return Stroke(name, arm, initial, center, motion[:2], measured, pose=pose,
-                  advice=advice, registered_xy=registered_xy), None
+                  advice=advice, registered_xy=registered_xy, lite=lite, approaching=free_approach), None

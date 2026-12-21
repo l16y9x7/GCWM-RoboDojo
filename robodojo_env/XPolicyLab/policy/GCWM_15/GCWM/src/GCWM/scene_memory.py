@@ -29,7 +29,14 @@ def _vec(values):
 def _box(data):
     center, size = _vec(data.get("center")), _vec(data.get("size"))
     if center and size and min(size) > 0:
-        return dict(center=center, size=size, margin=float(data.get("margin", 0.01)))
+        box = dict(center=center, size=size, margin=float(data.get("margin", 0.01)))
+        # Existing graph consumers use world extents. Preserve local shape
+        # separately so a rotated or hollow object can be reconstructed.
+        if "yaw_deg" in data or "parts" in data:
+            from .hosts.robodojo_scene import world_size
+            box["shape"] = {k: deepcopy(data[k]) for k in ("size", "yaw_deg", "parts") if k in data}
+            box["size"] = world_size(data).tolist()
+        return box
 
 
 def _label(value):
@@ -138,12 +145,14 @@ class SceneMemory:
         self._reads = set()
         self._historical_reads = set()
         self._notices = {}
+        self._revised_bounds = ()
         self._catalog_delta = {}
         self._introduced = False
         self._pickup_hints = set()
         self._grasp_offer = None
         self._section_hints = {}
         self._transport_intent = None
+        self._delivery_checks = {}
         self._other_pickups = set()
         self.guards = {}
 
@@ -301,7 +310,7 @@ class SceneMemory:
         return target
 
     def require_plan(self):
-        if self.catalog and (not self.entities or not self._goals):
+        if not self.lite_mode and self.catalog and (not self.entities or not self._goals):
             raise ValueError(
                 "Before motion, call robo.objects([...]) and plan.add_milestone(..., refs=[...])."
             )
@@ -540,9 +549,12 @@ class SceneMemory:
         if mid is not None:
             self._risks[mid] = evidence
 
-    def notice(self):
+    def notice(self, *, paused=False):
         # Publish the inventory in the declaring tool reply. Prior replies stay immutable.
         if self.lite_mode:
+            if paused and self._notices.pop("registration", None):
+                # Save the one-off API introduction for a later registration.
+                self._introduced = False
             self.deferred_goals.publish(self)
         if self._notices or self._catalog_delta:
             report = dict(snapshot_id=self.version, **deepcopy(self._catalog_delta))
@@ -555,6 +567,18 @@ class SceneMemory:
                 ))
                 report["updates"] = notes[:3]
             return report
+
+    def note_revised_bounds(self, prior):
+        """A former collision describes an old estimate. Do not restore that solid."""
+        keys = tuple(sorted((arm, name) for arm, boxes in prior.items() for name in boxes))
+        if keys != self._revised_bounds:
+            self._revised_bounds = keys
+            self._notices.pop("bounds_edit", None)
+            if keys:
+                self._notices["bounds_edit"] = dict(
+                    former_bounds=sorted({name for _, name in keys}),
+                    advice="Bounds changed after a conflict. Only the current shapes are active. Check exposed edges.",
+                )
 
     def _check_center(self, name):
         oid = self.lookup(name)
@@ -647,6 +671,10 @@ class SceneMemory:
         # A candidate cannot erase an unresolved multi-view conflict.
         for key in ("position/" + oid, "candidate/" + oid):
             fact = changes.get(key, self._facts.get(key))
+            if self.lite_mode and fact and fact.get("status") != "measured":
+                # Keep candidate disagreements visible via _check_center. An
+                # expired or speculative center cannot create a second solid.
+                continue
             if fact and fact["status"] in ("unconfirmed", "needs_review"):
                 fact = fact.get("prior_bounds")
             comparison = self._comparison(box, fact) if fact else None
@@ -727,6 +755,7 @@ class SceneMemory:
                     cycle=hold.get("cycle"),
                     size=k.get("size"),
                     offset=k.get("offset"),
+                    **({"parts": k["parts"]} if "parts" in k else {}),
                     **({"axes": k["axes"], "margin": k["margin"]} if "axes" in k else {}),
                     status="estimated",
                 )
@@ -1177,7 +1206,41 @@ class SceneMemory:
             )
         return self.focus_label(oid)
 
-    def pickup_options(self, mid, routes):
+    def note_delivery(self, request, identity, scope, report, passed):
+        """Retain the last intended destination per object and arm, separately from pickup."""
+        name, arm = request["object_name"], request["arm"]
+        context = self.grasp_offer_key(name, arm), self._goal_key(), identity[0]
+        if self._current is None:
+            return
+        if scope == "through_carry":
+            self._delivery_reminder(name, arm, identity[0])
+            return
+        previous = self._delivery_checks.get((name, arm))
+        if previous and previous[:2] == (context, identity):
+            # A bad entry cannot undo a complete solution or erase a known downstream blocker.
+            if previous[2] or (not passed and report.get("failed_stage") in ("approach", "close")):
+                return
+        self._notices.pop(("delivery", name, arm), None)
+        receiver = "right" if arm == "left" else "left"
+        route = request.get("next_approach")
+        relay = isinstance(route, dict)
+        terminal = (route if relay else request)["carry"][-1][receiver if relay else arm]
+        evidence = dict(object=name, arm=arm, scope=scope, destination_tcp=tuple(terminal.get("xyz", ())),
+                        **{k: report[k] for k in ("failed_stage", "failed_segment", "obstacle") if k in report})
+        self._delivery_checks[name, arm] = context, identity, passed, evidence
+
+    def _delivery_reminder(self, name, arm, focus):
+        record = self._delivery_checks.get((name, arm))
+        if not record or record[2] or record[0] != (self.grasp_offer_key(name, arm), self._goal_key(), focus):
+            return
+        evidence = record[3]
+        if evidence.get("failed_stage") not in ("approach", "close", None):
+            self._notices["delivery", name, arm] = dict(
+                previous_route=evidence,
+                next="This pickup or lift alone does not resolve the earlier delivery failure. "
+                     "Compare a full route to the destination, a layout change or another grasp.")
+
+    def pickup_options(self, mid, routes, *, focus=None):
         """Offer the chain check at a real pickup choice, never require it for motion."""
         entries = ((route, i, segment) for route in routes for i, segment in enumerate(route))
         for route, i, end in entries:
@@ -1188,15 +1251,16 @@ class SceneMemory:
                 continue
             oid = self.owners.get(name)
             key = (self._current if mid is None else mid, oid, arm)
+            if self.lite_mode and key[0] == self._current:
+                self._delivery_reminder(name, arm, focus)
             if (not oid or key in self._pickup_hints or self.lookup(name) != oid
                     or list(self.owners.values()).count(oid) != 1):
                 continue
             self._notices["pickup"] = dict(
                 entity=oid, arm=arm,
-                next=f"If carrying, test loaded reach before closing: robo.preview_transport("
-                     f"{name!r}, {arm!r}, held_span_mm=width_mm, approach=..., carry=..., retreat=None). "
-                     "Set a wider entry_gap_mm on approach. "
-                     "Include the other hand's clearance. Plan support and exit separately.",
+                next=f"If carrying, compare the final pose and exit before pickup: robo.preview_transport("
+                     f"{name!r}, {arm!r}, held_span_mm=width_mm, approach=..., carry=..., retreat=...). "
+                     "Set a wider entry_gap_mm on approach. retreat=None tests only through carry.",
             )
             if any("xyz" in follow.get(arm, {}) for follow in route[i + 1:]):
                 self._notices["pickup"]["unloaded_preview"] = (
@@ -1283,6 +1347,12 @@ class SceneMemory:
                            destination=request["next_approach"]["carry"][-1][receiver]["xyz"])
         if "next_approach_checked" in result:
             attempt["next_approach_checked"] = result["next_approach_checked"]
+        if passed and result.get("grasp_warnings"):
+            # Keep fit reservations with a usable path, never as physical
+            # evidence of a grasp or as the cause of a blocked trajectory.
+            attempt["grasp_warnings"] = deepcopy(result["grasp_warnings"])
+            if result.get("grasp_constraints"):
+                attempt["grasp_constraints"] = deepcopy(result["grasp_constraints"])
         if not passed:
             attempt.update(failed_stage=stage, failed_segment=result.get("failed_segment"),
                            reason=str(result.get("reason", ""))[:150])
@@ -1687,7 +1757,7 @@ class SceneMemory:
                     if spec.get("gripper") == 1 and not s.get("truncated") and s.get("blocked"):
                         self._notices[key] = dict(
                             arm=arm, step=self.step,
-                            next="Closure blocked. Check the new frame and repeat grasp_check before retrying. "
+                            next="Closure blocked. Inspect the new frame. Optional pad check: grasp_check. "
                                  "Declare only intended contact for this stroke.",
                         )
             return
@@ -1763,7 +1833,7 @@ class SceneMemory:
                 self._notices["close/" + arm] = dict(
                     arm=arm, step=self.step, entity=oid,
                     stationary_contact=dict(arm=arm, body="gripper", obstacle=name, start=0),
-                    next="Confirm both pads with grasp_check. Only if touching this target alone, "
+                    next="Optional pad check: grasp_check. Only if touching this target alone, "
                          "pass the stationary_contact dictionary as contact when closing in place. "
                          "Keep neighbours protected.",
                 )

@@ -129,7 +129,7 @@ keep the protections and revise the approach or stage on safe support.
 | Observe robot and task state | `robo.task`, `robo.state(step=-1)` | Read the authoritative task instruction, both arms' joint and end-effector state, gripper opening, and episode budget/truncation state. Historical recorded states can be selected by step. |
 | Inspect camera images | `robo.image(camera, step=-1)`, `robo.show(camera)` | Read RGB images from the fixed head camera or either wrist camera. `show` requests a selected current view as model feedback. |
 | Find objects by description | `robo.segment(text_prompt, camera, min_score=0.2)` | Run SAM3 text-conditioned segmentation and return whether a match was found, its score, pixel centroid, area, and bounding box. A match is a best textual match, not identity verification. |
-| Estimate object geometry in 3D | `robo.locate(text_prompt, camera, min_score=0.2)` | Measure a segmented object in the table/world frame, returning its center, top height, height, footprint dimensions, long-axis direction, and top-grasp yaw when measurable. Multiple camera views can constrain the estimate; one-view height is explicitly uncertain. |
+| Estimate object geometry in 3D | `robo.locate(text_prompt, camera, min_score=0.2)` | Measure a segmented object in the table/world frame, returning its center, top height, height, footprint dimensions and long-axis direction when measurable. Multiple camera views can constrain the estimate. Single-view height is uncertain. |
 | Ground an image pixel in the world | `robo.back_project(row, col, camera)` | Map a selected pixel ray to the visible world surface and return its 3D point. Thin parts, edges, or occlusion can make a pixel ambiguous; a segmentation centroid is usually a better target. |
 | Move an arm to a Cartesian pose | `robo.move_to(xyz, arm, gripper, pitch, yaw, roll, path, speed=1, opening=None, gap_mm=None)` | Set speed from 0.05 to 1. Lower values subdivide the same joint path. With OPEN, request the total pad separation in gap_mm (up to 88 mm) or supply the raw opening fraction. Each moving side of `move_both` accepts the same options. |
 | Observe settling | `robo.wait(steps)` | Advance the simulation while holding both arms and repeating their grip commands. Returns steps used and whether the episode ended. |
@@ -167,13 +167,11 @@ keep the protections and revise the approach or stage on safe support.
 - For large or slippery objects, choose a stable grip that resists slip and rotation.
   Prefer a load-bearing edge or broad pad contact near the centre of mass.
   Switch to Carry when both hands need to share the load.
-- During Pick, withdraw with the jaws open and realign if entry moves the target.
-  Specifying jaw separation arms the precision check. For a precision pick or
-  retry with default opening, call `robo.grasp_check(arm)` before the final
-  approach. In its returned view, identify the contact for each pad and the
-  overlap at the intended depth. Register `aligned=True` with that evidence
-  for the current action step, then close. If a side is hidden, keep the hand
-  open and change the view or approach. A narrower opening can also squeeze the target.
+- During Pick, consider realigning if entry moves the target. A narrower
+  opening can squeeze the target. In Lite, `robo.grasp_check(arm)` is optional.
+  Use pad overlap, uncertainty and observed contact to decide whether to try
+  or change the grasp. A close command starts with the motion.
+  The standard policy still requires current pad evidence for precision picks.
   After closing, test with a small lift or pull. Continue once the grasped feature
   moves relative to its support and stays fixed between the pads.
   For hand-to-hand transfer,

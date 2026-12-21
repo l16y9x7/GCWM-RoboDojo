@@ -59,10 +59,14 @@ class IterationAudit:
         approved_home = (ledger.current_cell is None and record.tool == "home"
                          and ledger._context.get("tool") in ("give_up", "finish"))
         issue = self.conflict(memory, decision, record, approved_home=approved_home)
-        self.log(memory, "rejected" if issue else "check", cell=ledger.current_cell,
+        # Lite tracks conflicting attribution without making the optional audit
+        # a second source of motion permissions.
+        advisory = bool(issue and memory.lite_mode)
+        kind = "warning" if advisory else "rejected" if issue else "check"
+        self.log(memory, kind, cell=ledger.current_cell,
                  call_index=record.index, tool=record.tool, decision=decision, issue=issue,
                  approved_home=approved_home)
-        return issue
+        return None if advisory else issue
 
     def preview(self, ledger, record, payload):
         # Do not infer that a pass for one candidate applies to an arbitrary request.

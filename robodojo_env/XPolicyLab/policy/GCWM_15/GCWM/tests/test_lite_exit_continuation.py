@@ -1,9 +1,7 @@
-"""A released hand can continue straight out, without authorizing another grasp."""
+"""A released hand can move and close again subject to physical path checks."""
 
 import numpy as np
 import pytest
-
-from GCWM._backend import GraspEvidenceRequired
 
 from .test_lite_release_flow import _trial
 from .test_robodojo_colour import paired_insert, world  # noqa: F401
@@ -28,8 +26,7 @@ def test_lite_continue_after_verified_position_miss(paired_insert, monkeypatch, 
     assert result.reached and result.steps_used > 0
     assert "right" not in robot._loaded_arms()
     assert not robot._release_check_summary()
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper("right", robot.CLOSE)
+    assert robot.set_gripper("right", robot.CLOSE).opening == pytest.approx(0.)
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -40,11 +37,10 @@ def test_lite_exit_chain_survives_stationary_widening(world, tmp_path, explicit)
     beyond = _retreat(robot, .061)
     legs = [initial, wider, onward, beyond]
     steps = world[0].step_count
-    # A still-loaded route may project consecutive KEEP legs. Observe
-    # actual separation before planning a new opening followed by motion.
+    # Geometric previews may include opening and motion without assuming separation.
     plan = robot.preview_routes([[initial, onward, beyond]])
     assert plan["selected_index"] == 0, plan["routes"][0].get("reason")
-    assert robot.preview_routes([legs])["selected_index"] is None
+    assert robot.preview_routes([legs])["selected_index"] == 0
     assert world[0].step_count == steps and "right" in robot._withdrawals
     assert robot.move_both(**initial).reached
     if explicit:
@@ -62,7 +58,7 @@ def test_lite_exit_chain_survives_stationary_widening(world, tmp_path, explicit)
     assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
 
 
-def test_lite_released_hand_cannot_reenter_or_bypass_collision(world, tmp_path):
+def test_lite_released_hand_can_reenter_without_bypassing_collision(world, tmp_path):
     robot, initial = _trial(world, tmp_path)
     assert robot.move_both(**initial).reached
     start = world[0].step_count
@@ -71,13 +67,12 @@ def test_lite_released_hand_cannot_reenter_or_bypass_collision(world, tmp_path):
     lateral["right"]["xyz"][0] += .010
     turn = _retreat(robot, .016, roll=robot.state().right.roll + 5)
     backwards = _retreat(robot, -.012)
-    bad = [backwards, lateral, turn]
-    plan = robot.preview_routes([[m] for m in bad + [good]])
-    assert plan["selected_index"] == 3
-    assert all(not r["feasible"] for r in plan["routes"][:3])
-    for move in bad:
-        assert not robot.preview_both(**move)["feasible"]
-    assert not robot.preview_routes([[good, backwards]])["routes"][0]["feasible"]
+    alternatives = [backwards, lateral, turn]
+    plan = robot.preview_routes([[m] for m in alternatives + [good]])
+    assert all(r["feasible"] for r in plan["routes"]), plan["routes"]
+    for move in alternatives:
+        assert robot.preview_both(**move)["feasible"]
+    assert robot.preview_routes([[good, backwards]])["routes"][0]["feasible"]
     wrist = robot.state().right
     robot.protect("block", np.add(wrist.tcp_pos, [0, 0, .010]), [.06, .06, .010], margin=0)
     blocked = robot.preview_both(**good)
@@ -98,17 +93,15 @@ def test_lite_exit_ends_at_new_load(world, tmp_path, new_load):
     else:
         robot.hold("right")
         robot.hold("right", active=False)
-    assert not robot.preview_both(**leg)["feasible"]
+    assert robot.preview_both(**leg)["feasible"]
 
 
-def test_lite_uncertain_release_explains_retained_load(world, tmp_path):
+def test_lite_retained_load_allows_retreat(world, tmp_path):
     robot, initial = _trial(world, tmp_path)
     assert robot.move_both(**initial).reached
     robot.hold("right")
     move = _retreat(robot, .012)
     start = world[0].step_count
-    blocked = robot.preview_both(**move)
-    assert not blocked["feasible"]
-    assert "load record" in blocked["reason"] and "preview=True" in blocked["reason"]
-    assert robot.move_both(**move).blocked
-    assert world[0].step_count == start and "right" in robot._loaded_arms()
+    assert robot.preview_both(**move)["feasible"]
+    assert robot.move_both(**move).reached
+    assert world[0].step_count > start and "right" in robot._loaded_arms()

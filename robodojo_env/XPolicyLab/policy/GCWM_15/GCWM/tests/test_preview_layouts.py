@@ -26,6 +26,43 @@ def segment(x=.25, y=0., z=.95, **angles):
     return dict(left=dict(hold=True), right=dict(xyz=[x, y, z], **(angles or dict(pitch=45))))
 
 
+def test_group_layout_preserves_empty_space_and_live_geometry(setup):
+    robot, env = setup
+    robot.unprotect("base")
+    for x, name in ((.18, "west"), (.32, "east")):
+        robot.protect(name, [x, 0., .785], [.02, .12, .04], .001)
+    robot.protect("middle", [.25, 0., .785], [.035] * 3, .001)
+    robot.protect("post", [.18, -.095, .785], [.02] * 3, .001)
+    original = robot.scene()
+    report = robot.preview_layouts(["west", "east"], [segment()], [[0., -.05], [0., .05]])
+    assert [l["sweep"]["blockers"] for l in report["layouts"]] == [[], ["post"], []]
+    assert report["coverage"]["other_obstacles"] == ["middle", "post"]
+    assert report["layouts"][2]["center"] == pytest.approx([.25, .05, .785])
+    assert not report["relocation_verified"] and robot.scene() == original and not env.step_count
+    with pytest.raises(ValueError, match="protect"):
+        robot.preview_layouts(["west", "missing"], [segment()])
+    with pytest.raises(ValueError, match="pickup"):
+        robot.preview_layouts(["west", "east"], [segment(), segment()], last_n=1,
+                              pickup=dict(name="east", xyz=[.32, 0., .79], held_span_mm=20))
+    assert robot.scene() == original
+
+
+def test_protect_and_payload_world_preserve_local_shape(setup):
+    robot, env = setup
+    parts = [dict(center=[x, 0., 0.], size=[.01, .08, .04]) for x in (-.045, .045)]
+    robot.protect("slot", [.25, 0., .785], [.1, .08, .04], 0., yaw_deg=90, parts=parts)
+    box = robot.scene()["obstacles"]["slot"]
+    assert box["parts"] == parts and box["yaw_deg"] == 90
+    graph = robot._ledger.memory.boxes["slot"]
+    assert graph["shape"]["parts"] == parts and graph["size"] == pytest.approx([.08, .1, .04])
+    robot.payload_world("left", **box)
+    assert robot.scene()["payloads"]["left"]["parts"] == parts
+    robot.payload("right", box["size"], parts=parts)
+    assert robot.scene()["payloads"]["right"]["parts"] == parts
+    parts.clear()
+    assert len(robot.scene()["payloads"]["right"]["parts"]) == 2 and not env.step_count
+
+
 def test_layout_is_read_only_and_matches_current_route(setup):
     robot, env = setup
     route = dict(name="work", segments=[segment()])

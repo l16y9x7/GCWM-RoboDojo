@@ -3,13 +3,17 @@
 import numpy as np
 
 from . import robodojo_kinematics as kin
+from .robodojo_scene import solids
+
+
+def _finger_sections(pose, fingers, pieces):
+    return np.hstack([kin._box_gaps(pose, fingers, frame, shape) for _, frame, shape in pieces])
 
 
 def finger_gaps(arm, q, span, box, *, joint_feedback):
     """Signed gap per finger in metres, without the object's safety margin."""
     fingers = tuple(v[4:] for v in kin._hand_boxes(span, joint_feedback=joint_feedback))
-    target = (np.array([box["center"]]), np.array([box["size"]]) / 2)
-    gaps = kin._box_gaps(kin.fk(arm, q), fingers, np.eye(4), target)
+    gaps = _finger_sections(kin.fk(arm, q), fingers, solids(box, padded=False))
     return gaps.reshape(2, -1).min(axis=1)
 
 
@@ -34,15 +38,15 @@ def long_contact_entry(arm, start, targets, span, box, limit, *, joint_feedback)
         return False
     direction /= length
     fingers = tuple(v[4:] for v in kin._hand_boxes(span, joint_feedback=joint_feedback))
-    target = (np.array([box["center"]]), np.array([box["size"]]) / 2)
+    pieces = solids(box, padded=False)
     q = np.asarray(start[arm])
-    previous = kin._box_gaps(initial, fingers, np.eye(4), target)
+    previous = _finger_sections(initial, fingers, pieces)
     for step in targets:
         end = np.asarray(step[arm])
         for sample in ((q + end) / 2, end):
             pose = kin.fk(arm, sample)
             remaining = (finish[:2] - kin.tcp(pose)[:2]) @ direction
-            gaps = kin._box_gaps(pose, fingers, np.eye(4), target)
+            gaps = _finger_sections(pose, fingers, pieces)
             # Exiting an existing contact or skimming along a face is not
             # penetration. Ignore tiny changes around a tangent.
             if remaining > limit and np.any((gaps < -kin.IK_POS_TOL_M) & (gaps < previous - 1e-6)):
@@ -73,14 +77,14 @@ def sweep_issue(arm, box, start, targets, spans, scene, *, joint_feedback, delta
     The caller separately checks static obstacles, the table and hand motion.
     """
     other = "left" if arm == "right" else "right"
-    working = _protected_hand(arm, start[arm], spans[arm], box, joint_feedback)
+    pieces = solids(box)
+    working = {}
+    for index, pose, (_, half) in pieces:
+        component = dict(center=pose[:3, 3], axes=pose[:3, :3], size=(half[0] - box["margin"]) * 2)
+        working[index] = _protected_hand(arm, start[arm], spans[arm], component, joint_feedback)
     hand = kin._hand_boxes(spans[other], joint_feedback=joint_feedback)
     # Reuse the payload transform and its larger rotational travel bound.
     loads = kin._SceneSweep({"payloads": scene.get("payloads", {})}, None, None, {})
-    payload = loads.loads.get(other)
-    center = np.array([box["center"]], dtype=float)
-    half = np.array([box["size"]]) / 2 + box["margin"]
-    world = np.eye(4)
 
     def tcp_xy(q):
         return kin.tcp(kin.fk(arm, q))[:2]
@@ -101,21 +105,22 @@ def sweep_issue(arm, box, start, targets, spans, scene, *, joint_feedback, delta
         am, bm = a + da / 2, b + db / 2
         t = progress + duration / 2
         working_pose, working_links = geometry(arm, am)
-        current = center.copy()
-        current[0, :2] += kin.tcp(working_pose)[:2] - origin + correction * t
-        part = current, half
+        translation = kin.tcp(working_pose)[:2] - origin + correction * t
         pose, links = fixed or geometry(other, bm)
-        gaps = {
-            (arm, "arm"): kin._link_gaps(working_links, world, part)[0],
-            (arm, "gripper"): kin._box_gaps(working_pose, working, world, part).min(),
-            (other, "arm"): kin._link_gaps(links, world, part)[0],
-            (other, "gripper"): kin._box_gaps(pose, hand, world, part).min(),
-        }
-        if payload:
-            load_pose = loads.load_pose(other, pose)
-            gaps[other, "payload"] = kin._box_gaps(load_pose, payload, world, part)[0, 0]
-        side, body = min(gaps, key=gaps.get)
-        gap = gaps[side, body]
+        carried = loads.load_solids(other, pose) if other in loads.loads else ()
+        gaps = {}
+        for index, frame, part in pieces:
+            world = frame.copy()
+            world[:2, 3] += translation
+            gaps[arm, "arm", index] = kin._link_gaps(working_links, world, part)[0]
+            gaps[arm, "gripper", index] = kin._box_gaps(working_pose, working[index], world, part).min()
+            gaps[other, "arm", index] = kin._link_gaps(links, world, part)[0]
+            gaps[other, "gripper", index] = kin._box_gaps(pose, hand, world, part).min()
+            if carried:
+                gaps[other, "payload", index] = min(kin._box_gaps(p, b, world, part)[0, 0]
+                                                     for _, p, b in carried)
+        side, body, index = min(gaps, key=gaps.get)
+        gap = gaps[side, body, index]
         radius = bound / 2
         if gap > radius:
             return None
@@ -129,6 +134,8 @@ def sweep_issue(arm, box, start, targets, spans, scene, *, joint_feedback, delta
             f"Slide of {name!r} may hit {side} {body} at {t:.1%} of the stroke")
         issue.details = dict(arm=side, body=body, obstacle=name, path_progress=round(t, 5),
                              clearance_mm=round(clearance, 3), sliding=True)
+        if index is not None:
+            issue.details["part"] = index
         return issue
 
     a, b = np.asarray(start[arm]), np.asarray(start[other])

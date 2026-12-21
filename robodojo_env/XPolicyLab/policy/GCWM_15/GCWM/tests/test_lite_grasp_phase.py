@@ -82,16 +82,12 @@ def test_measured_entry_and_in_place_release_then_repinch(tmp_path):
     assert robot.grasp_check("right", **marks(), grasp=entry["grasp"])["ready"]
     negative = robot.grasp_check("right", aligned=False)
     assert negative["status"] == "needs_view" and not negative["ready"]
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper("right", robot.CLOSE)
-    assert robot.grasp_check("right", **marks(), grasp=entry["grasp"])["ready"]
     assert robot.set_gripper("right", robot.CLOSE).holding
     assert robot._ledger.memory._holds["right"]["cycle"] > first
     assert robot.set_gripper("right", robot.OPEN).opening > .97
     pending = robot.grasp_check("right")
     assert pending["status"] == "awaiting_evidence" and not pending["ready"]
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper("right", robot.CLOSE)
+    assert robot.preview_both(dict(hold=True), dict(gripper=robot.CLOSE))["feasible"]
     assert robot.grasp_check("right", **marks(), grasp=entry["grasp"])["ready"]
 
 
@@ -108,7 +104,7 @@ def test_empty_stop_or_thin_object_does_not_confirm_hold(tmp_path, span):
     assert robot.grasp_check("right", **marks(), grasp=_centred_grasp(robot, "right"))["ready"]
 
 
-def test_fresh_entry_after_empty_push_uses_normal_authorization(tmp_path):
+def test_fresh_entry_after_empty_push_can_close_despite_negative_advice(tmp_path):
     robot, scene, marks = _setup(tmp_path, span=0)
     assert robot.set_gripper("right", robot.CLOSE).holding is None
     assert robot.set_gripper("right", robot.OPEN, gap_mm=52).steps_used
@@ -117,9 +113,6 @@ def test_fresh_entry_after_empty_push_uses_normal_authorization(tmp_path):
     assert robot._ledger.memory._holds["right"]["status"] == "releasing"
     assert robot.grasp_check("right")["ready"]
     assert robot.grasp_check("right", aligned=False)["status"] == "needs_view"
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper("right", robot.CLOSE)
-    assert robot.grasp_check("right", **marks(), grasp=entry["grasp"])["ready"]
     scene.span = opening_for_gap(41)
     assert robot.set_gripper("right", robot.CLOSE).holding
 

@@ -38,13 +38,14 @@ def test_lite_offers_scoped_replayable_grasps_without_authorizing_motion(
     tools, request = _cell(station, tmp_path, monkeypatch, arm)
     before = deepcopy((request, host._scene, env.grip))
     feedback = json.loads(_tool_result_text(tools.execute_tool("python", dict(code=CALL))))
-    assert not tools._globals["initial"]["feasible"]
+    initial = tools._globals["initial"]
+    assert initial["feasible"] and not initial["grasp_verified"] and initial["grasp_warnings"][arm]
     offer = feedback["grasp_candidates"]
     rows = offer["through_simulated_close"]
     assert offer["geometry_only"] and offer["arm"] == arm
     assert 1 <= len(rows) <= 2 and rows[0]["transport_feasible"]
     assert rows[0]["scope"] == "full" and rows[0]["release_checked"] and rows[0]["retreat_checked"]
-    assert not robot._preapproaches
+    assert len(robot._preapproaches) == 1  # Only the actor's own feasible route.
     assert env.step_count == 0 and (request, host._scene, env.grip) == before
     snapshot = robot.memory("part")
     assert "grasp_candidates" not in robot.memory("part", snapshot_id=snapshot["snapshot_id"])
@@ -87,12 +88,12 @@ def test_no_auto_search_on_unsupported_or_resolved_cells(station, tmp_path, monk
         from GCWM.preview_search import PreviewSearch
         monkeypatch.setattr(PreviewSearch, "MAX_CANDIDATES", 1)
     else:
-        robot._lite_mode = False
+        robot._lite_mode = robot._ledger.memory.lite_mode = False
     reply = tools.execute_tool("python", dict(code=code))
     assert "grasp_candidates" not in reply.result and "grasp_candidates" not in robot.memory("part")
     assert ("exception" in reply.result) == (skip == "exception")
     assert "preview_search" not in reply.result and env.step_count == 0
-    assert bool(tools._globals["initial"]["feasible"]) == (skip == "resolved")
+    assert bool(tools._globals["initial"]["feasible"]) == (skip != "standard")
 
 
 def test_partial_offer_keeps_blocked_carry_and_original_contact(station, tmp_path, monkeypatch):

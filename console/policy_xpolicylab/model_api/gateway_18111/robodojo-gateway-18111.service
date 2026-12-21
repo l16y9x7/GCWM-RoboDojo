@@ -1,0 +1,25 @@
+[Unit]
+Description=RoboDojo Highway loopback gateway on 18111
+After=network.target
+
+[Service]
+Type=simple
+User=skylar
+WorkingDirectory=/opt/robodojo-gateway-18111
+ExecStart=/usr/bin/python3 -I -B /opt/robodojo-gateway-18111/gateway.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target
+

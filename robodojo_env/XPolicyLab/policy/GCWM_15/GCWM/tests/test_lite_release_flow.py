@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired, ToolError
+from GCWM._backend import ToolError
 from GCWM.arms import ArmToolkit
 from GCWM.gripper import OVERTRAVEL_MM, STROKE_MM
 from GCWM.hosts import robodojo_kinematics as kin
@@ -111,10 +111,10 @@ def test_lite_small_trial_cleanup_does_not_force_a_tip_remeasurement(
     assert robot.set_gripper("right", robot.OPEN, gap_mm=command_mm).opening == pytest.approx(trial)
     robot.clear_payload("right")
     robot.held_tip("right", clear=True)
-    # A small gap change cannot prove separation or authorize movement.
+    # A small gap change cannot prove separation. The actor can still retreat.
     if trial - start < .03:
         assert "right" not in robot._withdrawals
-        assert not robot.preview_both(**_retreat(robot, .06))["feasible"]
+        assert robot.preview_both(**_retreat(robot, .06))["feasible"]
     before = scene.step_count
     _both_previews(robot, _open(robot), True)
     assert scene.step_count == before
@@ -205,8 +205,8 @@ def test_lite_cleanup_does_not_reuse_an_opening_after_a_new_grasp(placement, arm
     robot.held_tip(arm, clear=True)
     assert arm in robot._slipped_grasps
     start = scene.step_count
-    with pytest.raises(ContactEvidenceRequired):
-        robot.contact_check(arm, "release", step=robot.state().step, edges={})
+    check = robot.contact_check(arm, "release", step=robot.state().step, edges={})
+    assert not check["contact_verified"] and not robot._ledger.motion_pause
     assert scene.step_count == start
 
 
@@ -262,13 +262,12 @@ def test_lite_measured_collapse_is_not_a_trial_release(tmp_path):
     robot, scene = _loss(tmp_path)
     robot.clear_payload("right")
     before = scene.step_count
-    assert not robot.preview_both(**_open(robot))["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("right", robot.OPEN)
+    assert robot.preview_both(**_open(robot))["feasible"]
     assert scene.step_count == before
+    assert robot.set_gripper("right", robot.OPEN).steps_used
 
 
-def test_lite_uncommanded_narrowing_during_retreat_blocks_next_open(
+def test_lite_uncommanded_narrowing_during_retreat_is_advisory(
     world, tmp_path, monkeypatch
 ):
     robot, retreat = _trial(world, tmp_path)
@@ -290,7 +289,7 @@ def test_lite_uncommanded_narrowing_during_retreat_blocks_next_open(
     assert scene.step_count > start
     assert robot.state().right.gripper == pytest.approx(baseline - .10)
     before = scene.step_count
-    assert not robot.preview_both(**_open(robot))["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("right", robot.OPEN)
+    assert "right" in robot._disputed_holds
+    assert robot.preview_both(**_open(robot))["feasible"]
     assert scene.step_count == before
+    assert robot.set_gripper("right", robot.OPEN).steps_used

@@ -65,6 +65,10 @@ def test_lite_dual_turn_still_rejects_unsafe_paths(hazard):
     args = dict(loaded_arms=kin.ARMS, scene=scene)
     preview = tools.preview_both(host, rest, **pair, **args)
     move = tools.move_both(host, rest, **pair, **args)
+    if hazard == "winding":
+        assert preview["feasible"] and move["steps_used"] and move["reached"]
+        assert "Wrist travel" in move["left"]["note"]
+        return
     single = tools.move_pose(host, rest, arm="left", **pair["left"], **args)
     assert not preview["feasible"] and reason in preview["reason"]
     for result in move, single:

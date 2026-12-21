@@ -20,7 +20,7 @@ def test_optional_centering_preserves_original_verdict(station, tmp_path, arm):
     result = tools._globals["j"]
     hint = out["fit_candidate"]
     assert hint["within_tolerance"] and hint["geometry_only"]
-    assert result["geometry_feasible"] and not result["feasible"] and not result["action_allowed"]
+    assert result["feasible"] and result["predicted_reached"] and "action_allowed" not in result
     assert "next_move" not in result and not env.step_count
     assert hint["max_error_mm"] < 1
     np.testing.assert_allclose(hint["next_move"][arm]["xyz"], start + [0, 0, .003], atol=1.e-5)

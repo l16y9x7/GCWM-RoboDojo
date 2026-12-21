@@ -5,7 +5,6 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired
 from GCWM.gripper import opening_for_gap
 from GCWM.hosts import robodojo_kinematics as kin
 
@@ -79,10 +78,11 @@ def test_lite_stationary_open_excludes_motion_and_handoff(placement, change):
     else:
         spec[change] += .5
     move = dict(left=dict(hold=True), right=spec)
-    assert not robot.preview_both(**move)["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.move_both(**move)
+    assert not robot._plain_open("right", spec, move)
+    assert robot.preview_both(**move)["feasible"]
     assert scene.step_count == 0
+    assert robot.move_both(**move).reached
+    assert scene.step_count > 0
 
 
 def test_lite_future_return_to_start_is_not_stationary_open(placement):
@@ -93,22 +93,22 @@ def test_lite_future_return_to_start_is_not_stationary_open(placement):
     first = dict(left=dict(hold=True), right=dict(xyz=np.add(wrist.tcp_pos, [0, 0, .02])))
     back = dict(left=dict(hold=True), right=dict(gripper=robot.OPEN, **_pose(wrist)))
     route = robot.preview_routes([[first, back]])
-    assert route["selected_index"] is None
-    assert route["routes"][0]["failed_segment"] == 1
-    assert route["routes"][0]["release_ready"] is False
+    assert route["selected_index"] == 0 and route["routes"][0]["predicted_reached"]
+    assert not robot._plain_open("right", back["right"], back, live=False)
     assert scene.step_count == 0
 
 
-def test_lite_sized_pregrasp_still_requires_an_entry(placement):
+def test_lite_sized_pregrasp_without_marks_is_advisory(placement):
     robot, scene, _ = placement
     robot._lite_mode = robot._ledger.memory.lite_mode = True
     wrist = robot.state().right
     spec = dict(gripper=robot.OPEN, gap_mm=56, **_pose(wrist))
     move = dict(left=dict(hold=True), right=spec)
-    assert "sized entry" in robot.preview_both(**move)["reason"]
-    assert robot.move_both(**move).blocked
+    plan = robot.preview_both(**move)
+    assert plan["feasible"] and "pad fit" in plan["grasp_warnings"]["right"].lower()
     assert scene.step_count == 0
-    assert robot.state().right == wrist
+    assert robot.move_both(**move).reached and scene.step_count > 0
+    assert robot.state().right.tcp_pos == pytest.approx(wrist.tcp_pos)
 
 
 @pytest.mark.parametrize("pitch", [89.1, -89.1])
@@ -139,9 +139,9 @@ def test_lite_stationary_open_keeps_collision_and_narrowing_guards(placement):
     assert robot.move_both(**move).blocked
     robot.unprotect("wall")
     move["right"]["opening"] = .2
-    assert not robot.preview_both(**move)["feasible"]
-    assert robot.move_both(**move).blocked
+    assert robot.preview_both(**move)["feasible"]
     assert scene.step_count == 0
+    assert robot.move_both(**move).reached and scene.step_count > 0
 
 
 def test_lite_stationary_open_preserves_detected_loss(tmp_path):
@@ -149,7 +149,7 @@ def test_lite_stationary_open_preserves_detected_loss(tmp_path):
     robot.clear_payload("right")
     start = scene.step_count
     move = dict(left=dict(hold=True), right=dict(gripper=robot.OPEN, **_pose(robot.state().right)))
-    assert not robot.preview_both(**move)["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.move_both(**move)
+    assert robot.preview_both(**move)["feasible"]
+    assert "right" in robot._disputed_holds
     assert scene.step_count == start
+    assert robot.move_both(**move).reached and scene.step_count > start

@@ -237,11 +237,10 @@ def test_partial_release_review_then_withdrawal(paired_insert, monkeypatch, revi
         robot.held_tip("right", clear=True)
     robot.clear_payload("right")
     if review == "shift":
-        assert not robot.preview_both(**exit_move)["feasible"]
-        assert not robot.move_both(**exit_move).reached
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-        assert scene.step_count == start
+        assert robot.preview_both(**exit_move)["feasible"]
+        assert not robot._ledger.motion_pause and scene.step_count == start
+        assert robot.move_both(**exit_move).reached
+        assert robot.set_gripper("right", robot.OPEN).steps_used
         return
     assert robot.preview_routes([[exit_move]])["selected_index"] == 0
     if review == "gap_change":
@@ -253,9 +252,10 @@ def test_partial_release_review_then_withdrawal(paired_insert, monkeypatch, revi
         assert robot.state().right.gripper == pytest.approx(.61)
         assert not any(r.summary.get("verified_exits") for r in robot._ledger)
         start = scene.step_count
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-        assert scene.step_count == start
+        assert robot.preview_both(dict(hold=True), dict(gripper=robot.OPEN))["feasible"]
+        scene.step = step
+        robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count > start
         return
     assert robot.move_both(**exit_move).reached
     if review != "open_first":
@@ -315,9 +315,8 @@ def test_unverified_partial_opening_keeps_the_seat_available_for_recovery(world,
         assert robot.move_both(**move).reached
         assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
         return
-    assert "in place" in robot.preview_both(**move)["reason"]
-    assert robot.preview_routes([[move]])["selected_index"] is None
-    assert not robot.move_both(**move).reached
+    assert robot.preview_both(**move)["feasible"]
+    assert robot.preview_routes([[move]])["selected_index"] == 0
     assert scene.step_count == start
     assert _check_insert_contacts(case, "release") == "ready"
     release = dict(left={"hold": True}, right=dict(gripper=robot.OPEN))

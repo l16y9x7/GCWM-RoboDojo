@@ -63,7 +63,7 @@ def checked(tool, row, route=(), problem=None):
     outcome = _category(row)
     info = row.get("grasp_constraints") or {}
     trial = None
-    if (not requirements and outcome == "grasp_depth" and info.get("fingertip_trial")
+    if (not requirements and outcome in ("grasp_depth", "passed") and info.get("fingertip_trial")
             and row.get("release_ready") is not False and row.get("insert_ready") is not False):
         trial = {k: info[k] for k in ("arm", "checked_tcp_xyz", "axis", "entry_gap_mm",
                                       "tip_margin_mm", "error_mm") if k in info}
@@ -88,6 +88,12 @@ def summarize(checks):
         return None
     counts = Counter(c.outcome for c in checks)
     passed = counts.pop("passed", 0)
+    if passed and all(c.fingertip for c in checks if c.outcome == "passed"):
+        trial = max((c.fingertip for c in checks if c.outcome == "passed"),
+                    key=lambda t: t["tip_margin_mm"] - t["error_mm"])
+        return dict(checked=len(checks), passed=passed, failure_counts=dict(counts),
+                    fingertip_trial=trial,
+                    next="Entry and closing sweep clear. Only fingertip contact predicted. Check lift stability.")
     if not counts:
         return None
     report = dict(checked=len(checks), passed=passed, failure_counts=dict(counts))

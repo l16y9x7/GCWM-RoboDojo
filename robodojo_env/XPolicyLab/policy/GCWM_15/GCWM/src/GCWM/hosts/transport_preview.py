@@ -9,6 +9,7 @@ from ..gripper import opening_for_gap
 from . import robodojo_kinematics as kin
 from . import robodojo_tools as tools
 from .layout_geometry import attach_pickup, world_payload
+from .robodojo_scene import box_axes, solids, uses_local_geometry
 
 
 def _validate(stages, arm, occupied):
@@ -45,6 +46,13 @@ def _pick_issue(state, arm, pose, box, opening, grasp=None, *, axes=None):
     limit = np.asarray(box["size"]) / 2 + kin.IK_POS_TOL_M
 
     def outside(points):
+        if "parts" in box:
+            shape = box if axes is None else dict(box, axes=axes)
+            covered = np.zeros(len(points), dtype=bool)
+            for _, frame, (_, half) in solids(shape, padded=False):
+                local = (points - frame[:3, 3]) @ frame[:3, :3]
+                covered |= np.all(np.abs(local) <= half[0] + kin.IK_POS_TOL_M, axis=1)
+            return not covered.all()
         offset = points - box["center"]
         return np.any(abs(offset if axes is None else offset @ axes) > limit)
 
@@ -78,6 +86,14 @@ def _pickup_overlap(name, source, obstacles, hit):
     if other not in obstacles or other == name:
         return ""
     boxes = (source, obstacles[other])
+    if any(map(uses_local_geometry, boxes)):
+        for padded in (False, True):
+            if any(kin._box_gaps(pa, a, pb, b)[0, 0] < -1e-9
+                   for _, pa, a in solids(source, padded=padded)
+                   for _, pb, b in solids(obstacles[other], padded=padded)):
+                mode = "only with padding" if padded else "before padding"
+                return f"Pickup boxes {name!r} and {other!r} overlap {mode}. Verify clearance at pickup. "
+        return ""
     centers = np.array([b["center"] for b in boxes])
     half = np.array([b["size"] for b in boxes]) / 2
 
@@ -96,6 +112,10 @@ def _pickup_overlap(name, source, obstacles, hit):
 def _placed_box(source, load, start_rotation, end_pose):
     rotation = end_pose[:3, :3]
     center = kin.tcp(end_pose) + rotation @ load["offset"]
+    if uses_local_geometry(source):
+        placed = dict(source, center=center.tolist(), axes=(rotation @ start_rotation.T).tolist())
+        placed.pop("yaw_deg", None)
+        return placed
     # Rotate the original world box once. Reboxing the local conservative
     # envelope at every stage would inflate it even at unchanged orientation.
     size = np.abs(rotation @ start_rotation.T) @ source["size"]
@@ -236,6 +256,9 @@ def preview_transport(
 
     def stop(stage, index, reason, **details):
         report.pop("pace_option", None)
+        # A fit warning on a completed segment did not cause this failure.
+        if fit := report.pop("grasp_constraints", None):
+            report["entry_fit"] = fit
         info = details.get("grasp_constraints")
         if info and info["arm"] == arm and stage in ("approach", "close"):
             info["held_span_mm"] = round(float(gap_mm), 3)
@@ -307,6 +330,11 @@ def preview_transport(
             if any(value is not slides.get(key) for key, value in projected._slides.items()):
                 return stop(stage, i, "A sliding object would change the assumed scene.")
             tools._segment_warnings(report, row, f"{stage} {i}")
+            if row.get("grasp_constraints"):
+                info = row["grasp_constraints"]
+                if stage == "approach" and info["arm"] == arm:
+                    info["held_span_mm"] = round(float(gap_mm), 3)
+                report.setdefault("grasp_constraints", info)
             report["approximate"] |= row["approximate"]
             count += row["paired_targets"]
             report["paired_targets"] += row["paired_targets"]
@@ -314,6 +342,13 @@ def preview_transport(
         return True
 
     state = projected.state
+
+    def finger_contact(side, target, route):
+        contact = dict(arm=side, body="gripper", obstacle=target, start=0.)
+        prior = route[-1].get("contact") or {}
+        if prior.get("obstacle") == target and prior.get("arm") == side and "part" in prior:
+            contact["part"] = prior["part"]
+        return contact
 
     def close(side, peer, grasp_pose, entry, span, box, *, axes=None):
         first = side == arm
@@ -330,9 +365,14 @@ def preview_transport(
             if grasp:
                 grasp_bounds(grasp, kin.tcp(grasp_pose), grasp_pose[:3, :3], diagnostics=info)
             info["code"] = code
-            return stop(stage, 0, reason, grasp_constraints=info)
+            if not tools._lite_mode(primitives):
+                return stop(stage, 0, reason, grasp_constraints=info)
+            # The assumed held span is a hypothesis. Preserve the full closing
+            # sweep, actual collision checks and projected payload below.
+            tools._segment_warnings(report, {"grasp_warnings": {side: reason}}, stage)
+            report.setdefault("grasp_constraints", info)
         target = object_name if first or not direct else arm + "_payload"
-        contact = dict(arm=side, body="gripper", obstacle=target, start=0.0)
+        contact = finger_contact(side, target, approach if first else follow["approach"])
         if not check(stage, [{side: {"gripper": 1}, peer: {"hold": True}, "contact": contact}]):
             return False
         # Check the full closing sweep above, then assume contact stops the jaws.
@@ -344,7 +384,7 @@ def preview_transport(
         segment = {side: {"gripper": -1}, peer: {"hold": True}}
         last = carry_end.get("contact") or {}
         if direct and side == arm:
-            segment["contact"] = dict(arm=other, body="gripper", obstacle=arm + "_payload", start=0.)
+            segment["contact"] = finger_contact(other, arm + "_payload", follow["approach"])
         elif last.get("arm") == side and last.get("body") == "payload":
             segment["contact"] = dict(last, start=0.0)
         return check("release" if side == arm else "next_release", [segment])
@@ -353,13 +393,13 @@ def preview_transport(
         load = trial["payloads"][arm]
         # Payload size is in its *own* axes. Rotate from there, never from an
         # axis-aligned envelope re-estimated at the handoff pose.
-        source = dict(size=load["size"], margin=load["margin"])
+        source = {k: load[k] for k in ("size", "margin", "axes", "parts") if k in load}
     else:
         source = trial["obstacles"][object_name]
         if not check("approach", approach):
             return report
         pose = kin.fk(arm, tools._joints(state, arm))
-        if not close(arm, other, pose, approach[-1][arm], opening, source):
+        if not close(arm, other, pose, approach[-1][arm], opening, source, axes=box_axes(source)):
             return report
         attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
         projected._slides.pop(object_name, None)
@@ -410,8 +450,8 @@ def preview_transport(
             projected._holds.pop(arm, None)
     else:
         trial["obstacles"].pop(object_name)
-    load = world_payload(box["center"], source["size"], source["margin"], kin.tcp(at_pick), at_pick[:3, :3])
-    load["axes"] = (at_pick[:3, :3].T @ axes).tolist()
+    load = world_payload(box["center"], source["size"], source["margin"], kin.tcp(at_pick),
+                         at_pick[:3, :3], source=dict(source, axes=axes))
     trial["payloads"][other] = load
     if direct and not check("retreat", retreat):
         return report
@@ -425,8 +465,7 @@ def preview_transport(
         report.update(receiver_transport_checked=True,
                       next="Geometry only. Verify pad sweep, retention and support at handover.")
         if direct:
-            report["transfer_contact"] = dict(
-                arm=other, body="gripper", obstacle=arm + "_payload", start=0.)
+            report["transfer_contact"] = finger_contact(other, arm + "_payload", follow["approach"])
             report["next"] = (
                 "Use transfer_contact on robo.transfer close and release only after checking the "
                 "approach. Verify receiver support before giver release and update the payload arm "

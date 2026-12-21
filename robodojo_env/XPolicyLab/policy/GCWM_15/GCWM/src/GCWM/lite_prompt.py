@@ -22,7 +22,7 @@ First plan or strategy change: send `strategy_memory` alongside `code`.
 Never call just to write a note.
 
 # Plan and remember
-Before motion, register visible objects and goals.
+Track visible objects and goals.
 
 ```python
 import harness, inspect
@@ -78,21 +78,21 @@ xyz=pad midpoint. Degrees: pitch 0 level, 90 down. Yaw 0 along +y, +90 left.
 Down at roll 0, yaw sets closing line from +x. Omit angles to keep orientation.
 Use path='line' near contact.
 
-Protect full extents. Plan both hands through release and retreat.
-Tight carry: preview_transport before grasping.
-Routes and transport phases list paired segments. Right only:
+Plan backward from placement to pickup. Check tight carries and retreat
+via preview_transport. A clear approach can still strand a load.
+Paired route/transport segments, right only:
 `def seg(p, **kw): return dict(left=dict(hold=True), right=p, **kw)`
 Swap for left. Sides take move_to args except arm/contact,
 grip commands or dict(hold=True). Intended segment contact only:
 contact=dict(arm=arm, body=body, obstacle=name, start=fraction).
 body is "gripper" or "payload".
 
-Rank equivalent free-space moves with unchanged grip. Prefer batching to preview_both loops.
-`s=robo.solve_moves(options,execute=True)` runs the first segment
-of the first feasible and predicted_reached in the same cell.
+Batch equivalent free-space moves with unchanged grip. Avoid preview_both loops.
+`s=robo.solve_moves(options,execute=True)` runs segment 1 of the first
+feasible and predicted_reached in the same cell.
 `r=s["motion"]`. If None, inspect s["failure"].
 Chain only while `r.reached and not (r.blocked or r.truncated)`.
-Check object motion. Stop before contact when chaining, on slip or doubt.
+Stop before contact, on slip or doubt. Track the object.
 End the cell when you need new images. Report partial progress and failures."""
 
 SKILLS = """\
@@ -100,18 +100,15 @@ SKILLS = """\
 Combine for the same milestone. Separate goals: move_both with
 `milestones=dict(left=left_id,right=right_id)`.
 
-- Slide on support. Push near side or pull far edge. Keep protected. Check sweep with
-  `s=robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])`. Require
-  `1 in s["passing_shift_indices"]` for that shift and preview_both for the hand.
-  Once touching, use contact=dict(arm=arm, obstacle=name,
-  body="gripper", start=0). Use level path="line", fixed wrist and robo.KEEP.
-  If unsure how it will move, consider a ~20 mm trial. Longer strokes are allowed.
+- Slide on support. Push near or pull far edge. Protect and check sweep:
+  `s=robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])`.
+  `1 in s["passing_shift_indices"]` predicts clearance. preview_both checks hand.
+  On contact: body="gripper", start=0. Level path="line", fixed wrist, robo.KEEP.
+  If unsure, consider a ~20 mm trial. Longer strokes are allowed.
   When present, check motion.slide for travel and rotation.
-- Grasp with bilateral clearance. Final sized approach:
-  grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) with opposing world points.
-  w covers the widest span along closure. e includes centring error per side.
-  Blocked? Try preview_grasps with a measured profile.
-  Check pads straddle at grasp depth, then close in place.
+- Grasp with room on both sides. Optional opposing world points:
+  grasp=dict(contacts=[p,q],width_mm=w,error_mm=e). w covers widest span,
+  e includes centring error per side. Fit warnings are advice. You decide whether to close.
 - Pick with a short test lift. Verify object follows in fresh RGB.
   Replace world box with TCP-local payload.
 - Carry shared loads via move_both and robo.KEEP. Preserve relative hand poses.
@@ -119,15 +116,15 @@ Combine for the same milestone. Separate goals: move_both with
   clear payload, update box. Check stability before retreat.
 - Hold via `robo.hold` while the other hand works.
 - Transfer via `robo.transfer` (open, approach, close, release, withdraw).
-  Inspect after close. Give receiver support evidence at release.
-- Insert axially with `robo.insert`. Register held_tip. After each adjustment
-  rematch each tip to its entrance. For multiple pairs use paired_views={label:V,...}.
-  Follow recovery if blocked. Check load support before release.
+  Inspect receiver support before release.
+- Insert axially with `robo.insert`. For visual correction register held_tip.
+  Match each tip to its entrance via paired_views={label:V,...}.
+  Uncertain fit can still advance. Check support before release.
 - Home via `robo.home` preserves grip commands."""
 
 API_HELP = """\
 # Python API
-Transport/insert previews need feasible and predicted_reached.
+feasible = route available. predicted_reached = within tolerance.
 inspect.getdoc(method). help is disabled."""
 
 # Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
@@ -150,7 +147,7 @@ API_COMMENTS = {
     "back_project": "Pixel to world point.",
     "locate": "Estimate geometry from RGB.",
     "scene": "List guards and loads.",
-    "protect": "Set a world box.",
+    "protect": "World box. Local parts=[dict(center=p,size=d)] preserve gaps.",
     "unprotect": "Remove a world box.",
     "payload": "Set gripper-local load box.",
     "clear_payload": "Remove released load.",
@@ -160,7 +157,7 @@ API_COMMENTS = {
     "solve_moves": "move_both dicts, routes or preview_transport kwargs → selected_index (0-based).",
     "preview_focus": "Label previews.",
     "preview_history": "No args: current focus. target spans milestones.",
-    "preview_layouts": "0 baseline. Shifts from 1. Both move? Set arm='left'/'right'/'both'.",
+    "preview_layouts": "0 baseline. Group IDs in a list. arm='left'/'right'/'both'.",
     "preview_routes": "1–4 routes of 1–4 segments. First pass → selected_index, next_move.",
     "move_both": "Pair moves. dict(hold=True) stays still. KEEP needs xyz.",
     "transfer": "Run one handoff stage.",
@@ -177,7 +174,7 @@ API_COMMENTS = {
                        "profile=dict(center_xyz=p,error_mm=e,radius_mm=r) or size_mm=[depth,width]."
                        " Reuse candidates via preview_transport(**c)."),
     "payload_world": "Attach a world-space box.",
-    "grasp_check": "Check pads. post_close is read-only. Verify by test lift.",
+    "grasp_check": "Optional pad check. post_close is read-only. Verify by test lift.",
     "held_tip": "Register `arm,{c:v[0] for c,v in V.items()},step=s` → status='measured'.",
     "contact_check": ("`arm,'insert',camera=cam,edges=dict(rim=rc),step=s`. "
                       "'release' marks optional. "

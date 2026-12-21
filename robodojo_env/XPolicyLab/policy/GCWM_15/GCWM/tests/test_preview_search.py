@@ -241,6 +241,19 @@ if checks[1]["feasible"]:
     assert "preview_search" not in result and len(backend.moves) == 1
 
 
+def test_lite_repeated_obstacle_does_not_preempt_a_different_move(tmp_path):
+    backend = PreviewBackend()
+    robot = RobodojoOfficialColourRobot(backend)
+    robot._lite_mode = True
+    tools = ArmToolkit(robot, workspace=tmp_path, images="none", feedback="pure")
+    result = tools.execute_tool("python", {"code": f"""
+for i in range(13):
+    robo.preview_both(**{_BLOCKED!r})
+robo.move_both(**{_CLEAR!r})
+"""}).result
+    assert "preview_search" not in result and len(backend.moves) == 1, result
+
+
 def test_stopped_preview_cannot_move_in_finally(station):
     cell, backend = station
     result = cell("""try:

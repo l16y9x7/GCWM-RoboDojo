@@ -73,31 +73,20 @@ def earlier_review(reviews, step):
             )
 
 
-def transfer_note(stage, receiver, step, *, contact_required, inconclusive=False):
+def transfer_note(stage, receiver, step, *, inconclusive=False):
     """Describe a completed stage only, using the current release policy."""
     giver = "right" if receiver == "left" else "left"
     if stage == "close":
-        checks = ["Verify receiver support for release evidence."]
-        if inconclusive:
-            checks.append("Only after visual confirmation set confirmed=True.")
-        if contact_required:
-            checks.append(
-                "Before release check giver contact with "
-                f"robo.contact_check('{giver}','release',step={step},camera='cam_{giver}_wrist',"
-                "edges=marks) or cam_head showing giver TCP. With receiver support verified, "
-                "use the check result c to branch: if c['status']=='ready': robo.transfer(...)."
-            )
-        checks.append(
-            f"For intended receiver contact use arm='{receiver}', "
-            f"body='gripper', obstacle='{giver}_payload', start=0."
-        )
+        caution = "Closure inconclusive. " if inconclusive else ""
         return dict(
             stage="receiver_closed",
             giver=giver,
             receiver=receiver,
             frame_step=step,
             support="unverified",
-            next=" ".join(checks),
+            next=(f"{caution}Check receiver support. To release: robo.transfer('{giver}', 'release'). "
+                  f"For intended receiver contact use arm='{receiver}', body='gripper', "
+                  f"obstacle='{giver}_payload', start=0."),
         )
     if stage == "release":
         return dict(
@@ -110,29 +99,10 @@ def transfer_note(stage, receiver, step, *, contact_required, inconclusive=False
         )
 
 
-def action_note(result, last, *, precision_arms=(), handoff_contact=None, handoff_release=None):
+def action_note(result, last, *, handoff_contact=None, handoff_release=None):
     """Report observed object risk independently of arm pose. Do not grant permissions."""
     motion = result.get("motion") or {}
     frame = motion.get("step")
-    pause = result.get("motion_pause") or {}
-    if (
-        handoff_contact
-        and pause.get("kind") == "contact_evidence_required"
-        and (pause.get("arm"), pause.get("step")) == handoff_contact[:2]
-    ):
-        giver, step = handoff_contact[:2]
-        peer = "left" if giver == "right" else "right"
-        return dict(
-            stage="handoff_release",
-            giver=giver,
-            receiver=peer,
-            frame_step=step,
-            next=f"Use a current view showing the {giver} giver TCP and contact "
-            f"(cam_{giver}_wrist or cam_head). The {peer} receiver's support "
-            "is separate release evidence. Once visually supported, "
-            "retry on check status=='ready'. "
-            f"For intended contact use {peer} gripper vs {giver}_payload from start=0.",
-        )
     changed = last.summary.get("grasp_changes", {}) if last else {}
     # Earlier observations retain their source step in lift_observation.
     # A later move (including release) may have changed the grasp already.
@@ -178,7 +148,6 @@ def action_note(result, last, *, precision_arms=(), handoff_contact=None, handof
                 stage,
                 receiver,
                 frame,
-                contact_required=giver in precision_arms,
                 inconclusive=stage == "close" and marker[3],
             )
     slide = motion.get("slide")

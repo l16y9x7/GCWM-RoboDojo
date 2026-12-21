@@ -5,7 +5,6 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired
 
 from .test_insertion_preview import _pose, _register
 from .test_release_preview import _open
@@ -29,14 +28,12 @@ def test_departed_seat_does_not_mask_changed_insert_plan(world, tmp_path):
     step = robot.state().step
     start = scene.step_count
     release = robot.preview_both(**_open(robot))
-    assert not release["feasible"] and "left the seated position" in release["reason"]
+    assert release["feasible"]
     assert "recovery" not in release
 
     robot.insert(**args, total_depth_m=.022, preview=True)
     _witness_insert(robot, {"edge": entry})
     assert robot.insert(**args, depth=.022, preview=True)["feasible"]
-    # Synthetic image mark at the unchanged endpoint, independent of the agent's calls.
-    pixel = np.rint(robot.project(entry))
     robot._backend.toolkit.state.on_delivery([dict(step=step, images={"cam_head": None})])()
     events = []
 
@@ -48,33 +45,11 @@ def test_departed_seat_does_not_mask_changed_insert_plan(world, tmp_path):
     robot._ledger.set_context(cell=1)
     result = robot.insert(**args, total_depth_m=.023, preview=True)
     assert robot._ledger.motion_pause is None
-    assert result["geometry_feasible"] and not result["insert_ready"]
-    assert result["action_allowed"] is False
-    assert not result["feasible"] and not result["predicted_reached"]
-    assert "depth 22 to 23 mm" in result["reason"] and "release" not in result["reason"]
-    recovery = result["recovery"]
-    assert recovery["action"] == "contact_check" and recovery["purpose"] == "insert"
-    assert recovery["arm"] == "right" and recovery["step"] == step
-    assert recovery["previous_total_depth_m"] == .022 and recovery["new_total_depth_m"] == .023
-    assert len(events) == 1
-    for key in ("feasible", "predicted_reached", "geometry_feasible", "insert_ready",
-                "action_allowed", "reason", "recovery"):
-        assert events[0][key] == result[key]
-    with pytest.raises(ContactEvidenceRequired) as refusal:
-        robot.insert(**args, depth=.023)
-    assert str(refusal.value) == result["reason"]
-    assert refusal.value.recovery == recovery and refusal.value.action_allowed is False
-    pause = robot._ledger.motion_pause
-    assert pause["action"] == "insert" and pause["action_allowed"] is False
-    assert pause["reason"] == result["reason"] and pause["recovery"] == recovery
+    assert result["feasible"] and result["predicted_reached"]
+    assert len(events) == 1 and events[0]["feasible"]
+    assert not {"action_allowed", "recovery", "insert_ready"}.intersection(result)
     assert scene.step_count == start
-
-    robot._ledger.set_context(cell=2)
-    fresh = robot.contact_check("right", "insert", step=step,
-                                camera="cam_head", edges={"edge": pixel})
-    assert fresh["status"] == "ready"
-    assert robot.insert(**args, total_depth_m=.023, preview=True)["feasible"]
-    assert not robot.preview_both(**_open(robot))["feasible"]
+    assert robot.preview_both(**_open(robot))["feasible"]
     assert robot.insert(**args, depth=.023)["reached"]
 
 
@@ -85,10 +60,8 @@ def test_insert_missing_first_witness_has_no_previous_depth(world, tmp_path):
     check = robot.insert(**_args(entry), total_depth_m=.012, preview=True)
     move = _pose(tcp - [0, 0, .018])
     for result in (check, robot.preview_both(**move), robot.preview_routes([[move]])["routes"][0]):
-        assert result["action_allowed"] is False
-        assert result["recovery"] == check["recovery"]
-        assert result["recovery"]["new_total_depth_m"] == .012
-        assert "previous_total_depth_m" not in result["recovery"]
+        assert "action_allowed" not in result and "recovery" not in result
+        assert result["feasible"] and result["predicted_reached"]
     assert scene.step_count == start
     _witness_insert(robot, {"edge": entry})
     assert robot.insert(entry, [0, 0, -1], .012, tip_offset=[0, 0, -.01], preview=True)["feasible"]

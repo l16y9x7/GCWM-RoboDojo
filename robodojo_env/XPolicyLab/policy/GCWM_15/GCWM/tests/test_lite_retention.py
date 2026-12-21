@@ -4,17 +4,19 @@ import pytest
 
 from GCWM._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
 from GCWM.arms import ArmToolkit
-from GCWM.gripper import OVERTRAVEL_MM, STROKE_MM
+from GCWM.gripper import OFFICIAL_CLOSED_OFFSET_MM, OFFICIAL_CLOSED_SCALE_MM, OVERTRAVEL_MM, STROKE_MM
 from GCWM.hosts import robodojo_native as native
 from GCWM.hosts import robodojo_tools as tools
+from GCWM.openai_runtime import _tool_result_text
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
+from GCWM.scene_memory import SceneMemory
 
 from .test_empty_recovery import LossScene
 from .test_retention_watch import _carry, _rgb
 from .test_robodojo_colour import Segmenter
 
 
-def _loss(tmp_path, arm="right", *, gap_mm=0, delivered=True):
+def _before_loss(tmp_path, arm="right", *, gap_mm=0):
     scene = LossScene([])
     scene.arm = arm
     host = native.NativeToolkit(scene, Segmenter(scene), tmp_path)
@@ -37,6 +39,11 @@ def _loss(tmp_path, arm="right", *, gap_mm=0, delivered=True):
     robot.payload(arm, [.03, .03, .02])
     robot._precision_release_arms.add(arm)
     scene.span = (OVERTRAVEL_MM + gap_mm) / STROKE_MM
+    return robot, scene
+
+
+def _loss(tmp_path, arm="right", *, gap_mm=0, delivered=True):
+    robot, scene = _before_loss(tmp_path, arm, gap_mm=gap_mm)
     toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     paused = toolkit.execute_tool("python", {"code": "robo.wait(3)"}).result
     feedback = paused["scene_memory"]["updates"]
@@ -49,8 +56,58 @@ def _loss(tmp_path, arm="right", *, gap_mm=0, delivered=True):
     assert effect["status"] == ("contradicted" if gap_mm == 0 else "uncertain")
     step = robot.state().step
     if delivered:
-        host.state.on_delivery([dict(step=step, images={"cam_head": None})])()
+        robot._backend._capture.on_delivery([dict(step=step, images={"cam_head": None})])()
     return robot, scene
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("tool", ["python", "finish"])
+def test_lite_drop_interrupts_once_and_returns_control(tmp_path, arm, tool):
+    robot, scene = _before_loss(tmp_path, arm)
+    toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step", feedback="pure")
+    before = scene.step_count
+    args = ({"code": f"robo.wait(12)\nprint('continued')\nrobo.set_gripper('{arm}', robo.OPEN)"}
+            if tool == "python" else {"status": "success", "summary": "done"})
+    reply = toolkit.execute_tool(tool, args)
+    reason = f"suspected drop: {arm}"
+    assert reply.result["motion_pause"]["reason"] == reason
+    assert reply.result["motion_pause"]["step"] == robot.state().step
+    assert scene.step_count == before + 2
+    assert "continued" not in reply.result.get("stdout", "")
+    assert toolkit.finish is None
+    assert arm in robot._ledger.memory._holds
+    wire = _tool_result_text(reply, lite=True)
+    assert wire.count(reason) == 1 and "decision" not in reply.result
+    assert "separate_from" not in wire and "clear_payload" not in wire
+    assert reply.result["motion"]["grasp_alerts"][arm]["kind"] == "gap_collapse"
+    assert "motion_pause" not in toolkit.execute_tool("python", {"code": "robo.wait(2)"}).result
+    assert scene.step_count == before + 4
+    resume = toolkit.execute_tool("python", {"code": f"robo.set_gripper('{arm}', robo.OPEN)"})
+    assert "motion_pause" not in resume.result and scene.grip[arm] > .97
+
+
+@pytest.mark.parametrize("shift,stop", [("sustained", True), ("transient", False), ("none", False)])
+def test_lite_wrist_drop_requires_sustained_displacement_without_joint_feedback(shift, stop):
+    pytest.importorskip("cv2")
+    original, displaced = _rgb(), _rgb(10, 0)
+
+    def frame(step):
+        if (shift == "sustained" and step >= 4) or (shift == "transient" and step == 4):
+            return displaced
+        return original
+
+    prim = _carry(measured=False, image=frame, loss=1 if shift == "none" else None)
+    prim._scene_memory = SceneMemory()
+    prim._scene_memory.lite_mode = True
+    opening = (18 - OFFICIAL_CLOSED_OFFSET_MM) / OFFICIAL_CLOSED_SCALE_MM
+    prim.env.grip["right"] = prim.env.block["right"] = opening
+    result = tools.wait(prim, 12, loaded_arms=["right"])
+    if stop:
+        assert result["steps_used"] == 8 and result["reason"] == "suspected drop: right"
+        assert result["grasp_alerts"]["right"]["kind"] == "visual_shift"
+        assert tools.wait(prim, 12, loaded_arms=["right"]) == dict(steps_used=12, truncated=False)
+    else:
+        assert result == dict(steps_used=12, truncated=False)
 
 
 def _separated(robot, arm="right", item="item", **kwargs):
@@ -73,8 +130,7 @@ def test_lite_measured_loss_and_current_separation_allow_recovery(tmp_path, arm,
         robot.clear_payload(arm)
     assert arm not in robot._precision_release_arms
     assert robot.set_gripper(arm, robot.OPEN).opening > .97
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper(arm, robot.CLOSE)
+    assert not robot.set_gripper(arm, robot.CLOSE).blocked
 
 
 @pytest.mark.parametrize("case", [
@@ -109,9 +165,13 @@ def test_lite_loss_recovery_never_uses_an_unconfirmed_empty_hand(tmp_path, case)
             assert report["recovery"] == "uncertain"
     robot.clear_payload("right")
     before = scene.step_count
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("right", robot.OPEN)
-    assert scene.step_count == before
+    if case == "full_policy":
+        with pytest.raises(ContactEvidenceRequired):
+            robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == before
+    else:
+        assert robot.set_gripper("right", robot.OPEN).opening > .97
+        assert scene.step_count > before
 
 
 def test_recovered_hand_still_checks_collision_before_opening(tmp_path):
@@ -148,8 +208,7 @@ def test_lite_loss_survives_settling_until_fresh_separation(tmp_path, arm, clear
     assert arm not in robot._precision_release_arms
     robot.wait(1)
     assert robot.set_gripper(arm, robot.OPEN).opening > .97
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper(arm, robot.CLOSE)
+    assert not robot.set_gripper(arm, robot.CLOSE).blocked
 
 
 def test_repeated_separation_cannot_clear_a_new_payload(tmp_path):
@@ -214,11 +273,11 @@ def test_lite_delayed_loss_does_not_skip_intervening_evidence(tmp_path, case):
         robot.protect("other", robot.state().right.tcp_pos, [.08] * 3)
         with pytest.raises(ToolError, match="other"):
             robot.set_gripper("right", robot.OPEN)
+        assert scene.step_count == before
     else:
         assert result["recovery"] == "uncertain"
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-    assert scene.step_count == before
+        assert robot.set_gripper("right", robot.OPEN).opening > .97
+        assert scene.step_count > before
 
 
 @pytest.mark.parametrize("shifts,alarm", [

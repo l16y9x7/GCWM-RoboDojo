@@ -286,12 +286,15 @@ def _trial(robot, plan, search):
 
 
 def _complete(robot, plan, check, profile, search):
-    from .transport_search import alternatives
+    from .transport_search import alternatives, placement_rank
 
     if not search.remaining():
         return
     proposals = alternatives(robot, plan, check, profile)
+    best = best_rank = None
     for _ in range(3):
+        if not search.remaining():
+            break
         start = time.monotonic()
         proposal = next(proposals, None)
         search.seconds += time.monotonic() - start
@@ -304,11 +307,23 @@ def _complete(robot, plan, check, profile, search):
         if (result["feasible"] and result["predicted_reached"]
                 and [s["stage"] for s in result["stages"]] ==
                 ["approach", "close", "carry", "release", "retreat"]):
+            # Compare projected centers against the original goal. A shifted
+            # waypoint that tracks perfectly may still miss that goal.
+            goal = np.array(conditions["proposed_center_m"], dtype=float)
+            goal[:2] -= np.asarray(conditions["delta_xy_mm"]) / 1000
+            error = round(math.dist(goal, result["predicted_box"]["center"]) * 1000, 2)
+            rank = placement_rank(error, result["paired_targets"])
+            if best_rank is not None and rank >= best_rank:
+                continue
+            best_rank = rank
             info = dict(requires=conditions, paired_targets=result["paired_targets"],
-                        predicted_box=result["predicted_box"], support_verified=False)
+                        predicted_box=result["predicted_box"], center_error_mm=error, support_verified=False)
             if result.get("grasp_warnings"):
                 info["warnings"] = result["grasp_warnings"]
-            return dict(plan=option, **info)
+            best = dict(plan=option, **info)
+            if error <= kin.IK_POS_TOL_M * 1000 and not any(conditions["delta_xy_mm"]):
+                break
+    return best
 
 
 def _publish(memory, report, paths, option):

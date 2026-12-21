@@ -51,7 +51,7 @@ def test_lite_contact_guide_is_advisory_and_deduplicated_on_delivery(tmp_path, a
     assert not _guides(again)
     assert robot._backend._capture.delivered_endpoint_cameras(robot.state().step) == {"cam_head"}
     assert robot._contact_evidence.get((arm, "insert")) is None
-    assert not robot.insert(**args, preview=True)["feasible"]
+    assert robot.insert(**args, preview=True)["feasible"]
     assert robot._backend.env_steps() == before
 
 
@@ -69,7 +69,7 @@ def test_lite_guide_when_preview_first_reveals_a_conflicting_mark(tmp_path):
     tools._globals["move"] = args
     code = f"print({mark}['status'], robo.insert(**move, preview=True)['feasible'])"
     reply = tools.execute_tool("python", {"code": code})
-    assert reply.result["stdout"].strip() == "ready False", reply.result
+    assert reply.result["stdout"].strip() == "ready True", reply.result
     assert "nearest stop ray" in reply.result["contact_diagnostic"]
     assert len(_guides(reply)) == 1 and "motion_pause" not in reply.result
 

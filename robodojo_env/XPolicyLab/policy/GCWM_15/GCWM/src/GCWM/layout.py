@@ -76,7 +76,7 @@ def layout_pickup(pickup, support, scene, steps, last_n, arm):
         raise ValueError("Use pickup=dict(name=part, xyz=grasp_tcp, held_span_mm=held_width)")
     width = held_width_mm(held_span_mm=pickup.get("held_span_mm"), gap_mm=pickup.get("gap_mm"))
     name = pickup["name"]
-    if not isinstance(name, str) or name == support or name not in scene["obstacles"]:
+    if not isinstance(name, str) or name in ([support] if isinstance(support, str) else support) or name not in scene["obstacles"]:
         raise ValueError("Protect the pickup object separately from the support first")
     if len(steps) <= last_n:
         raise ValueError("Put a fixed pickup exit before the last_n destination segments")
@@ -111,7 +111,8 @@ def layout_report(support, result, scene, fixed_segments, pickup=None):
     """Expose useful hypotheses separately from the current executable geometry."""
     layouts = [dict(**geometry, route=path) for geometry, path in
                zip(result["layout_geometry"], result["routes"], strict=True)]
-    obstacles = [name for name in scene["obstacles"] if name != support]
+    members = {support} if isinstance(support, str) else set(support)
+    obstacles = [name for name in scene["obstacles"] if name not in members]
     payloads = list(scene["payloads"])
     coverage = dict(other_obstacles=obstacles, payload_arms=payloads, fixed_segments=fixed_segments)
     if pickup:

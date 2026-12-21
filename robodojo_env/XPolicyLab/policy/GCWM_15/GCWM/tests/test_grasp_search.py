@@ -156,7 +156,11 @@ def test_repeated_stalled_entry_offers_one_optional_search_hint(station, reset):
     def has_hint():
         return "preview_grasps" in str(mem.notice())
 
-    robot.preview_transport(**plan)
+    # A poor fit alone is advisory. A blocked approach still merits alternatives.
+    preview = robot.preview_transport(**plan)
+    assert preview["feasible"] and preview["grasp_warnings"]["right"]
+    robot.protect("stand", [.26, -.14, .81], [.012, .025, .045])
+    assert not robot.preview_transport(**plan)["feasible"]
     assert not has_hint()
     robot.preview_transport(**plan)
     assert has_hint() and not env.step_count
@@ -166,6 +170,7 @@ def test_repeated_stalled_entry_offers_one_optional_search_hint(station, reset):
         robot.protect("stand", [-.24, .16, .8], [.02] * 3)
     elif reset == "success":
         mark["width_mm"] = 40
+        robot.unprotect("stand")
         assert robot.preview_transport(**plan)["feasible"]
     else:
         mem.begin_cell()

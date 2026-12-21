@@ -395,7 +395,7 @@ def _path_travel(arm, q, ways):
     return arc, distance
 
 
-def _plans(arm, q, target, path, start_joints, *, limits, loaded, turn):
+def _plans(arm, q, target, path, start_joints, *, limits, loaded, turn, lite_mode=False):
     """Yield the preferred path, then other admissible loaded branches on demand.
 
     In particular, either wrist limit can approximate a requested rotation.
@@ -444,6 +444,10 @@ def _plans(arm, q, target, path, start_joints, *, limits, loaded, turn):
         # A directly requested half turn is legitimate. Only stop a winding
         # path that carries a load beyond a half turn AND adds a quarter turn.
         if arc > 180. + ARRIVE_DEG and arc - turn > 90.:
+            if lite_mode:
+                # Keep the least desirable IK branch as a last resort.
+                ranked.append((float("inf"), (ways, route[1], None, f"Wrist travel {arc:.0f} deg.")))
+                continue
             reason = (f"loaded wrist would rotate {arc:.1f} deg for a {turn:.1f} deg change. "
                       "Change the approach or support the load and regrasp.")
             refusal = ([], "joint", reason, None)
@@ -690,6 +694,7 @@ def _settle_progress(interval, contact, origin, state, target):
 
 def _path_issue(primitives, start, target, spans, **checks):
     """Use the observation's feedback contract for every path and live recheck."""
+    checks["lite_mode"] = _lite_mode(primitives)
     obs = primitives._last_obs
     measured = measured_joints(obs)
     if measured:
@@ -721,7 +726,12 @@ def _path_issue(primitives, start, target, spans, **checks):
                 spans[arm][0] == spans[arm][1] or (held and spans[arm][1] == held[1])):
             continue
         prior = dict(scene, obstacles={**scene["obstacles"], **boxes})
-        alternate = kin.pair_path_issue(start, target, spans, joint_feedback=measured, **dict(checks, scene=prior))
+        trial = dict(checks, scene=prior, contact_binding=None)
+        permit = trial.get("contact") or {}
+        if "part" in permit and permit["obstacle"] in boxes:
+            # Old and new component numbers need not identify the same surface.
+            trial["contact"] = None
+        alternate = kin.pair_path_issue(start, target, spans, joint_feedback=measured, **trial)
         hit = getattr(alternate, "details", {})
         if hit.get("obstacle") in boxes and hit.get("arm") == arm:
             issue = kin.SceneConflict(f"{alternate} Reduced bounds after a collision. "
@@ -733,12 +743,12 @@ def _path_issue(primitives, start, target, spans, **checks):
     return None
 
 
-def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.)):
+def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.), binding=None):
     """Check the commanded segment, including retained support and jaw targets."""
     actual = {a: _joints(state, a) for a in ARMS}
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
     return _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
-                       progress=progress)
+                       progress=progress, contact_binding=binding)
 
 
 def _path_replacements(fallbacks):
@@ -751,9 +761,10 @@ def _path_replacements(fallbacks):
                 yield dict(zip(arms, choices, strict=True))
 
 
-def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact):
+def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact, binding=None):
     """Only replace paths and details after a full synchronized sweep passes."""
     def sweep(candidate):
+        touched = {}
         targets = [
             {a: path[min(i, len(path) - 1)] for a, path in candidate.items()}
             for i in range(max(map(len, candidate.values())))
@@ -762,10 +773,12 @@ def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene,
         for i, target in enumerate(targets):
             primitives._check_cancelled()
             issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
-                                progress=_segment(i, len(targets)))
+                                progress=_segment(i, len(targets)), contact_binding=touched)
             if issue:
                 return targets, (issue, f"planned step {i + 1}: ")
             previous = target
+        if binding is not None:
+            binding.update(touched)
         return targets, None
 
     targets, block = sweep(paths)
@@ -889,8 +902,13 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         blocked = (out["steps_used"] > 0 or bool(collision)) and not out["truncated"]
         return {**out, "blocked": blocked, "reason": str(reason), **collision}
 
-    if lateral > tolerance:
+    lite = _lite_mode(primitives)
+    if lateral > tolerance and not lite:
         return stop("Align the tip and verify orientation outside the entrance first")
+    if travel <= 0 and lite:
+        # Never reverse an explicitly inward stroke that is already complete.
+        within = lateral <= tolerance and abs(travel) <= tolerance
+        return dict(out, feasible=True, predicted_reached=within, reached=within, planned_steps=0)
     if travel <= 0:
         return stop("Estimated tip is already at or past the requested depth")
     depth_tol = min(tolerance, depth / 2, travel / 2)
@@ -904,22 +922,24 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
     previous = {a: _joints(state, a) for a in ARMS}
     plan = []
     last_depth = initial_depth
+    binding = {}
     for i, q in enumerate(path):
         primitives._check_cancelled()
         target = {**start, arm: q}
         issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
-                            progress=_segment(i, len(path)))
+                            progress=_segment(i, len(path)), contact_binding=binding)
         if issue:
             return stop(issue)
         tip, progress, lateral = measure(q)
-        if lateral > tolerance or progress > depth + tolerance or progress < last_depth - depth_tol:
+        if not lite and (lateral > tolerance or progress > depth + tolerance or progress < last_depth - depth_tol):
             return stop("Planned tip would leave the insertion corridor")
         plan.append((target, tip))
         last_depth = progress
         previous = target
-    if not plan or abs(last_depth - depth) > depth_tol:
+    if not plan or (not lite and abs(last_depth - depth) > depth_tol):
         return stop("IK cannot reach the requested depth within tolerance")
-    out.update(feasible=True, predicted_reached=True, planned_steps=len(plan),
+    out.update(feasible=True, predicted_reached=lateral <= tolerance and abs(last_depth - depth) <= depth_tol,
+               planned_steps=len(plan),
                target_xyz=goal[:3, 3].tolist())
     if preview:
         warning = kin.deeper_finger_overlap(
@@ -946,7 +966,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
             actual = {a: _joints(state, a) for a in ARMS}
             spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
             window = _settle_progress(_segment(index - 1, len(plan)), contact, origin, state, target)
-            issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact, progress=window)
+            issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
+                                progress=window, contact_binding=binding)
             if issue:
                 return stop(issue)
             if origin is None:
@@ -958,17 +979,18 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
                        lateral_error=lateral, truncated=_spent(status))
             if not out["truncated"] and (reason := _retention_issue(watch, state, out["steps_used"])):
                 return {**stop(reason), "grasp_alerts": watch.alerts}
-            if lateral > tolerance or progress > depth + tolerance:
+            if not lite and (lateral > tolerance or progress > depth + tolerance):
                 return stop("Estimated tip left the insertion corridor")
             if np.linalg.norm(tip - expected) <= tolerance and (
-                index < len(plan) or abs(progress - depth) <= depth_tol
+                lite or index < len(plan) or abs(progress - depth) <= depth_tol
             ):
                 break
             if out["truncated"]:
                 return stop("episode ended")
         else:
             return stop("Tip tracking stalled. Inspect contact before continuing")
-    return {**out, "reached": True}
+    reached = lateral <= tolerance and abs(progress - depth) <= depth_tol
+    return {**out, "reached": reached}
 
 
 def _arrival(arm, q, goal, limits):
@@ -1020,13 +1042,18 @@ def _carry_watch(primitives, state, loads, grips=None, *, exclude=(), gap_only=(
 
 
 def _retention_issue(watch, state, steps):
-    return watch.check({a: _opening(state, a, default=math.nan) for a in watch.refs}, steps)
+    reason = watch.check({a: _opening(state, a, default=math.nan) for a in watch.refs}, steps)
+    if reason and _lite_mode(watch.primitives):
+        return "suspected drop: " + ", ".join(watch.alerts)
+    return reason
 
 
 def _entry_review(source, state, arm, final_q, command, grasp, approach, *, lite_mode, diagnostics=None):
     """Evaluate the achievable endpoint and narrowest available gap on entry."""
     if grasp is None and approach is None:
         return None, None
+    if lite_mode and command == 0.:
+        return None, "Closure starts with the move. Pad fit at contact is unknown."
     pose = kin.fk(arm, final_q)
     gap = min(_opening(state, arm), _keep(source, state, arm) if command is None else command)
     phase, reference = ("entry", grasp) if grasp is not None else approach
@@ -1167,6 +1194,7 @@ def move_pose(
     loaded_arms=(),
     grasp=None,
     _entry_refusal=None,
+    _entry_warning=None,
     _approach_grasp=None,
 ) -> dict[str, Any]:
     """Move one arm's grasp point to ``xyz`` and an orientation: the tool behind ``move_to``.
@@ -1215,7 +1243,7 @@ def move_pose(
                 **_collision(issue, supports_contact=True)}
 
     _, miss = _predict(arm, final_q, goal, limits)
-    if miss:
+    if miss and not _lite_mode(primitives):
         return {**refused(miss), "path": None, "ik_error": miss, "predicted_reached": False}
 
     def commands():
@@ -1223,6 +1251,7 @@ def move_pose(
                 for a in ARMS}
 
     stroke = None
+    binding = {}
 
     def check(way, i, origin=None):
         joints = _joint_targets(primitives, state, acting=(arm,))
@@ -1233,7 +1262,7 @@ def move_pose(
             if issue := stroke.live_issue(observed, joints, current, scene):
                 return issue
         window = _settle_progress(_segment(i, len(ways)), contact, origin, state, joints)
-        return _observed_issue(primitives, state, joints, commands(), scene, contact, window)
+        return _observed_issue(primitives, state, joints, commands(), scene, contact, window, binding)
 
     guarded = _needs_sweep(state, scene, contact)
     if guarded:
@@ -1242,7 +1271,7 @@ def move_pose(
         paths[arm] = ways
         details = {arm: result}
         spans = {a: (_opening(state, a), command) for a, command in commands().items()}
-        targets, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact)
+        targets, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact, binding)
         if block:
             return refused(*block)
         ways, result = paths[arm], details[arm]
@@ -1256,8 +1285,9 @@ def move_pose(
         return refused(_entry_refusal)
     issue, warning = _entry_review(primitives, state, arm, final_q, grip, grasp, _approach_grasp,
                                    lite_mode=_lite_mode(primitives))
-    if issue:
+    if issue and not _lite_mode(primitives):
         return refused(issue)
+    warning = issue or warning or _entry_warning
     watch = _carry_watch(primitives, state, loads, {arm: grip})
     final_origin = None
     for i, way in enumerate(ways):
@@ -1341,10 +1371,10 @@ def _prepare_move(
     else:
         plans = _plans(
             arm, q, target, path, start_joints, limits=limits, loaded=loaded or both_loaded,
-            turn=turn,
+            turn=turn, lite_mode=lite_mode,
         )
         ways, taken, why, note = next(plans)
-        if ways and not preserves_approach(ways):
+        if ways and not lite_mode and not preserves_approach(ways):
             why = "the path would change the requested approach orientation; try a different pre-approach"
     if why is not None:
         if defer_ik and why.startswith("out of reach"):
@@ -1397,7 +1427,7 @@ def _prepare_move(
 
     if fallbacks is not None and loaded:
         fallbacks[arm] = (prepared(route, mode, message) for route, mode, error, message in plans
-                          if not error and preserves_approach(route))
+                          if not error and (lite_mode or preserves_approach(route)))
     timed, detail = prepared(ways, taken, note)
     return timed, target, grip, detail
 
@@ -1454,12 +1484,13 @@ def grip(
     steps = 0
     status: dict[str, Any] = {}
     last = before
+    binding = {}
     watch = _carry_watch(primitives, state, _loads(primitives, scene, loaded_arms), exclude={arm})
     for _ in range(GRIP_MAX_ACTIONS):
         primitives._check_cancelled()
         if _needs_sweep(state, scene, contact):
             targets = {a: command if a == arm else _keep(primitives, state, a) for a in ARMS}
-            issue = _observed_issue(primitives, state, joints, targets, scene, contact)
+            issue = _observed_issue(primitives, state, joints, targets, scene, contact, (0., 1.), binding)
             if issue:
                 return dict(arm=arm, opening=last, blocked=True, reason=str(issue),
                             error=str(issue), steps_used=steps,
@@ -1476,8 +1507,7 @@ def grip(
         last = now
         if _spent(status):
             break
-    return _grip_result(state, arm, command, before, steps, status,
-                        measured_joints(primitives._last_obs))
+    return _grip_result(state, arm, command, before, steps, status, measured_joints(primitives._last_obs))
 
 
 def _grip_result(state, arm, command, before, steps, status, joint_feedback):
@@ -1734,7 +1764,7 @@ def _pickup_exit(primitives, state, start_joints, pose, pickup, loaded_arms):
     """Solve a fixed transport start once, without fabricating a loaded path from home."""
     arm = pickup["arm"]
     if (arm in loaded_arms or arm in getattr(primitives, "_holds", {})
-            or arm in getattr(primitives, "_uncertain_grips", {})):
+            or (not _lite_mode(primitives) and arm in getattr(primitives, "_uncertain_grips", {}))):
         raise ValueError("Cannot assume a new pickup on an occupied or unconfirmed arm")
     primitives._check_cancelled()
     current = _joints(state, arm)
@@ -1780,7 +1810,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
     geometry = []
     pickup = (layout or {}).get("pickup")
     if layout is not None:
-        from .layout_geometry import head_resolution, shifted_scene
+        from .layout_geometry import head_resolution, shifted_scene, support_envelope
 
         if len(layout["shifts_xy"]) != len(candidates):
             raise ValueError("Each layout needs one route")
@@ -1792,12 +1822,12 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
         if layout is not None:
             support, delta = layout["support"], layout["shifts_xy"][i]
             origin_scene = scene
-            prior = getattr(primitives, "_slides", {}).get(support)
+            prior = getattr(primitives, "_slides", {}).get(support) if isinstance(support, str) else None
             if prior and prior.unanchored and not pickup and len(route) == 1:
                 origin_scene = slide_guard.layout_origin(
                     scene, prior, route[0], state, _loads(primitives, scene, loaded_arms))
             local_scene, sweep = shifted_scene(origin_scene, support, delta)
-            box = local_scene["obstacles"][support]
+            box = support_envelope(local_scene, support)
             geometry.append(dict(shift_xy=delta, center=box["center"], sweep=sweep,
                                  head=head_resolution(box)))
             if i == 0 and origin_scene is not scene:
@@ -1820,9 +1850,13 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 if any(segment[arm].get("gripper") == 1 or
                        (arm in loaded and segment[arm].get("gripper") == -1)
                        for arm in ARMS):
-                    summary.update(feasible=False, predicted_reached=False, failed_segment=index,
-                                   reason="End the route at grasp or release; observe support before continuing.")
-                    break
+                    if not _lite_mode(primitives):
+                        summary.update(feasible=False, predicted_reached=False, failed_segment=index,
+                                       reason="End the route at grasp or release; observe support before continuing.")
+                        break
+                    # Project hand commands only. The real payload and support
+                    # are observed separately when the actor executes each leg.
+                    summary["geometry_only"] = True
             obstacle = (segment.get("contact") or {}).get("obstacle")
             previous_slide = projected._slides.get(obstacle)
             if pickup and index == 0:
@@ -1849,6 +1883,8 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 arm = segment["contact"]["arm"]
                 endpoints.append((_joints(projected.state, arm), _opening(projected.state, arm)))
             _segment_warnings(summary, result, f"segment {index}")
+            if result.get("grasp_constraints"):
+                summary.setdefault("grasp_constraints", result["grasp_constraints"])
             if "transfer_check" in result:
                 summary["transfer_check"] = result["transfer_check"]
             summary["paired_targets"] += result["paired_targets"]
@@ -1877,7 +1913,11 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
           projection=None, loaded_arms=(), advisory=False, candidate_giver=None):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
-    close_at_target = receiver if stage == "approach" else None
+    # In Lite the receiver can still change its grip or pose after approach.
+    # Check the commanded sweep now and the closing sweep at actual closure.
+    # Optional pitch suggestions must still prove the proposed closure.
+    check_close = not _lite_mode(primitives) or (preview and advisory)
+    close_at_target = receiver if stage == "approach" and check_close else None
     state = projection.state if projection is not None else _obs(primitives)["state"]
     specs = {"left": left, "right": right}
     start = {a: _joints(state, a) for a in ARMS}
@@ -1904,6 +1944,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             args = dict(spec)
             args.pop("grasp", None)
             args.pop("_entry_refusal", None)
+            args.pop("_entry_warning", None)
             args.pop("_approach_grasp", None)
             limits[a] = _move_tolerances(args.pop("position_tol_mm", MOVE_TOL_MM),
                                          args.pop("angle_tol_deg", MOVE_TOL_DEG))
@@ -1938,8 +1979,11 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 for a in ARMS}
 
     planned_spans = spans(state)
+    binding = {}
     targets, block = _checked_segment(
-        primitives, start, paths, details, fallbacks, planned_spans, scene, contact)
+        primitives, start, paths, details, fallbacks, planned_spans, scene, contact, binding)
+    if binding:
+        contact = {**contact, **binding}
     stroke, issue = slide_guard.prepare(primitives, grip_state, scene, contact, specs,
                                         loads, start, targets, planned_spans)
     if issue and not block:
@@ -1968,6 +2012,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     # Both sides, including gripper-only commands, wait for every pose to pass.
     errors, misses = {}, []
     warnings = {a: spec["_entry_warning"] for a, spec in specs.items() if "_entry_warning" in spec}
+    fit = None
     for a, goal in goals.items():
         errors[a], miss = _predict(a, targets[-1][a], goal, limits[a])
         if miss:
@@ -1977,17 +2022,21 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                                        specs[a].get("_approach_grasp"), lite_mode=_lite_mode(primitives),
                                        diagnostics=info)
         if issue:
-            result = refused(issue, f"{a} grasp: ")
             if info:
                 if ("tip_margin_mm" in info and not misses and not handoff and a not in loads
                         and a not in getattr(grip_state, "_uncertain_grips", {})
                         and _tip_trial(primitives, a, specs, targets[-1], planned_spans, scene, contact)):
                     info["fingertip_trial"] = (
-                        "Entry and closing sweep clear. If stable entry is blocked, re-preview "
-                        "grasp=dict(..., fingertip=True). Visually confirm both pads via grasp_check "
-                        "before closing, then test lift.")
-                result["grasp_constraints"] = dict(arm=a, **info)
-            return result
+                        "Entry and closing sweep clear. Fingertip trial possible. "
+                        "Check both pads and object following on a short test lift.")
+                fit = fit or dict(arm=a, **info)
+            if not _lite_mode(primitives):
+                result = refused(issue, f"{a} grasp: ")
+                if fit:
+                    result["grasp_constraints"] = fit
+                return result
+            # Keep the FK and collision verdict independent of grasp quality.
+            warning = issue
         if warning:
             warnings[a] = warning
     if not misses:
@@ -2016,6 +2065,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 pass
         if warnings:
             result["grasp_warnings"] = warnings
+        if fit and not misses:
+            result["grasp_constraints"] = fit
         if stroke and stroke.advice and not misses:
             result["slide_advice"] = stroke.advice
         if paces := {a: d["pace"] for a, d in details.items() if "pace" in d}:
@@ -2044,7 +2095,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
             elif contact:
                 slide_guard.clear_departed(projection, scene, contact, targets[-1], planned_spans)
         return result
-    if misses:
+    if misses and not _lite_mode(primitives):
         return {**refused(" | ".join(misses)), "predicted_reached": False}
 
     status: dict[str, Any] = {}
@@ -2061,7 +2112,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
         window = _settle_progress(_segment(index, len(targets)), contact, origin, state, target)
-        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact, progress=window)
+        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
+                            progress=window, contact_binding=binding)
         if stroke and not issue:
             issue = stroke.live_issue(actual, target, spans(state), scene)
         if issue:
@@ -2390,7 +2442,6 @@ def object_geometry(points: np.ndarray) -> dict[str, Any] | None:
     low = float(pts[:, 2].min())
     standing = pts[pts[:, 2] > low + FOOT_M] if top - low > FOOT_MIN_HEIGHT_M else pts
     heading, length, width, mid = _footprint(np.vstack([standing[:, :2], _far_side(pts)]))
-    across_heading = (heading + 180.0) % 180.0 - 90.0
     return {
         "center_xyz": [
             round(float(mid[0]), 4),
@@ -2402,8 +2453,6 @@ def object_geometry(points: np.ndarray) -> dict[str, Any] | None:
         "length_m": round(length, 4),
         "width_m": round(width, 4),
         "long_axis_deg": round(heading, 1),
-        # pointing straight down, this yaw closes the fingers across the narrow side
-        "grasp_yaw": round(across_heading, 1),
         "points": int(len(pts)),
     }
 
@@ -2580,21 +2629,16 @@ def _measure_in_colour(
             # gripper read as a column down to the table) would spoil every later one
             _heights(primitives)[key] = (float(res["height_m"]), str(res["kind"]), res["match"])
         if rough:
-            seen["guess"] = (
-                "the cameras agree only roughly: its height may be centimetres off "
-                "(locate it again from above before a grasp)"
-            )
+            seen["guess"] = "the cameras agree only roughly: its height may be centimetres off"
     elif res.get("remembered"):
         seen["guess"] = "its height as measured before"
     else:
-        seen["guess"] = (
-            "one camera sees it: its height is a guess (locate it again from above before a grasp)"
-        )
+        seen["guess"] = "one camera sees it: its height is a guess"
     points = np.asarray(res["points"], dtype=np.float64)
     _demo_event(
         primitives,
         "object_geometry",
-        f"从 {len(points)} 个表面点计算中心、顶部和抓取朝向",
+        f"从 {len(points)} 个表面点计算中心、顶部和轮廓长轴方向",
         "running",
     )
     geometry = object_geometry(points)
@@ -2604,7 +2648,7 @@ def _measure_in_colour(
             "object_geometry",
             (
                 f"center_xyz={geometry['center_xyz']}，top_z={geometry['top_z']:.3f} m，"
-                f"grasp_yaw={geometry['grasp_yaw']:.1f}°"
+                f"long_axis_deg={geometry['long_axis_deg']:.1f}°"
             ),
             "done",
         )

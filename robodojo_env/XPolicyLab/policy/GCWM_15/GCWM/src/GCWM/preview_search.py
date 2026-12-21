@@ -69,7 +69,8 @@ class PreviewSearch:
     MAX_SECONDS = 45.0
     MAX_SAME_BLOCKER = 12
 
-    def __init__(self):
+    def __init__(self, *, lite_mode=False):
+        self.lite_mode = lite_mode
         self.checked = 0
         self.diagnostics = []
         self.seconds = 0.0
@@ -157,7 +158,9 @@ class PreviewSearch:
         if self.stopped:
             raise PreviewSearchStopped()
         blockers = self.layout_blockers if layout else self.blockers
-        if max(blockers.values(), default=0) >= self.MAX_SAME_BLOCKER:
+        # A frequent obstacle does not make the caller's next route infeasible.
+        # Keep bounding speculative work via remaining() and the per-cell budget.
+        if not self.lite_mode and max(blockers.values(), default=0) >= self.MAX_SAME_BLOCKER:
             reason = "repeated_collision"
         elif self.checked + count > self.MAX_CANDIDATES:
             reason = "candidate_limit"

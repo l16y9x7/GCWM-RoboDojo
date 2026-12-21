@@ -6,6 +6,7 @@ import numpy as np
 
 from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
+from .robodojo_scene import box_axes, solids, uses_local_geometry, world_size
 
 _EPS_M = 1e-12  # Keep touching padded boxes in contact after floating-point translation.
 
@@ -31,42 +32,93 @@ def _intersects(start, delta, half, obstacle):
     return True
 
 
-def shifted_scene(scene, support, delta_xy):
-    """Copy the scene, translate one registered box in metres and check its straight sweep.
+def _swept_overlap(box, delta, obstacle, *, allow_departure=False):
+    if not uses_local_geometry(box) and not uses_local_geometry(obstacle):
+        if not _intersects(box["center"], delta, _half(box), obstacle):
+            return False
+        if not allow_departure:
+            return True
+    fixed = solids(obstacle)
+    for _, pose, body in solids(box):
+        for _, target, shape in fixed:
+            enter, leave = kin.translation_interval(pose, body, target, shape, delta, epsilon=_EPS_M)
+            if enter[0, 0] <= 1. and leave[0, 0] >= 0.:
+                if allow_departure and enter[0, 0] <= 0.:
+                    end = pose.copy()
+                    end[:3, 3] += delta
+                    if kin.clears_padding(pose, body, box["margin"], target, shape,
+                                          obstacle["margin"], end=end):
+                        continue
+                return True
+    return False
+
+
+def support_envelope(scene, support):
+    """Approximate view scale and center only. Never fill the gaps in a collision scene."""
+    if isinstance(support, str):
+        return scene["obstacles"][support]
+    boxes = [scene["obstacles"][name] for name in support]
+    half = np.array([world_size(b) for b in boxes]) / 2
+    centers = np.array([b["center"] for b in boxes])
+    low, high = (centers - half).min(axis=0), (centers + half).max(axis=0)
+    return dict(center=((low + high) / 2).tolist(), size=(high - low).tolist())
+
+
+def shifted_scene(scene, support, delta_xy, *, allow_departure=False):
+    """Copy the scene, translate a rigid set of registered boxes and check its straight sweep.
 
     Only registered static obstacles and table edges are checked. The baseline also
     reports initial overlaps. Neither this sweep nor a clear layout proves a robot
     can move the support, maintain contact or avoid unmodelled objects.
     """
-    if not isinstance(support, str) or support not in scene.get("obstacles", {}):
+    names = support if isinstance(support, list) else [support]
+    if not names or any(not isinstance(n, str) or n not in scene.get("obstacles", {}) for n in names):
         raise ValueError(f"unknown protected support {support!r}")
     trial = deepcopy(scene)
     obstacles = trial["obstacles"]
-    box = obstacles[support]
     dx, dy = delta_xy
     delta = np.array([dx, dy, 0.], dtype=float)
-    start = np.asarray(box["center"], dtype=float)
-    end = start + delta
-    half = _half(box)
-    obstacles[support] = dict(box, center=end.tolist())
-    # A convex tabletop contains the entire translation if it contains both footprints.
+    moving = {name: obstacles[name] for name in names}
     blockers = []
-    for axis, (low, high) in enumerate((kin.TABLE_X, kin.TABLE_Y)):
-        if (min(start[axis], end[axis]) - half[axis] < low - _EPS_M
-                or max(start[axis], end[axis]) + half[axis] > high + _EPS_M):
+    for box in moving.values():
+        if _leaves_table(box, delta, allow_departure) and "table_edge" not in blockers:
             blockers.append("table_edge")
-            break
     for name, other in obstacles.items():
-        if name != support and _intersects(start, delta, half, other):
+        if name not in moving and any(_swept_overlap(box, delta, other, allow_departure=allow_departure)
+                                      for box in moving.values()):
             blockers.append(name)
+    for name, box in moving.items():
+        obstacles[name] = dict(box, center=np.add(box["center"], delta).tolist())
     return trial, dict(clear=not blockers, blockers=blockers)
 
 
-def world_payload(center, size, margin, tcp, rotation):
-    """Fix all eight world-box corners in the gripper frame at this pose."""
-    axes = rotation.T
-    return dict(offset=(axes @ np.subtract(center, tcp)).tolist(),
-                axes=axes.tolist(), size=list(size), margin=margin)
+def _leaves_table(box, delta, allow_departure=False):
+    # A convex tabletop contains the entire translation if it contains both footprints.
+    for _, pose, (_, half) in solids(box):
+        origin = pose[:3, 3]
+        tip = origin + delta
+        projection = np.abs(pose[:3, :3])
+        span = projection @ half[0]
+        raw = projection @ (half[0] - box["margin"])
+        for i, (low, high) in enumerate((kin.TABLE_X, kin.TABLE_Y)):
+            if min(origin[i], tip[i]) - span[i] < low - _EPS_M:
+                if not (allow_departure and delta[i] >= 0. and origin[i] - raw[i] >= low - _EPS_M):
+                    return True
+            if max(origin[i], tip[i]) + span[i] > high + _EPS_M:
+                if not (allow_departure and delta[i] <= 0. and origin[i] + raw[i] <= high + _EPS_M):
+                    return True
+    return False
+
+
+def world_payload(center, size, margin, tcp, rotation, *, source=None):
+    """Transform the object frame once. Components stay in that frame on every handoff."""
+    source = source or {}
+    axes = rotation.T @ box_axes(source)
+    payload = dict(offset=(rotation.T @ np.subtract(center, tcp)).tolist(),
+                   axes=axes.tolist(), size=list(size), margin=margin)
+    if "parts" in source:
+        payload["parts"] = deepcopy(source["parts"])
+    return payload
 
 
 def attach_pickup(trial, pickup, rotation):
@@ -76,7 +128,7 @@ def attach_pickup(trial, pickup, rotation):
         raise ValueError("The pickup arm already has a payload")
     source = trial["obstacles"].pop(pickup["name"])
     trial["payloads"][arm] = world_payload(
-        source["center"], source["size"], source["margin"], pickup["xyz"], rotation,
+        source["center"], source["size"], source["margin"], pickup["xyz"], rotation, source=source,
     )
 
 
@@ -87,7 +139,7 @@ def head_resolution(box):
     """
     view = sight.head_view()
     top = np.asarray(box["center"], dtype=float).copy()
-    top[2] += box["size"][2] / 2
+    top[2] += world_size(box)[2] / 2
     dx, dy = np.eye(3)[:2] * .005
     unavailable = dict(in_frame=False, px_per_cm=[None, None])
     if not np.isfinite(top).all() or top[2] >= view.pos[2]:

@@ -173,6 +173,21 @@ def test_staging_preview_cannot_skip_to_next_approach(station):
     assert env.step_count == 0
 
 
+@pytest.mark.parametrize("arm", ["right", "left"])
+def test_lite_transport_history_does_not_reserve_hand_or_replace_payload(station, arm):
+    robot, _, env = station
+    robot._lite_mode = True
+    plan = _plan(robot, arm)
+    robot._precision_release_arms.add(arm)
+    robot._slipped_grasps.add(arm)
+    assert robot.preview_transport(**plan)["predicted_reached"]
+    assert arm in robot._loaded_arms()
+    robot.payload(arm, [.04] * 3)
+    with pytest.raises(ToolError, match="occupied"):
+        robot.preview_transport(**plan)
+    assert env.step_count == 0
+
+
 def test_transport_rejects_floating_pickup_and_occupied_arms(station):
     robot, _, env = station
     plan = _plan(robot)

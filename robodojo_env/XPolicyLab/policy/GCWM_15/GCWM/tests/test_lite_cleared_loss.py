@@ -2,7 +2,7 @@
 
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
+from GCWM._backend import ToolError
 from GCWM.arms import ArmToolkit
 from GCWM.evidence import MilestoneRecorder
 from GCWM.gripper import OVERTRAVEL_MM, STROKE_MM
@@ -89,8 +89,7 @@ def test_corroborated_controller_drop_clears_only_this_pickup(tmp_path, arm, cas
     assert robot._ledger.memory._facts["operation/" + arm]["status"] == "lost"
     assert arm not in robot._loaded_arms()
     assert robot.set_gripper(arm, robot.OPEN).opening > .97
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper(arm, robot.CLOSE)
+    assert robot.set_gripper(arm, robot.CLOSE).steps_used
 
 
 @pytest.mark.parametrize("case", [
@@ -100,8 +99,11 @@ def test_corroborated_controller_drop_clears_only_this_pickup(tmp_path, arm, cas
 def test_rejected_milestone_does_not_discard_unresolved_load(tmp_path, case):
     robot = _drop(tmp_path, "left", case)
     assert "left" in robot._ledger.memory._holds
-    with pytest.raises(ContactEvidenceRequired):
-        robot.set_gripper("left", robot.OPEN)
+    if case == "overlap":
+        with pytest.raises(ToolError, match="item"):
+            robot.set_gripper("left", robot.OPEN)
+    else:
+        assert robot.set_gripper("left", robot.OPEN).opening > .97
 
 
 def test_cleared_drop_preserves_opening_collision_checks(tmp_path):

@@ -80,7 +80,7 @@ def test_angles_are_the_convention_the_robot_reports():
         assert gripper_angles(kin.quat_wxyz(rot)) == pytest.approx((pitch, yaw, roll), abs=1e-4)
     down = kin.orientation(90, 30, 0)
     assert down[:, 0] == pytest.approx((0, 0, -1), abs=1e-9)  # pointing straight down
-    # the fingers close along the line at ``yaw`` from +x: grasp_yaw is that line
+    # The fingers close along the line at ``yaw`` from +x.
     assert abs(down[:, 1] @ (math.cos(math.radians(30)), math.sin(math.radians(30)), 0)) == (
         pytest.approx(1.0)
     )
@@ -1064,7 +1064,7 @@ def test_the_geometry_of_a_turned_block():
     assert obj["length_m"] == pytest.approx(0.10, abs=0.01)
     assert obj["width_m"] == pytest.approx(0.04, abs=0.01)
     assert obj["long_axis_deg"] == pytest.approx(30, abs=2)
-    assert obj["grasp_yaw"] == pytest.approx(-60, abs=2)  # the fingers close across it
+    assert "grasp_yaw" not in obj
     flat, flat_mask = _overhead((0.1, -0.1), 0.10, 0.04, 0.001, 0.0)
     assert tools.object_geometry(_points(flat, flat_mask)) is None  # too little above the table
 
@@ -1160,10 +1160,9 @@ def _located(shapes, mask=None):
 def test_the_geometry_has_the_faces_of_a_cube_the_head_camera_sees_from_the_side(x, y, yaw):
     # Off the camera's axis two side faces are in view.  Their pixels all fall on two edges of
     # the footprint, and the principal axis of the pixels is then the cube's diagonal, so an
-    # estimate that follows that axis returns a grasp_yaw about 45 degrees off the faces.
-    # The fingers have to close across two faces.
+    # estimate that follows that axis would put the long side 45 degrees off the faces.
     obj = _located([{"center": (x, y), "size": (0.035, 0.035, 0.035), "yaw": yaw}])
-    off_a_face = (obj["grasp_yaw"] - yaw) % 90.0
+    off_a_face = (obj["long_axis_deg"] - yaw) % 90.0
     assert min(off_a_face, 90.0 - off_a_face) <= 3.0
     assert obj["center_xyz"][:2] == pytest.approx((x, y), abs=0.003)
     assert obj["length_m"] == pytest.approx(0.035, abs=0.003)
@@ -1174,7 +1173,7 @@ def test_the_geometry_has_the_faces_of_a_cube_the_head_camera_sees_from_the_side
 def test_the_geometry_of_a_long_box_the_head_camera_sees_from_the_side():
     obj = _located([{"center": (0.25, -0.1), "size": (0.10, 0.04, 0.05), "yaw": 30.0}])
     assert obj["long_axis_deg"] == pytest.approx(30, abs=2)
-    assert obj["grasp_yaw"] == pytest.approx(-60, abs=2)
+    assert "grasp_yaw" not in obj
     assert obj["length_m"] == pytest.approx(0.10, abs=0.004)
     assert obj["width_m"] == pytest.approx(0.04, abs=0.004)
     assert obj["center_xyz"][:2] == pytest.approx((0.25, -0.1), abs=0.003)

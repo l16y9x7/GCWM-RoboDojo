@@ -3,7 +3,6 @@
 import numpy as np
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired
 
 from . import test_robodojo_colour as colour
 from .test_insertion_preview import _register
@@ -89,18 +88,17 @@ def test_lite_failed_candidate_does_not_replace_entry_or_consume_marks(world, tm
     _witness_insert(robot, {"edge": entry})
     original = robot._insert_corridors["right"]
     plan = dict(target=entry, direction=[0, 0, -1], tip_offset=[0, 0, -.01], depth=.012)
-    other = dict(plan, target=entry + [0, 0, .001])
+    other = dict(plan, depth=1.5)
     result = robot.insert(**other, preview=True)
-    assert result["geometry_feasible"] and not result["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.insert(**other)
+    assert not result["feasible"] and result["reason"]
+    assert robot.insert(**other)["steps_used"] == 0
     assert scene.step_count == start
     assert robot._insert_corridors["right"] is original
     assert robot.insert(**plan, preview=True)["feasible"]
     assert robot.insert(**plan)["reached"]
 
 
-def test_lite_draft_clear_keeps_physical_guard_and_requires_new_entry(world, tmp_path):
+def test_lite_draft_clear_keeps_explicit_entry_available(world, tmp_path):
     robot, step, a, _ = _tips(world, tmp_path)
     tip = robot.held_tip("right", a, step=step)
     entry = np.asarray(tip["xyz"]) - [0, 0, .01]
@@ -110,12 +108,9 @@ def test_lite_draft_clear_keeps_physical_guard_and_requires_new_entry(world, tmp
     original = robot._insert_corridors["right"]
     assert robot.held_tip("right", clear=True)["scope"] == "draft"
     assert robot._insert_corridors["right"] is original
-    assert not robot.insert(**plan, preview=True)["feasible"]
-    with pytest.raises(ContactEvidenceRequired):
-        robot.insert(**plan)
-    assert robot.state().step == step
-    _witness_insert(robot, {"edge": entry})
     assert robot.insert(**plan, preview=True)["feasible"]
+    assert robot.state().step == step
+    assert robot.insert(**plan)["steps_used"]
 
 
 def test_repeated_insert_solve_rechecks_contact_and_collision(tmp_path, monkeypatch):
@@ -126,12 +121,12 @@ def test_repeated_insert_solve_rechecks_contact_and_collision(tmp_path, monkeypa
     tools, args, wrong = _setup(tmp_path, preview_first=False)
     robot = tools.robo
     first = robot.insert(**args, preview=True)
-    assert not first["feasible"] and not first.get("kinematics_reused")
+    assert first["feasible"] and not first.get("kinematics_reused")
     bad = tools.execute_tool("python", {"code": wrong})
     assert "Same pixels" not in str(bad.result)
     again = tools.execute_tool("python", {"code": wrong.replace("stop", "rim")})
     assert "Same pixels" in str(again.result)
-    assert not robot.insert(**args, preview=True)["feasible"]
+    assert robot.insert(**args, preview=True)["feasible"]
     correct = _cell(robot, "right", "insert", args["target"])
     tools.execute_tool("python", {"code": correct})
     ok = robot.insert(**args, preview=True)
@@ -143,7 +138,7 @@ def test_repeated_insert_solve_rechecks_contact_and_collision(tmp_path, monkeypa
         assert not blocked["feasible"] and "new obstacle" in blocked["reason"]
     robot.wait(1)
     fresh = robot.insert(**args, preview=True)
-    assert not fresh.get("kinematics_reused") and not fresh["feasible"]
+    assert not fresh.get("kinematics_reused") and fresh["feasible"]
 
 
 def test_gap_new_error_bound_is_not_a_new_observation(world, tmp_path):

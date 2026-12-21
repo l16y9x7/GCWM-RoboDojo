@@ -1,11 +1,11 @@
-"""Opt-in shallow entry is a hypothesis. It never authorizes a squeeze."""
+"""Shallow entry is a hypothesis. Quality advice does not override collision safety."""
 
 from copy import deepcopy
 
 import numpy as np
 import pytest
 
-from GCWM._backend import GraspEvidenceRequired
+from GCWM._backend import ToolError
 from GCWM.arms import ArmToolkit
 from GCWM.grasp_geometry import assess_grasp, normalize_grasp
 from GCWM.hosts import robodojo_tools as tools
@@ -33,20 +33,22 @@ def _entry(robot, arm, depth=.0075, *, opt_in=False):
 def test_previews_offer_only_a_checked_fingertip_trial(station, arm, tmp_path):
     robot, _, env = station
     leg = _entry(robot, arm)
-    blocked = robot.preview_both(**leg)
-    info = blocked["grasp_constraints"]
-    assert not blocked["feasible"] and "fingertip=True" in info["fingertip_trial"]
+    preview = robot.preview_both(**leg)
+    info = preview["grasp_constraints"]
+    assert preview["feasible"] and "depth" in preview["grasp_warnings"][arm]
+    assert "closing sweep clear" in info["fingertip_trial"]
     assert info["tip_margin_mm"] == pytest.approx(2.5, abs=.5)
-    check = checked("preview_both", blocked)
+    check = checked("preview_both", preview)
     assert summarize([check])["fingertip_trial"]["arm"] == arm
-    result = robot.solve_moves([leg, leg], execute=True)
-    assert result["motion"] is None and result["checked"] == 1
+    result = robot.solve_moves([leg, leg])
+    assert result["checked"] == 1 and result["preview"]["grasp_warnings"][arm]
     stable = deepcopy(leg)
     for point in stable[arm]["grasp"]["contacts"]:
         point[2] += .0075
     result = robot.solve_moves([leg, stable])
-    assert result["selected_index"] == 1
-    assert "fingertip_trial" not in summarize([check, checked("move", result["preview"])])
+    assert result["selected_index"] == 0
+    result = robot.solve_moves([stable, leg])
+    assert "fingertip_trial" not in (summarize([check, checked("move", result["preview"])]) or {})
     toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
     code = f"print(robo.preview_both(**{leg})['feasible'])"
     feedback = toolkit.execute_tool("python", dict(code=code)).result
@@ -63,7 +65,7 @@ def test_fingertip_trial_needs_current_pad_evidence(station, arm):
     assert getattr(robot.move_both(**leg), arm).reached
     step = env.step_count
     assert step and not robot.grasp_check(arm)["ready"]
-    with pytest.raises(GraspEvidenceRequired):
+    with pytest.raises(ToolError, match="intersect"):
         robot.set_gripper(arm, robot.CLOSE)
     assert env.step_count == step
     robot._ledger.set_context(cell=3)
@@ -86,9 +88,9 @@ def test_fingertip_cannot_borrow_prior_measured_authorization(station):
     for point in shallow["contacts"]:
         point[2] -= .0075
     assert not robot.grasp_check("right", grasp=shallow)["ready"]
-    with pytest.raises(GraspEvidenceRequired):
-        robot.set_gripper("right", robot.CLOSE)
-    assert env.step_count == step
+    # A negative review is distinct from the actor's choice to close.
+    assert robot.set_gripper("right", robot.CLOSE, contact=stable["contact"]).steps_used
+    assert env.step_count > step
 
 
 def test_blocked_closing_sweep_gets_no_fingertip_offer(station, monkeypatch):
@@ -105,7 +107,7 @@ def test_blocked_closing_sweep_gets_no_fingertip_offer(station, monkeypatch):
     result = robot.preview_both(**leg)
     assert "tip_margin_mm" in result["grasp_constraints"]
     assert "fingertip_trial" not in result["grasp_constraints"]
-    assert not result["feasible"] and not env.step_count
+    assert result["feasible"] and not env.step_count  # Approach only.
 
 
 @pytest.mark.parametrize("depth,far,off,error,span,gap,lite", [

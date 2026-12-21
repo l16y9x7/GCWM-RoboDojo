@@ -25,11 +25,70 @@ def _vector(value, key):
     return v.tolist()
 
 
-def _box(size, margin):
+def _yaw(value):
+    angle = float(value)
+    if not math.isfinite(angle):
+        raise ValueError("yaw_deg must be finite")
+    return angle
+
+
+def uses_local_geometry(box):
+    """True if a single solid, world-aligned box would change the collision shape."""
+    return "parts" in box or "yaw_deg" in box or "axes" in box
+
+
+def box_axes(box):
+    """Columns are the box axes in its parent frame (world for an obstacle)."""
+    if "axes" in box:
+        return np.asarray(box["axes"], dtype=float)
+    angle = math.radians(box.get("yaw_deg", 0.))
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+
+
+def world_size(box):
+    """Unpadded full lengths of the outer world AABB, never the contact shape."""
+    return np.abs(box_axes(box)) @ box["size"]
+
+
+def solids(box, *, padded=True):
+    """Return physical boxes only. A composite's outer bound is empty between parts."""
+    margin = box.get("margin", 0.) if padded else 0.
+    center = np.asarray(box["center"])
+    axes = box_axes(box)
+    result = []
+    for index, piece in enumerate(box.get("parts") or [box]):
+        pose = np.eye(4)
+        if piece is box:
+            pose[:3, :3], pose[:3, 3] = axes, center
+            index = None
+        else:
+            pose[:3, :3] = axes @ box_axes(piece)
+            pose[:3, 3] = center + axes @ piece["center"]
+        half = np.array([piece["size"]]) / 2 + margin
+        result.append((index, pose, (np.zeros((1, 3)), half)))
+    return tuple(result)
+
+
+def _box(size, margin, *, parts=None):
     margin = float(margin)
     if not math.isfinite(margin) or margin < 0:
         raise ValueError("margin must be finite and non-negative")
-    return dict(size=_vector(size, "size"), margin=margin)
+    box = dict(size=_vector(size, "size"), margin=margin)
+    if parts is not None:
+        if not isinstance(parts, (list, tuple)) or not parts:
+            raise ValueError("parts must be a non-empty list of local boxes")
+        box["parts"] = []
+        for i, spec in enumerate(parts):
+            if not isinstance(spec, dict) or set(spec) - {"yaw_deg"} != {"center", "size"}:
+                raise ValueError(f"parts[{i}] needs local center, size and optional yaw_deg")
+            piece = dict(center=_vector(spec["center"], "center"), size=_vector(spec["size"], "size"))
+            if yaw := _yaw(spec.get("yaw_deg", 0.)):
+                piece["yaw_deg"] = yaw
+            if np.any(np.abs(piece["center"]) + world_size(piece) / 2 > np.asarray(size, float) / 2 + 1e-9):
+                raise ValueError(f"parts[{i}] extends outside the parent size")
+            box["parts"].append(piece)
+    return box
 
 
 def payload_axes(value):
@@ -58,8 +117,11 @@ def update_scene(scene, op, **kwargs):
         if name in ("table", "left_payload", "right_payload"):
             raise ValueError(f"{name!r} is a reserved obstacle name")
         center = _vector(kwargs.pop("center", None), "center")
+        yaw = _yaw(kwargs.pop("yaw_deg", 0.))
         kwargs.setdefault("margin", .01)
         obstacles[name] = dict(center=center, **_box(**kwargs))
+        if yaw:
+            obstacles[name]["yaw_deg"] = yaw
     elif op == "payload":
         arm = _arm(kwargs.pop("arm", None))
         offset = _vector(kwargs.pop("offset", [0, 0, 0]), "offset")
@@ -84,7 +146,7 @@ def validate_contact(scene, contact):
     """A single motion may touch one named object with one specific body."""
     if contact is None:
         return None
-    if not isinstance(contact, dict) or set(contact) != {"arm", "body", "obstacle", "start"}:
+    if not isinstance(contact, dict) or set(contact) - {"part"} != {"arm", "body", "obstacle", "start"}:
         raise ValueError("contact requires arm, body, obstacle and start")
     arm, body = _arm(contact["arm"]), contact["body"]
     name = _name(contact["obstacle"])
@@ -106,4 +168,12 @@ def validate_contact(scene, contact):
     start = float(contact["start"])
     if not 0 <= start <= 1:
         raise ValueError("contact start must be a fraction in [0, 1]")
-    return dict(arm=arm, body=body, obstacle=name, start=start)
+    result = dict(arm=arm, body=body, obstacle=name, start=start)
+    if "part" in contact:
+        target = (scene["payloads"][giver] if name in ("left_payload", "right_payload")
+                  else (scene or {}).get("obstacles", {}).get(name, {}))
+        part = contact["part"]
+        if type(part) is not int or not 0 <= part < len(target.get("parts", ())):
+            raise ValueError("contact part must index a component of the named obstacle, starting at 0")
+        result["part"] = part
+    return result

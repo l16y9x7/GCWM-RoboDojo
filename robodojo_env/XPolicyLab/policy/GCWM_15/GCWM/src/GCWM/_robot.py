@@ -45,7 +45,12 @@ def motion_command(method):
         if not preview:
             self._ledger.require_motion_allowed()
         try:
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+            # Finish skill bookkeeping (including removal of stale support)
+            # before yielding control. Do not run the rest of a success path.
+            if self._ledger.drop_interrupted:
+                raise MotionPaused()
+            return result
         except VisualEvidenceRequired as exc:
             previous_pause = self._ledger.motion_pause
             self._ledger.pause_motion(method.__name__, str(exc), exc.step, evidence_arm=exc.arm,
@@ -409,8 +414,9 @@ class RobotBase:
             except Exception as exc:
                 # The action already ran. A bookkeeping failure must not suggest a retry.
                 record.summary["recording_error"] = type(exc).__name__
-                self._ledger.pause_motion(tool, "Action returned but progress logging failed. Inspect before continuing.",
-                                          record.summary.get("step"))
+                if not self._ledger.memory.lite_mode:
+                    self._ledger.pause_motion(tool, "Action returned but progress logging failed. Inspect before continuing.",
+                                              record.summary.get("step"))
         return result
 
 

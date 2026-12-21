@@ -249,7 +249,8 @@ def test_negative_report_for_secondary_goal_does_not_invent_a_switch(graph):
         "harness.Verify().check(1,ok=False,evidence='gap uncertain')",
     ],
 )
-def test_lite_runtime_keeps_the_actual_report_when_actor_changes_goal(episode, report):
+@pytest.mark.parametrize("recover", [False, True])
+def test_lite_runtime_keeps_the_actual_report_when_actor_changes_goal(episode, report, recover):
     import harness.events
 
     log = episode.robot._ledger
@@ -259,8 +260,10 @@ def test_lite_runtime_keeps_the_actual_report_when_actor_changes_goal(episode, r
     episode.plan.add_milestone(target="place rod", refs=["O1"])
     episode.plan.add_milestone(target="lift tray", refs=["O2"])
     episode.plan.set_next(1)
-    res = episode.run(f"import harness\np=harness.Plan()\n{report}\np.set_next(2)")
+    command = "\nrobo.move_to([.2, 0., .9],arm='right')" if recover else ""
+    res = episode.run(f"import harness\np=harness.Plan()\n{report}\np.set_next(2){command}")
+    assert res.ok and "motion_pause" not in res.result, res.result
     updates = res.result["scene_memory"]["updates"]
     (info,) = [u for u in updates if "return_when" in u]
     assert info["reported_issue"] == "gap uncertain" and info["deferred"] == 1
-    assert episode.actions == [] and log.memory.active_goal == 2
+    assert episode.actions == (["move_pose"] if recover else []) and log.memory.active_goal == 2

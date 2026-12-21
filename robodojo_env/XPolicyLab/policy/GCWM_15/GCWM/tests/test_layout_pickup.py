@@ -94,6 +94,16 @@ def test_dual_load_turn_guard_remains_active(transfer):
     assert robot._supporting == {"left"}
 
 
+def test_lite_layout_allows_hypothetical_pickup_after_slip(transfer):
+    robot, env, steps, pickup = transfer
+    robot._lite_mode = True
+    steps[-1] = step(.20, -.07, .85)
+    robot._slipped_grasps.add("right")
+    result = robot.preview_layouts("support", steps, [[.03, .11]], pickup=pickup)
+    assert result["layouts"][0]["route"]["predicted_reached"], result["layouts"][0]
+    assert "right" in robot._slipped_grasps and env.step_count == 0
+
+
 def test_never_replace_live_payload_or_known_hold(transfer):
     robot, env, steps, pickup = transfer
     robot._supporting.add("right")

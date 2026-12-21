@@ -52,7 +52,8 @@ def _contact_key(route):
         except (TypeError, ValueError, OverflowError):
             continue
         if all(isinstance(s, str) for s in pair) and 0 <= start <= 1:
-            contacts.append((*pair, start))
+            part = contact.get("part")
+            contacts.append((*pair, start, part) if type(part) is int else (*pair, start))
     return tuple(dict.fromkeys(contacts))
 
 
@@ -99,7 +100,7 @@ class _PredictedObstructions:
         at_start = segment == 0 and collision.get("path_progress") == 0
         key = (scope, tuple(approach.items()), segment, at_start, arm, body, owner)
         if not at_start:
-            allowed = tuple((a, b, owners.get(o) or o, t) for a, b, o, t in contacts)
+            allowed = tuple((a, b, owners.get(o) or o, t, *part) for a, b, o, t, *part in contacts)
             key = (*key, allowed)
             key = (*key, _entry_index(self.entries, key, across))
         first, counts, seen, reported = self.families.setdefault(key, (cell, Counter(), {}, set()))
@@ -203,7 +204,7 @@ class PreviewHistory:
                             first_cell=cell, last_cell=cell, passed=0, failed=0)
                 if contacts:
                     data["allowed_contacts"] = [
-                        dict(zip(("arm", "body", "obstacle", "start"), contact)) for contact in contacts
+                        dict(zip(("arm", "body", "obstacle", "start", "part"), contact)) for contact in contacts
                     ]
                 if operation:
                     data["skill"] = operation

@@ -162,15 +162,16 @@ def test_batch_rechecks_grasp_and_executes_only_selected_first_leg(station, arm,
     robot, _, env = station
     robot._lite_mode = robot._ledger.memory.lite_mode = True
     plan = _sized_pick(robot, arm)
-    first, _ = plan["approach"]
-    shifted = deepcopy(first)
-    shifted[arm]["xyz"][2] += .001
     good = plan["approach"] if kind == "route" else plan
-    options = [first, shifted, good, first]
+    tentative = deepcopy(plan)
+    tentative["approach"][0][arm]["gap_mm"] = 36  # measured width 40 mm, no physical obstacle
+    preferred = tentative["approach"] if kind == "route" else tentative
+    options = [preferred, good]
     before = deepcopy(options)
     result = robot.solve_moves(options, execute=True)
-    assert result["selected_index"] == 2 and result["checked"] == 2, result
-    assert result["skipped"] == {"unchanged_entry_requirement": 1}
+    assert result["selected_index"] == 0 and result["checked"] == 1, result
+    assert result["skipped"] == {}
+    assert arm in result["preview"]["grasp_warnings"]
     assert result["motion"].reached and result["next_move"] is None
     assert env.step_count == result["motion"].steps_used and env.step_count > 0
     assert [r.tool for r in robot._ledger.records if r.stateful] == ["move_both"]

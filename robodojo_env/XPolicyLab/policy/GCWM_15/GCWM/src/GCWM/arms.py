@@ -74,6 +74,8 @@ class ArmResult:
     # Give Lite a chance to remove echoes before the ordinary stdout cut.
     # Never expose additional content unless the entire reduced output fits.
     uncut_stdout: str | None = None
+    # Only positive knowledge of zero physical steps permits hiding an unchanged pose.
+    stopped_before_motion: bool = False
 
     def drop_sole_contact_guide(self) -> None:
         """An unsolicited illustration must not stop a queued call or outlive its target."""
@@ -406,7 +408,8 @@ class ArmToolkit:
                     result = ArmResult({"error": f"unknown tool: {name}"})
             except MotionPaused as exc:
                 # Final hold or reviewed home can be stopped by the same guards as Python.
-                result = self._feedback((calls_before, steps_before), {"error": str(exc) or "Motion paused."})
+                extra = {} if self.robo._ledger.drop_interrupted else {"error": str(exc) or "Motion paused."}
+                result = self._feedback((calls_before, steps_before), extra)
             except Exception as exc:  # noqa: BLE001 - never crash the server
                 result = ArmResult({"error": f"{type(exc).__name__}: {exc}"})
                 if self.robo._ledger.motion_pause:
@@ -605,9 +608,15 @@ class ArmToolkit:
                         result["motion"]["earlier_issue_count"] = len(earlier)
             reply = self._attach_images(result, moved, {}, records)
             if (actions or result.get("motion_pause")) and getattr(self.robo, "_lite_mode", False):
+                from .lite_display import physical_reason
+
+                # Preserve measured state, observations and images without
+                # layering an unrelated action suggestion over a physical stop.
+                if physical_reason((result.get("motion_pause") or {}).get("reason")):
+                    reply.stopped_before_motion = bool(actions) and all(r.env_steps == 0 for r in actions)
+                    return reply
                 note = action_note(
                     reply.result, actions[-1] if actions else None,
-                    precision_arms=getattr(self.robo, "_precision_release_arms", ()),
                     handoff_contact=getattr(self.robo, "_handoff_contact", None),
                     handoff_release=getattr(self.robo, "_handoff_release", None),
                 )
@@ -966,7 +975,7 @@ class ArmToolkit:
         history = self.robo._ledger.preview_feedback(stopped=bool(search and search.stopped))
         if history:
             extra["preview_history"] = history
-        if notice := self.robo._ledger.memory.notice():
+        if notice := self.robo._ledger.memory.notice(paused=bool(self.robo._ledger.motion_pause)):
             extra = {"scene_memory": notice, **extra}
         if (search and search.slide_setup and not (search.feasible_route or search.feasible_skill)
                 and self.robo._ledger.motion_pause is search.slide_pause and "episode_finished" not in extra
@@ -1006,9 +1015,14 @@ class ArmToolkit:
 
             if search and (summary := summarize(search.diagnostics)):
                 printed = extra["stdout"] + extra.get("value", "")
-                useful = not summary["passed"] or summary["checked"] >= 4 or "read" in summary
+                useful = (not summary["passed"] or summary["checked"] >= 4 or "read" in summary
+                          or "fingertip_trial" in summary)
                 if useful and repr(summary) not in printed:
-                    extra["preview_summary"] = summary
+                    extra["preview_summary"] = (
+                        {k: v for k, v in summary.items() if k != "next"}
+                        if "transport_comparison" in extra and "fingertip_trial" not in summary
+                        and all(item.tool == "preview_transport" for item in search.diagnostics)
+                        else summary)
                 if search.stopped and "common_entry" in summary:
                     search.stopped["next"] = summary["next"]
             marks = getattr(self.robo, "_visual_marks", None)

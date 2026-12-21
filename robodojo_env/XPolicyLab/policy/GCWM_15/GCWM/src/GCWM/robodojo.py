@@ -322,9 +322,6 @@ class ObjectPose:
         around the footprint.
     long_axis_deg: direction of the long side on the table, degrees from +x
         (-90 .. 90); of a square, one of its sides.
-    grasp_yaw: the ``yaw`` for ``move_to(..., pitch=90, yaw=grasp_yaw)``:
-        pointing straight down, the fingers then close across the short side
-        (a cube's: across two faces).
     score: SAM3 confidence.
     centroid: (row, col) of the mask in the image, as ``Segment.centroid``.
     bbox: visible mask bounds (x0, y0, x1, y1) in original camera pixels,
@@ -348,7 +345,6 @@ class ObjectPose:
     length_m: float | None
     width_m: float | None
     long_axis_deg: float | None
-    grasp_yaw: float | None
     score: float | None
     centroid: tuple[int, int] | None
     area_px: int
@@ -443,7 +439,7 @@ def _move_tolerances(
 
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
                speed=1.0, opening=None, entry_gap_mm=None, gap_mm=None, grasp=None,
-               position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG) -> dict:
+               position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG, _lite=False) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
     spec = {"xyz": list(_floats(xyz, 3, "xyz")), "path": path,
@@ -451,7 +447,7 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
     if grasp is not None:
         from .grasp_geometry import normalize_grasp
 
-        if spec["gripper"] == 1:
+        if spec["gripper"] == 1 and not _lite:
             raise ValueError("Enter with the jaws open. Check the grasp before closing in place.")
         spec["grasp"] = normalize_grasp(grasp)
     # Only ordinary moves have phase-aware timing. Insert keeps its own
@@ -510,7 +506,7 @@ def _home_args(arm, avoid):
     return {"arm": arm, **({"avoid": boxes} if boxes else {})}
 
 
-def _side_args(arm, spec) -> dict:
+def _side_args(arm, spec, *, lite=False) -> dict:
     if not isinstance(spec, dict):
         raise ValueError(f"{arm} must be a dict with xyz or gripper")
     if set(spec) == {"hold"} and spec["hold"] is True:
@@ -520,7 +516,7 @@ def _side_args(arm, spec) -> dict:
 
         raise SceneInputError(f"Use {arm}=dict(hold=True) for a stationary arm. KEEP needs xyz.")
     try:
-        return _move_args(**spec) if "xyz" in spec else _grip_args(**spec)
+        return _move_args(_lite=lite, **spec) if "xyz" in spec else _grip_args(**spec)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid {arm} command: {exc}") from exc
 
@@ -644,9 +640,8 @@ class RobodojoRobot(RobotBase):
     towards its right) and ``roll`` the turn of the fingers about the pointing
     direction (0: side by side, as at the start).  Pointing straight down, the
     fingers close along the line at ``yaw`` degrees from +x (counter-clockwise
-    seen from above): ``locate``'s ``grasp_yaw`` is that line across an
-    object's narrow side.  The table
-    surface is at z = 0.765; the arms stand on it at x = -0.30 and +0.30,
+    seen from above).  The table surface is at z = 0.765.
+    The arms stand on it at x = -0.30 and +0.30,
     y = -0.45.
 
     Two gripper conventions, do not mix them up.  COMMANDS are signed:
@@ -665,6 +660,7 @@ class RobodojoRobot(RobotBase):
     one pixel.  Object poses are never given.
     """
 
+    _lite_mode = False
     ARMS: tuple[str, str] = ("left", "right")
     LEFT: str = "left"
     RIGHT: str = "right"
@@ -736,7 +732,7 @@ class RobodojoRobot(RobotBase):
         "bbox",
         "center_xyz",
         "top_z",
-        "grasp_yaw",
+        "long_axis_deg",
         "world_xyz",
         "truncated",
         "step",
@@ -965,10 +961,8 @@ class RobodojoRobot(RobotBase):
                 the gripper: re-measure before a precise grasp).
             min_score: masks scoring below this are reported as not found.
         Returns:
-            ObjectPose.  For a top grasp: ``move_to([x, y, top_z + 0.08],
-            pitch=90, yaw=grasp_yaw)`` above it, then down to the height to
-            hold it at.  The mask is the best match for the text, not proof of
-            identity: check it against the image.
+            ObjectPose with the measured geometry. Check the mask against
+            the image to confirm the object's identity.
         Raises:
             ToolError: the camera image or the SAM3 service is unavailable.
         """
@@ -996,7 +990,6 @@ class RobodojoRobot(RobotBase):
             length_m=num("length_m"),
             width_m=num("width_m"),
             long_axis_deg=num("long_axis_deg"),
-            grasp_yaw=num("grasp_yaw"),
             score=num("score"),
             centroid=(int(centroid[0]), int(centroid[1])) if len(centroid) == 2 else None,
             area_px=int(p.get("area_px") or 0),
@@ -1020,32 +1013,46 @@ class RobodojoRobot(RobotBase):
         "right_payload" on the opposite arm. Repeat the exception for each
         stage that needs it, including opening the giver while contact persists.
         Use start=0 only on a short segment already in contact, e.g. withdrawal.
+        For a compound guard, part=i identifies one component (zero-based).
         Home has no contact exception.
         On a scene conflict, collision gives the arm, body, obstacle, estimated
         padded clearance_mm and path_progress at the flagged segment.
         """
         return self._readonly("scene", {"op": "scene"})
 
-    def protect(self, name: str, center, size, margin: float = .01) -> dict:
-        """Add or update a world-axis box by centre, full xyz lengths and padding (m)."""
+    def protect(self, name: str, center, size, margin: float = .01, *, yaw_deg=0., parts=None) -> dict:
+        """Set a box or a rigid group at a world center, full local lengths and padding (m).
+
+        yaw_deg rotates the box about +Z from world X towards Y. For hollow or
+        irregular shapes use parts=[dict(center=local_xyz, size=lengths, yaw_deg=0), ...].
+        Only parts are solid. Their centers and angles are relative to the parent.
+        Reuse the local parts to update the entire shape in one call.
+        """
+        shape = {}
+        if yaw_deg != 0.:
+            shape["yaw_deg"] = yaw_deg
+        if parts is not None:
+            shape["parts"] = parts
         return self._readonly("scene", dict(op="protect", name=name,
                                             center=list(_floats(center, 3, "center")),
-                                            size=list(_floats(size, 3, "size")), margin=margin))
+                                            size=list(_floats(size, 3, "size")), margin=margin, **shape))
 
     def unprotect(self, name: str) -> dict:
         """Remove a stale world box, e.g. when switching to a carried box."""
         return self._readonly("scene", dict(op="unprotect", name=name))
 
-    def payload(self, arm: str, size, offset=(0., 0., 0.), margin: float = 0.) -> dict:
+    def payload(self, arm: str, size, offset=(0., 0., 0.), margin: float = 0., *, parts=None) -> dict:
         """Track a rigid box with the hand. Full lengths and TCP-to-centre offset are TCP-local metres.
 
         Local x points along the fingers, y across the gap. Transform a world
         offset by the transpose of the current end-effector rotation. Update
-        after slip or handover. The estimate persists until explicitly cleared.
+        after slip or handover. Optional parts use protect's local format
+        relative to the load center. The estimate persists until explicitly cleared.
         """
         return self._readonly("scene", dict(op="payload", arm=_arm(arm),
                                             size=list(_floats(size, 3, "size")),
-                                            offset=list(_floats(offset, 3, "offset")), margin=margin))
+                                            offset=list(_floats(offset, 3, "offset")), margin=margin,
+                                            **({} if parts is None else {"parts": parts})))
 
     def clear_payload(self, arm: str) -> dict:
         """Forget the load after release. Protect its observed position before withdrawing."""
@@ -1116,7 +1123,7 @@ class RobodojoRobot(RobotBase):
         kwargs = dict(arm=arm, **_move_args(
             xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening,
             entry_gap_mm=entry_gap_mm, gap_mm=gap_mm,
-            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg, grasp=grasp,
+            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg, grasp=grasp, _lite=self._lite_mode,
         ))
         if contact is not None:
             kwargs["contact"] = contact
@@ -1148,7 +1155,8 @@ class RobodojoRobot(RobotBase):
         return self._preview_pair(left, right, contact=contact)
 
     def _preview_pair(self, left, right, *, contact=None, check_endpoint=None):
-        specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        specs = {"left": _side_args("left", left, lite=self._lite_mode),
+                 "right": _side_args("right", right, lite=self._lite_mode)}
         if contact is not None:
             specs["contact"] = contact
         return self._preview_paths("preview_both", specs, [[{"left": left, "right": right}]],
@@ -1162,9 +1170,11 @@ class RobodojoRobot(RobotBase):
         """Recall predicted route outcomes for this focus, or look up a named object and optional purpose."""
         return self._ledger.recall_previews(target, purpose)
 
-    def preview_layouts(self, support: str, route: list, shifts_xy=None, *, last_n: int = 1,
+    def preview_layouts(self, support: str | list[str], route: list, shifts_xy=None, *, last_n: int = 1,
                         arm: str | None = None, pickup: dict | None = None) -> dict:
         """Compare a protected support at layouts[0] and up to 3 table shifts.
+        A list of existing support names shifts them together in a private scene.
+        Their gaps stay open. A group comparison does not verify a push.
         Supply one original preview_routes route. shifts_xy=[(dx,dy),...] uses
         world m. [] or () checks baseline only. Default tries 10 cm nearer and
         centred options (5 and 15 cm nearer if centred). Only xyz and grasp
@@ -1185,13 +1195,17 @@ class RobodojoRobot(RobotBase):
         """
         from .layout import layout_pickup, layout_report, layout_routes, layout_shifts
 
-        if not isinstance(support, str) or not support.strip():
+        from .hosts.layout_geometry import support_envelope
+
+        names = support if isinstance(support, list) else [support]
+        if not names or not all(isinstance(n, str) and n.strip() for n in names) or len(set(names)) != len(names):
             raise ValueError("Use the name of a movable support registered with protect")
+        support = names[0] if len(names) == 1 else list(names)
         steps, _ = self._parse_route(route)
         scene = self.scene()
-        box = scene["obstacles"].get(support)
-        if box is None:
+        if any(n not in scene["obstacles"] for n in names):
             raise ValueError(f"Register the movable support {support!r} with protect first")
+        box = support_envelope(scene, support)
         offsets = layout_shifts(box["center"], shifts_xy)
         candidates = layout_routes(steps, offsets, last_n, arm)
         layout = dict(support=support, shifts_xy=offsets)
@@ -1201,8 +1215,7 @@ class RobodojoRobot(RobotBase):
         result = self._preview_paths("preview_routes", dict(candidates=candidates, layout=layout))
         return layout_report(support, result, scene, len(steps) - last_n, pickup)
 
-    @staticmethod
-    def _parse_route(candidate):
+    def _parse_route(self, candidate):
         if isinstance(candidate, dict):
             if "segments" not in candidate or candidate.keys() - {"name", "segments"}:
                 raise ValueError("a route dict requires segments and accepts an optional name")
@@ -1217,7 +1230,8 @@ class RobodojoRobot(RobotBase):
                 {"left", "right"}, {"left", "right", "contact"}
             ):
                 raise ValueError("each segment requires left, right and optional contact")
-            route.append({**segment, **{arm: _side_args(arm, segment[arm]) for arm in ("left", "right")}})
+            route.append({**segment, **{arm: _side_args(arm, segment[arm], lite=self._lite_mode)
+                                         for arm in ("left", "right")}})
         return route, candidate
 
     def preview_routes(self, candidates: list) -> dict:
@@ -1335,7 +1349,8 @@ class RobodojoRobot(RobotBase):
         Pass contact once for the pair, as described in scene(). On refusal revise
         the paths. After partial motion inspect both hands before continuing.
         """
-        specs = {"left": _side_args("left", left), "right": _side_args("right", right)}
+        specs = {"left": _side_args("left", left, lite=self._lite_mode),
+                 "right": _side_args("right", right, lite=self._lite_mode)}
         if contact is not None:
             specs["contact"] = contact
         return self._run_pair(specs, milestones=milestones)
@@ -1389,18 +1404,14 @@ class RobodojoRobot(RobotBase):
         """Transfer support one stage at a time. Inspect the views between stages.
 
         The receiver is the other arm. 'open' sets its gap, 'approach' moves
-        it to a move_to pose after checking the path and room to close.
-        'close' squeezes and pauses. 'release'
-        opens the giver only after a successful close and your explicit visual
-        evidence of receiver contact. 'withdraw' moves the giver clear. Leave
+        it to a move_to pose. 'close' squeezes, 'release' opens the giver
+        and 'withdraw' moves the giver clear. Leave
         gap_mm and opening unset for full release when clear. With a partial release,
         confirm the giver's pads have disengaged before withdrawal.
         Poses preserve grip and accept move_to tolerances. preview=True checks
-        geometry and rejects stale handoff records. A preview before close or
-        release lists the prerequisite and cannot prove contact. Use read-only
-        checks between close, release and withdrawal. reached reports motion only.
-        If holding is None, release requires confirmed=True after verifying
-        contact in the images.
+        geometry. reached reports motion only. Lite lets you decide support,
+        release and retreat. Standard mode requires a fresh receiver close,
+        evidence and confirmed=True when holding is uncertain.
         After release verify retention before withdrawing or lifting.
         See scene() for intentional contact. Update the payload arm and offset
         after handover. Check clearance visually too.
@@ -1441,7 +1452,7 @@ class RobodojoRobot(RobotBase):
         else:
             raise ValueError("stage must be open, approach, close, release or withdraw")
         prerequisite = issue = None
-        if stage == "release":
+        if stage == "release" and not self._lite_mode:
             if not preview and (not isinstance(evidence, str) or not evidence.strip()):
                 raise ValueError("inspect the receiver and describe its secure contact in evidence")
             grasp = getattr(self, "_handoff_contact", None)
@@ -1464,7 +1475,7 @@ class RobodojoRobot(RobotBase):
                     target = action.get("opening", 1.)
                     if target <= raw or joint_gap_mm(target) <= 1000 * (width or 0):
                         issue = "release must widen the giver's grip"
-        if stage == "withdraw":
+        if stage == "withdraw" and not self._lite_mode:
             release = getattr(self, "_handoff_release", None)
             if preview and release is None:
                 prerequisite = "Release the giver and inspect retention before withdrawal."
@@ -1478,7 +1489,7 @@ class RobodojoRobot(RobotBase):
         specs["handoff"] = {"stage": stage, "receiver": receiver}
         if contact is not None:
             specs["contact"] = contact
-        if stage == "release" and not preview:
+        if stage == "release" and not preview and not self._lite_mode:
             specs["handoff"]["evidence"] = evidence.strip()
             specs["handoff"]["confirmed"] = confirmed is True
         if preview:
@@ -1498,13 +1509,15 @@ class RobodojoRobot(RobotBase):
             if prerequisite:
                 result["prerequisite"] = prerequisite
             if stage == "approach" and result.get("predicted_reached"):
-                result["scope"] = "approach_and_closure_clearance"
+                result["scope"] = "approach_only" if self._lite_mode else "approach_and_closure_clearance"
                 result["next"] = transfer_plan_hint(giver)
             return result
         result = self._run_pair(specs)
         # A rejected path may still create a ledger step. Keep permission
         # to retry this stage only if the simulator did not advance.
         if not result.reached and not result.steps_used and stage in ("release", "withdraw"):
+            if self._lite_mode:
+                return result
             marker = (giver, self._latest_state().step)
             if stage == "release":
                 self._handoff_contact = (*marker, *grasp[2:])
@@ -1576,8 +1589,11 @@ class RobodojoRobot(RobotBase):
         steps. Use briefly to observe settling. Returns steps_used and truncated.
         """
         def build(p):
-            return dict(steps_used=p["steps_used"],
-                        truncated=bool(p.get("truncated") or self._latest_state().truncated))
+            result = dict(steps_used=p["steps_used"],
+                          truncated=bool(p.get("truncated") or self._latest_state().truncated))
+            if p.get("grasp_alerts"):
+                result.update(blocked=p["blocked"], reason=p["reason"], grasp_alerts=p["grasp_alerts"])
+            return result
 
         return self._stateful("wait", {"steps": _wait_steps(steps)}, build)
 

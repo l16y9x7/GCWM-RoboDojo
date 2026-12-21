@@ -444,7 +444,8 @@ def test_transfer_advice_never_overrules_ordinary_routes_or_solve(station, monke
         assert solve["preview"]["transfer_check"] == first and solve["next_move"] == entry
     skill = robot.transfer("right", "approach", entry["left"],
                            contact=entry["contact"], preview=True)
-    assert not skill["feasible"] and env.step_count == before
+    # The hand can approach before System 2 decides whether to close.
+    assert skill["feasible"] and skill["scope"] == "approach_only" and env.step_count == before
 
 
 def test_failed_entry_gets_optional_full_preview_before_any_transfer(station, tmp_path):
@@ -487,6 +488,9 @@ def test_only_offer_pitch_that_passes_real_transfer_within_original_pose_toleran
     assert robot.transfer("right", "approach", dict(arm, pitch=option["pitch"]),
                           contact=entry["contact"], preview=True)["predicted_reached"]
     assert (entry, env.step_count) == before
+    # No pitch option may claim closure_clear if only its approach is clear.
+    monkeypatch.setattr(tools, "_closure_issue", lambda *args: "test obstruction")
+    assert "optional_pitch" not in robot.preview_both(**entry)["transfer_check"]
     arm["angle_tol_deg"] = 1
     assert "optional_pitch" not in robot.preview_both(**entry)["transfer_check"]
     arm.pop("pitch")

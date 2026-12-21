@@ -6,6 +6,7 @@ import pytest
 from GCWM.gripper import opening_for_gap
 from GCWM.hosts import robodojo_kinematics as kin
 from GCWM.hosts import robodojo_tools as tools
+from GCWM.scene_memory import SceneMemory
 
 from .test_robodojo_motion import _pose, _Primitives, _SimArms
 
@@ -49,8 +50,12 @@ def _carry(arm="right", measured=True, image=None, loss=None):
 
 @pytest.mark.parametrize("arm", kin.ARMS)
 @pytest.mark.parametrize("moving", [False, True])
-def test_stop_pair_on_actual_gap_collapse_including_held_arm(arm, moving):
+@pytest.mark.parametrize("lite", [False, True])
+def test_stop_pair_on_actual_gap_collapse_including_held_arm(arm, moving, lite):
     prim = _carry(arm, loss=2)
+    if lite:
+        prim._scene_memory = SceneMemory()
+        prim._scene_memory.lite_mode = True
     active = arm if moving else next(s for s in kin.ARMS if s != arm)
     spec = dict(xyz=[-0.25 if active == "left" else 0.25, -0.15, 0.90], pitch=90, yaw=0, gripper=0)
     kwargs = {a: spec if a == active else {"hold": True} for a in kin.ARMS}
@@ -61,6 +66,8 @@ def test_stop_pair_on_actual_gap_collapse_including_held_arm(arm, moving):
     out = tools.move_both(prim, home, loaded_arms=[arm], **kwargs)
     assert out["blocked"] and not out["reached"]
     assert out["steps_used"] == len(prim.env.actions) == 2
+    if lite:
+        assert out["reason"] == f"suspected drop: {arm}"
     assert out["grasp_alerts"] == {
         arm: dict(kind="gap_collapse", initial_gap_mm=18.0, gap_mm=0.0, step_in_action=2)
     }

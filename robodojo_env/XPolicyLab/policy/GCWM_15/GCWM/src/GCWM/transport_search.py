@@ -9,6 +9,7 @@ import numpy as np
 from .gripper import held_width_mm, opening_for_gap
 from .hosts import robodojo_kinematics as kin
 from .hosts.layout_geometry import attach_pickup
+from .hosts.robodojo_scene import box_axes, solids, world_size
 
 
 def hold_advice(sides):
@@ -102,16 +103,116 @@ def _coverage(request):
 _RELAYS = {"direct_transfer", "staged_transfer"}
 
 
+def placement_rank(error_mm, targets):
+    """Within the normal IK precision prefer a shorter route. Never reject a candidate."""
+    if error_mm is None:
+        return (float("inf"), targets, float("inf"))
+    return (max(error_mm, kin.IK_POS_TOL_M * 1000), targets, error_mm)
+
+
+def _goal(request, source, state):
+    """Immutable nominal object pose, not the predicted result and not a measured position."""
+    arm, follow = request["arm"], request.get("next_approach")
+    if not request.get("carry"):
+        return None, None
+    legs = [(request, arm)]
+    if isinstance(follow, dict):
+        legs.append((follow, "right" if arm == "left" else "left"))
+    final, side = legs[-1]
+    last = final["carry"][-1]
+    end = last[side]
+    contact = last["contact"] if isinstance(last.get("contact"), dict) else {}
+    target = (end.get("position_tol_mm"), end.get("angle_tol_deg"),
+              contact.get("body"), contact.get("obstacle"))
+    if isinstance(follow, list):
+        # Reaching a different follow-up pickup is a different objective.
+        target += (tuple((a, tuple(p.get("xyz", ())), p.get("pitch"), p.get("yaw"),
+                          p.get("roll")) for a, p in follow[-1].items() if a in kin.ARMS),)
+    angles = ("pitch", "yaw", "roll")
+    center = np.asarray(source["center"]) if source and "recheck_offset" not in source else None
+    turn = np.eye(3)
+    fallback = []
+    for plan, side in legs:
+        pickup = plan["approach"][-1][side]
+        terminal = plan["carry"][-1][side]
+        # A hand with an unspecified initial angle must not inherit a guessed
+        # wrist pose. Compare like-for-like requests without claiming an offset.
+        poses = [s[side] for s in (*plan["approach"], *plan["carry"])]
+        fallback.append((tuple(pickup.get("xyz", ())), tuple(terminal.get("xyz", ())),
+                         tuple(tuple(p.get(k) for k in angles) for p in poses)))
+        if (center is None or "xyz" not in pickup or "xyz" not in terminal
+                or state is None and any(pickup.get(k) is None for k in angles)):
+            center = None
+            continue
+        wrist = np.eye(3) if state is None else kin.orientation(
+            *(getattr(state.arm(side), k) for k in angles))
+        for i, p in enumerate(poses):
+            wrist = kin.requested_orientation(wrist, *(p.get(k) for k in angles))[0]
+            if i + 1 == len(plan["approach"]):
+                initial = wrist
+        rotation = wrist @ initial.T
+        center = np.asarray(terminal["xyz"]) + rotation @ (center - pickup["xyz"])
+        turn = rotation @ turn
+    if center is None:
+        return (tuple(fallback), target), None
+    xyz = tuple(map(float, center.round(8)))
+    return (xyz, tuple(turn.round(8).flat), target), xyz
+
+
+def _passed(report, relay):
+    return (report.get("feasible") is True and report.get("predicted_reached") is True
+            and (not relay or (report.get("receiver_transport_checked") is True
+                               and report.get("next_approach_checked") is not False)))
+
+
+def _remember_check(robot, search, request, result):
+    """Separate a passed pickup prefix from a route through release and withdrawal."""
+    name, arm = request["object_name"], request["arm"]
+    memory = robot._ledger.memory
+    scope = _coverage(request)
+    goal, center = _goal(request, memory.boxes.get(name), robot._last_state)
+    focus = robot._ledger._current_preview_scope()
+    identity = (focus, name, arm, goal, scope)
+    check = dict(object_name=name, arm=arm, scope=scope, identity=identity)
+    report = {k: result[k] for k in ("feasible", "predicted_reached", "paired_targets",
+                                      "failed_stage", "failed_segment", "next_approach_checked",
+                                      "receiver_transport_checked") if k in result}
+    if result.get("grasp_constraints") or result.get("grasp_warnings"):
+        report["grasp_advice"] = True
+    if center is not None and scope != "through_carry":
+        check["goal_center_xyz"] = center
+        if predicted := result.get("predicted_box"):
+            report["center_error_mm"] = round(float(np.linalg.norm(center - np.asarray(predicted["center"])) * 1000), 3)
+    if hit := result.get("collision"):
+        report["obstacle"] = hit.get("obstacle")
+    search.transport_checks.append((search.checked, check, report))
+    if search.grasp_attempts:
+        # Use the identity of the actual failed plan, even if the actor
+        # subsequently passed a different object, target, or short lift.
+        attempt = search.transport_failure[0] if search.transport_failure else search.grasp_attempts[-1]
+        target = attempt["object_name"]
+        intent, _ = _goal(attempt, memory.boxes.get(target), robot._last_state)
+        required = (identity[0], target, attempt["arm"], intent, _coverage(attempt))
+        search.transport_passed = any(
+            p.get("identity") == required and _passed(r, p["scope"] in _RELAYS) and not r.get("grasp_advice")
+            for _, p, r in search.transport_checks
+        )
+    if request.get("carry") and search.scope == focus:
+        memory.note_delivery(request, identity, scope, report, _passed(report, scope in _RELAYS))
+
+
 def transport_comparison(rows, *, handoff=False):
     """Compare only actual checks at this endpoint. Never rank a prefix against a relay."""
     groups = {}
     for index, request, report in rows:
         scope = request.get("scope") or _coverage(request)
-        key = request["object_name"], request["arm"], scope
-        obj, arm, scope = key
+        obj, arm = request["object_name"], request["arm"]
+        key = obj, arm, request.get("identity"), scope
         relay = scope in _RELAYS
         row = groups.setdefault(key, dict(object=obj, giver=arm, scope=scope, checked=0, passed=0))
         row["checked"] += 1
+        if request.get("goal_center_xyz"):
+            row["goal_center_xyz"] = tuple(round(v, 5) for v in request["goal_center_xyz"])
         if relay:
             # The host sets next_approach_checked before trying the receiver.
             # A failure of the giver's pickup says nothing about the receiver.
@@ -119,35 +220,58 @@ def transport_comparison(rows, *, handoff=False):
                 row.setdefault("receiver_transport", "untested")
             elif not row["passed"]:
                 row["receiver_transport"] = "incomplete"
-        if (report.get("feasible") is True and report.get("predicted_reached") is True
-                and (not relay or (report.get("receiver_transport_checked") is True
-                                   and report.get("next_approach_checked") is not False))):
+        if _passed(report, relay):
             row["passed"] += 1
             if relay:
                 row["receiver_transport"] = "passed"
             row.setdefault("preview_no", index)
             count = report.get("paired_targets")
-            if type(count) is int and count < row.get("paired_targets", float("inf")):
+            err = report.get("center_error_mm")
+            if type(count) is int and placement_rank(err, count) < placement_rank(
+                    row.get("center_error_mm"), row.get("paired_targets", float("inf"))):
                 row.update(preview_no=index, paired_targets=count)
+                if err is not None:
+                    row["center_error_mm"] = err
         elif stage := report.get("failed_stage"):
             row.update(last_failure=stage, last_failure_preview_no=index)
+            for field in ("failed_segment", "obstacle"):
+                row.pop(field, None)
+                if report.get(field) is not None:
+                    row[field] = report[field]
     if not groups:
         return
     scopes = {key[-1] for key in groups}
     has_relay = bool(scopes & _RELAYS)
-    if not handoff and len(scopes) == 1 and not has_relay:
+    failed_delivery = any(not g["passed"] and g["scope"] != "through_carry"
+                          and g.get("last_failure") in ("carry", "release", "retreat")
+                          for g in groups.values())
+    compared = any(g["passed"] > 1 and g.get("goal_center_xyz") for g in groups.values())
+    if not handoff and len(scopes) == 1 and not has_relay and not failed_delivery and not compared:
         return
     # Do not hide a passing relay behind four failed groups. Keep the original
     # cell-wide preview numbers even when other tools used slots between calls.
     variants = sorted(groups.values(), key=lambda g: (g["scope"] not in _RELAYS, not g["passed"]))
+    if failed_delivery and not has_relay and not any(g["passed"] for g in variants):
+        # After a failed sweep the next decision needs the destination and
+        # blocker, not a catalogue of every rejected waypoint.
+        result = dict(geometry_only=True, variants=variants[-2:],
+                      next="A pickup alone cannot verify delivery. Compare final reach and exit before lifting.")
+        if len(variants) > 2:
+            result["more_groups"] = len(variants) - 2
+        return result
     result = dict(geometry_only=True, variants=variants[:4])
     if len(variants) > 4:
         result["more_groups"] = len(variants) - 4
     if any("preview_no" in g or "last_failure_preview_no" in g for g in result["variants"]):
         result["cost"] = "preview_no counts all preview candidates in this cell from 1."
         if any("paired_targets" in g for g in result["variants"]):
-            result["cost"] += " Fewest targets per row. Compare only equal goals and support changes."
-    if not has_relay:
+            result["cost"] += " Prefer predicted center accuracy, then fewer targets within IK precision."
+    if failed_delivery and not has_relay:
+        result["next"] = ("A pickup or lift alone cannot verify this delivery. Compare final reach, "
+                          "release and retreat before pickup. Try a different grasp, layout or hand.")
+    elif compared and not handoff and not has_relay:
+        result["next"] = "Compare matching placement goals only. Object centers are geometric predictions."
+    elif not has_relay:
         result["next"] = (
             "Receiver transport untested. Keep a direct route if it reaches the goal. "
             "For a relay compare both legs before occupying the receiver."
@@ -197,13 +321,7 @@ def suggest_exchange(robot, request, result, search):
     giver, name = request["arm"], request["object_name"]
     if search:
         # Keep immutable scalar values only. Returned dicts are writable by the actor.
-        search.transport_checks.append((
-            search.checked,
-            dict(object_name=name, arm=giver, scope=_coverage(request)),
-            {k: result[k] for k in ("feasible", "predicted_reached", "paired_targets",
-                                    "failed_stage", "next_approach_checked", "receiver_transport_checked")
-             if k in result},
-        ))
+        _remember_check(robot, search, request, result)
         # A comparison supersedes the first leg's "receiver route untested"
         # notice, even if the linked route failed. Keep the first leg intact.
         if any(p["object_name"] == name and p["arm"] == giver and p["scope"] in _RELAYS
@@ -229,7 +347,7 @@ def suggest_exchange(robot, request, result, search):
     vector = peer - base
     entry = request["approach"][-1][giver]["xyz"]
     far_edge = (np.subtract(box["center"], (base + peer) / 2) @ vector
-                + np.asarray(box["size"]) @ abs(vector) / 2)
+                + np.asarray(box["size"]) @ abs(box_axes(box).T @ vector) / 2)
     if far_edge < 0 or np.subtract(box["center"], entry) @ vector <= 0:
         return
     if search and search.handoff_hint:
@@ -280,8 +398,9 @@ def placement_target(request, source):
     if descent[2] <= 0 or np.linalg.norm(descent[:2]) > kin.IK_POS_TOL_M:
         return
     base = np.add(source["center"], np.subtract(release["xyz"], pickup["xyz"]))
-    base[2] -= source["size"][2] / 2
-    return dict(base=base.tolist(), descent=float(descent[2]), size=list(source["size"]))
+    size = world_size(source)
+    base[2] -= size[2] / 2
+    return dict(base=base.tolist(), descent=float(descent[2]), size=size.tolist())
 
 
 def _support(plan, hit, boxes, error_mm):
@@ -301,15 +420,20 @@ def _support(plan, hit, boxes, error_mm):
         return
     obstacle = hit.get("obstacle")
     source = boxes[plan["name"]]
-    center, half = np.array(source["center"]), np.array(source["size"]) / 2
+    center, half = np.array(source["center"]), world_size(source) / 2
     padding = source.get("margin", 0.)
     top = kin.TABLE_Z
     if obstacle != "table":
         lower = boxes.get(obstacle)
-        if not lower or "recheck_offset" in lower:
+        if not lower or "recheck_offset" in lower or lower.get("parts"):
             return
+        # A rotated support's AABB contains empty corners. Test in its own
+        # axes. A multipart guard alone does not certify a supporting face.
         pos, extent = np.array(lower["center"]), np.array(lower["size"]) / 2
-        if (abs(center[:2] - pos[:2]) + half[:2] > extent[:2]).any():
+        axes = box_axes(lower)
+        local = axes.T @ (center - pos)
+        reach = np.abs(axes.T @ box_axes(source)) @ source["size"] / 2
+        if axes[2, 2] < .99999 or (abs(local[:2]) + reach[:2] > extent[:2]).any():
             return
         top = pos[2] + extent[2]
         padding += lower.get("margin", 0.)
@@ -324,8 +448,8 @@ def _centers(target, half, guards):
     """Sample within surrounding bounds only. A free point is not permission to relocate."""
     yield target
     low, high = np.full(2, -np.inf), np.full(2, np.inf)
-    for box in guards.values():
-        c, h = np.asarray(box["center"]), np.asarray(box["size"]) / 2 + box.get("margin", 0.)
+    for _, pose, (_, extents) in (part for box in guards.values() for part in solids(box)):
+        c, h = pose[:3, 3], np.abs(pose[:3, :3]) @ extents[0]
         if abs(c[2] - target[2]) >= h[2] + half[2]:
             continue
         for axis in range(2):
@@ -343,9 +467,14 @@ def _centers(target, half, guards):
     if np.min(room) <= 0:
         return
     middle = (low + high) / 2
-    points = [middle + room * f for f in product((0., -1/3, 1/3), repeat=2)]
+    # Include the nearest admissible point before trying coarse interior offsets.
+    nearest = np.clip(target[:2], middle-room, middle+room)
+    points = [nearest] + [middle + room * f for f in product((0., -1/3, 1/3), repeat=2)]
+    seen = set()
     for xy in sorted(points, key=lambda p: np.linalg.norm(p - target[:2])):
-        if kin.IK_POS_TOL_M < np.linalg.norm(xy - target[:2]) <= 4 * max(half[:2]):
+        key = tuple(xy.round(8))
+        if key not in seen and kin.IK_POS_TOL_M < np.linalg.norm(xy - target[:2]) <= 4 * max(half[:2]):
+            seen.add(key)
             yield np.r_[xy, target[2]]
 
 
@@ -384,7 +513,7 @@ def alternatives(robot, plan, check, profile):
         intent = placement_target(plan, reference)
         prefix = carry[:-2]
     if (not intent or not 1 <= len(prefix) <= 2
-            or not np.allclose(reference["size"], intent["size"], rtol=.05, atol=kin.IK_POS_TOL_M)):
+            or not np.allclose(world_size(reference), intent["size"], rtol=.05, atol=kin.IK_POS_TOL_M)):
         return
     pickup = plan["approach"][-1][arm]
     if any(k not in pickup for k in ("pitch", "yaw", "roll")):
@@ -399,12 +528,13 @@ def alternatives(robot, plan, check, profile):
     trial = dict(obstacles=memory.boxes.copy(), payloads={})
     attach_pickup(trial, dict(arm=arm, name=name, xyz=pickup["xyz"]), start)
     state = robot._latest_state()
-    half = np.array(reference["size"]) / 2
+    half = world_size(reference) / 2
     fixed = np.add(intent["base"], [0., 0., half[2]])
     offset = np.subtract(reference["center"], pickup["xyz"])
     allow_turn = "radius_mm" in profile and abs(start[2, 2]) > .9999
     angles = (0., 10., -10., 20., -20.) if allow_turn else (0.,)
-    for center in _centers(fixed, half + reference.get("margin", 0.), trial["obstacles"]):
+    padded = np.abs(box_axes(reference)) @ (np.asarray(reference["size"]) / 2 + reference.get("margin", 0.))
+    for center in _centers(fixed, padded, trial["obstacles"]):
         for angle in angles:
             yaw = pickup["yaw"] + angle
             rot = kin.orientation(pickup["pitch"], yaw, pickup["roll"])

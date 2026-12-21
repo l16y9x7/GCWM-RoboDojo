@@ -4,10 +4,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .robodojo_scene import uses_local_geometry, world_size
+
 
 def _bounds(box):
     center = np.asarray(box["center"])
-    half = np.asarray(box["size"]) * .5
+    half = world_size(box) * .5
     return center - half, center + half
 
 
@@ -53,9 +55,13 @@ class BlockedBounds:
             hit = reply.get("collision") or {}
             arm, name = hit.get("arm"), hit.get("obstacle")
             box = scene["obstacles"].get(name)
+            if box and uses_local_geometry(box):
+                # An outer bound is not evidence of solid material in an
+                # opening or at the empty corners of a rotated component.
+                continue
             if (arm in ("left", "right") and box and not box.get("memory_guard")
                     and not hit.get("requires_remeasurement")):
-                old = dict(center=tuple(box["center"]), size=tuple(box["size"]), margin=0.)
+                old = dict(center=tuple(box["center"]), size=tuple(world_size(box)), margin=0.)
                 self.blocked.setdefault((arm, name), (old, frozenset(scene["obstacles"])))
 
     def _observe(self, label, sight, memory):
@@ -95,7 +101,8 @@ class BlockedBounds:
         boxes = scene["obstacles"]
         prior = {}
         for (arm, name), (old, known) in self.blocked.items():
-            if name in boxes and np.all(np.asarray(boxes[name]["size"]) >= np.asarray(old["size"]) - 1e-6):
+            if name in boxes and (uses_local_geometry(boxes[name])
+                                  or np.all(world_size(boxes[name]) >= np.asarray(old["size"]) - 1e-6)):
                 continue
             owner = _owner(memory, name)
             low, high = _bounds(old)
@@ -111,6 +118,9 @@ class BlockedBounds:
                     continue
                 if (_owner(memory, part) == owner or
                         (name not in boxes and np.all(lo >= low - 1e-6) and np.all(hi <= high + 1e-6))):
+                    if uses_local_geometry(box):
+                        parts.clear()  # A refined replacement cannot be checked as a solid envelope.
+                        break
                     parts.append((lo, hi))
             if not parts:
                 continue  # Explicit removal. Retain history in case of re-registration.

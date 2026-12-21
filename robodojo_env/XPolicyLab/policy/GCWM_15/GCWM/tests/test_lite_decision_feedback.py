@@ -87,19 +87,13 @@ def test_transfer_close_reports_actual_giver_check_and_keeps_motion(
     d = wire["decision"]
     assert d["receiver"] == receiver and d["giver"] == giver
     assert bot.state().frame_step == d["frame_step"] == wire["motion"]["frame_step"]
-    assert f"robo.contact_check('{giver}','release'" in d["next"]
-    assert f"cam_{giver}_wrist" in d["next"]
+    assert f"robo.transfer('{giver}', 'release')" in d["next"]
+    assert "contact_check" not in d["next"]
     assert d["support"] == "unverified"
     before = env.step_count
-    r = kit.execute_tool(
-        "python",
-        {
-            "code": f"robo.transfer('{giver}', 'release', "
-            "evidence='both receiver tips', confirmed=True)"
-        },
-    )
-    assert r.result["motion_pause"]["kind"] == "contact_evidence_required"
-    assert r.result["decision"]["giver"] == giver and env.step_count == before
+    r = kit.execute_tool("python", {"code": f"robo.transfer('{giver}', 'release')"})
+    assert "motion_pause" not in r.result and r.result["motion"]["reached"]
+    assert r.result["decision"]["giver"] == giver and env.step_count > before
 
 
 def test_no_stale_or_unnecessary_transfer_check():
@@ -107,7 +101,8 @@ def test_no_stale_or_unnecessary_transfer_check():
     result = {"motion": {"step": 13, "reached": True}}
     assert not action_note(result, last, handoff_contact=("left", 12, 2, False))
     decision = action_note(result, last, handoff_contact=("left", 13, 2, True))
-    assert "contact_check" not in decision["next"] and "confirmed=True" in decision["next"]
+    assert "contact_check" not in decision["next"] and "inconclusive" in decision["next"]
+    assert "confirmed=True" not in decision["next"]
     result["motion"]["blocked"] = True
     assert not action_note(result, last, handoff_contact=("left", 13, 2, True))
 

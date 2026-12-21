@@ -235,10 +235,10 @@ def test_lite_partial_ids_do_not_create_a_plan(episode):
     for names in ([], ["part"]):
         robot.objects(names)
         result = episode.run(command)
-        assert "Before motion" in str(result.result)
-        assert not episode.actions and not episode.history() and not episode.plan.show(compact=True)
+        assert result.ok and episode.actions[-1] == "move_both"
+        assert not episode.history() and not episode.plan.show(compact=True)
     episode.plan.add_milestone(target="place part", refs=["part"])
-    assert episode.run(command).ok and episode.actions == ["move_both"]
+    assert episode.run(command).ok and episode.actions == ["move_both"] * 3
     assert episode.recorder.pending_acceptance() == [1]
 
 

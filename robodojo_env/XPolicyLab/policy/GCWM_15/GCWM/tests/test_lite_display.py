@@ -45,9 +45,103 @@ def test_nonempty_diagnostics_and_disagreeing_counts_survive():
     assert "steps_used=23" in compact_print(repr(move))
 
 
+@pytest.mark.parametrize("reason,collision,short", [
+    ("planned step 12: left gripper may intersect 'O3' (padded clearance_mm=-3.81, path_progress=0.4720)",
+     dict(arm="left", body="gripper", obstacle="O3", clearance_mm=-3.813, path_progress=.472),
+     "collision: left gripper with O3"),
+    ("left: out of reach: the closest pose the arm can take is 0.073 m and 6 deg away", None,
+     "left: out of reach"),
+    ("right: the line leaves the arm's reach 0.013 m along it", None, "right: out of reach"),
+    ("left: joint limit; try another route", None, "left: joint limit"),
+    ("Slide of 'piece' blocked by wall. Change the route.", None, "collision: 'piece' with wall"),
+    ("return step 4: left arm may intersect the table", None, "collision: left arm with table"),
+    ("arms may come too close at the hands. Change the approach", None, "collision: left hand with right hand"),
+    ("right: the line passes a singular pose (the wrist would flip)", None, "right: singular pose"),
+    ("left: every solution puts part of the arm into the table", None, "left: collision: arm with table"),
+])
+def test_lite_pause_one_physical_reason_preserves_actual_progress_and_python(reason, collision, short):
+    move = DualMove(None, None, False, True, 0, False, reason, collision)
+    old = repr(move)
+    pause = dict(action="move_both", reason=reason, step=31)
+    motion = dict(pause, reached=False, blocked=True,
+                  arms={"left": dict(gap_mm=51., opening=.65)},
+                  earlier_issues=[dict(action="move_pose", step=29, reason="tracking lost")])
+    result = ArmResult(dict(motion=motion, motion_pause=pause, stdout=old, value=old))
+    text = _tool_result_text(result, lite=True)
+    wire = json.loads(text)
+    assert wire["motion_pause"] == dict(pause, reason=short)
+    assert text.count(short) == 1 and "reason" not in wire["motion"]
+    assert wire["motion"]["frame_step"] == 31 and wire["motion"]["arms"] == motion["arms"]
+    assert wire["motion"]["earlier_issues"] == motion["earlier_issues"]
+    assert "blocked=True" in wire["stdout"] and "steps_used=0" in wire["value"]
+    assert result.result["stdout"] == old and result.result["motion_pause"]["reason"] == reason
+    assert json.loads(_tool_result_text(result))["motion_pause"]["reason"] == reason
+
+
+def test_lite_zero_step_stop_shows_only_cause_and_preserves_partial_endpoint():
+    from GCWM.lite_display import physical_reason
+    line = "left: the line leaves the arm's reach 0.023 m along it (the target itself is reachable: path='auto' swings)"
+    assert physical_reason(line) == "left: line out of reach (endpoint reachable)"
+    assert physical_reason("the joint-space swing to this pose passes through the table") == "collision: arm with table"
+    pause = dict(action="move_both", step=13,
+                 reason="planned step 3: left gripper may intersect 'O2' (padded clearance_mm=-0.03)")
+    raw = dict(motion_pause=pause, motion=dict(pause, blocked=True, reached=False,
+               arms={"left": {"tcp_xyz": [.1, .2, .8]}}))
+    result = ArmResult(raw, stopped_before_motion=True)
+    wire = json.loads(_tool_result_text(result, lite=True))
+    assert wire == {"motion_pause": dict(pause, reason="collision: left gripper with O2")}
+    assert "motion" in raw and "motion" in json.loads(_tool_result_text(result))
+    raw["value"] = repr(DualMove(None, None, False, True, 0, False, pause["reason"]))
+    raw["stdout"] = "look again\n" + raw["value"] + "\n"
+    echo = json.loads(_tool_result_text(result, lite=True))
+    assert "value" not in echo and echo["stdout"].strip() == "look again"
+    moved = replace(result, stopped_before_motion=False)
+    assert json.loads(_tool_result_text(moved, lite=True))["motion"]["arms"] == raw["motion"]["arms"]
+    raw["motion"]["grasp_alerts"] = {"right": "drop"}
+    assert json.loads(_tool_result_text(result, lite=True))["motion"]["grasp_alerts"] == {"right": "drop"}
+
+
+def test_brief_preview_keeps_candidates_and_requested_raw_collision_fields():
+    from .test_lite_preview_display import _route
+    a, b = _route(-3.812), _route(-3.415)
+    full = dict(routes=[a, b], selected_index=None, next_move=None)
+    text = compact_print(repr(full))
+    assert text.count("collision: right gripper with panel") == 1
+    assert "-3.812" in text and "-3.415" in text and "failed_segment" in text
+    assert "Verify contact" not in text and "contact_candidate" not in text
+    assert compact_print(repr(a["collision"])) == repr(a["collision"])
+    assert compact_print(a["reason"]) == a["reason"]
+
+
+def test_lite_deduplicates_wrapped_physical_error_and_keeps_other_errors():
+    reason = "ToolError: grip: left arm may intersect 'O1' (padded clearance_mm=-29.14, path_progress=0.0000)"
+    raw = dict(motion_pause=dict(action="grip", reason=reason, step=26),
+               exception="line 1 | GCWM._backend." + reason)
+    shown = json.loads(_tool_result_text(ArmResult(raw), lite=True))
+    assert shown["motion_pause"]["reason"] == "collision: left arm with O1"
+    assert shown["exception"] == "line 1 | GCWM._backend.ToolError"
+    stopped = json.loads(_tool_result_text(ArmResult(raw, stopped_before_motion=True), lite=True))
+    assert stopped == {"motion_pause": shown["motion_pause"]}
+    raw["exception"] = "ValueError: bad input"
+    for known in (False, True):
+        reply = ArmResult(raw, stopped_before_motion=known)
+        assert json.loads(_tool_result_text(reply, lite=True))["exception"] == raw["exception"]
+
+
+def test_preview_and_failed_move_with_same_cause_keep_clearance_and_only_one_stop_message():
+    from .test_lite_preview_display import _route
+    row = _route(-3.821)
+    del row["paired_targets"]
+    result = ArmResult(dict(motion_pause=dict(action="move_both", step=4, reason=row["reason"]),
+                            stdout=repr(row)))
+    text = _tool_result_text(result, lite=True)
+    assert text.count("collision: right gripper with panel") == 1
+    assert "see motion_pause.reason" in text and "-3.821" in text
+
+
 def test_missing_masks_keep_negative_evidence():
     obj = ObjectSight(found=False, center_xyz=None, top_z=None, height_m=None, length_m=None,
-                      width_m=None, long_axis_deg=None, grasp_yaw=None, score=None, centroid=None,
+                      width_m=None, long_axis_deg=None, score=None, centroid=None,
                       area_px=0, camera="cam_head", note="occluded", bbox=None, views=1)
     s = compact_print(repr({"target": obj}))
     assert "top_z" not in s and "found=False" in s and "occluded" in s

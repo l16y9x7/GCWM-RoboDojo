@@ -40,7 +40,7 @@ import numpy as np
 
 from ..gripper import MAX_GAP_MM, OFFICIAL_CLOSED_OFFSET_MM, OFFICIAL_CLOSED_SCALE_MM, joint_gap_mm
 from ..robodojo import TCP_OFFSET as _TCP_OFFSET
-from .robodojo_scene import payload_axes, validate_contact
+from .robodojo_scene import payload_axes, solids, uses_local_geometry, validate_contact, world_size
 from .robodojo_scene import update_scene as update_scene
 
 ARMS = ("left", "right")
@@ -402,6 +402,18 @@ def _hand_hits_table(pose, boxes):
                   & (hi[:, 1] >= TABLE_Y[0]) & (lo[:, 1] <= TABLE_Y[1]))
 
 
+def _clears_table_padding(pose, boxes, margin, end, curvature):
+    """Keep every raw corner above the plane while stationary or lifting out."""
+    centers, half = boxes
+    raw = half - margin
+    lowest = centers @ pose[2, :3] + pose[2, 3] - raw @ np.abs(pose[2, :3])
+    if lowest.min() <= TABLE_Z + 1e-10:
+        return False
+    dz = end[2] - pose[2]
+    rise = centers @ dz[:3] + dz[3] - raw @ np.abs(dz[:3])
+    return bool(rise.min() >= curvature - 1e-12)
+
+
 # Upper bound on distance from each joint axis to a point on the hand.
 # Sum downstream link lengths plus the furthest padded hand corner.
 _REACH = .19 + np.cumsum([0., *(np.linalg.norm(t[:3, 3]) for t in _ORIGINS[:0:-1])])[::-1]
@@ -490,6 +502,41 @@ def _box_gaps(left, lb, right, rb):
     return np.max(np.abs(delta) - lh - rh, axis=2)
 
 
+def clears_padding(pose, boxes, margin, obstacle, fixed, padding, *, end, curvature=0.):
+    """Prove separation for every section already inside a padded envelope.
+
+    Use a fixed separating axis of the *unexpanded* bodies. Every moving
+    corner must stay outside or move away along it. Curvature bounds the
+    difference between average and instantaneous speed on a joint step.
+    """
+    raw = boxes[0], boxes[1] - margin
+    other = fixed[0], fixed[1] - padding
+    axes, delta, lh, rh = _box_projections(pose, raw, obstacle, other)
+    separation = np.abs(delta[:, 0]) - lh[:, 0] - rh[0]
+    if np.any(separation.max(axis=1) <= 1e-10):
+        return False
+    change = end - pose
+    projected = change[:3, :3].T @ axes
+    drift = raw[0] @ projected + change[:3, 3] @ axes
+    outward = np.sign(delta[:, 0]) * drift - raw[1] @ np.abs(projected)
+    nearest = separation >= separation.max(axis=1, keepdims=True) - 1e-12
+    return bool(np.all(np.any(nearest & (outward >= curvature - 1e-12), axis=1)))
+
+
+def translation_interval(left, lb, right, rb, axis, *, epsilon=0.):
+    """First and last overlap along left + t * axis for every fixed-orientation pair."""
+    axes, delta, lh, rh = _box_projections(left, lb, right, rb)
+    rate = axis @ axes
+    fixed = np.abs(rate) < 1e-12
+    radius = lh + rh + epsilon
+    moving = np.where(fixed, 1., rate)
+    first, last = (-radius - delta) / moving, (radius - delta) / moving
+    enter = np.where(fixed, -np.inf, np.minimum(first, last)).max(axis=2)
+    leave = np.where(fixed, np.inf, np.maximum(first, last)).min(axis=2)
+    separate = (fixed & (np.abs(delta) > radius)).any(axis=2)
+    return np.where(separate | (enter > leave), np.inf, enter), leave
+
+
 def deeper_finger_overlap(arm, q, span, scene, axis, initial_depth, depth, tip_lead, *, joint_feedback):
     """Advisory only. Translate the padded fingers to the entry plane at fixed orientation.
 
@@ -501,20 +548,16 @@ def deeper_finger_overlap(arm, q, span, scene, axis, initial_depth, depth, tip_l
         return None
     sweep = _SceneSweep({"obstacles": scene["obstacles"]}, None, None, {})
     fingers = tuple(box[4:] for box in _hand_boxes(span, joint_feedback=joint_feedback))
-    axes, delta, lh, rh = _box_projections(fk(arm, q), fingers, np.eye(4), sweep.fixed)
-    # For each pair, intersect the intervals where |delta + travel * rate|
-    # is within the combined extents on every axis, including parallel faces.
-    rate = axis @ axes
-    fixed = np.abs(rate) < 1e-10
-    radius = lh + rh
-    moving = np.where(fixed, 1., rate)
-    first = (-radius - delta) / moving
-    last = (radius - delta) / moving
-    enter = np.where(fixed, -np.inf, np.minimum(first, last)).max(axis=2)
-    leave = np.where(fixed, np.inf, np.maximum(first, last)).min(axis=2)
-    separate = (fixed & (np.abs(delta) > radius)).any(axis=2)
-    hit = np.where(separate | (enter > leave), np.inf, initial_depth + enter)
-    hit[hit <= depth] = np.inf
+    hand = fk(arm, q)
+
+    def projection(pose, boxes):
+        enter, _ = translation_interval(hand, fingers, pose, boxes, axis)
+        hit = initial_depth + enter
+        return np.where(hit <= depth, np.inf, hit)
+
+    hit = projection(np.eye(4), sweep.fixed)
+    for j, pieces in sweep.precise.items():
+        hit[:, j] = np.min([projection(pose, boxes)[:, 0] for _, pose, boxes in pieces], axis=0)
     i, j = np.unravel_index(hit.argmin(), hit.shape)
     if hit[i, j] <= tip_lead:
         return dict(obstacle=sweep.names[j], projected_finger_overlap_depth_mm=round(float(hit[i, j]) * 1000, 2),
@@ -530,6 +573,27 @@ def _link_gaps(envelope, pose, boxes):
     delta = np.abs(local[:, None] - centers) - half
     gap = np.linalg.norm(np.maximum(delta, 0), axis=2) + np.minimum(delta.max(axis=2), 0)
     return (gap - radii[:, None]).min(axis=0)
+
+
+def _links_clear_padding(arm, envelope, frame, solid, padding, q, step, travel):
+    """Keep physical link radii. Only the obstacle's optional margin can be exited."""
+    points, radii = envelope
+    local = (points - frame[:3, 3]) @ frame[:3, :3] - solid[0][0]
+    half = solid[1][0] - padding
+    offsets = local - np.clip(local, -half, half)
+    distances = np.linalg.norm(offsets, axis=1)
+    if np.any(distances <= radii + 1e-10):
+        return False
+    if not travel:
+        return True
+    next_points, _ = _arm_envelope(arm, frames(arm, q + step))
+    if len(next_points) != len(points):
+        return False
+    near = distances <= radii + travel + math.sqrt(3) * padding
+    normal = offsets[near] / distances[near, None]
+    shift = (next_points[near] - points[near]) @ frame[:3, :3]
+    curvature = .5 * travel * np.abs(step).sum()
+    return bool(np.all((normal * shift).sum(axis=1) >= curvature - 1e-12))
 
 
 class SceneConflict(str):
@@ -549,19 +613,28 @@ class _SceneHit:
     alternate: bool = False
     # API contact pair, which may differ from the displayed collision direction.
     contact: tuple[str, str, str] | None = None
+    part: int | None = None
 
 
 class _SceneSweep:
     """Conservative joint sweep of registered boxes, including rotation about the TCP."""
 
-    def __init__(self, scene, protected, contact, hands):
+    def __init__(self, scene, protected, contact, hands, *, lite_spans=None):
         self.scene = scene
         self.contact = contact
+        self.contact_part = (contact or {}).get("part")
         self.hands = hands
+        self.lite_spans = lite_spans
+        # Static obstacles already carry the caller's chosen margin. Use the
+        # outward-rounded mesh bounds here, keeping travel, self and table guards.
+        self.scene_hands = hands if lite_spans is None else {
+            arm: (center, half - _HAND_MARGIN) for arm, (center, half) in hands.items()
+        }
         obstacles = scene.get("obstacles", {})
         self.names = list(obstacles)
         self.registered = len(self.names)
         self.fixed = None
+        self.precise = {}
         if obstacles:
             # Check both centre hypotheses against the very same joint sweep.
             # One physical object retains one name and the same contact window.
@@ -571,16 +644,27 @@ class _SceneSweep:
                     center = np.add(box["center"], box["recheck_offset"])
                     boxes.append(dict(box, center=center))
                     self.names.append(name)
-            self.fixed = (np.array([o["center"] for o in boxes]),
-                          np.array([np.asarray(o["size"]) / 2 + o["margin"]
-                                    for o in boxes]))
+            half = []
+            for j, obj in enumerate(boxes):
+                if uses_local_geometry(obj):
+                    # A local padding cube projects by at most sqrt(3) * margin
+                    # along any world axis. Only use this envelope for culling.
+                    half.append(world_size(obj) / 2 + math.sqrt(3) * obj["margin"] + 1e-9)
+                    self.precise[j] = solids(obj)
+                else:
+                    half.append(np.asarray(obj["size"]) / 2 + obj["margin"])
+            self.fixed = np.array([o["center"] for o in boxes]), np.array(half)
         self.protected = protected
         self.loads = {}
         self.load_frames = {}
+        self.load_parts = {}
         self.reach = dict.fromkeys(ARMS, _REACH)
         for arm, obj in scene.get("payloads", {}).items():
             center = np.asarray(obj["offset"]) + [TCP_OFFSET, 0, 0]
             half = np.asarray(obj["size"]) / 2 + obj["margin"]
+            if "parts" in obj:
+                self.load_parts[arm] = solids(dict(obj, center=center))
+                half = np.asarray(obj["size"]) / 2 + math.sqrt(3) * obj["margin"] + 1e-9
             if "axes" in obj:
                 # Rotate about the load centre, never about the wrist or the TCP.
                 axes = payload_axes(obj["axes"])
@@ -598,17 +682,60 @@ class _SceneSweep:
         """Map the corresponding self.loads box into world coordinates."""
         return pose @ self.load_frames[arm] if arm in self.load_frames else pose
 
-    def _hit(self, chain, links, travel, t):
+    def load_solids(self, arm, pose):
+        if arm in self.load_parts:
+            return tuple((i, pose @ local, boxes) for i, local, boxes in self.load_parts[arm])
+        return ((None, self.load_pose(arm, pose), self.loads[arm]),)
+
+    def _hit(self, chain, links, travel, t, q=None, step=None):
         identity = np.eye(4)
         poses = {a: chain[a][-1] for a in ARMS}
         permit = self.contact if self.contact and t >= self.contact["start"] else None
 
-        def allowed(a, body, name):
-            return (permit and permit["arm"] == a and permit["body"] == body
-                    and permit["obstacle"] == name)
+        def allowed(a, body, name, part=None):
+            if not (permit and permit["arm"] == a and permit["body"] == body and permit["obstacle"] == name):
+                return False
+            if part is None:
+                return True
+            # Bind an unqualified declaration at the first *refined* contact.
+            # Coarse swept envelopes may cover unrelated parts before arrival.
+            if self.contact_part is None and max(travel.values()) <= SWEEP_RESOLUTION_M:
+                self.contact_part = part
+            return self.contact_part == part
 
         def padded(a, boxes):
             return boxes[0], boxes[1] + travel[a]
+
+        def end_pose(a, pose):
+            if not travel[a]:
+                return pose
+            final = fk(a, q[a] + step[a])
+            if pose is poses[a]:
+                return final
+            rotation = final[:3, :3] @ poses[a][:3, :3].T
+            final[:3, 3] += rotation @ (pose[:3, 3] - poses[a][:3, 3])
+            final[:3, :3] = rotation @ pose[:3, :3]
+            return final
+
+        def backing_off(a, j, idx, *, pose=None, boxes=None, margin=0., blocked=None):
+            # Static objects only. No relaxation of bimanual/self-collision,
+            # changing finger spans, or a new entry into a safety margin.
+            if self.lite_spans is None:
+                return False
+            padding = self.scene["obstacles"][self.names[j]]["margin"]
+            if not margin and not padding:
+                return False
+            if j in self.precise:
+                _, frame, solid = self.precise[j][idx or 0]
+            else:
+                frame = identity
+                solid = tuple(v[j:j+1] for v in self.fixed)
+            if boxes is None:
+                return _links_clear_padding(a, links[a], frame, solid, padding, q[a], step[a], travel[a])
+            curvature = .5 * travel[a] * np.abs(step[a]).sum()
+            moving = boxes if blocked is None else tuple(v[:len(blocked)][blocked] for v in boxes)
+            return clears_padding(pose, moving, margin, frame, solid, padding,
+                                  end=end_pose(a, pose), curvature=curvature)
 
         # The first four hand boxes cover the wrist, palm and camera. A finger
         # contact exception must never disable those, even at the endpoint.
@@ -616,31 +743,65 @@ class _SceneSweep:
             if self.fixed is None:
                 continue
             arms = _link_gaps(links[a], identity, self.fixed) - travel[a]
-            hands = _box_gaps(poses[a], padded(a, self.hands[a]), identity, self.fixed)
-            for j, name in enumerate(self.names):
-                if arms[j] <= 0:
-                    return _SceneHit(a, "arm", name, arms[j], alternate=j >= self.registered)
-                gaps = hands[:4, j] if allowed(a, "gripper", name) else hands[:, j]
-                gap = gaps.min()
-                if gap <= 0:
-                    pair = (a, "gripper", name) if gaps[:4].min() > 0 else None
-                    return _SceneHit(a, "gripper", name, gap, int(gaps.argmin()),
-                                     alternate=j >= self.registered, contact=pair)
+            hand = padded(a, self.scene_hands[a])
+            hands = _box_gaps(poses[a], hand, identity, self.fixed)
+            indices = np.flatnonzero((arms <= 0) | (hands.min(axis=0) <= 0))
+            for j in indices.tolist():
+                name = self.names[j]
+                if j in self.precise:
+                    checks = ((idx, _link_gaps(links[a], frame, shape)[0] - travel[a],
+                               _box_gaps(poses[a], hand, frame, shape)[:, 0])
+                              for idx, frame, shape in self.precise[j])
+                else:
+                    checks = ((None, arms[j], hands[:, j]),)
+                for idx, arm_gap, gaps in checks:
+                    if arm_gap <= 0 and not backing_off(a, j, idx):
+                        return _SceneHit(a, "arm", name, arm_gap, alternate=j >= self.registered, part=idx)
+                    gap = gaps.min()
+                    if gap <= 0:
+                        pair = (a, "gripper", name) if gaps[:4].min() > 0 else None
+                        if allowed(a, "gripper", name, idx):
+                            gaps = gaps[:4]
+                            gap = gaps.min()
+                            if gap > 0:
+                                continue
+                        if (self.lite_spans is not None and self.lite_spans[a][0] == self.lite_spans[a][1]
+                                and backing_off(a, j, idx, pose=poses[a], boxes=self.scene_hands[a],
+                                                blocked=gaps <= 0)):
+                            continue
+                        return _SceneHit(a, "gripper", name, gap, int(gaps.argmin()),
+                                         alternate=j >= self.registered, contact=pair, part=idx)
 
-        for a, boxes in self.loads.items():
+        loads = {side: self.load_solids(side, poses[side]) for side in self.loads}
+        for a, load_part, pose, boxes in (
+                (side, *piece) for side in loads for piece in loads[side]):
             b = "right" if a == "left" else "left"
             load = padded(a, boxes)
-            pose = self.load_pose(a, poses[a])
             if not allowed(a, "payload", "table") and _hand_hits_table(pose, load):
-                z = pose[2, 3] + pose[2, :3] @ load[0][0] - np.abs(pose[2, :3]) @ load[1][0]
-                return _SceneHit(a, "payload", "table", z - TABLE_Z,
-                                 contact=(a, "payload", "table"))
+                margin = self.scene["payloads"][a]["margin"]
+                if not (self.lite_spans is not None and margin and
+                        _clears_table_padding(pose, boxes, margin, end_pose(a, pose),
+                                              .5 * travel[a] * np.abs(step[a]).sum())):
+                    z = pose[2, 3] + pose[2, :3] @ load[0][0] - np.abs(pose[2, :3]) @ load[1][0]
+                    return _SceneHit(a, "payload", "table", z - TABLE_Z,
+                                     contact=(a, "payload", "table"))
             if self.fixed is not None:
                 gaps = _box_gaps(pose, load, identity, self.fixed)[0]
                 for j, (name, gap) in enumerate(zip(self.names, gaps, strict=True)):
-                    if gap <= 0 and not allowed(a, "payload", name):
-                        return _SceneHit(a, "payload", name, gap, alternate=j >= self.registered,
-                                         contact=(a, "payload", name))
+                    if gap > 0:
+                        continue
+                    if j in self.precise:
+                        checks = ((idx, _box_gaps(pose, load, frame, shape)[0, 0])
+                                  for idx, frame, shape in self.precise[j])
+                    else:
+                        checks = ((None, gap),)
+                    for idx, part_gap in checks:
+                        if part_gap <= 0 and not allowed(a, "payload", name, idx):
+                            if backing_off(a, j, idx, pose=pose, boxes=boxes,
+                                           margin=self.scene["payloads"][a]["margin"]):
+                                continue
+                            return _SceneHit(a, "payload", name, part_gap, alternate=j >= self.registered,
+                                             contact=(a, "payload", name), part=idx)
             if self.protected is not None:
                 gap = _box_gaps(pose, load, identity, self.protected).min()
                 if gap <= 0:
@@ -648,28 +809,29 @@ class _SceneSweep:
             gap = _link_gaps(links[b], pose, load)[0] - travel[b]
             if gap <= 0:
                 return _SceneHit(a, "payload", b + " arm", gap)
-            fingers_allowed = allowed(b, "gripper", a + "_payload")
-            hand = tuple(v[:4] for v in self.hands[b]) if fingers_allowed else self.hands[b]
-            gaps = _box_gaps(pose, load, poses[b], padded(b, hand))[0]
+            gaps = _box_gaps(pose, load, poses[b], padded(b, self.hands[b]))[0]
             gap = gaps.min()
             if gap <= 0:
                 # Only the receiving fingers can touch a load. Derive the API
                 # pair here, never by parsing a potentially user-defined name.
-                fingers_only = b not in self.loads and gaps[:4].min() > 0
-                pair = (b, "gripper", a + "_payload") if fingers_only else None
-                return _SceneHit(a, "payload", b + " gripper", gap, contact=pair)
+                fingers_only = gaps[:4].min() > 0
+                pair = (b, "gripper", a + "_payload")
+                if not fingers_only or not allowed(*pair, part=load_part):
+                    return _SceneHit(a, "payload", b + " gripper", gap,
+                                     contact=pair if fingers_only and b not in self.loads else None,
+                                     part=load_part)
             if a == "left" and b in self.loads:
-                other_pose = self.load_pose(b, poses[b])
-                gap = _box_gaps(pose, load, other_pose, padded(b, self.loads[b])).min()
-                if gap <= 0:
-                    return _SceneHit(a, "payload", b + " payload", gap)
+                for _, other_pose, other_load in loads[b]:
+                    gap = _box_gaps(pose, load, other_pose, padded(b, other_load)).min()
+                    if gap <= 0:
+                        return _SceneHit(a, "payload", b + " payload", gap)
         return None
 
     def issue(self, chain, links, q, step, t0, t1):
         # Pad by an upper bound on each point's travel. Refine only suspect
         # intervals, so a narrow object cannot fall between sampled poses.
         travel = {a: float(self.reach[a] @ np.abs(step[a])) for a in ARMS}
-        hit = self._hit(chain, links, travel, t0)
+        hit = self._hit(chain, links, travel, t0, q, step)
         if hit is None:
             return None
         if max(travel.values()) <= SWEEP_RESOLUTION_M:
@@ -681,6 +843,8 @@ class _SceneSweep:
             reason.details = dict(arm=arm, body=body, obstacle=name,
                                   clearance_mm=round(float(gap * 1000), 3),
                                   path_progress=round(float(t0), 5))
+            if hit.part is not None:
+                reason.details["part"] = hit.part
             if alternate:
                 reason.details["requires_remeasurement"] = True
             elif hit.contact and self.contact is None:
@@ -690,18 +854,18 @@ class _SceneSweep:
                 box = self.scene.get("obstacles", {}).get(obstacle, {})
                 if "recheck_offset" not in box and not box.get("memory_guard"):
                     try:
-                        reason.contact_candidate = validate_contact(
-                            self.scene,
-                            dict(arm=side, body=part, obstacle=obstacle, start=float(t0)),
-                        )
+                        candidate = dict(arm=side, body=part, obstacle=obstacle, start=float(t0))
+                        if hit.part is not None:
+                            candidate["part"] = hit.part
+                        reason.contact_candidate = validate_contact(self.scene, candidate)
                     except ValueError:
                         # A synthetic scene may contain a box without a public contact name.
                         pass
             if body == "gripper":
                 index = hit.hand_index
                 pose = chain[arm][-1]
-                centers, half = self.hands[arm]
-                # Full local span across this section, with fixed padding. The
+                centers, half = self.scene_hands[arm]
+                # Full local span across this section, as tested. The
                 # extra bound for motion within this interval is per side.
                 width = 2 * (abs(centers[index, 1]) + half[index, 1])
                 reason.details.update(
@@ -724,7 +888,8 @@ class _SceneSweep:
 
 
 def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
-                    contact=None, progress=(0., 1.), joint_feedback=False, retained=()) -> str | None:
+                    contact=None, progress=(0., 1.), joint_feedback=False, retained=(),
+                    contact_binding=None, lite_mode=False) -> str | None:
     """Check both arms along a joint segment, including the swept jaw openings."""
     protected = None
     if avoid:
@@ -732,11 +897,15 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
         protected = ((lo + hi) / 2, (hi - lo) / 2)
     boxes = {a: _hand_boxes(spans[a] if spans is not None else (0., 1.),
                             joint_feedback=joint_feedback) for a in ARMS}
+    # A planned command can span many waypoint sweeps and live rechecks.
+    # Only this private, per-route dict persists. Never edit the request.
+    if contact_binding:
+        contact = {**contact_binding, **contact}
     contact = validate_contact(scene, contact)
     t0, t1 = progress
     if not 0 <= t0 <= t1 <= 1:
         raise ValueError("progress must be an ordered interval in [0, 1]")
-    sweep = (_SceneSweep(scene, protected, contact, boxes)
+    sweep = (_SceneSweep(scene, protected, contact, boxes, lite_spans=spans if lite_mode else None)
              if scene and (scene.get("obstacles") or scene.get("payloads")) else None)
     delta = {a: np.subtract(end[a], start[a]) for a in ARMS}
     n = max(1, math.ceil(max(float(np.max(np.abs(d))) for d in delta.values()) / 0.04))
@@ -748,6 +917,14 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
         rising = []
         for a in ARMS:
             bad = _table_violations(chain[a], TCP_OFFSET)
+            if (lite_mode and spans and spans[a][0] == spans[a][1] and (not bad or bad == ["fingertips"])
+                    and (not travel[a] or i < n and a in retained)
+                    and chain[a][-1][2, 3] <= TABLE_Z + _REACH[-1]
+                    and _clears_table_padding(chain[a][-1], boxes[a], _HAND_MARGIN,
+                                              fk(a, q[a] + step[a]) if travel[a] else chain[a][-1],
+                                              .5 * travel[a] * np.abs(step[a]).sum())):
+                rising.append(a)
+                continue
             # A tilted pad may need the same proof even a little above
             # the tip-centre threshold, due to the swept-box resolution.
             if i == 0 and t0 == 0 and (not bad or bad == ["fingertips"]):
@@ -778,6 +955,8 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
             issue = _hand_path_issue(dict(left=left, right=right), boxes, q, step, travel, protected, rising)
             if issue:
                 return issue
+    if sweep and contact_binding is not None and sweep.contact_part is not None:
+        contact_binding["part"] = sweep.contact_part
     return None
 
 

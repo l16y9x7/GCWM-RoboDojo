@@ -461,14 +461,25 @@ class NativeToolkit:
                 self._capture_step = capture_step
                 self._capture_tool = name if capture_step is not None else None
             supplemental = []
+            current = self._scene
             compared = []
             try:
                 if name in {"move_pose", "move_both", "preview_both", "preview_routes", "preview_transport", "grip", "wait",
                             "insert", "preview_insert", "home", "preview_home"}:
                     # Preview and execution must use the same host-owned geometry.
-                    kwargs["scene"] = self._bounds.compare(self._scene, self._memory)
+                    # Forecasted obstacles and temporary loads must stay local to the trial.
+                    # Live slides can still commit measured travel to the real registry.
+                    if name.startswith("preview_"):
+                        from copy import deepcopy
+                        current = deepcopy(self._scene)
+                    comparison = self._bounds.compare(current, self._memory)
+                    if getattr(self._memory, "lite_mode", False):
+                        self._memory.note_revised_bounds(comparison.get("_prior_bounds", {}))
+                        kwargs["scene"] = current
+                    else:
+                        kwargs["scene"] = comparison
                     if self._memory is not None:
-                        obstacles = self._scene["obstacles"]
+                        obstacles = current["obstacles"]
                         for source, box in self._memory.boxes.items():
                             if "recheck_offset" in box and source in obstacles:
                                 obstacles[source]["recheck_offset"] = box["recheck_offset"]
@@ -477,11 +488,12 @@ class NativeToolkit:
                             key = f"recheck:{source}"
                             while key in obstacles:
                                 key = "recheck:" + key
-                            obstacles[key] = dict(box, memory_guard=True)
+                            obstacles[key] = dict(obstacles.get(source, box), center=box["center"], memory_guard=True)
                             supplemental.append(key)
                 with tools.preview_ik.solving(self._primitives, name):
                     payload = handler(**kwargs)
-                if self._bounds.record(name, kwargs, payload, self._scene, self._memory):
+                if self._bounds.record(name, kwargs, payload, self._scene, self._memory) and not getattr(
+                        self._memory, "lite_mode", False):
                     payload = dict(payload, prior_bounds_changed=True)
                 if self._primitives._slides:
                     if name == "locate":
@@ -497,9 +509,9 @@ class NativeToolkit:
                 return {"error": f"{name}: {exc}"}
             finally:
                 for key in supplemental:
-                    self._scene["obstacles"].pop(key, None)
+                    current["obstacles"].pop(key, None)
                 for key in compared:
-                    self._scene["obstacles"].get(key, {}).pop("recheck_offset", None)
+                    current["obstacles"].get(key, {}).pop("recheck_offset", None)
                 if capture_step is not None:
                     self._finish_capture()
             if name not in STATEFUL:

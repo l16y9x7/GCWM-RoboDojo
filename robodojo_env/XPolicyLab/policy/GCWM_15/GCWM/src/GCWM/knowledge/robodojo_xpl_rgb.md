@@ -26,7 +26,7 @@ refusals too. Match stationary features in order using original top-left
 
 ### robo.locate
   Args  As for `segment`, starting from `camera`.
-  Returns  `.found` confirms only a mask. Check `.note` and `.center_xyz` (may be None). Prefer `views >= 2`. `.bbox=(x0,y0,x1,y1)` crops `image[y0:y1,x0:x1]`. Centre assumes table support and includes protrusions. `.top_z` may be a rim. `.long_axis_deg` starts at +x. `.grasp_yaw` spans the narrow side from above. Recheck cached height after motion.
+  Returns  `.found` confirms only a mask. Check `.note` and `.center_xyz` (may be None). Prefer `views >= 2`. `.bbox=(x0,y0,x1,y1)` crops `image[y0:y1,x0:x1]`. Centre assumes table support and includes protrusions. `.top_z` may be a rim. `.long_axis_deg` describes the footprint's long side from +x. Recheck cached height after motion.
 
 ### robo.back_project
   Args  Separate row and column.

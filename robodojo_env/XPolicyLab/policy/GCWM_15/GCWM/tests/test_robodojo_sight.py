@@ -165,8 +165,8 @@ def test_a_box_seen_by_two_cameras_is_measured_to_millimetres(shape):
     assert geo["height_m"] == pytest.approx(shape["size"][2], abs=0.003)
     assert geo["length_m"] == pytest.approx(max(shape["size"][:2]), abs=0.004)
     assert geo["width_m"] == pytest.approx(min(shape["size"][:2]), abs=0.004)
-    # the fingers close across two faces
-    turn = (geo["grasp_yaw"] - shape["yaw"]) % 90.0
+    # The returned footprint axis should be parallel to a box edge.
+    turn = (geo["long_axis_deg"] - shape["yaw"]) % 90.0
     assert min(turn, 90.0 - turn) < 4.0
 
 

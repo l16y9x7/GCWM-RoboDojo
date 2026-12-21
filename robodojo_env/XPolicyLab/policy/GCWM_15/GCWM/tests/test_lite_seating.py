@@ -6,7 +6,6 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from GCWM._backend import ContactEvidenceRequired
 from GCWM.arms import ArmToolkit
 from GCWM.feedback import compact_display, compact_feedback_output
 
@@ -112,13 +111,12 @@ def test_release_compares_distinct_features_after_partial_opening(placement, shi
     if expected == "contradicted":
         assert result["status"] != "ready"
         before = scene.step_count
-        # Reusing the same observation without the moving feature cannot restore authorization.
+        # The unresolved contradiction stays visible but does not veto a release.
         repeated = robot.contact_check("right", "release", step=robot.state().step,
                                        camera="cam_head", edges=dict(edge=support))
         assert repeated["seat"]["status"] == "contradicted"
-        with pytest.raises(ContactEvidenceRequired):
-            robot.set_gripper("right", robot.OPEN)
-        assert scene.step_count == before
+        assert not robot._ledger.motion_pause and scene.step_count == before
+        assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)
     else:
         assert result["status"] == "ready"
         assert robot.set_gripper("right", robot.OPEN).opening == pytest.approx(1.)

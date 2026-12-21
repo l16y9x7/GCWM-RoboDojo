@@ -28,6 +28,43 @@ def test_preview_before_grasp_keeps_geometry_only_planning(pair):
     assert scene.step_count == 0
 
 
+@pytest.mark.parametrize("when", ["no_marker", "same_cell", "stale"])
+def test_lite_transfer_is_independent_of_handoff_permission(pair, when):
+    robot, scene = pair
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    robot._ledger.set_context(cell=3)
+    robot._precision_release_arms.add("left")
+    if when != "no_marker":
+        assert robot.transfer("left", "close").reached
+    if when == "stale":
+        robot.wait(1)
+    before = scene.step_count
+    release = robot.transfer("left", "release", preview=True)
+    assert release["feasible"] and "prerequisite" not in release
+    assert scene.step_count == before
+    assert robot.transfer("left", "release").reached
+    assert scene.step_count > before
+    robot.wait(1)
+    pose = dict(xyz=[-.25, -.15, .90], pitch=90, path="joint")
+    assert robot.transfer("left", "withdraw", pose, preview=True)["feasible"]
+    assert robot.transfer("left", "withdraw", pose).reached
+    assert robot._ledger.motion_pause is None
+
+
+def test_lite_projection_can_cross_a_grip_change_without_asserting_support(pair):
+    robot, scene = pair
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    robot._precision_release_arms.add("left")
+    idle = dict(hold=True)
+    waypoint = dict(left=dict(xyz=[-.25, -.15, .90], pitch=90, path="joint"), right=idle)
+    for command in (robot.CLOSE, robot.OPEN):
+        grip = dict(left=dict(gripper=command), right=idle)
+        result = robot.preview_routes([[grip, waypoint]])
+        assert result["selected_index"] == 0 and result["routes"][0]["geometry_only"]
+        assert result["next_move"] == grip
+    assert not scene.step_count
+
+
 def test_receiver_wrist_motion_expires_close_before_release_preview(pair):
     robot, scene = pair
     assert robot.transfer("left", "close").reached

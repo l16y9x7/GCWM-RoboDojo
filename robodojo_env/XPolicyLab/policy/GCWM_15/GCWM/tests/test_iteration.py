@@ -32,6 +32,16 @@ def test_unassigned_stale_goal_never_closes_or_advances_the_graph(robot, tmp_pat
     assert json.loads(ledger.audit.path.read_text())["kind"] == "rejected"
 
 
+def test_lite_audit_records_stale_goal_without_vetoing_close(robot, tmp_path):
+    robot._lite_mode = True
+    ledger = _audit_robot(robot, tmp_path)
+    ledger.preview_plan = lambda: dict(milestone_id=2)
+    robot.set_gripper("right", robot.CLOSE)
+    assert ledger.records[-1].env_steps > 0 and ledger.motion_pause is None
+    row = json.loads(ledger.audit.path.read_text())
+    assert row["kind"] == "warning" and "disagree" in row["issue"]
+
+
 def test_only_approved_cleanup_can_home_without_unfinished_goal_selection(robot, tmp_path):
     ledger = _audit_robot(robot, tmp_path, current=None)
     tools = ArmToolkit(robot, workspace=tmp_path, images=False)
