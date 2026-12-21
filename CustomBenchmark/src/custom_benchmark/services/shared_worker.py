@@ -50,6 +50,9 @@ class Station:
     def diagnostics(self):
         return self._invoke("diagnostics")
 
+    def shelf_record(self):
+        return self._invoke("shelf_record")
+
     def finish_preview(self, seconds):
         return self._invoke("finish_preview", seconds)
 

@@ -26,6 +26,37 @@ def _blocked(robot, scene, arm, command, reason):
 
 
 @pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("opening", [0, -1])
+def test_open_jaws_back_off_between_stationary_guards(slide_rig, arm, opening):
+    robot, env = slide_rig
+    x = .18 if arm == "right" else -.18
+    assert robot.move_to([x, .06, .92], arm=arm, pitch=0, yaw=0, roll=0).reached
+    robot.protect("part", [x, .06, .89], [.036, .036, .21], margin=.001)
+    robot.protect("base", [x, .06, .79], [.16, .14, .04], margin=.001)
+    cmd = _command(arm, [x, -.045, .92], gripper=opening)
+    before = env.step_count
+    assert robot.preview_both(**cmd)["predicted_reached"]
+    route = robot.preview_routes([[cmd]])["routes"][0]
+    assert route["feasible"] and not route.get("slide_segments")
+    assert env.step_count == before
+    assert robot.move_both(**cmd).reached
+    assert robot.scene()["obstacles"]["part"]["center"] == pytest.approx([x, .06, .89])
+
+
+def test_open_jaw_exit_cannot_push_sideways_or_cross_an_obstacle(slide_rig):
+    robot, env = slide_rig
+    assert robot.move_to([.18, .06, .92], arm="right", pitch=0, yaw=0, roll=0).reached
+    robot.protect("part", [.18, .06, .89], [.036, .036, .21], margin=.001)
+    robot.protect("base", [.18, .06, .79], [.16, .14, .04], margin=.001)
+    _blocked(robot, env, "right", _command("right", [.24, .06, .92]), "base")
+    robot.protect("stop", [.23, -.01, .92], [.015, .012, .035], margin=.001)
+    cmd = _command("right", [.18, -.045, .92])
+    before = env.step_count
+    assert not robot.preview_both(**cmd)["feasible"]
+    assert robot.move_both(**cmd).steps_used == 0 and env.step_count == before
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
 @pytest.mark.parametrize("direction", [1, -1])
 def test_inside_finger_cannot_cross_a_narrow_part_as_a_retreat(slide_rig, arm, direction):
     robot, scene = slide_rig

@@ -8,7 +8,7 @@ from ..gripper import at_closed_stop, joint_gap_mm, measured_joints
 from ..slide_observation import matches_stroke, observe_slide, slide_outcome
 from . import robodojo_kinematics as kin
 from .layout_geometry import shifted_scene
-from .slide_contact import withdrawing
+from .slide_contact import clear_retraction, withdrawing
 from .slide_geometry import finger_gap, finger_gaps, long_contact_entry, sweep_issue
 from .slide_pose import SlidePose, merge_pose, update_pose
 
@@ -375,6 +375,9 @@ def prepare(primitives, source, scene, contact, specs, loads, start, targets, sp
             return None, EdgeRequired(f"Slide of {name!r}: fingers start clear and traverse the box. "
                                       "Approach the edge first, then slide with start=0.")
         # A late contact declaration cannot exempt an existing edge from the sweep.
+    if (layout is None and prior is None and gap > kin.IK_POS_TOL_M
+            and clear_retraction(arm, start, targets, spans, box, scene, joint_feedback=measured)):
+        return None, None
     if layout is None and not continuing and withdrawing(
             arm, start, targets, spans[arm], box, joint_feedback=measured,
             prior=prior if same_edge else None):

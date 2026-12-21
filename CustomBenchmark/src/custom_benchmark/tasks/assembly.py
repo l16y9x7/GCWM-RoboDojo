@@ -7,7 +7,9 @@ Positions use the table-surface frame, as defined in ``common``.
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import math
+from pathlib import Path
 import random
 import numpy as np
 
@@ -23,6 +25,12 @@ GRAY = (0.47, 0.52, 0.57)
 GREEN = (0.20, 0.68, 0.39)
 RED = (0.84, 0.20, 0.23)
 RAIL_LIP_THICKNESS = .012
+
+# Capture once when the worker loads this task module, not from a later checkout.
+try:
+    TASK_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if __file__.endswith(".py") else None
+except OSError:
+    TASK_SOURCE_SHA256 = None
 
 
 def _yaw(degrees):

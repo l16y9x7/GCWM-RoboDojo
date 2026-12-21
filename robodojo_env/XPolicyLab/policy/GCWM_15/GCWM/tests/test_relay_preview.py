@@ -263,3 +263,123 @@ def test_missing_second_contact_does_not_expand_permission_to_touch_a_payload(st
     assert not report["predicted_reached"]
     assert report["failed_stage"] == "next_approach"
     assert not host._scene["payloads"] and not env.step_count
+
+
+def _held_plan(robot, giver="right"):
+    route = direct(robot, giver)
+    robot.unprotect("part")
+    assert robot.move_both(**route["carry"][-1]).reached
+    robot.payload_world(giver, [0., -.19, .85], [.36, .04, .06], .001)
+    return dict(route["next_approach"], name="part", withdraw=route["retreat"])
+
+
+@pytest.mark.parametrize("giver", ["left", "right"])
+def test_held_transfer_uses_registered_axes_and_projects_both_exits(station, giver):
+    robot, host, env = station
+    plan = _held_plan(robot, giver)
+    saved = deepcopy((plan, host._scene, env.joints, env.grip, env.step_count))
+    robot._ledger.set_context(cell=3)
+    row = robot.transfer(giver, "plan", plan, preview=True)
+    assert row["feasible"] and row["predicted_reached"], row
+    assert row["scope"] == "held_transfer" and row["receiver_transport_checked"]
+    assert row["geometry_only"] and not row["grasp_verified"] and not row["support_verified"]
+    assert [s["stage"] for s in row["stages"]] == [
+        "next_approach", "next_close", "release", "retreat", "next_carry",
+        "next_release", "next_retreat",
+    ]
+    assert row["exchange_box"]["center"] == pytest.approx([0., -.19, .85], abs=.001)
+    assert row["exchange_box"]["size"] == pytest.approx([.36, .04, .06], abs=.001)
+    assert row["predicted_box"]["size"] == pytest.approx([.36, .04, .06], abs=.002)
+    assert row["predicted_box"]["center"][0] == pytest.approx(.05 if giver == "left" else -.05,
+                                                              abs=.002)
+    assert robot._ledger.preview_search.checked == 1
+    assert robot._ledger.preview_search.feasible_route is None
+    assert saved == (plan, host._scene, env.joints, env.grip, env.step_count)
+    assert getattr(robot, "_handoff_contact", None) is None
+    assert getattr(robot, "_handoff_release", None) is None
+    assert not robot._preapproaches
+
+
+def test_held_transfer_reports_unreachable_after_handover(station):
+    robot, _, env = station
+    plan = _held_plan(robot)
+    plan["carry"][-1]["left"]["xyz"][0] = -2.
+    before = env.step_count
+    result = robot.transfer("right", "plan", plan, preview=True)
+    assert not result["feasible"] and result["failed_stage"] == "next_carry"
+    assert result["failed_segment"] == 1 and not result["receiver_transport_checked"]
+    assert result["stages"][-1]["stage"] == "retreat"
+    assert env.step_count == before
+
+
+def test_held_transfer_changes_support_only_in_the_projection(station, monkeypatch):
+    from GCWM.hosts import robodojo_tools as tools
+
+    robot, host, _ = station
+    plan = _held_plan(robot)
+    robot.hold("right")
+    holds = deepcopy(host._primitives._holds)
+    original_pair = tools._pair
+    loads = []
+
+    def observe(*args, **kwargs):
+        loads.append(tools._loads(kwargs["projection"], kwargs["scene"], kwargs["loaded_arms"]))
+        return original_pair(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_pair", observe)
+    assert robot.transfer("right", "plan", plan, preview=True)["predicted_reached"]
+    # Two entry segments, receiver closure, giver release. Then giver exit,
+    # two carry segments, receiver release. Final retreat is empty-handed.
+    assert loads == [{"right"}] * 4 + [{"left"}] * 4 + [set()]
+    assert host._primitives._holds == holds and robot._loaded_arms() == {"right"}
+    assert set(host._scene["payloads"]) == {"right"}
+
+
+def test_single_transfer_preview_advertises_plan_but_makes_no_downstream_claim(station):
+    robot, _, env = station
+    plan = _held_plan(robot)
+    assert robot.move_both(**plan["approach"][0]).reached
+    before = env.step_count
+    entry = plan["approach"][-1]
+    row = robot.transfer("right", "approach", entry["left"], contact=entry["contact"], preview=True)
+    assert row["feasible"] and row["predicted_reached"]
+    assert row["scope"] == "approach_and_closure_clearance"
+    assert "receiver_transport_checked" not in row
+    assert "'plan'" in row["next"] and env.step_count == before
+
+
+def test_held_transfer_requires_complete_geometry_and_budget(station):
+    from GCWM.preview_search import PreviewSearchStopped
+
+    robot, _, env = station
+    plan = _held_plan(robot)
+    before = env.step_count
+    robot._ledger.set_context(cell=3)
+    search = robot._ledger.preview_search
+    search.checked = search.MAX_CANDIDATES
+    with pytest.raises(PreviewSearchStopped):
+        robot.transfer("right", "plan", plan, preview=True)
+    assert search.stopped["reason"] == "candidate_limit"
+    robot._ledger.set_context(cell=4)
+    with pytest.raises(ValueError, match="carry"):
+        missing = {k: v for k, v in plan.items() if k != "carry"}
+        robot.transfer("right", "plan", missing, preview=True)
+    robot.clear_payload("right")
+    with pytest.raises(ToolError, match="current payload"):
+        robot.transfer("right", "plan", plan, preview=True)
+    with pytest.raises(ValueError, match="preview=True"):
+        robot.transfer("right", "plan", plan)
+    assert env.step_count == before
+
+
+@pytest.mark.parametrize("missing", ["right_arm_joint_state", "left_ee_joint_state"])
+def test_held_transfer_requires_observed_start(station, monkeypatch, missing):
+    robot, _, env = station
+    plan = _held_plan(robot)
+    before = env.step_count
+    obs = env.get_obs()
+    del obs["state"][missing]
+    monkeypatch.setattr(env, "get_obs", lambda: obs)
+    with pytest.raises(ToolError, match="joints and gripper opening"):
+        robot.transfer("right", "plan", plan, preview=True)
+    assert env.step_count == before

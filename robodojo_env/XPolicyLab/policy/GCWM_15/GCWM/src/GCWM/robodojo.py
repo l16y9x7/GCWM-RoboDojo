@@ -210,6 +210,8 @@ class Gripper:
     steps_used: native actions consumed.
     step: native actions executed so far, if reported.
     truncated: the episode has ended.
+    blocked: execution reported an obstruction or interruption of this command
+        (the whole pair for a synchronized command). Independent of holding.
     """
 
     arm: str
@@ -220,6 +222,7 @@ class Gripper:
     steps_used: int
     step: int | None
     truncated: bool
+    blocked: bool = False
 
     @property
     def total_sim_steps(self) -> int | None:
@@ -230,7 +233,8 @@ class Gripper:
         # Also applies inside a DualMove. This number cannot index a camera frame.
         return (f"Gripper(arm={self.arm!r}, commanded={self.commanded!r}, opening={self.opening!r}, "
                 f"holding={self.holding!r}, width_m={self.width_m!r}, steps_used={self.steps_used!r}, "
-                f"total_sim_steps={self.total_sim_steps!r}, truncated={self.truncated!r})")
+                f"total_sim_steps={self.total_sim_steps!r}, truncated={self.truncated!r}"
+                f"{', blocked=True' if self.blocked else ''})")
 
 
 @dataclass(frozen=True)
@@ -1269,7 +1273,7 @@ class RobodojoRobot(RobotBase):
                        check_endpoint=None):
         search = self._ledger.preview_search if search_candidates else None
         since = len(self._ledger) if search is not None else None
-        layout = "layout" in kwargs
+        layout = "layout" in kwargs or tool == "preview_transport"
         routes = kwargs["candidates"] if tool == "preview_routes" else [[kwargs]]
         if search is None:
             result = self._checked_preview(tool, kwargs, check_endpoint)
@@ -1284,7 +1288,10 @@ class RobodojoRobot(RobotBase):
             # Charge every hypothetical route to the search budget, but never
             # recommend it as an executable route from the current scene.
             if search is not None:
-                search.count_collisions(result["routes"], layout=True)
+                reports = [result] if tool == "preview_transport" else result["routes"]
+                search.count_collisions(reports, layout=True)
+                if tool == "preview_transport":
+                    self._ledger.note_preview_checks(tool, since, reports)
             return result
         results = result["routes"] if tool == "preview_routes" else [result]
         if skill == "slide_setup":
@@ -1329,7 +1336,7 @@ class RobodojoRobot(RobotBase):
                     return None
                 if "xyz" in specs[arm]:
                     return self._move(arm, tuple(specs[arm]["xyz"]), p[arm])
-                return self._gripper(arm, p[arm], specs[arm]["gripper"])
+                return self._gripper(arm, p[arm], specs[arm]["gripper"], pair_blocked=p["blocked"])
 
             return DualMove(
                 left=side("left"), right=side("right"), reached=bool(p["reached"]),
@@ -1339,6 +1346,27 @@ class RobodojoRobot(RobotBase):
             )
 
         return self._stateful("move_both", specs, build, milestones=milestones)
+
+    def _preview_held_transfer(self, giver, plan):
+        """Check a proposed exchange from the registered load, never a new pickup."""
+        from .transport_search import receiver_plan
+
+        routes = {"approach", "withdraw", "carry", "retreat"}
+        if not isinstance(plan, dict) or not routes <= plan.keys():
+            raise ValueError("Plan requires approach, held_span_mm, withdraw, carry and retreat")
+        args = dict(plan)
+        name = args.pop("name", "released_load")
+        if args.pop("mode", "transfer") != "transfer":
+            raise ValueError("A held transfer requires mode='transfer'")
+        withdraw, raw = self._parse_route(args.pop("withdraw"))
+        if "path" not in raw[0][giver]:
+            withdraw[0][giver]["path"] = "line"
+        follow = receiver_plan(self, name, giver, dict(args, mode="transfer"))
+        return self._preview_paths("preview_transport", dict(
+            object_name=name, arm=giver, giver_withdraw=withdraw,
+            gap_mm=follow["gap_mm"], approach=follow["approach"],
+            carry=follow["carry"], retreat=follow["retreat"],
+        ))
 
     @motion_command
     def transfer(
@@ -1365,12 +1393,27 @@ class RobodojoRobot(RobotBase):
         After release verify retention before withdrawing or lifting.
         See scene() for intentional contact. Update the payload arm and offset
         after handover. Check clearance visually too.
+
+        For a registered giver payload, preview the full handoff before moving:
+        robo.transfer(giver, 'plan', dict(name=obj, approach=a, held_span_mm=w,
+            withdraw=b, carry=c, retreat=r), preview=True).
+        Use preview_routes segments with explicit contacts. Supply the receiver's
+        approach and expected closed width w, the giver's withdrawal b, then
+        receiver carry and retreat. Include the desired orientation, any insertion
+        waypoints and the final destination in carry. The optional name identifies
+        the released box during retreat (default 'released_load'). The preview
+        projects both releases. receiver_transport_checked covers the supplied
+        geometry only. Verify actual grip, fit and seating separately.
         """
         if giver not in self.ARMS:
             raise ValueError("giver must be left or right")
         receiver = "right" if giver == "left" else "left"
         if type(preview) is not bool:
             raise ValueError("preview must be a bool")
+        if stage == "plan":
+            if not preview or opening is not None or gap_mm is not None or contact is not None:
+                raise ValueError("Use preview=True and put widths and contacts in the plan")
+            return self._preview_held_transfer(giver, pose)
         moving = stage in ("approach", "withdraw")
         if moving != (pose is not None) or (
             (opening is not None or gap_mm is not None) and stage not in ("open", "release")
@@ -1443,6 +1486,12 @@ class RobodojoRobot(RobotBase):
             result = self._preview_paths("preview_both", specs, skill="transfer")
             if prerequisite:
                 result["prerequisite"] = prerequisite
+            if stage == "approach" and result.get("predicted_reached"):
+                result["scope"] = "approach_and_closure_clearance"
+                result["next"] = (
+                    f"For a registered load, robo.transfer('{giver}', 'plan', dict(name=obj, "
+                    "held_span_mm=w, approach=a, withdraw=giver_exit, carry=c, retreat=r), "
+                    "preview=True) checks receiver routes through placement. Use preview_routes segments.")
             return result
         result = self._run_pair(specs)
         # A rejected path may still create a ledger step. Keep permission
@@ -1497,7 +1546,7 @@ class RobodojoRobot(RobotBase):
             kwargs["contact"] = contact
         return self._stateful("grip", kwargs, lambda p: self._gripper(arm, p, kwargs["gripper"]))
 
-    def _gripper(self, arm: str, p: dict[str, Any], command: int) -> Gripper:
+    def _gripper(self, arm: str, p: dict[str, Any], command: int, *, pair_blocked=False) -> Gripper:
         status = p.get("status") or {}
         state = self._latest_state()
         width = p.get("width_m")
@@ -1510,6 +1559,7 @@ class RobodojoRobot(RobotBase):
             steps_used=int(p.get("steps_used", 0)),
             step=int(status["step"]) if status.get("step") is not None else None,
             truncated=state.truncated,
+            blocked=bool(pair_blocked or p.get("blocked")),
         )
 
     @motion_command

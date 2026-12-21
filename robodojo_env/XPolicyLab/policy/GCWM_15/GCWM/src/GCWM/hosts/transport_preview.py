@@ -146,6 +146,18 @@ def self_contact_error(i, object_name, arm):
             f"or use '{arm}_payload' with the opposite gripper.")
 
 
+def _check_transfer_start(state):
+    """Do not substitute a commanded pose or a closed gap for missing feedback."""
+    for side in kin.ARMS:
+        try:
+            q = tools._joints(state, side)
+            opening = tools._opening(state, side, default=np.nan)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            q, opening = (), np.nan
+        if len(q) != 6 or not np.isfinite(q).all() or not 0 <= opening <= 1:
+            raise ValueError(f"Need current {side} joints and gripper opening to preview transfer")
+
+
 def preview_transport(
     primitives,
     start_joints,
@@ -157,29 +169,50 @@ def preview_transport(
     carry,
     retreat=None,
     next_approach=None,
+    giver_withdraw=None,
     scene,
     loaded_arms=(),
     _corridor_arms=(),
 ):
     """Project one possible operation without updating any live holds, scene or route."""
-    if not isinstance(object_name, str) or object_name not in scene["obstacles"]:
-        raise ValueError("Protect the pickup object first")
-    opening = opening_for_gap(gap_mm)
-    stages = {"approach": approach, "carry": carry}
-    if retreat is not None:
-        stages["retreat"] = retreat
-    elif next_approach is not None:
-        raise ValueError("next_approach needs a retreat after the hypothetical release")
-    follow = next_approach if isinstance(next_approach, dict) else None
-    if next_approach is not None and follow is None:
-        stages["next_approach"] = next_approach
+    held = giver_withdraw is not None
     occupied = tools._loads(primitives, scene, loaded_arms)
     occupied.update(getattr(primitives, "_uncertain_grips", {}) or {})
+    if held:
+        if arm not in scene["payloads"]:
+            raise ValueError("Register the giver's current payload before planning a transfer")
+        if (not isinstance(object_name, str) or not object_name
+                or object_name.strip() != object_name
+                or object_name in ("table", "left_payload", "right_payload")
+                or object_name in scene["obstacles"]):
+            raise ValueError("Use an unused name for the released load")
+        if next_approach is not None or retreat is None:
+            raise ValueError("Plan one held transfer through the receiver's retreat")
+        # The giver is already holding the load. Its route starts after projected release.
+        occupied.discard(arm)
+        follow = dict(mode="transfer", gap_mm=gap_mm, approach=approach,
+                      carry=carry, retreat=retreat)
+        retreat = giver_withdraw
+        stages = {"retreat": retreat}
+    else:
+        if not isinstance(object_name, str) or object_name not in scene["obstacles"]:
+            raise ValueError("Protect the pickup object first")
+        opening = opening_for_gap(gap_mm)
+        stages = {"approach": approach, "carry": carry}
+        if retreat is not None:
+            stages["retreat"] = retreat
+        elif next_approach is not None:
+            raise ValueError("next_approach needs a retreat after the hypothetical release")
+        follow = next_approach if isinstance(next_approach, dict) else None
+        if next_approach is not None and follow is None:
+            stages["next_approach"] = next_approach
     _validate(stages, arm, occupied)
 
     trial = deepcopy(scene)
-    source = trial["obstacles"][object_name]
-    projected = tools._RouteProjection(primitives, tools._obs(primitives)["state"])
+    observation = tools._obs(primitives)
+    if held:
+        _check_transfer_start((observation or {}).get("state"))
+    projected = tools._RouteProjection(primitives, observation["state"])
     report = dict(
         geometry_only=True,
         grasp_verified=False,
@@ -198,6 +231,8 @@ def preview_transport(
         _validate_exchange(follow, arm, other, retreat, occupied)
         report.update(scope="direct_transfer" if direct else "staged_transfer", receiver=other,
                       next_approach_checked=False, receiver_transport_checked=False)
+        if held:
+            report["scope"] = "held_transfer"
 
     def stop(stage, index, reason, **details):
         report.pop("pace_option", None)
@@ -218,7 +253,7 @@ def preview_transport(
         count = 0
         for i, segment in enumerate(route):
             slides = projected._slides.copy()
-            if stage == "approach" and i and _corridor_arms:
+            if stage == ("next_approach" if held else "approach") and i and _corridor_arms:
                 # The live insertion check needs each segment's predicted start.
                 report.setdefault("_segment_starts", []).append(
                     {a: list(tools._joints(projected.state, a)) for a in _corridor_arms}
@@ -314,21 +349,30 @@ def preview_transport(
             segment["contact"] = dict(last, start=0.0)
         return check("release" if side == arm else "next_release", [segment])
 
-    if not check("approach", approach):
-        return report
-    pose = kin.fk(arm, tools._joints(state, arm))
-    if not close(arm, other, pose, approach[-1][arm], opening, source):
-        return report
-    attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
-    projected._slides.pop(object_name, None)
-    if not check("carry", carry):
-        return report
-    if retreat is None:
-        # The destination can be a staging pose. Do not simulate opening in air.
-        return report
+    if held:
+        load = trial["payloads"][arm]
+        # Payload size is in its *own* axes. Rotate from there, never from an
+        # axis-aligned envelope re-estimated at the handoff pose.
+        source = dict(size=load["size"], margin=load["margin"])
+    else:
+        source = trial["obstacles"][object_name]
+        if not check("approach", approach):
+            return report
+        pose = kin.fk(arm, tools._joints(state, arm))
+        if not close(arm, other, pose, approach[-1][arm], opening, source):
+            return report
+        attach_pickup(trial, dict(name=object_name, arm=arm, xyz=kin.tcp(pose)), pose[:3, :3])
+        projected._slides.pop(object_name, None)
+        if not check("carry", carry):
+            return report
+        if retreat is None:
+            # The destination can be a staging pose. Do not simulate opening in air.
+            return report
 
     end = kin.fk(arm, tools._joints(state, arm))
-    box = _placed_box(source, trial["payloads"][arm], pose[:3, :3], end)
+    load = trial["payloads"][arm]
+    local_axes = np.asarray(load.get("axes", np.eye(3)))
+    box = _placed_box(source, load, local_axes.T, end)
     if not direct:
         if not release(arm, other, carry[-1]):
             return report
@@ -349,7 +393,7 @@ def preview_transport(
     if not check("next_approach", follow["approach"]):
         return report
     at_pick = kin.fk(other, tools._joints(state, other))
-    axes = end[:3, :3] @ pose[:3, :3].T
+    axes = end[:3, :3] @ local_axes
     # The exchange AABB is conservative for collision. Do not count a point
     # in an empty corner as grip support or rotate the enlarged AABB again.
     if not close(other, arm, at_pick, follow["approach"][-1][other], opening_for_gap(follow["gap_mm"]),
@@ -359,6 +403,11 @@ def preview_transport(
         if not release(arm, other, carry[-1]):
             return report
         trial["payloads"].pop(arm)
+        if held:
+            # Drop both live support sources only on this hypothetical branch.
+            # The simulated receiver payload will carry the load from now on.
+            loaded_arms = set(loaded_arms) - {arm}
+            projected._holds.pop(arm, None)
     else:
         trial["obstacles"].pop(object_name)
     load = world_payload(box["center"], source["size"], source["margin"], kin.tcp(at_pick), at_pick[:3, :3])

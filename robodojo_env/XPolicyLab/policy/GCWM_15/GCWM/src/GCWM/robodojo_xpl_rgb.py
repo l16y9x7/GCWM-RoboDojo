@@ -773,11 +773,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         preview.pop("pace_option", None)
                         preview.update(feasible=False, predicted_reached=False, approximate=False, reason=issue)
                         if transport:
-                            preview.update(failed_stage="approach", failed_segment=index)
+                            if "giver_withdraw" in kwargs:
+                                preview.update(failed_stage="next_approach", failed_segment=index,
+                                               receiver_transport_checked=False)
+                            else:
+                                preview.update(failed_stage="approach", failed_segment=index)
                         elif tool == "preview_routes":
                             preview.update(failed_segment=index)
                         break
-        if staged:
+        if staged and "giver_withdraw" not in kwargs:
             outcomes = [result] if transport else result["routes"]
             for (first, references), outcome in zip(staged, outcomes, strict=True):
                 if references and preview_passed(outcome):

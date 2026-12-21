@@ -8,6 +8,7 @@ import pytest
 
 from GCWM._backend import ToolError
 from GCWM.arms import ArmResult, ArmToolkit, _trim
+from GCWM.hosts import robodojo_tools
 from GCWM.lite_feedback import action_note, history_excerpt
 from GCWM.openai_runtime import _tool_result_text
 from GCWM.robodojo import Gripper
@@ -16,6 +17,36 @@ from . import test_transport_preview
 from .test_transport_preview import _plan
 
 station = test_transport_preview.station
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("command", ["OPEN", "CLOSE"])
+def test_gripper_blocked_branch_continues_after_motion(station, tmp_path, arm, command):
+    bot, _, env = station
+    bot._lite_mode = bot._ledger.memory.lite_mode = True
+    kit = ArmToolkit(bot, workspace=tmp_path / "work", images="none", feedback="pure")
+    code = (
+        f"g = robo.set_gripper('{arm}', robo.{command})\n"
+        "if not (g.blocked or g.truncated): print('continued', g.holding)"
+    )
+    out = kit.execute_tool("python", {"code": code})
+    assert env.step_count > 0 and out.ok
+    assert "continued" in out.result["stdout"] and not out.result.get("motion_pause")
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_gripper_reports_real_interruption(station, monkeypatch, paired):
+    bot, _, env = station
+    # The backend has already executed a step when the carry monitor fires.
+    monkeypatch.setattr(robodojo_tools, "_retention_issue", lambda *a: "retention interrupted")
+    if paired:
+        pair = bot.move_both(left=dict(hold=True), right=dict(gripper=bot.OPEN))
+        assert pair.blocked
+        grip = pair.right
+    else:
+        grip = bot.set_gripper("right", bot.OPEN)
+    assert grip.steps_used == env.step_count == 1
+    assert grip.blocked and not grip.truncated and "blocked=True" in repr(grip)
 
 
 @pytest.mark.parametrize("camera", ["cam_head", "cam_left_wrist", "cam_right_wrist"])

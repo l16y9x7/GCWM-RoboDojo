@@ -56,6 +56,10 @@ class NativeEpisode:
             self.close()
             raise
 
+    def shelf_record(self):
+        from .assembly_record import shelf_record
+        return shelf_record(self.env.scene_manager.layout_manager)
+
     def physics_time(self):
         stamp = self.env._physics_time()
         if stamp is None:

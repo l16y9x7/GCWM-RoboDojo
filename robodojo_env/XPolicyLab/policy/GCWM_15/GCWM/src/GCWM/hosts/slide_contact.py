@@ -40,6 +40,43 @@ def _retracing(pose, poses, prior, tips, radius):
     return bool(previous < initial - 1e-6)
 
 
+def clear_retraction(arm, start, targets, spans, box, scene, *, joint_feedback):
+    """An open hand can back off a released part without pushing either side.
+
+    Only recognize the straight, empty-jaw exit. Prove the whole path again
+    with the part stationary and *without* the declared contact exception.
+    """
+    pose = kin.fk(arm, start[arm])
+    forward, closing = pose[:3, 0], pose[:3, 1]
+    origin = kin.tcp(pose)
+    radius = np.asarray(box["size"]) / 2
+    offset = np.asarray(box["center"]) - origin
+    half_gap = joint_gap_mm(min(spans[arm])) / 2000
+    if abs(offset @ closing) + radius @ np.abs(closing) >= half_gap:
+        return False
+    # A pull with a hook or a hand already clear of the object does not
+    # establish that the part started between the two pads.
+    if np.any(np.abs(offset) > radius + kin.IK_POS_TOL_M):
+        return False
+    distance = 0.
+    for t in _poses(arm, start, targets):
+        back = origin - kin.tcp(t)
+        progress = back @ forward
+        if (progress < distance - 1e-6
+                or np.linalg.norm(back - progress * forward) > kin.IK_POS_TOL_M
+                or kin.rotation_error(pose[:3, :3], t[:3, :3]) > kin.IK_ROT_TOL_DEG):
+            return False
+        distance = progress
+    if distance <= 1e-6:
+        return False
+    previous = start
+    for target in targets:
+        if kin.pair_path_issue(previous, target, spans, scene=scene, joint_feedback=joint_feedback):
+            return False
+        previous = target
+    return True
+
+
 def withdrawing(arm, start, targets, span, box, *, joint_feedback, prior):
     """Follow the original outward face of each contacting finger throughout the path.
 

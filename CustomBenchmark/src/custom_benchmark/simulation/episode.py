@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import time
@@ -65,6 +66,9 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
               "policy_backend": probe_kind or "external_policy", "score": 0.0}
     if probe_kind is not None:
         result["llm_requests"] = 0
+    geometry = {}
+    if config.task_id == "assemble_two_level_shelf":
+        geometry = dict(assembly_geometry_revision=None, socket_clearance_mm=None, task_source_sha256=None)
     native, recorder = None, None
     owns_app = app is None and shared is None
     queue_seconds = 0.0
@@ -133,7 +137,7 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
         if not layout.is_relative_to(layout_root):
             raise ValueError("Layout must belong to the independent asset release")
         proof.update(layout=str(layout), layout_sha256=hashlib.sha256(layout.read_bytes()).hexdigest())
-        save_json(output / "runtime_manifest.json", proof)
+        save_json(output / "runtime_manifest.json", {**proof, **geometry})
         event("preparing")
         reason = stop_reason()
         if reason:
@@ -151,6 +155,14 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
             if native is None:
                 result.update(status="cancelled", reason="cancelled")
                 return result
+        if geometry:
+            try:
+                observed = native.shelf_record()
+                geometry.update({key: observed.get(key) for key in geometry})
+            except (AttributeError, ImportError) as exc:
+                # An older station may not have the optional geometry reader yet.
+                logging.getLogger(__name__).warning("Missing shelf record reader: %s", exc)
+            save_json(output / "runtime_manifest.json", {**proof, **geometry})
         recorder = EpisodeRecorder(output, video=config.record_video)
         event("scene_ready", physics_time_seconds=native.physics_time())
         if native.diagnostics()["success"]:
@@ -237,13 +249,15 @@ def run_episode(config: EpisodeConfig, policy: PolicyAdapter, *, app=None, share
         result["wall_seconds"] = time.monotonic() - started
         result["finished_at"] = datetime.now(timezone.utc).isoformat()
         result["duration_seconds"] = time.monotonic() - execution_started if execution_started is not None else None
+        result.update(geometry)
         save_json(output / "result.json", result)
         # Isaac shutdown may call SystemExit/os._exit. Final evidence must exist
         # before invoking any backend cleanup, rather than after run_episode returns.
         event("execution_finished", status=result["status"], success=result["success"],
               step=result["executed_action_steps"], result_file="result.json")
         try:
-            policy.on_trial_end(result)
+            # Keep private geometry off the policy transport, even after the last action.
+            policy.on_trial_end({k: v for k, v in result.items() if k not in geometry} if geometry else result)
         except Exception as exc:
             result["policy_end_error"] = str(exc)
         try:
