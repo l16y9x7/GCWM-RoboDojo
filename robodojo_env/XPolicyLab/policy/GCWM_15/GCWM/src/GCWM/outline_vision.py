@@ -8,6 +8,31 @@ from .vision_features import _edge_samples, detect_contours
 from .vision_geometry import _on_plane
 
 
+class _OutlineIssue(ValueError):
+    """Keep the original error text and carry extra context for Lite displays."""
+
+    def __init__(self, message, hint):
+        super().__init__(message)
+        self.outline_hint = hint
+
+
+def _clipped(message, image, box, low_rc, high_rc):
+    """An ROI can be widened on a cropped side, but never beyond the frame."""
+    x, y, right, bottom = box
+    h, w = image.shape[:2]
+    sides = ("top", "left", "bottom", "right")
+    touched = (*low_rc, *high_rc)
+    frame = (y == 0, x == 0, bottom == h, right == w)
+    crop_sides = [s for s, hit, edge in zip(sides, touched, frame) if hit and not edge]
+    frame_sides = [s for s, hit, edge in zip(sides, touched, frame) if hit and edge]
+    hints = []
+    if crop_sides:
+        hints.append(f"Include a border at ROI {', '.join(crop_sides)}.")
+    if frame_sides:
+        hints.append(f"Frame {', '.join(frame_sides)} reached. Check another view.")
+    return _OutlineIssue(message, " ".join(hints))
+
+
 def _circle_samples(view, image, box, z):
     """Use all azimuths of a circular face. A side silhouette is not its rim."""
     import cv2
@@ -73,8 +98,10 @@ def _circle_samples(view, image, box, z):
     angle = np.arange(72) * np.pi / 36
     ring = center + radius * np.stack((np.cos(angle), np.sin(angle)), axis=1)
     pixels = geometry.project(view, np.column_stack((ring, np.full(len(ring), z))))
-    if np.any(pixels < [y + 1, x + 1]) or np.any(pixels >= [bottom - 1, right - 1]):
-        raise ValueError("Rim clipped at crop or frame boundary")
+    low = np.any(pixels < [y + 1, x + 1], axis=0)
+    high = np.any(pixels >= [bottom - 1, right - 1], axis=0)
+    if low.any() or high.any():
+        raise _clipped("Rim clipped at crop or frame boundary", image, box, low, high)
     # Bound the comparison cost independently of image texture.
     edge_rc = np.column_stack(np.nonzero(edges)) + [y, x]
     if len(edge_rc) > 4000:
@@ -127,8 +154,10 @@ def _silhouette(image, roi):
     ):
         raise ValueError("Isolate a single silhouette on a contrasting background")
     rc = ranked[0][:, 0, ::-1]
-    if (rc <= 0).any() or (rc >= np.array(expanded.shape) - 1).any():
-        raise ValueError("Silhouette clipped at image or ROI edge")
+    low = (rc <= 0).any(axis=0)
+    high = (rc >= np.array(expanded.shape) - 1).any(axis=0)
+    if low.any() or high.any():
+        raise _clipped("Silhouette clipped at image or ROI edge", image, roi, low, high)
     return (rc - 0.5) / 2 + [y, x]
 
 
@@ -482,9 +511,37 @@ def measure_outlines(
     specs = outlines
     outlines = prepare_faces(robot, step, specs)
     budgets = []
-    a, b = [
-        _source(robot, step, spec, camera, eps, images, axis, budgets=budgets) for spec in outlines
-    ]
+
+    def read_face(label, spec):
+        try:
+            return _source(robot, step, spec, camera, eps, images, axis, budgets=budgets)
+        except ValueError as exc:
+            hint = getattr(exc, "outline_hint", "")
+            if isinstance(spec, dict) and "shape" in spec and "roi" not in spec:
+                hint = "shape applies only to roi. Omit shape for rc, xy or id."
+            raise _OutlineIssue(str(exc), f"Outline {label}. {hint}".rstrip()) from exc
+
+    try:
+        a = read_face("A", outlines[0])
+    except _OutlineIssue as first:
+        # Two clipped crops on the same delivered image can be fixed together.
+        # Never fetch another camera or replace the original failure to do this.
+        other = outlines[1]
+        if (pending is not None and getattr(robot, "_lite_mode", False)
+                and all(isinstance(spec, dict) and "roi" in spec for spec in outlines)):
+            try:
+                if (other.get("camera", camera) or "cam_head") in images:
+                    read_face("B", other)
+            except _OutlineIssue as second:
+                detail = second.outline_hint
+                if detail == "Outline B.":
+                    detail += f" {second}"
+                first.outline_hint += " " + detail
+            except Exception:
+                # An optional second diagnosis must not mask the first error.
+                pass
+        raise
+    b = read_face("B", outlines[1])
     for spec, source in zip(specs, (a, b), strict=True):
         check_inferred_id(robot, spec, source)
     if a[3] is None and b[3] is None:

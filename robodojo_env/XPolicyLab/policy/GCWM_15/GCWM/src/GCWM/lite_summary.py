@@ -103,7 +103,7 @@ def _current_evidence(ledger, active, step):
         if row.get("current_state") and row.get("failed"):
             detail = _fields(row, "last_cell approach failed passed last_failed_segment")
             if row.get("last_reason"):
-                detail["reason"] = _short(row["last_reason"], 150)
+                detail["last_failure_reason"] = _short(row["last_reason"], 150)
             yield f"Route trials M{active} (preview only) " + _short(detail, 300)
             break
 
@@ -214,16 +214,16 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
                     add("Alert", alerts)
             for issue in (*_records(motion.get("earlier_issues")), motion):
                 if issue.get("blocked"):
-                    fields = _fields(issue, "step arm action reason")
+                    fields = _fields(issue, "frame_step step arm action reason")
                     if issue is motion and "reason" not in fields:
                         fields["reason"] = _json(pause).get("reason")
                     key = (str(issue.get("action")), str(issue.get("arm")))
                     add("Blocked", fields, key=key, limit=220)
-            action = _fields(motion, "step action arm reached blocked milestones holding opening "
-                                     "estimated_depth lateral_error")
+            action = _fields(motion, "frame_step step action arm reached blocked milestones holding opening "
+                                     "estimated_depth_m lateral_error_m estimated_depth lateral_error")
             add("Motion", action, key=str(motion.get("arm", "both")))
             if motion.get("arms"):
-                add("Past arms", _fields(motion, "step arms"), key="last", limit=360)
+                add("Past arms", _fields(motion, "frame_step step arms"), key="last", limit=360)
         if pause and not motion.get("blocked"):
             info = _json(pause)
             add("Paused", _fields(info, "reason action arm step kind") or pause,
@@ -236,7 +236,7 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
         for preview in _records(result.get("preview_history")):
             if preview.get("failed") or preview.get("blocked"):
                 add("Preview", _fields(preview, "milestone_id approach failed passed blocked "
-                                        "last_reason reason target"), limit=240)
+                                        "last_failure_reason last_reason reason target"), limit=240)
         if search := _json(result.get("preview_search")):
             add("Preview", _fields(search, "reason candidates_checked blockers last_failure"))
 

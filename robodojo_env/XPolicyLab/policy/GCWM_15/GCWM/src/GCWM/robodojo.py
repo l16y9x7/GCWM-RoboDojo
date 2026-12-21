@@ -1159,30 +1159,24 @@ class RobodojoRobot(RobotBase):
 
     def preview_layouts(self, support: str, route: list, shifts_xy=None, *, last_n: int = 1,
                         arm: str | None = None, pickup: dict | None = None) -> dict:
-        """Check one protected box at its current position and up to three table shifts.
+        """Compare a protected support at layouts[0] and up to 3 table shifts.
+        Supply one original preview_routes route. shifts_xy=[(dx,dy),...] uses
+        world m. [] or () checks baseline only. Default tries 10 cm nearer and
+        centred options (5 and 15 cm nearer if centred). Only xyz and grasp
+        contacts in the last_n segments shift. For two moving hands set
+        arm='left', 'right' or 'both'.
 
-        Call protect first. Supply a single preview_routes route in the original
-        layout. Only xyz and grasp contacts in its last_n segments move with the box.
-        Specify arm if both arms move. Use arm='both' for a coordinated shift.
-        shifts_xy is a list of (dx, dy) displacements in world metres. Omit it to
-        try 10 cm nearer and centred options, or 5 and 15 cm nearer if centred.
-        Pass [] or () to check only the current position, without a slide.
+        For loaded travel, protect the part separately. Use
+        pickup=dict(name=part, xyz=grasp_tcp, held_span_mm=held_width)
+        (legacy gap_mm). Sweep assumes stationary part. Transport assumes a
+        TCP-local box from a fixed first post-lift exit pose at grasp pitch/yaw
+        (roll defaults to 0), other hand held. Pickup and travel to exit unchecked.
 
-        Before taking a part, protect it and use pickup=dict(name=part, xyz=grasp_tcp,
-        held_span_mm=held_width). Legacy gap_mm is accepted instead. The support
-        sweep includes the stationary part. The first fixed segment is then a
-        post-lift reference pose with the grasp orientation
-        (explicit pitch and yaw, roll defaults to zero). Only the exit pose and the
-        subsequent transport are checked. Pickup and travel to that exit are unverified.
-        The world box becomes a conservative TCP-local load for this comparison only.
-
-        layouts[0] is the baseline. Each row separates route feasibility from
-        the box's straight sweep past registered obstacles and table edges.
-        head.px_per_cm estimates local image scale along x and y at the top centre.
-        It cannot detect occlusion. passing_indices require both path checks and,
-        for shifts, a clear sweep. No grasp for relocation or stability is verified.
-        coverage lists the other obstacles, attached loads and fixed route prefix.
-        Neither arm moves. The real scene and executable preview history stay unchanged.
+        passing_indices require feasible and predicted_reached plus clear straight
+        sweep past obstacles/table edges for shifts. coverage lists obstacles,
+        loads and fixed prefix. head.px_per_cm estimates top-centre XY scale.
+        No occlusion, relocation grasp or stability check. No motion, scene or
+        executable history changes.
         """
         from .layout import layout_pickup, layout_report, layout_routes, layout_shifts
 
@@ -1222,17 +1216,16 @@ class RobodojoRobot(RobotBase):
         return route, candidate
 
     def preview_routes(self, candidates: list) -> dict:
-        """Check up to four alternatives from the current pose, without stepping.
-        Each route is a list of 1–4 segments or {"name": label, "segments": list}.
-        The optional name is for the caller only. Each segment takes left, right
-        and optional contact. Use {"hold": True} for a stationary arm. Each segment
-        starts at the prior one's predicted joints and opening. End a route at a change
-        of support. Each xyz target accepts its own move_to tolerances. Results
-        in routes follow input order with the preview_both flags and maximum
-        errors per arm. On refusal read reason and the zero-based failed_segment.
-        Submit interchangeable routes in preference order. selected_index and
-        next_move identify the first passing route and its first move_both
-        segment, or None. No motion is sent. Check the observed result before continuing.
+        """Preview 1–4 interchangeable routes from current pose in preference order.
+        Each is a list of 1–4 segments or {"name": label, "segments": list}. Segments take
+        left, right and optional contact. Use {"hold": True} to stay still.
+        Predicted joints/opening carry forward. Use move_to tolerances per xyz.
+        End at support changes.
+
+        routes preserves input order, preview_both flags and max errors per arm.
+        Check reason and 0-based failed_segment. selected_index and next_move give
+        the first pass and its first move_both segment, else None. No motion.
+        Check observed results before continuing.
         """
         if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 4:
             raise ValueError("candidates must contain 1 to 4 routes")

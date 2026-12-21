@@ -168,6 +168,8 @@ def _signatures(
 ) -> dict[str, str]:
     signatures = {}
     for name, member in _public_members(robot_cls).items():
+        if name == "solve_transport":
+            continue  # Explained on demand in the transport feedback only.
         if name in {"handoff", "preview_home"}:
             continue  # Compatibility names used by saved cells.
         if compact and not include_on_demand and name in {

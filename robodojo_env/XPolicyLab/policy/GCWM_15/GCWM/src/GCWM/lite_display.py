@@ -1,0 +1,396 @@
+"""Lite display only. Keep the Python values, archived calls and scene state intact."""
+
+import ast
+import inspect
+import json
+import keyword
+import re
+from dataclasses import fields
+from functools import cache
+
+from .feedback import compact_display
+from .lite_measure_display import project_measurement
+from .lite_phase_display import project_phase
+from .lite_preview_display import group_previews, project_history, project_preview
+
+
+@cache
+def _schemas():
+    from .robodojo import DualMove, Move, State
+    from .robodojo_xpl_rgb import ObjectSight
+
+    return {cls.__name__: tuple(f.name for f in fields(cls))
+            for cls in (DualMove, Move, ObjectSight, State)}
+
+
+def _kind(node):
+    if isinstance(node, ast.Call) and not node.args and isinstance(node.func, ast.Name):
+        name = node.func.id
+        if _schemas().get(name) == tuple(k.arg for k in node.keywords):
+            return name
+    return None
+
+
+def _constant(node):
+    return node.value if isinstance(node, ast.Constant) else None
+
+
+def _records(root, opening):
+    """Byte edits on complete result reprs only. Keep all non-empty diagnostics."""
+    shared = {}
+    for node in ast.walk(root):
+        kind = _kind(node)
+        if kind is None:
+            continue
+        args = {kw.arg: kw.value for kw in node.keywords}
+        omit = set()
+        if kind in ("Move", "DualMove"):
+            for k in ("ik_error", "note", "reason", "collision"):
+                if k in args and isinstance(args[k], ast.Constant) and args[k].value is None:
+                    omit.add(k)
+            if kind == "DualMove":
+                for arm in ("left", "right"):
+                    shared[args[arm]] = args
+            elif node in shared:
+                for k in ("steps_used", "truncated"):
+                    a, b = args[k], shared[node][k]
+                    if isinstance(a, ast.Constant) and ast.dump(a) == ast.dump(b):
+                        omit.add(k)
+        elif kind == "State":
+            task = _constant(args["task"])
+            if isinstance(task, str) and len(task) > 64 and task in opening:
+                yield args["task"].col_offset, args["task"].end_col_offset, b"'[see robo.task]'"
+        elif kind == "ObjectSight" and _constant(args["found"]) is False:
+            # A missing mask gets a default views=1, not a corroborating view.
+            for k in ("top_z", "height_m", "length_m", "width_m", "long_axis_deg",
+                      "grasp_yaw", "bbox", "centroid", "score", "note"):
+                if isinstance(args.get(k), ast.Constant) and args[k].value is None:
+                    omit.add(k)
+            if (isinstance(args["center_xyz"], ast.Constant) and args["center_xyz"].value is None
+                    and all(isinstance(args[k], ast.Constant) and args[k].value is None
+                            for k in ("score", "note"))
+                    and _constant(args["area_px"]) == 0 and _constant(args["views"]) == 1):
+                omit.update(("area_px", "views"))
+        for prev, kw in zip(node.keywords, node.keywords[1:]):
+            if kw.arg in omit:
+                yield prev.end_col_offset, kw.end_col_offset, b""
+
+
+_DIAGNOSTICS = {"reason", "contact_note", "change", "advice"}
+# Common print(index, pose, stage, reason) forms. Never fold candidate
+# parameters, source code, JSON strings, or similar-but-different numbers.
+_PARAMETERS = re.compile(
+    r"(?:(?:[-+0-9.,()\[\]eE]+|(?:left|right)(?! +grasp:)|True|False|None|approach|carry|retreat|close|release) +)+"
+)
+_LABEL = re.compile(r"(?:[\w-]+ ){1,6}(?=ObjectSight\(found=False,|\[?\{'index': \d+, 'step': )")
+
+
+def _label(line):
+    match = _LABEL.match(line)
+    if match and not any(keyword.iskeyword(word) for word in match[0].split()):
+        return match
+    return _PARAMETERS.match(line)
+
+
+_FAILURE = re.compile(
+    r"(?:planned step |(?:left|right)(?: grasp)?: |Finish the (?:left|right) approach, "
+    r"|Supply grasp=|Measured pad contacts |Jaw gap )"
+)
+
+
+def _repeat_failure(message, number, notices):
+    """Keep the first full failure. Different clearances can still share a fixed advisory."""
+    if len(message) < 80 or not _FAILURE.match(message):
+        return message
+    starts = [0]
+    if message.startswith("planned step "):
+        split = message.find(") ")
+        if split > 0 and len(message) - split > 80:
+            starts.append(split + 2)
+    for start in starts:
+        source = notices.get(message[start:])
+        if source:
+            return message[:start] + f"[same {'advice' if start else 'failure'} as L{source}]"
+    for start in starts:
+        notices[message[start:]] = number
+    return message
+
+
+def _diagnostics(root):
+    for node in ast.walk(root):
+        if not isinstance(node, ast.Dict):
+            continue
+        keys = [_constant(k) for k in node.keys]
+        if not {"feasible", "failed_arm", "failed_stage", "failed_segment", "index",
+                "obstacle", "indices", "blocked", "contact_candidate"}.intersection(keys):
+            continue
+        for k, value in zip(keys, node.values):
+            if k in _DIAGNOSTICS and isinstance(_constant(value), str) and len(value.value) > 46:
+                yield k, value
+
+
+def _verification(row, notices):
+    """Lead with the decision and its basis. An accepted claim can still have warnings."""
+    review = row.get("acceptance")
+    if (not {"accepted", "ok", "plan_status", "milestone_id", "evidence"} <= row.keys()
+            or not isinstance(review, dict) or "verdict" not in review):
+        return row
+    head = ("evidence_source", "step", "spacing_warning", "reason", "next_check")
+    review = {k: review[k] for k in head if k in review} | review
+    shown = dict(accepted=row["accepted"], plan_status=row["plan_status"],
+                 milestone_id=row["milestone_id"], acceptance=review)
+    shown.update((k, v) for k, v in row.items() if k not in shown)
+    if (row["accepted"] is True and row["ok"] is True and row["plan_status"] == "completed"
+            and review["verdict"] == "approved"):
+        del shown["ok"], review["verdict"]
+    # Keep the original rationale under acceptance.reason on rejection.
+    if isinstance(review.get("reason"), str) and row["evidence"] == review["reason"]:
+        if row["accepted"] is True:
+            del review["reason"]
+        else:
+            del shown["evidence"]
+    for field in ("reason", "next_check"):
+        if isinstance(review.get(field), str) and shown.get(field) == review[field]:
+            del shown[field]
+    if "milestone_id" in review and repr(review["milestone_id"]) == repr(row["milestone_id"]):
+        for index, notice in enumerate(notices):
+            if not isinstance(notice, dict) or notice.get("milestone_id") != row["milestone_id"]:
+                continue
+            for field in ("outline_advice", "spacing_warning"):
+                if field in review and field in notice and repr(notice[field]) == repr(review[field]):
+                    review[field] = f"see milestone_notices[{index}]"
+        del review["milestone_id"]
+    if isinstance(review.get("outline_advice"), dict):
+        review["outline_advice"] = project_measurement(review["outline_advice"])
+    checkpoint = row.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        checkpoint = shown["checkpoint"] = checkpoint.copy()
+        for key, outer in (("milestone_id", "milestone_id"), ("milestone", "milestone"),
+                           ("status", "plan_status")):
+            if key in checkpoint and outer in row and repr(checkpoint[key]) == repr(row[outer]):
+                del checkpoint[key]
+    return shown
+
+
+def _project(row, notices, warnings):
+    if "acceptance" in row:
+        return _verification(row, notices)
+    if (warnings and "grasp_warnings" in row and repr(row["grasp_warnings"]) == repr(warnings)
+            and ("geometry_only" in row or "ready" in row)):
+        row = dict(row, grasp_warnings="see grasp_warnings")
+    for project in (project_phase, project_measurement, project_preview, project_history):
+        view = project(row)
+        if view is not row:
+            return view
+    return row
+
+
+def compact_feedback(payload):
+    """Return a display copy, never change the ledger's original feedback."""
+    result = dict(payload)
+    if isinstance(payload.get("preview_history"), list):
+        result["preview_history"] = [project_history(row) for row in payload["preview_history"]]
+    if isinstance(payload.get("milestone_notices"), list):
+        result["milestone_notices"] = [
+            dict(n, outline_advice=project_measurement(n["outline_advice"]))
+            if isinstance(n, dict) and isinstance(n.get("outline_advice"), dict) else n
+            for n in payload["milestone_notices"]
+        ]
+    if isinstance(payload.get("placement_check"), list):
+        result["placement_check"] = [
+            {k: v for k, v in row.items() if k != "advisory"}
+            if isinstance(row, dict) and row.get("advisory") is True
+            and row.get("status") in ("outside_estimate", "uncertain", "occluded_or_ambiguous")
+            and {"step", "limits_mm", "refs", "next"} <= row.keys() else row
+            for row in payload["placement_check"]
+        ]
+    return result
+
+
+def _outline_numbers(literal):
+    """NumPy 2 can wrap scalar fit errors. Only unwrap literal floats, never strings or code."""
+    if "np.float64(" not in literal or "'advisory': True" not in literal:
+        return literal
+    data = literal.encode("utf-8")
+    calls = [n for n in ast.walk(ast.parse(literal, mode="eval")) if isinstance(n, ast.Call)]
+    for node in sorted(calls, key=lambda n: n.col_offset, reverse=True):
+        token = data[node.col_offset:node.end_col_offset]
+        if not re.fullmatch(rb"np\.float64\(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\)", token):
+            return literal
+        data = data[:node.col_offset] + token[len(b"np.float64("):-1] + data[node.end_col_offset:]
+    return data.decode("utf-8")
+
+
+def _printed(line):
+    """Recognize complete Python reprs. Leave JSON, code, excerpts and custom formats alone."""
+    if len(line) < 65 or len(line) > 65536 or "{'" not in line:
+        return None
+    match = _label(line)
+    prefix = match[0] if match else ""
+    literal = line[len(prefix):]
+    if not literal.startswith(("{'", "[{'")) or not literal.endswith(("}", "}]")):
+        return None
+    try:
+        literal = _outline_numbers(literal)
+        value = ast.literal_eval(literal)
+        if repr(value) != literal:
+            return None
+        if isinstance(value, dict) or (isinstance(value, list) and all(isinstance(x, dict) for x in value)):
+            return prefix, value
+    except (SyntaxError, TypeError, ValueError, RecursionError, OverflowError):
+        return None
+
+
+def _batch_kind(row):
+    if isinstance(row, dict):
+        if row.get("geometry_only") is True and row.get("feasible") is False:
+            return "transport"
+        if (row.get("selected_index", -1) is None and isinstance(row.get("routes"), list)
+                and len(row["routes"]) == 1):
+            return "routes"
+
+
+def project_output(text, notices=(), warnings=None):
+    """Project only recognized prints, before line references are assigned."""
+    lines = text.split("\n")
+    parsed = [_printed(line) for line in lines]
+    output = []
+    i = 0
+    while i < len(lines):
+        item = parsed[i]
+        if item is not None:
+            prefix, value = item
+            try:
+                kind = _batch_kind(value)
+                end = i + 1
+                while kind and end < len(lines) and parsed[end] and _batch_kind(parsed[end][1]) == kind:
+                    end += 1
+                if end > i + 1 and (batch := group_previews(parsed[i:end])):
+                    output.append(repr(batch) + "  # grouped display only, separate Python results")
+                    i = end
+                    continue
+                view = ([_project(x, notices, warnings) for x in value] if isinstance(value, list)
+                        else _project(value, notices, warnings))
+                if (any(a is not b for a, b in zip(view, value)) if isinstance(value, list)
+                        else view is not value):
+                    lines[i] = prefix + repr(view)
+                    if isinstance(view, dict) and (
+                        "common_to_routes" in view or "common_to_groups" in view
+                        or isinstance(view.get("failure"), dict) and "common_to_groups" in view["failure"]
+                    ):
+                        lines[i] += "  # grouped display only, Python keeps full rows"
+            except (TypeError, ValueError, KeyError, IndexError, RecursionError, OverflowError, AttributeError):
+                # A user may independently edit part of a printed structure.
+                # Never turn an unfamiliar printout into a tool failure.
+                pass
+        output.append(lines[i])
+        i += 1
+    return "\n".join(output)
+
+
+def compact_print(text, opening="", *, notices=(), warnings=None):
+    """Compact complete single-line expressions without executing user code."""
+    if len(text) < 80:
+        return text
+    text = project_output(text, notices, warnings)
+    seen = {}
+    notices = {}
+    last_reason = None
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        # print(preview) followed by print(parameters, preview['reason']).
+        # Preserve all parameter values. Only fold an adjacent exact echo.
+        reason, last_reason = last_reason, None
+        if reason and line.endswith(" " + reason):
+            prefix = line[:-len(reason)]
+            if re.fullmatch(r"[-+0-9., ()eE]+", prefix):
+                lines[i] = prefix + f"[reason as L{i}]"
+                continue
+        prefix = ""
+        if match := _label(line):
+            prefix = match[0]
+            line = line[len(prefix):]
+            lines[i] = prefix + _repeat_failure(line, i+1, notices)
+        if not line.startswith(("DualMove(", "Move(", "State(", "ObjectSight(", "{", "[", "(")):
+            continue
+        try:
+            root = ast.parse(line, mode="eval").body
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        if not isinstance(root, (ast.Dict, ast.List, ast.Tuple)) and not _kind(root):
+            continue
+        if isinstance(root, ast.Dict):
+            header = {_constant(k): _constant(v) for k, v in zip(root.keys, root.values)}
+            message = header.get("reason")
+            if header.get("feasible") is False and isinstance(message, str) and len(message) > 46:
+                last_reason = message
+        edits = list(_records(root, opening))
+        # A repeated message can refer only to an earlier, intact value in
+        # this very printout. Keep each candidate's identity and collision data.
+        counts = {}
+        for key, node in sorted(_diagnostics(root), key=lambda kv: kv[1].col_offset):
+            counts[key] = counts.get(key, 0) + 1
+            ref = seen.get((key, node.value))
+            if ref is None:
+                seen[key, node.value] = f"[same as L{i+1} {key} #{counts[key]}]"
+            else:
+                edits.append((node.col_offset, node.end_col_offset, json.dumps(ref).encode()))
+        if edits:
+            data = line.encode("utf-8")
+            for start, end, value in sorted(edits, reverse=True):
+                data = data[:start] + value + data[end:]
+            lines[i] = prefix + data.decode("utf-8")
+    return "\n".join(lines)
+
+
+@cache
+def _documents():
+    """Match complete docstrings, including Python's unindented help form."""
+    from .robodojo_xpl_rgb import RobodojoOfficialColourRobot
+
+    docs = {}
+    for name, method in inspect.getmembers(RobodojoOfficialColourRobot, inspect.isfunction):
+        if name.startswith("_") or not method.__doc__:
+            continue
+        for doc in (inspect.getdoc(method), method.__doc__.rstrip()):
+            if len(doc) >= 150:
+                docs[doc] = docs[compact_display(doc)] = name
+    return re.compile(r"^(?:" + "|".join(map(re.escape, docs)) + r")$", re.MULTILINE), docs
+
+
+def doc_spans(content):
+    """Locate complete, standalone API descriptions in the serialized tool message."""
+    if not isinstance(content, str) or len(content) < 150 or "\\n" not in content:
+        return ()
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    pattern, docs = _documents()
+    spans = []
+    for key in ("stdout", "value"):
+        text = payload.get(key)
+        if not isinstance(text, str):
+            continue
+        for match in pattern.finditer(text):
+            raw = json.dumps(match[0], ensure_ascii=False)[1:-1]
+            prefix = '"' + key + '":' + json.dumps(text, ensure_ascii=False)
+            base = content.find(prefix)
+            if base < 0 or content.count(prefix) != 1:
+                continue
+            start = base + len(key) + 4 + len(json.dumps(text[:match.start()], ensure_ascii=False)) - 2
+            if content.startswith(raw, start):
+                spans.append((start, start + len(raw), docs[match[0]]))
+    return sorted(spans)
+
+
+def project_docs(spans, visible):
+    """Return edits using character offsets in the original tool JSON for exact replay."""
+    edits = []
+    for start, end, name in spans:
+        if name in visible:
+            edits.append((start, end, f"[same robo.{name} documentation above]"))
+        visible.add(name)
+    return edits

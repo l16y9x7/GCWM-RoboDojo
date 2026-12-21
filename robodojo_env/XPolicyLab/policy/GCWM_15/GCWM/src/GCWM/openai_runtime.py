@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from ._backend import EVIDENCE_PAUSES
-from .arms import MAX_TEXT_CHARS, ArmResult, ArmToolkit
+from .arms import MAX_TEXT_CHARS, STDOUT_LIMIT, ArmResult, ArmToolkit
 from .distance_review import DISTANCE_PROMPT, DistanceReview, distance_limits
 from .feedback import compact_display, compact_feedback_output
 from .lite_feedback import prioritize
@@ -329,6 +329,10 @@ class _Transcript:
         )
         self._history_milestones_only = history_milestones_only
         self._reuse_originals = lite_mode
+        self._doc_spans = {}
+        self._recall_cache = {}
+        self._archive = None
+        self._read_history = {}
         self._image_parts: list[_ContextImage] = []
         self.compactions = 0
         self._archived_turns = 0
@@ -361,7 +365,7 @@ class _Transcript:
             public = _public_history(old)
             with path.open("x", encoding="utf-8") as out:
                 json.dump(public, out, ensure_ascii=False)
-            toolkit._history_index = HistoryIndex(public)
+            toolkit._history_index = self._archive = HistoryIndex(public)
             header = (f"Reload R1–R{end} (old dicts stay stale): "
                       f"h=json.load(open('{path.name}', encoding='utf-8'))['R1'] (replace R1). "
                       "json.loads(h['calls'][i]['arguments']) has code/optional strategy_memory, "
@@ -402,7 +406,7 @@ class _Transcript:
                 ):
                     yield i, msg
 
-    def _request_entries(self):
+    def _request_entries(self, tool_edits=None):
         """Reference only delivered originals still present in this exact request.
 
         Never edit the stored transcript. If an older image is evicted, the
@@ -411,10 +415,34 @@ class _Transcript:
         if not self._reuse_originals:
             yield from self._visible_entries()
             return
+        from .lite_recall_display import RecallWindow
+
+        recall = RecallWindow(self._recall_cache, self._archived_turns)
         originals = {id(p.sent): p for p in self._image_parts if p.raw_source is not None}
         seen = {}
+        visible_docs = set()
         for index, msg in self._visible_entries():
             content = msg.get("content")
+            if msg.get("role") == "assistant":
+                recall.assistant(msg)
+            if msg.get("role") == "tool" and isinstance(content, str):
+                from .lite_display import doc_spans, project_docs
+
+                if content not in self._doc_spans:
+                    self._doc_spans[content] = doc_spans(content)
+                edits = project_docs(self._doc_spans[content], visible_docs)
+                for a, b, ref in self._read_history.get(id(msg), ()):
+                    if not any(i < b and a < j for i, j, _ in self._doc_spans[content]):
+                        edits.append((a, b, ref))
+                edits.extend(recall.edits(msg, edits))
+                if edits:
+                    edits.sort()
+                    projected = content
+                    for start, end, ref in reversed(edits):
+                        projected = projected[:start] + ref + projected[end:]
+                    msg = dict(msg, content=projected)
+                    if tool_edits is not None:
+                        tool_edits[index] = edits
             if msg.get("role") == "user" and isinstance(content, list):
                 for pos, item in enumerate(content):
                     image = originals.get(id(item))
@@ -449,6 +477,15 @@ class _Transcript:
 
     def publish(self) -> None:
         """Allow lookup only for views that survived filtering in a successful request."""
+        # Only retire the delivered tail. Never rewrite history behind later
+        # images or tools, or change a request still awaiting a successful retry.
+        if self._reuse_originals and self._archive and self.messages:
+            last = self.messages[-1]
+            if last.get("role") == "tool" and "History excerpts." in str(last.get("content")):
+                from .lite_recall_display import archive_edits
+
+                if edits := archive_edits(last["content"], self._archive):
+                    self._read_history[id(last)] = edits
         for image in self._image_parts:
             image.published = True
             if image.on_sent is not None:
@@ -682,7 +719,8 @@ class _Transcript:
         """Describe this request's transcript without copying message or image data."""
 
         messages = []
-        for index, projected in self._request_entries():
+        tool_edits = {}
+        for index, projected in self._request_entries(tool_edits):
             if index is None:
                 messages.append({"index": None, "role": "user", "images": [],
                                  "stage_through": self._archived_turns})
@@ -702,6 +740,7 @@ class _Transcript:
                     "index": index,
                     "role": message.get("role"),
                     "images": images,
+                    **({"tool_edits": tool_edits[index]} if index in tool_edits else {}),
                 }
             )
         return {
@@ -760,7 +799,7 @@ def _compact_python_error(text: str) -> str:
     return _FILE_PATH.sub("<path>", text)
 
 
-def _tool_result_text(result: ArmResult, *, lite=False) -> str:
+def _tool_result_text(result: ArmResult, *, lite=False, opening="") -> str:
     """Send compact feedback. The event log keeps the original tool payload."""
     payload = dict(result.result)
     payload.pop("cell", None)
@@ -788,7 +827,22 @@ def _tool_result_text(result: ArmResult, *, lite=False) -> str:
     if result.images:
         payload.pop("images", None)
     if lite:
-        payload = prioritize(payload, result.handoff_notice)
+        from .lite_display import compact_feedback, compact_print
+
+        # Cross-reference exact duplicates only inside this same reply.
+        notices = payload.get("milestone_notices") or ()
+        warnings = payload.get("grasp_warnings")
+
+        for key in ("stdout", "value"):
+            if not isinstance(payload.get(key), str):
+                continue
+            if key == "stdout" and result.uncut_stdout and _TRACEBACK not in result.uncut_stdout:
+                short = compact_print(result.uncut_stdout, opening, notices=notices, warnings=warnings)
+                if len(short) <= STDOUT_LIMIT:
+                    payload[key] = short
+                    continue
+            payload[key] = compact_print(payload[key], opening, notices=notices, warnings=warnings)
+        payload = prioritize(compact_feedback(payload), result.handoff_notice)
     for key in ("stdout", "value"):
         if isinstance(payload.get(key), str):
             payload[key] = compact_display(payload[key])
@@ -1935,8 +1989,11 @@ def run_openai_agent(
                             result.drop_sole_contact_guide()
                 if pause := result.result.get("motion_pause"):
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
+                # An empty Lite input never entered Python or affected the scene.
+                # Expose the mistake without stopping other calls in this response.
                 if stopped_call is None and (
-                    result.images or not result.ok or pause or result.review_images or result.result.get("preview_search")
+                    result.images or (not result.ok and "python_input_error" not in result.result)
+                    or pause or result.review_images or result.result.get("preview_search")
                     or (failures is not None and result.preview_stall)
                 ):
                     stopped_call = call_id
@@ -1978,7 +2035,7 @@ def run_openai_agent(
                 audit_ledger = getattr(getattr(arm_toolkit, "robo", None), "_ledger", None)
                 if getattr(audit_ledger, "audit", None):
                     audit_ledger.audit.reply(audit_ledger, requests, call_id, name, arguments or {}, result)
-                feedback_text = _tool_result_text(result, lite=lite_mode)
+                feedback_text = _tool_result_text(result, lite=lite_mode, opening=text)
                 if lite_mode and lite_milestone_reviews and name == "python":
                     lite_history.append({k: result.result.get(k) for k in
                                          ("cell", "motion", "stdout", "error", "exception")})

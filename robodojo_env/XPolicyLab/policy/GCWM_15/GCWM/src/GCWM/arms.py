@@ -52,6 +52,7 @@ IMAGE_RETURN_MODES = ("all", "final", "none")
 #: state, the ledger of primitive calls and step counts.
 FEEDBACK_MODES = ("pure", "rich")
 MAX_TEXT_CHARS = 20_000
+STDOUT_LIMIT = 8000
 FINISH_HOLD_STEPS = 10
 
 
@@ -70,6 +71,9 @@ class ArmResult:
     preview_stall: dict | None = None
     # Delivery metadata only, separate from the tool's public return fields.
     handoff_notice: tuple[str, str] | None = None
+    # Give Lite a chance to remove echoes before the ordinary stdout cut.
+    # Never expose additional content unless the entire reduced output fits.
+    uncut_stdout: str | None = None
 
     def drop_sole_contact_guide(self) -> None:
         """An unsolicited illustration must not stop a queued call or outlive its target."""
@@ -117,7 +121,7 @@ class ArmResult:
     @property
     def ok(self) -> bool:
         """Did the tool run without an error? Physical outcomes are tracked separately."""
-        return not any(key in self.result for key in ("error", "exception", "skipped_after"))
+        return not any(key in self.result for key in ("error", "exception", "skipped_after", "python_input_error"))
 
     @property
     def text(self) -> str:
@@ -163,7 +167,7 @@ def _to_png(item: Any) -> bytes:
     return buffer.getvalue()
 
 
-def _trim(text: str, limit: int = 8000) -> str:
+def _trim(text: str, limit: int = STDOUT_LIMIT) -> str:
     if len(text) <= limit:
         return text
     return (
@@ -390,7 +394,14 @@ class ArmToolkit:
                 elif name == "give_up":
                     result = self._give_up(input_dict.get("reason"), input_dict.get("avoid"))
                 elif name == "python":
-                    result = self._python(str(input_dict.get("code", "")))
+                    code = input_dict.get("code", "")
+                    if self._cell_sources is not None and (not isinstance(code, str) or not code.strip()):
+                        why = ("missing" if "code" not in input_dict else
+                               "blank" if isinstance(code, str) else "not a string")
+                        result = ArmResult({"python_input_error":
+                                            f"Nothing ran. 'code' was {why}. Send Python in the 'code' string."})
+                    else:
+                        result = self._python(str(code))
                 else:
                     result = ArmResult({"error": f"unknown tool: {name}"})
             except MotionPaused as exc:
@@ -964,7 +975,9 @@ class ArmToolkit:
 
             if option := stationary_option(self.robo, search):
                 extra["stationary_option"] = option
-            if comparison := transport_comparison(search.transport_checks, handoff=bool(search.handoff_hint)):
+            if search.transport_solution:
+                extra["transport_comparison"] = search.transport_solution
+            elif comparison := transport_comparison(search.transport_checks, handoff=bool(search.handoff_hint)):
                 extra["transport_comparison"] = comparison
             if search.handoff_hint and not any(
                     search.handoff_hint in extra.get(k, "") for k in ("stdout", "value")):
@@ -1003,6 +1016,8 @@ class ArmToolkit:
         extra["stderr"] = _trim(stderr.getvalue())
         extra["elapsed_s"] = round(time.perf_counter() - started, 2)
         reply = self._feedback(before, extra)
+        if getattr(self.robo, "_lite_mode", False) and STDOUT_LIMIT < len(output) <= MAX_TEXT_CHARS:
+            reply.uncut_stdout = output
         if search and search.handoff_hint:
             reply.handoff_notice = (search.handoff_object, search.handoff_hint)
         return reply

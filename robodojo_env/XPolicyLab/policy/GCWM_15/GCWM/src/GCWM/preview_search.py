@@ -54,8 +54,10 @@ class PreviewSearch:
         self.transport_failure = None
         self.transport_passed = False
         self.transport_checks = []
+        self.transport_solution = None
         self.handoff_hint = None
         self.handoff_object = None
+        self.handoff_giver = None
         self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers = Counter()
@@ -75,6 +77,11 @@ class PreviewSearch:
         self.fit_points = set()
         self.fit_draft = None
 
+    def clear_handoff_hint(self, name, giver):
+        """A comparison for another object or arm cannot resolve this suggestion."""
+        if (self.handoff_object, self.handoff_giver) == (name, giver):
+            self.handoff_object = self.handoff_giver = self.handoff_hint = None
+
     def note_scope(self, scope, results):
         """Only a single identifiable goal with no usable route counts as stalled."""
         if self.scope is not None and self.scope != scope:
@@ -91,6 +98,7 @@ class PreviewSearch:
         self.transport_failure = None
         self.transport_passed = False
         self.transport_checks.clear()
+        self.transport_solution = None
         # Keep the cell's conditional handoff advice. Only the route and
         # its timing depend on the old pose.
         self.pace_option = None

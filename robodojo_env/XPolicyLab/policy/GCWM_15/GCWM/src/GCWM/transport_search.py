@@ -92,11 +92,14 @@ def stationary_option(robot, search):
 
 def _coverage(request):
     follow = request.get("next_approach")
-    if isinstance(follow, dict):
+    if isinstance(follow, dict) and "segments" not in follow:
         return "direct_transfer" if follow.get("mode") == "transfer" else "staged_transfer"
     if follow:
         return "through_next_approach"
     return "through_retreat" if request.get("retreat") else "through_carry"
+
+
+_RELAYS = {"direct_transfer", "staged_transfer"}
 
 
 def transport_comparison(rows, *, handoff=False):
@@ -106,44 +109,60 @@ def transport_comparison(rows, *, handoff=False):
         scope = request.get("scope") or _coverage(request)
         key = request["object_name"], request["arm"], scope
         obj, arm, scope = key
-        relay = scope in ("direct_transfer", "staged_transfer")
+        relay = scope in _RELAYS
         row = groups.setdefault(key, dict(object=obj, giver=arm, scope=scope, checked=0, passed=0))
         row["checked"] += 1
+        if relay:
+            # The host sets next_approach_checked before trying the receiver.
+            # A failure of the giver's pickup says nothing about the receiver.
+            if report.get("next_approach_checked") is False:
+                row.setdefault("receiver_transport", "untested")
+            elif not row["passed"]:
+                row["receiver_transport"] = "incomplete"
         if (report.get("feasible") is True and report.get("predicted_reached") is True
-                and (not relay or report.get("receiver_transport_checked") is True)):
+                and (not relay or (report.get("receiver_transport_checked") is True
+                                   and report.get("next_approach_checked") is not False))):
             row["passed"] += 1
+            if relay:
+                row["receiver_transport"] = "passed"
+            row.setdefault("preview_no", index)
             count = report.get("paired_targets")
             if type(count) is int and count < row.get("paired_targets", float("inf")):
                 row.update(preview_no=index, paired_targets=count)
         elif stage := report.get("failed_stage"):
-            row["last_failure"] = stage
+            row.update(last_failure=stage, last_failure_preview_no=index)
     if not groups:
         return
     scopes = {key[-1] for key in groups}
-    relay_checked = bool(scopes.intersection(("direct_transfer", "staged_transfer")))
-    if not handoff and len(scopes) == 1 and not relay_checked:
+    has_relay = bool(scopes & _RELAYS)
+    if not handoff and len(scopes) == 1 and not has_relay:
         return
-    # Do not let a long list of unrelated first legs hide a checked relay.
-    variants = sorted(groups.values(), key=lambda g: not g["scope"].endswith("_transfer"))
+    # Do not hide a passing relay behind four failed groups. Keep the original
+    # cell-wide preview numbers even when other tools used slots between calls.
+    variants = sorted(groups.values(), key=lambda g: (g["scope"] not in _RELAYS, not g["passed"]))
     result = dict(geometry_only=True, variants=variants[:4])
     if len(variants) > 4:
         result["more_groups"] = len(variants) - 4
-    if any("paired_targets" in g for g in result["variants"]):
-        result["cost"] = ("Fewest planned targets per scope (preview_no starts at 1 in this cell). "
-                          "Compare only equivalent destinations and support changes.")
-    if not relay_checked:
+    if any("preview_no" in g or "last_failure_preview_no" in g for g in result["variants"]):
+        result["cost"] = "preview_no counts all preview candidates in this cell from 1."
+        if any("paired_targets" in g for g in result["variants"]):
+            result["cost"] += " Fewest targets per row. Compare only equal goals and support changes."
+    if not has_relay:
         result["next"] = (
             "Receiver transport untested. Keep a direct route if it reaches the goal. "
             "For a relay compare both legs before occupying the receiver."
         )
-    elif any(g["scope"].endswith("_transfer") and g["passed"] for g in variants):
-        result["next"] = (
-            "Full relay geometry passed. Grasp, support and placement remain unverified."
-        )
     else:
-        result["next"] = (
-            "No complete relay passed. Revisit the failed stage before committing either hand."
-        )
+        for group in result["variants"]:
+            if group["scope"] not in _RELAYS:
+                group["receiver_transport"] = "untested"
+        if any(g["receiver_transport"] == "passed" for g in result["variants"]):
+            result["next"] = (
+                "Only receiver_transport='passed' covers a full relay for that object, giver and scope. "
+                "Grip, support and placement remain unverified."
+            )
+        else:
+            result["next"] = "No complete relay verified. Check the failed stage or missing receiver leg."
     return result
 
 
@@ -182,14 +201,14 @@ def suggest_exchange(robot, request, result, search):
             search.checked,
             dict(object_name=name, arm=giver, scope=_coverage(request)),
             {k: result[k] for k in ("feasible", "predicted_reached", "paired_targets",
-                                    "failed_stage", "receiver_transport_checked") if k in result},
+                                    "failed_stage", "next_approach_checked", "receiver_transport_checked")
+             if k in result},
         ))
         # A comparison supersedes the first leg's "receiver route untested"
         # notice, even if the linked route failed. Keep the first leg intact.
-        if any(p["object_name"] == name and p["scope"].endswith("_transfer")
+        if any(p["object_name"] == name and p["arm"] == giver and p["scope"] in _RELAYS
                for _, p, _ in search.transport_checks):
-            if search.handoff_object == name:
-                search.handoff_hint = search.handoff_object = None
+            search.clear_handoff_hint(name, giver)
             return
     if request["next_approach"] is not None or request["retreat"] is None:
         return
@@ -198,7 +217,14 @@ def suggest_exchange(robot, request, result, search):
         return
     box = result.get("predicted_box")
     if not box or not result.get("predicted_reached"):
-        return
+        # A failed cross-workspace delivery is precisely when a comparison
+        # helps. This is only a hint; the failed pose is never a placement.
+        route = request["carry"]
+        if (result.get("failed_stage") != "carry" or len(route) < 2
+                or not all(step[receiver].get("hold") for step in route)
+                or "xyz" not in route[-1][giver]):
+            return
+        box = dict(center=route[-1][giver]["xyz"], size=(0., 0., 0.))
     base, peer = (np.asarray(kin.BASES[a][0]) for a in (giver, receiver))
     vector = peer - base
     entry = request["approach"][-1][giver]["xyz"]
@@ -214,17 +240,16 @@ def suggest_exchange(robot, request, result, search):
         # The caller may discard the candidate or print a prefix only.
         # Suppress repeats within this cell, not across requests until delivery.
         search.handoff_object = name
+        search.handoff_giver = giver
         search.handoff_hint = hint
 
 
 def exchange_hint(name, giver, receiver):
+    from .transport_solver import INVITE
+
     return (
-        "Optional, receiver route untested. If changing hands, compare direct robo.transfer "
-        f"for {name} ({giver} to {receiver}) with staging before occupying the other hand. "
-        "Preview both legs with next_approach=dict(mode='transfer', held_span_mm=..., "
-        "approach=..., carry=..., retreat=...) for receiver. End giver carry in air. "
-        f"Approach {giver}_payload, withdraw from {receiver}_payload. "
-        "Otherwise use mode='stage' after set-down and retreat. Check full pad sweep."
+        f"Optional, receiver route untested for {name} ({giver} to {receiver}). "
+        f"{INVITE} For transfer use robo.transfer and verify support. Check full pad sweep."
     )
 
 

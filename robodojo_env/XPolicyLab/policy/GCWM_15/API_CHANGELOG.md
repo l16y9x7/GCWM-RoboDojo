@@ -1,6 +1,6 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-20 · Lite v126 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-21 · Lite v126 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
@@ -190,11 +190,26 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 - **输入一致性**　当前候选的坐标只读取一次，按同一份数值预检和派发。见 [`test_batch_uses_same_coordinates_for_preview_and_dispatch`](GCWM/tests/test_solve_moves.py)。
 
+<a id="robo-solve_transport"></a>
+
+### `robo.solve_transport`
+
+`robo.solve_transport(name: str, arm: str, *, approach, carry, retreat, held_span_mm=None, gap_mm=None, receiver_grasp_zone=None, allow_transfer=True, allow_stage=True) -> dict`
+
+- **2026-12-21 · Lite v126 · 默认展示**　打印整体结果时只列出可行路线名称，保留推荐、首步、成本及警告。索引 `r['plans'][mode]`、导出 JSON 均含完整路径。见 [`test_route_catalogue_print_is_short_but_index_and_json_stay_complete`](GCWM/tests/test_lite_display.py)。
+
+- **2026-12-21 · Lite v126**　此前需手写第二只手的完整路线。新增只读求解，输入原手从抓取经起提至最终落位、撤离的完整方案。按同一物体目标比较 `direct` 原手直送、`transfer` 空中交接、`stage` 桌面放下重抓。按需传入原位第二抓区的两点和误差或均匀段轴线、宽度和误差。保护盒只用于几何投影与避障。动态回包解释三种方案，固定前缀不变。
+- **回归约束**　只比较整条预检通过的路线，未测和受阻分别报告。只返回建议和可重放参数，保留抓持、支撑与放手的实际检查。见 [`test_solve_transport_compares_same_object_endpoint`](GCWM/tests/test_transport_solver.py)、[`test_solver_never_invents_second_grasp_or_changes_fixed_prompt`](GCWM/tests/test_transport_solver.py)。
+
 <a id="robo-preview_transport"></a>
 
 ### `robo.preview_transport`
 
 `robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None) -> dict`
+
+- **2026-12-21 · Lite v126 · 交接比较**　原先汇总可能引用展示区外的成功候选。完整交接通过组优先可见，按物体、交出手及范围区分接收方未测、未完成和通过。保留同轮预检原编号与最近失败编号，另一只手的候选不撤销本手提示。见 [交接对照](GCWM/tests/test_transport_comparison.py)。
+
+- **2026-12-21 · Lite v126**　跨侧搬运受阻时也提示可选的 [三方案比较](#robo-solve_transport)。旧参数及路径判定沿用原实现。
 
 - **2026-12-20 · Lite v126 · 决策反馈**　按物体、操作手和检查范围汇总候选。仅比较同范围的目标点数。区分首段、接收手接近与完整交接，几何通过不代表真实接稳。见 [`test_complete_chain_comparison_retains_first_leg_without_ranking_it_first`](GCWM/tests/test_lite_transport_options.py)。
 
@@ -346,6 +361,12 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **回归约束** 不跨目标召回，也不在闭爪来源缺失时写入。[`test_slip_is_saved_and_recalled_only_for_the_acting_arm`](GCWM/tests/test_review_owner.py)、[`test_passive_slip_with_unreliable_closure_is_unassigned`](GCWM/tests/test_review_owner.py)。
 
 #### `run_openai_agent`
+
+- **2026-12-21 · Lite v126 · 决策展示**　Python 原始返回、图谱、执行权限及固定 Prompt 不变。完整的默认打印按阶段、目的和同轮来源精简，独立的 JSON 导出和未识别的结果不参与这四类重排。见 [显示集成测试](GCWM/tests/test_lite_decision_display.py)。
+- **动作与测量**　`insert` 区分预测和实际步数，`contact_check` 并列显示接触和入座，`grasp_check` 闭爪后突出复核状态。轮廓测量去掉恒真标志，保留误差、判断条件及不同关系间的警告。见 [`test_actual_order_and_scope_reach_the_model`](GCWM/tests/test_lite_decision_display.py)、[`test_axis_pass_cannot_hide_a_full_boundary_warning`](GCWM/tests/test_lite_decision_display.py)。
+- **验收与预检**　`verify.check` 的接受决定不替代证据来源，复测警告只引用本条回包内完全相同的通知。全失败预检按索引合并相同原因，候选差异、部分通过、未检范围及可执行动作保留。摘要中的最后失败与最后结果分开。见 [`test_self_report_warning_is_not_a_second_approval`](GCWM/tests/test_lite_decision_display.py)、[`test_same_goal_conflicting_review_and_new_measurement_survive`](GCWM/tests/test_lite_decision_display.py)、[`test_route_indices_and_collision_differences_stay_exact`](GCWM/tests/test_lite_preview_display.py)、[`test_history_retains_old_failure_and_wire_motion_units`](GCWM/tests/test_lite_decision_display.py)。
+- **2026-12-21 · Lite v126 · 回包**　保留全部接口与签名。缩短 `preview_grasps`、`preview_routes`、`preview_transport`、`preview_layouts`、`grasp_check`、`measure_candidates` 的按需说明。Lite 模型仅在本次可见上下文已有完整文档时收到引用。请求清单的 `tool_edits` 以原消息字符区间和替换文字记录差异，重放时从尾向前应用。见 [`test_docs_reappear_when_the_first_copy_expires_and_replay_is_exact`](GCWM/tests/test_lite_display.py)。
+- **回归约束**　`state` 中的任务只引用已显示的相同文本，`move_to`、`move_both` 保留非空诊断和不同的分臂状态，`locate` 保留缺测结果。候选参数和不同的碰撞数值不合并。见 [`test_state_references_exact_visible_task_only`](GCWM/tests/test_lite_display.py)、[`test_nonempty_diagnostics_and_disagreeing_counts_survive`](GCWM/tests/test_lite_display.py)、[`test_missing_masks_keep_negative_evidence`](GCWM/tests/test_lite_display.py)、[`test_plain_failures_keep_all_parameters_residuals_and_arm_identity`](GCWM/tests/test_lite_display.py)。
 
 - **2026-12-19 · Lite v126 Bug 修复**　常规 HTTP 入口按同机用户、网关地址、模型及凭据隔离短时限流状态。429 后错峰，默认过载窗口内最多同时 5 路，`GCWM_OVERLOAD_CONCURRENCY=0` 关闭共享调度。优先遵守 `Retry-After`，无明确要求时第三次起可根据后发请求成功提早结束长退避。正常期不额外排队，不更换模型或修改消息。见 [`test_lite_retry_after_resends_identical_body_and_reports_header`](GCWM/tests/test_gateway_pacing.py)、[`test_lite_long_backoff_yields_only_after_third_429`](GCWM/tests/test_gateway_pacing.py)、[`test_lite_queue_cannot_outlive_deadline`](GCWM/tests/test_gateway_pacing.py)。
 
@@ -1289,6 +1310,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
 
+- **2026-12-21 · Lite v126**　按分支提示没有参与计算的显式选项。三角化不推断间距合格。补充裁切方向、缺闭合轮廓的来源和过期帧对照，不自动扩大框、重用旧点或引入新判据。见 [测量反馈测试](GCWM/tests/test_visual_row_feedback.py)。
+
 - **2026-12-20 · Lite v126 · 回包消歧**　打印时按请求显示一个综合判断。限定间距时保留 `spacing_review`，完整包含时给出 `containment_review` 与余量区间。`dict(row)` 可查看原始假设与测量细节。见 [`test_spacing_print_follows_combined_conclusion_and_preserves_details`](GCWM/tests/test_outline_display.py)。
 
 - **2026-12-19 · Lite v126**　当前双视角不足时，可在未移动的物体上复用已交付的历史腕图，记录来源和时刻。接触、轮廓变化或当前视角冲突时跳过。旧头图受机械臂遮挡的估计只供参考。有间距范围时 `spacing_review` 汇总各假设覆盖的区间、限制和未确认项，保留原始测量与候选，不产生动作授权。见 [`test_stable_boundary_uses_real_delivered_history_once_per_batch`](GCWM/tests/test_outline_history.py)、[`test_unsafe_history_has_no_estimate_or_new_approval`](GCWM/tests/test_outline_history.py)、[`test_explicit_spacing_range_reports_limits_without_overriding_geometry`](GCWM/tests/test_outline_spacing_review.py)。
@@ -1648,6 +1671,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+- **2026-12-21 · Lite v126**　输入缺失、非字符串、空白分别提示 `python_input_error`，不创建虚假单元，赋值等无输出操作仍然生效。重复源码仅引用同窗口可见的完整内容。长历史回查只在成功交付且位于请求末尾时索引可还原代码，重试、混合结果、归档原文和其他已缓存消息不变。见 [回查和输入测试](GCWM/tests/test_lite_recall_display.py)。
 
 - **2026-12-20 · Lite v126 · 决策反馈**　已归档的长历史回查按轮次识别代码及结果，列出相邻暂停与后续动作到位的出处。原记录仍可查询，历史像素和接触授权不复用。见 [`test_retry_pointers_preserve_method_without_asserting_support`](GCWM/tests/test_lite_history.py)。
 

@@ -84,6 +84,7 @@ _EDGE_MARGIN = 0.03
 #: The grasp point on link6's x axis, metres: the middle of the finger pads, which span 0.13 to
 #: 0.155 (finger meshes); RoboDojo's own robot config calls it ``gripper_bias``.
 TCP_OFFSET = _TCP_OFFSET
+WRIST_RADIUS_M = .080
 #: The fingertips, for the table check.
 TIP_OFFSET = 0.158
 
@@ -363,7 +364,7 @@ def _arm_envelope(arm, chain):
     points = [np.asarray(BASES[arm][0]), *(t[:3, 3] for t in chain)]
     centers, radii = [], []
     for i, (a, b) in enumerate(zip(points, points[1:])):
-        radius = 0.080 if i >= len(points) - 2 else 0.050
+        radius = WRIST_RADIUS_M if i >= len(points) - 2 else 0.050
         n = max(1, math.ceil(float(np.linalg.norm(b - a)) / 0.025))
         centers.extend(np.linspace(a, b, n + 1))
         radii.extend([radius] * (n + 1))

@@ -264,6 +264,8 @@ def outline_display(row):
         # Two camera outlines without limits can also ask for nearest distance.
         if not row.get("sources") or row["sources"][-1].get("source") != "supplied_xy":
             fields.append("edge_gap_mm")
+    if row.get("containment_note") and ("axis_gap_mm" in row or "spacing_review" in row):
+        fields += ["containment", "containment_margin_mm", "error_mm", "center_margin_mm", "containment_note"]
     fields += ["observer_option", "height_sensitivity", "assumption", "overlay_note", "overlays"]
     shown = {k: row[k] for k in fields if k in row}
     if "assumption" in row.get("graph_check", {}):
@@ -271,29 +273,70 @@ def outline_display(row):
     return shown
 
 
-class _OutlineResult(dict):
-    """Only change routine Lite prints, including rows inside a list."""
+def _input_note(spec):
+    """Point out an explicit option the selected branch could not use."""
+    controls = ("pixel_error_px", "tolerance", "axial_tolerance", "refine")
+    if spec.get("outlines") is not None:
+        branch, unused = "Outlines", ("limit",)
+    elif spec.get("views") is not None:
+        branch, unused = "Gap", ("limit", "roi")
+        if spec.get("direction") is None:
+            branch, unused = "Triangulation", unused + controls
+    elif spec.get("marks") is not None:
+        branch, unused = "Marks", ("direction", "boxes", "limit") + controls
+    else:
+        branch, unused = "Edges", ("boxes",) + controls
+    ignored = [key for key in unused if spec.get(key) is not None
+               and not (key == "refine" and spec[key] is False)]
+    if not ignored:
+        return None
+    note = f"{branch} ignored {', '.join(ignored)}."
+    if branch == "Triangulation" and any(key in controls for key in ignored):
+        note += " For a gap use direction and [tip_rc, surface_rc] per view."
+    elif "roi" in ignored:
+        note += " Use boxes per camera for overlay crops."
+    return note
 
-    def __init__(self, row):
+
+class _DisplayRow(dict):
+    """Attach input feedback to Lite prints without adding Python result keys."""
+
+    def __init__(self, row, note=None):
         super().__init__(row)
-        if "axis_gap_mm" not in row and "spacing_review" not in row:
-            self["containment_review"] = _containment_review(row)
+        self._note = note
         self._fields = frozenset(self)
 
     def __repr__(self):
         # A caller adding or removing keys has explicitly composed a new output.
         if self.keys() != self._fields:
             return dict.__repr__(self)
-        return repr(outline_display(self))
+        shown = outline_display(self) if isinstance(self, _OutlineResult) else dict(self)
+        if self._note:
+            shown["input_note"] = self._note
+        return repr(shown)
+
+
+class _OutlineResult(_DisplayRow):
+    def __init__(self, row, note=None):
+        if "axis_gap_mm" not in row and "spacing_review" not in row:
+            row = dict(row, containment_review=_containment_review(row))
+        super().__init__(row, note)
 
 
 def measure_candidates(robot, candidates, step, overlay=False):
     """Only the caller can select a hypothesis. A row is never an action or approval."""
-    if type(step) is not int or step < 0 or step != robot.state().step:
+    if type(step) is not int or step < 0:
         raise ValueError("Use the current numbered image endpoint as step.")
+    current = robot.state().step
+    if step != current:
+        raise ValueError(f"Use the current numbered image endpoint as step. Got {step}, current {current}. "
+                         "Re-mark on the current image. For historical pixels use intersect_plane "
+                         "or triangulate at the original step.")
     if type(overlay) is not bool:
         raise ValueError("overlay must be a bool")
     rows, panels, images, observations = [], {}, {}, []
+    lite = getattr(robot, "_lite_mode", False)
+    notes = {}
     for index, spec in enumerate(candidates):
         row = dict(index=index, step=step, status="unknown", evidence_id=None)
         rows.append(row)
@@ -302,8 +345,12 @@ def measure_candidates(robot, candidates, step, overlay=False):
             result, crops = _candidate(robot, step, overlay, images, _pending=pending, **spec)
         except _BAD_INPUT as exc:
             row["reason"] = str(exc)
+            if lite and getattr(exc, "outline_hint", None):
+                notes[index] = exc.outline_hint
             continue
         row.update(result)
+        if lite and isinstance(spec, dict) and (note := _input_note(spec)):
+            notes[index] = note
         if pending:
             observations.append((row, pending[0]))
         if overlay:
@@ -348,6 +395,10 @@ def measure_candidates(robot, candidates, step, overlay=False):
             # per-row result or let a previous request supply the answer.
             if hasattr(robot, "_outline_region"):
                 robot._outline_region = None, None, None
-    if getattr(robot, "_lite_mode", False):
-        rows = [_OutlineResult(r) if "containment_margin_mm" in r else r for r in rows]
+    if lite:
+        for index, row in enumerate(rows):
+            if "containment_margin_mm" in row:
+                rows[index] = _OutlineResult(row, notes.get(index))
+            elif index in notes:
+                rows[index] = _DisplayRow(row, notes[index])
     return rows

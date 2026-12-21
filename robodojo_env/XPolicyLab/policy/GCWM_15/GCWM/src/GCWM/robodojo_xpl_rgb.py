@@ -487,17 +487,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def preview_grasps(self, name: str, arm: str, *, profile, approach, carry, retreat=None,
                        next_approach=None) -> dict:
-        """Search measured cross-sections. Returns up to three preview_transport kwargs in candidates.
+        """Search measured sections valid across finger height. Never infer from a guard.
+        profile=dict(center_xyz=world_point_at_grasp_height, error_mm=per_side,
+        radius_mm=r) for circles. For rectangles replace radius_mm with
+        size_mm=[depth,width] along pointing/closing axes.
 
-        Give profile=dict(center_xyz=world_point_at_grasp_height, error_mm=per_side,
-        radius_mm=r) for a circular section, or replace radius_mm with
-        size_mm=[depth, width] for a rectangle aligned to the pointing/closing axes.
-        Use a measured section valid across the finger height. Never infer shape from a guard.
-        Give a two-pose approach at a fixed explicit pitch, yaw and roll.
-        The search sizes the first OPEN, then enters straight with KEEP. It offsets
-        carry and retreat for the changed grasp. Supply any intended contacts yourself.
-        Without retreat only the chain through carry is tested. Predicted spans are
-        geometric hypotheses. Check actual closure and a short lift before carrying.
+        Two approach poses, fixed explicit pitch, yaw, roll. Start fingertips clear.
+        Search sizes OPEN, enters straight with KEEP and offsets carry/retreat.
+        Supply intended contacts. Omit retreat to check only through carry.
+        candidates holds up to 3 preview_transport kwargs. Verify predicted span
+        by actual closure and a short lift before carrying.
         """
         from .grasp_search import search_grasps
 
@@ -548,25 +547,61 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         return solve_moves(self, candidates, execute=execute, milestones=milestones)
 
+    def solve_transport(self, name: str, arm: str, *, approach, carry, retreat, held_span_mm=None,
+                        gap_mm=None, receiver_grasp_zone=None, allow_transfer=True, allow_stage=True) -> dict:
+        """Compare full routes to ONE final placement. Read-only, before pickup.
+
+        robo.solve_transport(**final_plan, receiver_grasp_zone=zone) takes a single-arm
+        preview_transport plan with lift, final placement and retreat, even if unreachable.
+        direct: original hand delivers. transfer: receiver takes the load in air.
+        stage: set down on the table, withdraw and regrasp with the other hand.
+        Disable modes the task disallows. Give the intended final pose, not a waypoint.
+        Optional zone=dict(contacts=[p,q], error_mm=e) marks opposing faces at a second
+        grasp site on the object BEFORE pickup, world xyz in metres. For a measured
+        uniform horizontal strip use dict(axis=[start,end], width_mm=w, error_mm=e).
+        A measured grasp.surface_mm can supply an alternate site. A box cannot.
+        Save the result r. Print r['plans'][mode] for full preview_transport kwargs.
+        feasible=None means untested. next_move is the first motion only. Use robo.transfer
+        for direct handover, verify support and update payload. Never assume grip from IK.
+        """
+        from .transport_solver import compare
+
+        span = held_width_mm(held_span_mm=held_span_mm, gap_mm=gap_mm)
+        plan = dict(name=name, arm=_arm(arm), held_span_mm=span,
+                    approach=approach, carry=carry, retreat=retreat)
+        search = self._ledger.preview_search
+        if search:
+            previous = search.explicit_grasp_search
+            search.transport_solution = None
+            search.explicit_grasp_search = True
+        try:
+            result = compare(self, plan, receiver_grasp_zone=receiver_grasp_zone,
+                             allow_transfer=allow_transfer, allow_stage=allow_stage)
+        finally:
+            if search:
+                search.explicit_grasp_search = previous
+        if search and self._lite_mode:
+            from .transport_solver import summary
+
+            search.transport_solution = dict(giver=plan["arm"], **summary(name, result))
+            search.clear_handoff_hint(name, plan["arm"])
+        return result
+
     def preview_transport(self, name: str, arm: str, *, held_span_mm=None, approach, carry,
                           retreat=None, next_approach=None, gap_mm=None) -> dict:
-        """Hypothetical transport of one protected box. Use preview_routes segments per phase.
+        """Preview one protected box with preview_routes segments and explicit contacts.
+        held_span_mm is expected closed width (legacy gap_mm). Set wider entry_gap_mm
+        on OPEN and supply grasp on the next KEEP entry. Only the exact first
+        waypoint shares a passing fit check. Carry with KEEP. Omit retreat or pass
+        None for scope='through_carry' (release_checked and retreat_checked false).
+        Otherwise assume full opening before retreat.
 
-        Omit retreat or pass None to check only through carry to a staging pose.
-        scope='through_carry' leaves release_checked and retreat_checked false.
-        Specify the expected held_span_mm between contacts (legacy gap_mm).
-        Set wider entry_gap_mm on the approach with OPEN.
-        Carry with KEEP to placement and assume a full opening there. After retreat, next_approach
-        as a route checks either hand against the placed box. To project a full
-        handoff, supply the other arm's transport dict in next_approach with
-        held_span_mm, approach, carry and retreat. Default mode='stage' assumes
-        a set-down and giver retreat first. In mode='transfer' finish carry in
-        air, approach the giver's payload, check the receiver's closure before
-        giver release, then withdraw the giver from the receiver's payload.
-        Supply contact exceptions on the relevant segments.
-        For a sized first waypoint supply grasp on the next KEEP entry. A passing
-        chain shares its fit check with that exact waypoint only. Recheck the
-        real grasp, support, release and contacts as you go.
+        next_approach can check either hand after placement, or take the receiver's
+        dict(held_span_mm=w, approach=a, carry=c, retreat=r, mode='stage').
+        'stage' sets down and withdraws giver first. In mode='transfer' end carry
+        in air, approach giver payload, close receiver before giver release, then
+        withdraw giver from receiver payload. Geometry only. Verify real grip,
+        receiver support before release, contacts and withdrawal.
         """
         from .transport_search import receiver_plan, suggest_exchange
 
@@ -581,6 +616,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 kwargs["retreat"][0][arm]["path"] = "line"  # Match transfer(..., 'withdraw').
         search = self._ledger.preview_search
         if search:
+            search.transport_solution = None
             search.before(1, layout=True)
         since = len(self._ledger)
         start = time.monotonic()
@@ -1069,22 +1105,20 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
     @motion_command
     def grasp_check(self, arm, *, step=None, camera=None, pads=None, depth=None, aligned=None,
                     cancel=False, grasp=None) -> dict:
-        """Arm a precision Pick before approach. An executed OPEN with a specified
-        gap also arms it automatically. In Lite a reached approach with valid
-        grasp geometry can close in place without another visual report. Otherwise use
-        grasp_check(arm, step=s, camera=cam, pads=(first_pad_text, other_pad_text),
-        depth=overlap_text, aligned=True). Use three strings describing what is
-        visible: where each pad sits on the feature and how far both overlap it.
-        Cite a delivered view at the current action step, or one camera per pad.
-        For a sized or guarded entry, supply grasp=dict(contacts=[p,q], width_mm=w,
-        error_mm=e) here or on the final entry pose. p,q are opposing stable
-        contact points in world metres. w is the widest upper span along closure.
-        e covers position and centring uncertainty. Re-measure after a shift.
-        For measured flat strips, p,q can instead mark both near-edge centres.
-        Add surface_mm=dict(along=[dx,dy,dz], height=h) to grasp with the common
-        near-to-far world vector and full usable transverse extent in mm.
-        Use aligned=False when visibility or alignment is uncertain, and
-        cancel=True when abandoning the grasp.
+        """Arm a precision Pick before approach (automatic on executed sized OPEN).
+        Lite can close in place after a reached approach with valid grasp geometry.
+        Otherwise use grasp_check(arm, step=s, camera=cam,
+        pads=(first_pad_text, other_pad_text), depth=overlap_text, aligned=True).
+        Use distinct pad positions and shared feature overlap as three strings.
+        Cite a delivered current-step camera or a pair in pad order.
+        Use aligned=False if unsure, cancel=True alone to abandon.
+
+        Sized/guarded entry needs grasp=dict(contacts=[p,q], width_mm=w, error_mm=e)
+        here or at final entry. p,q are stable opposing points in world m, w the
+        widest closing span, e includes position and centring error. Remeasure
+        after shifts. For measured flat strips mark near-edge centres instead.
+        Add surface_mm=dict(along=[dx,dy,dz], height=h) for the common near-to-far
+        world vector and full usable transverse extent in mm.
         """
         arm = _arm(arm)
         has_evidence = any(v is not None for v in (step, camera, pads, depth, aligned, grasp))
@@ -3052,34 +3086,25 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                                      shape=shape)
 
     def measure_candidates(self, candidates: list, *, step: int, overlay: bool = False) -> list:
-        """Compare current RGB hypotheses in input order, without acting or selecting.
+        """Current step, original rc. Choose per row.
+        views={cam:rc_rows} → triangulate only, no tolerance/refine. For [tip_rc,surface_rc] per view
+        add direction=xyz → gap, supports tolerance, axial_tolerance, refine.
+        Measured row → held_tip/insert. camera,marks={name:rc} → contact_check(edges=row).
+        Overlay crops use boxes={cam:roi} for views, roi for marks.
+        camera,roi[,direction,limit] → edges.
 
-        Each dict supplies views={camera: rc or ordered rows} for triangulation,
-        plus direction for an approach_gap estimate. Optional boxes={camera:roi}
-        crop numbered overlays. Use camera and roi for edges, or camera and
-        marks={name:rc} for contact_check(edges=row). Pass one measured row to
-        held_tip (first point) or insert (tip, entrance). Use original pixels.
+        dict(camera='cam_head',outlines=[dict(roi=box,z=za,shape='circle'),
+        dict(id='C2',z=zb)],axis=[0,1],limits_mm=[lo,hi])
+        Signed A→B gap along axis, nearest edges without axis. Use pixel_error_px
+        for gaps/outlines. Include whole face plus border. shape only for roi: contour,
+        rectangle, ellipse, circle (horizontal rim), silhouette (isolated).
+        Containment: object then dict(xy=polygon_m,error_mm=e) or dict(rc=vertices,z=z).
+        Positive containment_margin_mm means nominally inside. One outline can reuse a current inner region.
 
-        For planar spacing use an advisory row like dict(camera='cam_head',
-        outlines=[dict(roi=box_a,z=za,shape='circle'),dict(id='C2',z=zb)],
-        axis=[0,1], limits_mm=[lo,hi]). Choose a tight ROI around one whole
-        face with a small border. shape is contour, rectangle, ellipse, circle
-        (horizontal rim) or silhouette (one object on a contrasting background).
-        z is that boundary's world height in m, z_error_mm optional. For
-        containment put the object first and a closed region second, e.g.
-        dict(xy=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],error_mm=err) in world m.
-        Ordered rc vertices plus z also work. axis measures signed separation
-        from first to second. Without it, spacing uses nearest boundary distance.
-        Positive containment_margin_mm means inside. Only compare footprints
-        of the intended faces. A cropped or hidden side can invalidate the result.
-        second_view compares the same pixels at independently supported plane
-        heights. A null entry keeps its original z. For a containment goal,
-        outlines=[object_face] can reuse its current inner XY polygon or named
-        placement zone. Optional object_id on a face uses its current graph
-        plane if z is omitted. graph_check compares priors separately. A proxy
-        top is an estimate. base_z (m) with base_error_mm allows a stereo face
-        height relative to that support. observer_option proposes a preflighted
-        move_both for a clearer view. All footprint comparisons are advisory.
+        Give z (m), optional z_error_mm, or object_id for graph height (proxy estimated).
+        base_z (m),base_error_mm support stereo height. Outputs: graph_check, second_view
+        (height overrides, null keeps z), error_mm, height_sensitivity,
+        observer_option (preflighted move_both).
         """
         from .visual_batch import measure_candidates
 

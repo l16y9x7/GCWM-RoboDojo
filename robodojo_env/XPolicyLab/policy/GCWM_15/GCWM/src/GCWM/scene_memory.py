@@ -740,13 +740,15 @@ class SceneMemory:
             self._check_center(name)
             if not self._introduced:
                 self._introduced = True
+                from .transport_solver import INVITE
+
                 self._notices["registration"] = (
                     "Custom fit: robo.memory(name, center_xyz=xyz, step=step, cameras=[...], "
                     "error_mm=err). Bind box parts with proxies=[...]. Before a difficult pickup "
                     "compare loaded reach and the other hand's clearance via robo.preview_transport("
                     "name, arm, held_span_mm=..., approach=..., carry=..., retreat=None) with preview_routes "
                     "segments to a staging pose. Supply retreat to test release and exit. When "
-                    "clearing a path, include next_approach for either hand. Geometry only."
+                    "clearing a path, include next_approach for either hand. Geometry only. " + INVITE
                 )
 
     def observe(self, name, *, evidence, orientation=None, relation=None, visibility=None,
