@@ -99,6 +99,19 @@ def test_height_matches_plane_on_either_side_of_the_initial_hypothesis(xy, kind,
     assert pair.calls == ["north", "oblique"]
 
 
+def test_retried_silhouette_reuses_delivered_views_and_original_pixels():
+    pair = Pair(PRONG, .806)
+    images = {}
+    full = pair.run(roi="silhouette", images=images)
+    bounds = np.r_[pair.rc.min(0)[::-1] - 6, pair.rc.max(0)[::-1] + 6].astype(int)
+    bounds[3] = int(np.rint(pair.rc[:, 0].max())) + 1
+    spec = dict(z=.78, camera="north", roi=bounds.tolist(), shape="silhouette")
+    source = _source(pair, 13, spec, "north", 2., images, None)
+    assert full is not None
+    assert estimate_height(pair, 13, source, images, pixel_error_px=2.) == full
+    assert pair.calls == ["north", "oblique"]
+
+
 def test_pixel_error_does_not_shrink_by_counting_vertices():
     pair = Pair(RING, 0.806)
     standard = pair.run()

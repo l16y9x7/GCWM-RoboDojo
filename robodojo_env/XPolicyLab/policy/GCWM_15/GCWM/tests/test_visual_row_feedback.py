@@ -28,11 +28,15 @@ def test_unused_options_only_in_the_respective_branch(row, unused):
     assert _input_note(dict(row, refine=False, tolerance=None)) is None
 
 
-def test_triangulation_does_not_imply_gap_precision_and_marks_still_work(world, tmp_path):
+def test_triangulation_does_not_imply_gap_precision_and_marks_still_work(
+    world, tmp_path,  # noqa: F811
+):
     robot, scene, views, args = _case(world, tmp_path)
     step, start = args["step"], scene.step_count
     spec = dict(views=views["first"], pixel_error_px=1., tolerance=.002, refine=True)
-    tri, gap = robot.measure_candidates([spec, dict(spec, direction=args["direction"], refine=False)], step=step)
+    tri, gap = robot.measure_candidates(
+        [spec, dict(spec, direction=args["direction"], refine=False)], step=step
+    )
     a, b = ast.literal_eval(repr([tri, gap]))
     assert "Triangulation ignored pixel_error_px, tolerance, refine" in a["input_note"]
     assert "direction" in a["input_note"] and "precision_ok" not in tri
@@ -68,7 +72,7 @@ def test_closed_outline_failure_labels_source_without_rewriting_error_or_neighbo
     ("bottom", (122, 155, 259, 277), "ROI bottom"),
     ("frame", (0, 155, 95, 312), "Frame left"),
 ])
-def test_clipping_reports_real_side_without_expanding_crop(side, roi, detail):
+def test_unresolved_clipping_reports_real_side(side, roi, detail):
     camera = Camera()
     camera.frame = np.zeros((480, 640, 3), np.uint8)
     if side == "frame":
@@ -86,6 +90,50 @@ def test_clipping_reports_real_side_without_expanding_crop(side, roi, detail):
     assert "Outline A." in note and detail in note
     assert ("another view" in note) == (side == "frame")
     assert spec["roi"] == roi and not camera._show_requests
+
+
+@pytest.mark.parametrize("roi", [
+    (140, 165, 263, 268), (117, 190, 263, 268),
+    (117, 165, 240, 268), (117, 165, 263, 245),
+    (141, 189, 263, 268), (117, 165, 239, 244),
+    (117, 165, 263, 246),  # one blank row can be lost to closing
+])
+def test_tight_silhouette_matches_padded_crop_in_original_coordinates(roi):
+    camera = Camera()
+    camera.frame = np.zeros((480, 640, 3), np.uint8)
+    camera.frame[190:245, 140:240] = 200
+    spec = dict(roi=roi, shape="silhouette", z=.8, z_error_mm=2)
+
+    def query(a):
+        return dict(outlines=[a, dict(xy=REGION)], axis=[1, 0], limits_mm=[15, 55])
+
+    tight, full = camera.measure_candidates([
+        query(spec), query(dict(spec, roi=(117, 165, 263, 268))),
+    ], step=0)
+    for key in ("axis_gap_mm", "axis_error_mm", "spacing_review", "sources"):
+        assert tight[key] == full[key]
+    assert spec["roi"] == roi and tight["evidence_id"] is None
+
+
+def test_retry_rejects_new_neighbor_joined_only_by_closing():
+    camera = Camera()
+    camera.frame = np.zeros((480, 640, 3), np.uint8)
+    camera.frame[190:245, 140:240] = 200
+    # A separate thin object across a one-pixel gap would merge into the main outline.
+    camera.frame[246, 165:220] = 200
+    spec = dict(roi=(120, 170, 260, 245), shape="silhouette", z=.8)
+    row, = camera.measure_candidates([dict(outlines=[dict(xy=REGION), spec])], step=0)
+    assert row["status"] == "unknown" and row["evidence_id"] is None
+    assert "Outline B. Include a border at ROI bottom." in repr(row)
+
+
+def test_retry_that_reaches_actual_frame_edge_keeps_view_hint():
+    camera = Camera()
+    camera.frame = np.zeros((480, 640, 3), np.uint8)
+    camera.frame[450:, 140:200] = 200
+    spec = dict(roi=(120, 402, 230, 478), shape="silhouette", z=.8)
+    row, = camera.measure_candidates([dict(outlines=[spec, dict(xy=REGION)])], step=0)
+    assert row["status"] == "unknown" and "Frame bottom" in repr(row)
 
 
 def test_shape_is_only_an_roi_option_and_stale_marks_are_not_relabelled():

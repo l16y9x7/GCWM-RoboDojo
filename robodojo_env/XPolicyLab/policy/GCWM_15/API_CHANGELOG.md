@@ -1317,7 +1317,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
 
-- **2026-12-21 · Lite v126**　按分支提示没有参与计算的显式选项。三角化不推断间距合格。补充裁切方向、缺闭合轮廓的来源和过期帧对照，不自动扩大框、重用旧点或引入新判据。见 [测量反馈测试](GCWM/tests/test_visual_row_feedback.py)。
+- **2026-12-21 · v126 · 剪影触边**　`shape="silhouette"` 的主轮廓触及 ROI 时，允许在当前图像内仅向触边侧外扩最多 4 像素并重试一次。核对原框内前景重合及新增部分的连通性，保留调用方参数、原图坐标、测量误差与原验收语义。无法确认同一轮廓或仍被裁切时返回 `unknown`。见 [边界对照](GCWM/tests/test_visual_row_feedback.py) 和 [双视角估高](GCWM/tests/test_outline_stereo.py)。
+
+- **2026-12-21 · Lite v126**　按分支提示没有参与计算的显式选项。三角化不推断间距合格。补充裁切方向、缺闭合轮廓的来源和过期帧对照。当时不自动扩大框，剪影触边处理见上条。见 [测量反馈测试](GCWM/tests/test_visual_row_feedback.py)。
 
 - **2026-12-20 · Lite v126 · 回包消歧**　打印时按请求显示一个综合判断。限定间距时保留 `spacing_review`，完整包含时给出 `containment_review` 与余量区间。`dict(row)` 可查看原始假设与测量细节。见 [`test_spacing_print_follows_combined_conclusion_and_preserves_details`](GCWM/tests/test_outline_display.py)。
 

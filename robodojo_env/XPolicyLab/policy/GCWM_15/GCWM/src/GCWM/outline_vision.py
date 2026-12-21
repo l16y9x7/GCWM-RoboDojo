@@ -23,8 +23,9 @@ def _clipped(message, image, box, low_rc, high_rc):
     sides = ("top", "left", "bottom", "right")
     touched = (*low_rc, *high_rc)
     frame = (y == 0, x == 0, bottom == h, right == w)
-    crop_sides = [s for s, hit, edge in zip(sides, touched, frame) if hit and not edge]
-    frame_sides = [s for s, hit, edge in zip(sides, touched, frame) if hit and edge]
+    hits = [s for s, hit in zip(sides, touched, strict=True) if hit]
+    frame_sides = [s for s, edge in zip(sides, frame, strict=True) if edge and s in hits]
+    crop_sides = [s for s in hits if s not in frame_sides]
     hints = []
     if crop_sides:
         hints.append(f"Include a border at ROI {', '.join(crop_sides)}.")
@@ -130,8 +131,8 @@ def _circle_samples(view, image, box, z):
     )
 
 
-def _silhouette(image, roi):
-    """Whole visible component on a contrasting background, preserving indentations."""
+def _silhouette_component(image, roi):
+    """Return the doubled contour, pre-closing mask and touched sides."""
     import cv2
 
     x, y, right, bottom = roi
@@ -156,8 +157,63 @@ def _silhouette(image, roi):
     rc = ranked[0][:, 0, ::-1]
     low = (rc <= 0).any(axis=0)
     high = (rc >= np.array(expanded.shape) - 1).any(axis=0)
+    return rc, mask, low, high
+
+
+def _same_silhouette(first, retry, offset):
+    """Check identity in the original crop before accepting an extended outline."""
+    import cv2
+
+    def foreground(component):
+        rc, raw, _, _ = component
+        selected = np.zeros_like(raw)
+        cv2.fillPoly(selected, [(rc[:, ::-1] // 2).copy()], 1)
+        return (selected & raw).astype(bool)
+
+    old, new = foreground(first), foreground(retry)
+    dx, dy = offset
+    inner = np.s_[dy:dy + old.shape[0], dx:dx + old.shape[1]]
+    shared = old & new[inner]
+    # A different border colour can change segmentation even within the old ROI.
+    if not shared.any() or shared.sum() < 0.9 * (old | new[inner]).sum():
+        return False
+    # Closing can bridge a gap to a neighbour. Each new piece must already
+    # connect to the original foreground before that operation.
+    count, labels = cv2.connectedComponents(new.astype(np.uint8))
+    outside = new.copy()
+    outside[inner] = False
+    anchored = np.zeros(count, dtype=bool)
+    anchored[labels[inner][shared]] = True
+    return bool(anchored[labels[outside]].all())
+
+
+def _silhouette(image, roi):
+    """Retry a tight crop once on this frame, only along the touched sides."""
+    first = _silhouette_component(image, roi)
+    rc, _, low, high = first
+    x, y, right, bottom = roi
     if low.any() or high.any():
-        raise _clipped("Silhouette clipped at image or ROI edge", image, roi, low, high)
+        error = _clipped("Silhouette clipped at image or ROI edge", image, roi, low, high)
+        h, w = image.shape[:2]
+        if (low & [y == 0, x == 0]).any() or (high & [bottom == h, right == w]).any():
+            raise error
+        pad = 4
+        expanded = (
+            max(0, x - pad) if low[1] else x,
+            max(0, y - pad) if low[0] else y,
+            min(w, right + pad) if high[1] else right,
+            min(h, bottom + pad) if high[0] else bottom,
+        )
+        try:
+            retry = _silhouette_component(image, expanded)
+        except ValueError:
+            raise error from None
+        rc, _, low, high = retry
+        if low.any() or high.any():
+            raise _clipped(str(error), image, expanded, low, high)
+        if not _same_silhouette(first, retry, (x - expanded[0], y - expanded[1])):
+            raise error
+        x, y = expanded[:2]
     return (rc - 0.5) / 2 + [y, x]
 
 
@@ -634,7 +690,9 @@ def _face_window(view, center, size, *, round_face):
         return
     # Leave background around silhouettes even for a 40% span underestimate.
     pad = 0 if round_face else max(4, int(np.ceil(.2 * max(np.ptp(r), np.ptp(c)))))
-    return [int(c.min()) - pad, int(r.min()) - pad, int(c.max()) + 1 + pad, int(r.max()) + 1 + pad], z
+    return [
+        int(c.min()) - pad, int(r.min()) - pad, int(c.max()) + 1 + pad, int(r.max()) + 1 + pad
+    ], z
 
 
 def _compatible_rim(src, prior, width):
@@ -686,7 +744,8 @@ def round_face_spacing(robot, refs, step, limits):
         error_mm=result["error_mm"],
         height_sensitivity=result["height_sensitivity"],
         **({"second_view": other} if other else {}),
-        **{k: result[k] for k in ("spacing_review", "graph_check", "observer_option") if k in result},
+        **{k: result[k] for k in ("spacing_review", "graph_check", "observer_option")
+           if k in result},
         spacing=result["spacing"],
         advisory=True,
         next="Assumes round rims and proxy heights. Check heights or a second view.",
