@@ -172,12 +172,15 @@ def _verification(row, notices):
     return shown
 
 
-def _project(row, notices, warnings):
+def _project(row, notices, warnings, insert):
     if "acceptance" in row:
         return _verification(row, notices)
     if (warnings and "grasp_warnings" in row and repr(row["grasp_warnings"]) == repr(warnings)
             and ("geometry_only" in row or "ready" in row)):
         row = dict(row, grasp_warnings="see grasp_warnings")
+    if (insert and row.get("primitive") == "insert" and row.get("preview") is False
+            and repr(row.get("insert_observation")) == repr(insert)):
+        row = dict(row, insert_observation="see insert_observation")
     for project in (project_phase, project_measurement, project_preview, project_history):
         view = project(row)
         if view is not row:
@@ -205,6 +208,23 @@ def _motion_display(motion):
 def compact_feedback(payload):
     """Return a display copy, never change the ledger's original feedback."""
     result = dict(payload)
+    changes = payload.get("release_change")
+    memory = payload.get("scene_memory")
+    if isinstance(changes, dict) and isinstance(memory, dict) and memory.get("updates"):
+        # Wrist observations are also in the graph. Fold only a matching
+        # report from this exact frame. Keep the graph's scope and cycle.
+        shown, remaining = dict(changes), []
+        for row in memory["updates"]:
+            arm = row.get("arm") if isinstance(row, dict) else None
+            current = changes.get(arm)
+            if (current and row.get("effect") == "release_footprint_stable"
+                    and row.get("status") == "contradicted" and row.get("reason") == current.get("next")
+                    and all(row.get(k) == v for k, v in current.items() if k != "next")):
+                shown[arm] = {k: v for k, v in row.items() if k not in ("arm", "reason")} | current
+            else:
+                remaining.append(row)
+        result["release_change"] = shown
+        result["scene_memory"] = dict(memory, updates=remaining)
     if isinstance(payload.get("motion"), dict):
         result["motion"] = _motion_display(payload["motion"])
     if isinstance(payload.get("lift_follow"), dict):
@@ -280,7 +300,7 @@ def _batch_kind(row):
             return "routes"
 
 
-def project_output(text, notices=(), warnings=None):
+def project_output(text, notices=(), warnings=None, insert=None):
     """Project only recognized prints, before line references are assigned."""
     lines = text.split("\n")
     parsed = [_printed(line) for line in lines]
@@ -299,8 +319,8 @@ def project_output(text, notices=(), warnings=None):
                     output.append(repr(batch) + "  # grouped display only, separate Python results")
                     i = end
                     continue
-                view = ([_project(x, notices, warnings) for x in value] if isinstance(value, list)
-                        else _project(value, notices, warnings))
+                view = ([_project(x, notices, warnings, insert) for x in value] if isinstance(value, list)
+                        else _project(value, notices, warnings, insert))
                 if (any(a is not b for a, b in zip(view, value)) if isinstance(value, list)
                         else view is not value):
                     lines[i] = prefix + repr(view)
@@ -318,11 +338,11 @@ def project_output(text, notices=(), warnings=None):
     return "\n".join(output)
 
 
-def compact_print(text, opening="", *, notices=(), warnings=None):
+def compact_print(text, opening="", *, notices=(), warnings=None, insert=None):
     """Compact complete single-line expressions without executing user code."""
     if len(text) < 80:
         return text
-    text = project_output(text, notices, warnings)
+    text = project_output(text, notices, warnings, insert)
     seen = {}
     notices = {}
     last_reason = None

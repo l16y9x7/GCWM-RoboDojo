@@ -10,6 +10,33 @@ def preview_passed(result):
     return result.get("feasible") is True and result.get("predicted_reached", True) is True
 
 
+def transfer_giver(segment):
+    """Only an explicit receiving grasp on a stationary peer's load is a candidate."""
+    contact = segment.get("contact")
+    if not isinstance(contact, dict) or contact.get("body") != "gripper":
+        return None
+    receiver = contact.get("arm")
+    if receiver not in ("left", "right"):
+        return None
+    giver = "right" if receiver == "left" else "left"
+    pose = segment.get(receiver, {})
+    if (contact.get("obstacle") == giver + "_payload" and segment.get(giver, {}).get("hold")
+            and "xyz" in pose and pose.get("grasp") and pose.get("gripper", 0) == 0):
+        return giver
+    return None
+
+
+def transfer_plan_hint(giver):
+    return (f"Optional full route for a registered load: robo.transfer('{giver}', 'plan', "
+            "dict(name=obj, approach=a, held_span_mm=w, withdraw=giver_exit, carry=c, retreat=r), "
+            "preview=True). Use preview_routes segments with explicit paths, receiver "
+            "closed width w and destination pose in c.")
+
+
+def receiver_clear(check):
+    return check["within_2_mm"] and check["closure_clear"]
+
+
 def withdrawal_call(option, row, output, namespace):
     """Reuse an already displayed option only through a live Python binding."""
     literal = repr(option)
@@ -58,6 +85,7 @@ class PreviewSearch:
         self.handoff_hint = None
         self.handoff_object = None
         self.handoff_giver = None
+        self.transfer_check = None
         self.pace_option = None
         self.explicit_grasp_search = False
         self.blockers = Counter()
@@ -99,6 +127,7 @@ class PreviewSearch:
         self.transport_passed = False
         self.transport_checks.clear()
         self.transport_solution = None
+        self.transfer_check = None
         # Keep the cell's conditional handoff advice. Only the route and
         # its timing depend on the old pose.
         self.pace_option = None
@@ -181,9 +210,39 @@ class PreviewSearch:
                 and option["saved_targets"] > (self.pace_option or {}).get("saved_targets", 0)):
             self.pace_option = dict(option, source=source)
 
+    def note_receiver(self, giver, result, **source):
+        # A caller may keep only the ordinary feasibility flag, or print
+        # nothing. Surface at most one receiving endpoint per Python call.
+        previous = self.transfer_check or {}
+        check = result.get("transfer_check") if preview_passed(result) else None
+        if not check:
+            if previous:
+                return
+            self.transfer_check = dict(next="If handing off, receiver entry needs ≤2 mm error "
+                                       "and a clear closing sweep. " + transfer_plan_hint(giver))
+            return
+        if "preview_number" in previous and (receiver_clear(previous) or not receiver_clear(check)):
+            return
+        hint = transfer_plan_hint(giver)
+        if check.get("path") in ("auto", "joint"):
+            hint = (f"To reuse this approach in transfer, specify path={check['path']!r} "
+                    "(transfer defaults to 'line'). " + hint)
+        self.transfer_check = dict(check, **source, next=hint)
+
+    def receiver_advice(self, printed):
+        check = self.transfer_check
+        if not check or check["next"] in printed:
+            return None
+        fields = {k: v for k, v in check.items() if k not in ("next", "preview_number", "source")}
+        if fields and repr(fields) in printed:
+            return dict(next=check["next"])
+        return check
+
     def record(self, results, routes, submitted, skill):
         self.count_collisions(results)
         for index, result in enumerate(results):
+            if not skill and routes[index] and (giver := transfer_giver(routes[index][-1])):
+                self.note_receiver(giver, result, preview_number=self.checked - len(results) + index + 1)
             if not skill and self.pair_draft is None and self.feasible_route is None:
                 segment = routes[index][0]
                 if all("xyz" in segment.get(side, {}) for side in ("left", "right")):

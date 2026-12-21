@@ -168,6 +168,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
 
+- **2026-12-21 · Lite v126**　普通路线包含明确的接收抓取时，所选方案的 `preview.transfer_check` 放在长回包前部。执行首段后，后段仍是运动前的预测。保留搜索顺序、首个可行索引和执行范围。见 [`test_transfer_advice_never_overrules_ordinary_routes_or_solve`](GCWM/tests/test_relay_preview.py)。
+
 - **2026-12-20 · Lite v126 · 决策反馈**　调速和路径选择仍归调用方。保持风险手不动的建议只做几何预检，不替换模型选择，不追加执行。见 [`test_peer_only_option_does_not_replace_selected_move`](GCWM/tests/test_lite_transport_options.py)。
 
 - **2026-12-20 · Lite v126**　批量候选返回的交接建议包含物体名和交接方向。同轮又发生运动时保留交接建议，丢弃依赖旧姿态的调速建议。见 [`test_exchange_advice_survives_same_cell_motion_until_delivered`](GCWM/tests/test_relay_preview.py)。
@@ -484,6 +486,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-21 · Lite v126**　若首次撤离没有直接运动估计，腕图载荷颜色明确且头图只有一个可信新匹配，`release_change` 提供预计位置、观察位置和像素残差。残差不能证明倾倒。单元内继续运动时保留原始帧号。见 [`test_exit_reports_only_appearance_residual`](GCWM/tests/test_release_change.py)、[`test_release_cue_survives_quiet_call_without_changing_hold_policy`](GCWM/tests/test_lite_object_feedback.py)。
+
 - **2026-12-21 · v126**　原先即使两侧指垫都已离开物体，最近指节的微小横移也可能把后撤判成推拉。仅在物体处于指间、没有前次推拉记录、沿腕轴后退且取消接触豁免后整条路径仍安全时，允许按静态场景撤手。夹爪子结果继承整段的 `blocked` 状态。见 [`test_open_jaws_back_off_between_stationary_guards`](GCWM/tests/test_slide_contact.py)、[`test_open_jaw_exit_cannot_push_sideways_or_cross_an_obstacle`](GCWM/tests/test_slide_contact.py)。
 
 - **2026-12-21 · v126**　替代内壁试移硬限制。20 mm 仅作首推建议。`followed` 和 `confirmed` 均表示跟随，实测停滞或偏转仍需处理。见 [`test_inner_pull_trial_is_optional_and_stall_is_protected`](GCWM/tests/test_slide_contact.py)。
@@ -561,6 +565,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.set_gripper(arm: str, gripper: int, opening: float | None = None, *, gap_mm: float | None = None, contact: dict | None = None) -> Gripper`
 
+- **2026-12-21 · Lite v126**　开爪时轮廓变化保留在动作记录和图谱中，单凭视觉变化不再暂停同一单元的后续动作。保留独立的碰撞、掉件等中断。见 [`test_release_visual_change_advises_without_interrupting`](GCWM/tests/test_lite_placement.py)、[`test_visual_change_is_recorded_without_pausing_the_next_action`](GCWM/tests/test_release_change.py)。
+
 - **2026-12-21 · v126**　此前访问 `Gripper.blocked` 会在动作已完成后打断 Python。现在读取底层阻塞反馈，未报告时为 `False`。与 `holding`、`truncated` 分开，普通成功打印不增字段。见 [`test_gripper_blocked_branch_continues_after_motion`](GCWM/tests/test_lite_decision_feedback.py)、[`test_gripper_reports_real_interruption`](GCWM/tests/test_lite_decision_feedback.py)。
 
 - **2026-12-20 · Lite v126 · 回包消歧**　`Gripper` 在打印时以 `total_sim_steps` 表示累计仿真步数，`.step` 仍兼容旧代码。查询动作端点使用 `motion.frame_step`，`show` 的 `sim_step` 保留动作内帧号含义。见 [`test_step_projection_preserves_native_access_and_ledger`](GCWM/tests/test_lite_decision_feedback.py)。
@@ -576,7 +582,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 - **2026-12-17 · v125 精简与修复**　补充 v121 的零步拒绝处理。原位全开遇到障碍，只有双臂未变、两个步数均为零且无告警时，已通过的部分开启才保留几何起点。拒绝撤销接触证据，须重新复核支撑、实际退至安全距离才可全开。原位碰撞仍拦截。见 [`test_lite_blocked_full_open_preserves_measured_trial_and_checks_wall`](GCWM/tests/test_release_cleanup.py)、[`test_refusal_must_prove_stationary_undisputed_state`](GCWM/tests/test_release_cleanup.py)。
 
-- **2026-12-16 · v125**　Lite 使用当前抓持的已登记载荷范围和开爪前后已有图像，检查相同腕姿下的可见轮廓和头图平面运动。显著变化暂停本轮剩余运动，视野不足只提示复测。抓持交接另走原路径。见 [`test_release_interrupts_only_on_a_visible_contradiction`](GCWM/tests/test_lite_placement.py)。
+- **2026-12-16 · v125**　Lite 使用当前抓持的已登记载荷范围和开爪前后已有图像，检查相同腕姿下的可见轮廓和头图平面运动。当时显著变化会暂停本轮剩余运动，v126 已改为提示。抓持交接另走原路径。见 [`test_visible_release_motion_is_independent_of_the_command`](GCWM/tests/test_lite_placement.py)。
 
 - **2026-12-16 · v123 Bug 修复**　没有登记障碍时也检查起点的桌面余量。指尖已在限制内时，原地开合不属于直撤。见 [`test_table_margin_single_arm_requires_keep_even_without_scene`](GCWM/tests/test_robodojo_motion.py)。
 
@@ -743,6 +749,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.transfer(giver: str, stage: str, pose: dict | None = None, *, opening: float | None = None, gap_mm: float | None = None, evidence: str = '', confirmed: bool = False, preview: bool = False, contact: dict | None = None) -> DualMove | dict`
 
+- **2026-12-21 · Lite v126**　向普通候选开放接收端位置与闭爪扫掠的同一套计算，提前提示可选的 `plan`。接收端合格只代表该段几何符合要求，交出手撤离和接收手后续路径仍以完整预检为准。见 [`test_ordinary_preview_reports_only_transfer_endpoint_geometry`](GCWM/tests/test_relay_preview.py)。
+
 - **2026-12-21 · v126**　原先 `approach` 预检只覆盖接近和闭爪空间。已持物时可用 `transfer(giver, 'plan', plan, preview=True)` 预演后续路线。`plan` 使用 `held_span_mm`、接收手 `approach`、交出手 `withdraw`、接收手 `carry` 和 `retreat`。在 `carry` 里给出需要的腕姿、入口和插入路点。检查两手换载、撤离和后续几何，`receiver_transport_checked=True` 表示已检查至最后撤手。仅用于规划，不证明抓持、入座或放手成功。保留原分阶段执行方式。见 [`test_held_transfer_uses_registered_axes_and_projects_both_exits`](GCWM/tests/test_relay_preview.py)、[`test_held_transfer_reports_unreachable_after_handover`](GCWM/tests/test_relay_preview.py)。
 
 - **2026-12-20 · Lite v126 · 回包消歧**　原先在尝试释放后才暴露交出手复核条件。现在闭合后按交接状态区分接收手支撑证据、交出手检查和接触对象，给出当前端点和建议相机。松开后提示复核分离及退路。预检、旧记录或无此要求的动作不会获得释放授权。见 [`test_transfer_close_reports_actual_giver_check_and_keeps_motion`](GCWM/tests/test_lite_decision_feedback.py)。
@@ -771,6 +779,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_both`
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
+
+- **2026-12-21 · Lite v126**　若接收手给出抓点并声明接触静止对侧手的已登记载荷，普通预检可附带 `transfer_check`。接收端误差与闭爪净空不改变普通移动的 `feasible` 和 `predicted_reached`。见 [`test_ordinary_preview_reports_only_transfer_endpoint_geometry`](GCWM/tests/test_relay_preview.py)。
+
+- **2026-12-21 · Lite v126**　若接收误差超过交接要求，`optional_pitch` 可提供小幅俯仰调整。只报告保留抓点和路径、满足原姿态容差且通过接收和闭爪预检的备选。不替换请求，不代为执行。见 [`test_only_offer_pitch_that_passes_real_transfer_within_original_pose_tolerance`](GCWM/tests/test_relay_preview.py)。
 
 - **2026-12-21 · v126**　复用[空爪撤手判定](#robo-move_both)，不再将已脱离的物体平移扫过支撑面。仍检查双臂、夹爪、载荷与所有静态障碍。
 
@@ -851,6 +863,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-21 · Lite v126**　只检查候选末段明确给出的接收抓取。多个候选的 `transfer_check.passing_indices` 单列接收端合格的索引，保留普通路线的选择结果。见 [`test_transfer_advice_never_overrules_ordinary_routes_or_solve`](GCWM/tests/test_relay_preview.py)。
 
 - **2026-12-21 · v126**　逐段复用[空爪撤手判定](#robo-move_both)。保留已有推拉记录，原地张开后沿腕轴直退可通过静态碰撞检查，横向穿过物体仍按原规则预检。
 
@@ -1072,6 +1086,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.insert`
 
 `robo.insert(target, direction, depth: float | None = None, *, total_depth_m: float | None = None, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
+
+- **2026-12-21 · Lite v126**　实际运动后，当前抓持的载荷投影和可见端跟踪均可靠且明显滞后时，返回 `insert_observation`。预计和实测位移均为图像像素。保留 `reached`、原始支撑记录与释放条件，无可靠证据时不下结论。见 [`test_lag_keeps_reached_and_existing_seat_permissions`](GCWM/tests/test_insert_flow.py)、[`test_insert_lag_distinct_from_actuator_result`](GCWM/tests/test_lite_object_feedback.py)。
 
 - **2026-12-20 · Lite v126 · 回包消歧**　Lite 回包 `motion` 中深度和横向偏移分别标成 `estimated_depth_m` 和 `lateral_error_m`。到位但入座未确认时提示检查实际支撑，保留原 Python 返回键。见 [`test_reached_is_independent_of_object_outcome`](GCWM/tests/test_lite_decision_feedback.py)。
 

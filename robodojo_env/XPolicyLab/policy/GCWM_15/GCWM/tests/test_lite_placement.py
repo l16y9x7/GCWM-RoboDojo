@@ -215,7 +215,9 @@ def test_visible_release_motion_is_independent_of_the_command(delta, status):
 
 
 @pytest.mark.parametrize("status", ["confirmed", "contradicted", "uncertain"])
-def test_release_interrupts_only_on_a_visible_contradiction(placement, tmp_path, monkeypatch, status):
+def test_release_visual_change_advises_without_interrupting(
+    placement, tmp_path, monkeypatch, status
+):
     robot, _, _ = placement
     robot._lite_mode = True
     mem = robot._ledger.memory
@@ -229,7 +231,8 @@ def test_release_interrupts_only_on_a_visible_contradiction(placement, tmp_path,
     toolkit = ArmToolkit(robot, workspace=tmp_path / "work", images="on-sim-step")
     reply = toolkit.execute_tool("python", {"code": "robo.set_gripper('right',robo.OPEN)\nrobo.wait(2)"})
     motions = [r for r in robot._ledger.records if r.stateful]
-    assert len(motions) == (1 if status == "contradicted" else 2)
+    assert [r.tool for r in motions] == ["grip", "wait"]
+    assert not robot._ledger.motion_pause
     fact = mem._facts["outcome/O1/release_footprint_stable"]
     assert fact["status"] == status and fact["from_step"] == 0 and fact["step"] == 1
     assert fact["cycle"] == 1 and fact["arm"] == "right"

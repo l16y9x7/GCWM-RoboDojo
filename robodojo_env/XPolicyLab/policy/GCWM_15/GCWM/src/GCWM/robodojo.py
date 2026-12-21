@@ -46,6 +46,7 @@ from typing import Any, ClassVar
 
 from ._robot import RobotBase, motion_command
 from .gripper import closure_width_m, joint_gap_mm, opening_for_gap
+from .preview_search import receiver_clear, transfer_plan_hint
 
 #: ``move_to`` has arrived when the grasp point is this close (metres) ...
 MOVE_TOL_M = 0.01
@@ -1243,6 +1244,11 @@ class RobodojoRobot(RobotBase):
         # command, a hypothetical layout or a later segment as an immediate move.
         selected = next((i for i, row in enumerate(report["routes"])
                          if row.get("feasible") is True and row.get("predicted_reached") is True), None)
+        if len(routes) > 1 and any("transfer_check" in row for row in report["routes"]):
+            report["transfer_check"] = {"passing_indices": [
+                i for i, row in enumerate(report["routes"])
+                if "transfer_check" in row and receiver_clear(row["transfer_check"])
+            ]}
         return {**report, "selected_index": selected,
                 "next_move": deepcopy(submitted[selected][0]) if selected is not None else None}
 
@@ -1292,8 +1298,13 @@ class RobodojoRobot(RobotBase):
                 search.count_collisions(reports, layout=True)
                 if tool == "preview_transport":
                     self._ledger.note_preview_checks(tool, since, reports)
+                    if "giver_withdraw" in kwargs:
+                        search.transfer_check = None
             return result
         results = result["routes"] if tool == "preview_routes" else [result]
+        for row in results:
+            if not (row.get("feasible") and row.get("predicted_reached")):
+                row.pop("transfer_check", None)
         if skill == "slide_setup":
             # Already charged and journaled. A private probe must not replace
             # the submitted failure, reset a streak or become an actor route.
@@ -1488,10 +1499,7 @@ class RobodojoRobot(RobotBase):
                 result["prerequisite"] = prerequisite
             if stage == "approach" and result.get("predicted_reached"):
                 result["scope"] = "approach_and_closure_clearance"
-                result["next"] = (
-                    f"For a registered load, robo.transfer('{giver}', 'plan', dict(name=obj, "
-                    "held_span_mm=w, approach=a, withdraw=giver_exit, carry=c, retreat=r), "
-                    "preview=True) checks receiver routes through placement. Use preview_routes segments.")
+                result["next"] = transfer_plan_hint(giver)
             return result
         result = self._run_pair(specs)
         # A rejected path may still create a ledger step. Keep permission

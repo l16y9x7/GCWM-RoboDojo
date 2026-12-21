@@ -348,6 +348,207 @@ def test_single_transfer_preview_advertises_plan_but_makes_no_downstream_claim(s
     assert "'plan'" in row["next"] and env.step_count == before
 
 
+def _receiver_entry(robot, giver="right"):
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    plan = _held_plan(robot, giver)
+    assert robot.move_both(**plan["approach"][0]).reached
+    entry = plan["approach"][-1]
+    peer = entry["contact"]["arm"]
+    entry[peer]["path"] = "line"
+    robot._ledger.set_context(cell=3)
+    row = robot.preview_both(**entry)
+    assert row["predicted_reached"] and "transfer_check" not in row
+    assert robot._ledger.preview_search.transfer_check is None
+    axis = kin.fk(peer, row["final_joints"][peer])[:3, 1]
+    xyz = np.asarray(entry[peer]["xyz"])
+    entry[peer]["grasp"] = dict(contacts=[(xyz + t * axis).tolist() for t in (-.02, .02)],
+                                width_mm=40, error_mm=1)
+    robot._ledger.set_context(cell=4)
+    return entry
+
+
+@pytest.mark.parametrize("giver", ["left", "right"])
+def test_ordinary_preview_reports_only_transfer_endpoint_geometry(station, giver):
+    robot, _, env = station
+    entry = _receiver_entry(robot, giver)
+    peer = entry["contact"]["arm"]
+    before = env.step_count
+    row = robot.preview_both(**entry)
+    assert row["predicted_reached"], row
+    check = row["transfer_check"]
+    assert check["within_2_mm"] and check["closure_clear"] and check["receiver"] == peer
+    assert check["position_error_mm"] <= 2 and check["path"] == "line"
+    assert robot._ledger.preview_search.checked == 1
+    explicit = robot.transfer(giver, "approach", entry[peer], contact=entry["contact"], preview=True)
+    assert explicit["predicted_reached"] and "transfer_check" not in explicit
+    assert getattr(robot, "_handoff_contact", None) is None and env.step_count == before
+
+
+def test_ordinary_default_path_explicit_in_receiver_advice(station):
+    robot, _, env = station
+    entry = _receiver_entry(robot)
+    entry["left"].pop("path")
+    before = env.step_count
+    check = robot.preview_both(**entry)["transfer_check"]
+    assert check["path"] == "auto"
+    advice = robot._ledger.preview_search.receiver_advice(repr(check))
+    assert "path='auto'" in advice["next"]
+    assert "path" not in entry["left"] and env.step_count == before
+
+
+@pytest.mark.parametrize("failure", ["closure", "position"])
+def test_transfer_advice_never_overrules_ordinary_routes_or_solve(station, monkeypatch, failure):
+    from GCWM.hosts import robodojo_tools as tools
+
+    robot, _, env = station
+    entry = _receiver_entry(robot)
+    before = env.step_count
+    normal = deepcopy(entry)
+    normal["left"]["xyz"][0] += .005
+    for point in normal["left"]["grasp"]["contacts"]:
+        point[0] += .005
+    tcp = tools._tcp
+    sweep = tools._path_issue
+
+    def near(q):
+        return np.linalg.norm(np.asarray(tcp("left", q)) - entry["left"]["xyz"]) < .002
+
+    def biased(arm, q):
+        if arm == "left" and near(q):
+            return np.asarray(entry["left"]["xyz"]) + [.00379, 0, 0]
+        return tcp(arm, q)
+
+    def blocked(primitives, start, target, spans, **kwargs):
+        if kwargs.get("progress") == (1., 1.) and near(target["left"]):
+            return "test obstruction"
+        return sweep(primitives, start, target, spans, **kwargs)
+
+    if failure == "position":
+        monkeypatch.setattr(tools, "_tcp", biased)
+    else:
+        monkeypatch.setattr(tools, "_path_issue", blocked)
+    rows = robot.preview_routes([[entry], [normal]])
+    assert rows["selected_index"] == 0 and rows["next_move"] == entry
+    assert rows["transfer_check"]["passing_indices"] == [1], rows
+    first = rows["routes"][0]["transfer_check"]
+    assert first["within_2_mm"] is (failure != "position")
+    assert first["closure_clear"] is (failure != "closure")
+    if failure == "position":
+        assert first["position_error_mm"] == 3.79
+    else:
+        assert first["closure_issue"] == "test obstruction"
+    assert robot._ledger.preview_search.transfer_check["preview_number"] == 2
+    for candidates in ([entry, normal], [[entry], [normal]]):
+        solve = robot.solve_moves(candidates)
+        assert solve["checked"] == 1 and solve["selected_index"] == 0
+        assert solve["preview"]["transfer_check"] == first and solve["next_move"] == entry
+    skill = robot.transfer("right", "approach", entry["left"],
+                           contact=entry["contact"], preview=True)
+    assert not skill["feasible"] and env.step_count == before
+
+
+def test_failed_entry_gets_optional_full_preview_before_any_transfer(station, tmp_path):
+    robot, _, env = station
+    entry = _receiver_entry(robot)
+    before = env.step_count
+    entry["left"]["xyz"][0] = -2.
+    cells = ArmToolkit(robot, workspace=tmp_path / "work", images="none", feedback="pure")
+    code = f"s=robo.solve_moves([{entry!r}]); print(s['selected_index'])"
+    wire = cells.execute_tool("python", {"code": code}).result
+    assert "None" in wire["stdout"] and "motion" not in wire, wire
+    assert "transfer('right', 'plan'" in wire["transfer_check"]["next"]
+    assert "within_2_mm" not in wire["transfer_check"] and env.step_count == before
+
+
+def test_only_offer_pitch_that_passes_real_transfer_within_original_pose_tolerance(station, monkeypatch):
+    from GCWM.hosts import robodojo_tools as tools
+
+    robot, _, env = station
+    entry = _receiver_entry(robot)
+    arm = entry["left"]
+    arm.update(pitch=88, roll=0, angle_tol_deg=4)
+    before = deepcopy((entry, env.step_count))
+    tcp = tools._tcp
+
+    def off_center(side, q):
+        point = tcp(side, q)
+        pitch = kin.angles(kin.fk(side, q)[:3, :3])[0]
+        if side == "left" and abs(pitch - 88) < .8 and abs(point[2] - arm["xyz"][2]) < .002:
+            return (np.array(arm["xyz"]) + [.003, 0, 0]).tolist()
+        return point
+
+    monkeypatch.setattr(tools, "_tcp", off_center)
+    report = robot.solve_moves([entry])
+    check = report["preview"]["transfer_check"]
+    option = check["optional_pitch"]
+    assert report["checked"] == 1 and report["next_move"] == entry
+    assert not check["within_2_mm"] and option["position_error_mm"] <= 2
+    assert option["original_angle_error_deg"] <= 4 and option["closure_clear"]
+    assert robot.transfer("right", "approach", dict(arm, pitch=option["pitch"]),
+                          contact=entry["contact"], preview=True)["predicted_reached"]
+    assert (entry, env.step_count) == before
+    arm["angle_tol_deg"] = 1
+    assert "optional_pitch" not in robot.preview_both(**entry)["transfer_check"]
+    arm.pop("pitch")
+    arm["angle_tol_deg"] = 4
+    assert "optional_pitch" not in robot.preview_both(**entry)["transfer_check"]
+
+
+@pytest.mark.parametrize("show", ["print(str(q)[:4900])", "print(q['selected_index'])"])
+def test_solve_first_leg_keeps_one_forecast_without_authorizing_transfer(station, tmp_path, show):
+    robot, _, env = station
+    entry = _receiver_entry(robot)
+    start = robot.state().arm("left").tcp_pos
+    first = _step(start[0], start[1], start[2] + .012, arm="left")
+    first["left"]["yaw"] = 90
+    before = env.step_count
+    cells = ArmToolkit(robot, workspace=tmp_path / "work", images="none", feedback="pure")
+    code = f"q=robo.solve_moves([[{first!r},{entry!r}]],execute=True); {show}"
+    wire = cells.execute_tool("python", {"code": code}).result
+    assert wire["motion"]["reached"] and env.step_count > before, wire
+    assert "transfer('right', 'plan'" in wire["transfer_check"]["next"]
+    assert getattr(robot, "_handoff_contact", None) is None
+    if "str(q)" in show:
+        assert wire["stdout"].index("'transfer_check'") < wire["stdout"].index("'motion'")
+        assert "closure_clear" not in wire["transfer_check"]
+    else:
+        assert wire["transfer_check"]["source"] == "candidate 0 before first move"
+        assert wire["transfer_check"]["closure_clear"]
+    assert "transfer_check" not in cells.execute_tool("python", {"code": "print(1)"}).result
+
+
+def test_only_one_optional_probe_per_batch_and_host_cancellation_propagates(station, monkeypatch):
+    from GCWM.hosts import robodojo_tools as tools
+    from GCWM.hosts.robodojo_native import Cancelled
+
+    robot, host, _ = station
+    entry = _receiver_entry(robot)
+    calls = []
+
+    def no_pose(*args):
+        calls.append(args[-1])
+        raise RuntimeError("probe unavailable")
+
+    monkeypatch.setattr(tools, "_receiver_position", lambda *args: (None, False, 3.))
+    monkeypatch.setattr(tools, "_receiver_option", no_pose)
+    report = robot.preview_routes([[entry]] * 4)
+    assert calls == ["left"] and report["selected_index"] == 0
+    assert all(row["feasible"] and "optional_pitch" not in row["transfer_check"]
+               for row in report["routes"])
+    with monkeypatch.context() as changes:
+        def cancelled(*args):
+            raise Cancelled()
+
+        changes.setattr(tools, "_receiver_option", cancelled)
+        route, _ = robot._parse_route([entry])
+        with pytest.raises(Cancelled):
+            tools.preview_both(host._primitives, {a: [0.] * 6 for a in kin.ARMS},
+                               scene=host._scene, **route[0])
+    monkeypatch.setattr(tools, "_closure_issue", no_pose)
+    row = robot.preview_both(**entry)
+    assert row["predicted_reached"] and "transfer_check" not in row
+
+
 def test_held_transfer_requires_complete_geometry_and_budget(station):
     from GCWM.preview_search import PreviewSearchStopped
 

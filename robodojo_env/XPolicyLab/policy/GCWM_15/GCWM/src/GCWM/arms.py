@@ -34,7 +34,7 @@ from typing import Any
 
 from ._backend import EVIDENCE_PAUSES, EpisodeFinished, MotionPaused, VisualEvidenceRequired, motion_failure
 from ._robot import RobotBase
-from .lite_feedback import action_note, earlier_review, history_excerpt
+from .lite_feedback import action_note, earlier_review, endpoint_observations, history_excerpt
 from .lite_workspace import CellSources
 from .milestone_status import review_reason
 from .preview_search import PreviewSearchStopped
@@ -573,6 +573,15 @@ class ArmToolkit:
                     result = {"lift_observation": lift, **result}
                 result = {"motion": _motion_outcome(actions[-1], measurements=True), **result}
                 if getattr(self.robo, "_lite_mode", False):
+                    if current := endpoint_observations(actions[-1]):
+                        result.update(current)
+                    else:
+                        # A wait or second motion may follow an observation. Keep
+                        # its own frame numbers, never attribute it to the new pose.
+                        for previous in reversed(actions[:-1]):
+                            if evidence := endpoint_observations(previous):
+                                result["motion"]["previous_observation"] = evidence
+                                break
                     if follow := actions[-1].summary.get("lift_follow"):
                         result["lift_follow"] = follow
                     if earlier_grip := earlier_review(
@@ -580,7 +589,7 @@ class ArmToolkit:
                     ):
                         result["earlier_grip_review"] = earlier_grip
                 if (getattr(self.robo, "_lite_mode", False)
-                        and not result.keys() & {"motion_pause", "exception", "episode_finished"}
+                        and not result.keys() & {"motion_pause", "exception", "episode_finished", "release_change"}
                         and (option := _settle_option(actions[-1]))):
                     result["motion"]["settle_option"] = option
                 # The hand can reach its target even if the object stalls. Keep
@@ -975,6 +984,8 @@ class ArmToolkit:
 
             if option := stationary_option(self.robo, search):
                 extra["stationary_option"] = option
+            if advice := search.receiver_advice(extra["stdout"] + extra.get("value", "")):
+                extra["transfer_check"] = advice
             if search.transport_solution:
                 extra["transport_comparison"] = search.transport_solution
             elif comparison := transport_comparison(search.transport_checks, handoff=bool(search.handoff_hint)):

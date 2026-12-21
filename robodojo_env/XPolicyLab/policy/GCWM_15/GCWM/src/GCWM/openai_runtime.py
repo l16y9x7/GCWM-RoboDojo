@@ -830,18 +830,19 @@ def _tool_result_text(result: ArmResult, *, lite=False, opening="") -> str:
         from .lite_display import compact_feedback, compact_print
 
         # Cross-reference exact duplicates only inside this same reply.
-        notices = payload.get("milestone_notices") or ()
-        warnings = payload.get("grasp_warnings")
+        references = dict(notices=payload.get("milestone_notices") or (),
+                          warnings=payload.get("grasp_warnings"),
+                          insert=payload.get("insert_observation"))
 
         for key in ("stdout", "value"):
             if not isinstance(payload.get(key), str):
                 continue
             if key == "stdout" and result.uncut_stdout and _TRACEBACK not in result.uncut_stdout:
-                short = compact_print(result.uncut_stdout, opening, notices=notices, warnings=warnings)
+                short = compact_print(result.uncut_stdout, opening, **references)
                 if len(short) <= STDOUT_LIMIT:
                     payload[key] = short
                     continue
-            payload[key] = compact_print(payload[key], opening, notices=notices, warnings=warnings)
+            payload[key] = compact_print(payload[key], opening, **references)
         payload = prioritize(compact_feedback(payload), result.handoff_notice)
     for key in ("stdout", "value"):
         if isinstance(payload.get(key), str):

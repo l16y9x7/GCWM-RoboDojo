@@ -5,6 +5,33 @@ from __future__ import annotations
 from .lite_history import history_excerpt as history_excerpt
 
 
+def endpoint_observations(record):
+    """Show current object evidence separately from the low-level motion result."""
+    summary = record.summary
+    step = summary.get("step")
+    if step is None or not record.env_steps:
+        return {}
+    if record.tool == "insert":
+        obs = summary.get("insert_observation")
+        if obs and obs.get("step") == step and obs.get("status") == "possible_lag":
+            return {"insert_observation": obs}
+        return {}
+    changes = {
+        side: obs for side, obs in (summary.get("release_change") or {}).items()
+        if obs.get("step") == step
+    }
+    for side, obs in (summary.get("release_observation") or {}).items():
+        if side in changes or obs.get("status") != "contradicted" or obs.get("step", step) != step:
+            continue
+        # A change of appearance alone does not establish loss of support.
+        fields = {k: obs[k] for k in ("entity", "camera", "from_step", "shift_mm", "yaw_deg")
+                  if k in obs}
+        if obs.get("reason") or {"shift_mm", "yaw_deg"}.intersection(fields):
+            changes[side] = dict(fields, step=step, next=obs.get("reason") or
+                                 "Compare the visible footprint against the intended placement.")
+    return {"release_change": changes} if changes else {}
+
+
 def post_close_status(arm, step, phase, follow=None):
     """After a close, ready still means pre-close readiness, never carry permission."""
     signal = (follow or {}).get("status", "not_checked")
@@ -165,14 +192,11 @@ def action_note(result, last, *, precision_arms=(), handoff_contact=None, handof
                 next=slide.get("next", "Check actual object travel."),
             )
     if motion.get("action") == "insert" and last.summary.get("seating_confirmed") is not True:
-        return dict(
-            frame_step=frame,
-            seating="unverified"
-            if last.summary.get("seating_confirmed") is None
-            else "not_confirmed",
-            next="Check part depth and support before release. "
-            "Tip depth is inferred from the wrist.",
-        )
+        status = "unverified" if last.summary.get("seating_confirmed") is None else "not_confirmed"
+        note = dict(frame_step=frame, seating=status)
+        if not result.get("insert_observation"):
+            note["next"] = "Check part depth and support before release. Tip depth is inferred from the wrist."
+        return note
 
 
 def prioritize(payload, notice):
@@ -201,12 +225,15 @@ def prioritize(payload, notice):
         "motion_pause",
         "exception",
         "error",
+        "insert_observation",
+        "release_change",
         "earlier_grip_review",
         "lift_observation",
         "lift_follow",
         "stationary_option",
         "placement_check",
         *(("scene_memory",) if revisit else ()),
+        "transfer_check",
         "transport_comparison",
         "handoff_hint",
         "grasp_warnings",

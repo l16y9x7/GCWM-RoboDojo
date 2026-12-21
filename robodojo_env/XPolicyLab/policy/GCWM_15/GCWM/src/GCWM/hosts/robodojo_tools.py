@@ -34,6 +34,7 @@ import numpy as np
 
 from ..grasp_geometry import assess_grasp, grasp_bounds
 from ..gripper import MAX_GAP_MM, closure_width_m, joint_gap_mm, measured_joints
+from ..preview_search import transfer_giver
 from ..robodojo import (
     HOME_MAX_ACTIONS, HOME_TOL_RAD, MOVE_TOL_DEG, MOVE_TOL_M, MOVE_TOL_MM,
     _grip_args, _move_tolerances, _speed, _wait_steps,
@@ -1040,14 +1041,18 @@ def _grasp_note(result, arm, warning):
         result["grasp_warnings"] = {arm: warning}
 
 
+def _closure_issue(primitives, arm, end, spans, scene, contact):
+    closure = {**spans, arm: (0., max(spans[arm]))}
+    return _path_issue(primitives, end, end, closure, scene=scene, contact=contact, progress=(1., 1.))
+
+
 def _tip_trial(primitives, arm, specs, end, spans, scene, contact):
     """Only the entry path and the in-place closing sweep are geometric claims."""
     if not specs["right" if arm == "left" else "left"].get("hold") or specs[arm].get("_entry_refusal"):
         return False
     # The approach already passed the paired path and collision checks. Only
     # the endpoint closing sweep is new. Never advance the route projection.
-    closure = {**spans, arm: (0., max(spans[arm]))}
-    return not _path_issue(primitives, end, end, closure, scene=scene, contact=contact, progress=(1., 1.))
+    return not _closure_issue(primitives, arm, end, spans, scene, contact)
 
 
 def _segment_warnings(report, row, segment):
@@ -1501,7 +1506,8 @@ def preview_both(primitives: Any, start_joints: dict, left: dict, right: dict,
                  loaded_arms=()) -> dict[str, Any]:
     """Run the same path checks as move_both without sending any actions."""
     return _preview_pair(primitives, start_joints, left, right, handoff=handoff,
-                         scene=scene, contact=contact, loaded_arms=loaded_arms)
+                         scene=scene, contact=contact, loaded_arms=loaded_arms,
+                         receiver_advice=not handoff)
 
 
 def move_both(primitives: Any, start_joints: dict, left: dict, right: dict,
@@ -1584,10 +1590,73 @@ def _centered_entry(collision, obstacles, spec, rotation):
     return xyz.tolist()
 
 
+def _receiver_position(arm, q, xyz):
+    tcp = np.asarray(_tcp(arm, q))
+    error = float(np.linalg.norm(tcp - xyz))
+    return tcp, error <= .002, round(error * 1000, 4)
+
+
+# Failure of a hypothetical diagnostic cannot invalidate a successful motion
+# preview. The host's Cancelled signal and execution errors still propagate.
+_PROBE_ERRORS = (AttributeError, KeyError, ValueError, TypeError, ArithmeticError,
+                 RuntimeError, np.linalg.LinAlgError)
+
+
+def _receiver_option(primitives, start_joints, specs, checks, prior, arm):
+    """Probe only pitch inside the original tolerance. Never advance the requested route."""
+    pose = specs[arm]
+    limits = _move_tolerances(pose.get("position_tol_mm", MOVE_TOL_MM),
+                              pose.get("angle_tol_deg", MOVE_TOL_DEG))
+    if (pose.get("pitch") is None or not -90 <= pose["pitch"] <= 90
+            or limits[1] < 2 or pose.get("_approach_grasp")):
+        return None
+    source = prior if prior is not None else primitives
+    state = prior.state if prior is not None else primitives._last_obs["state"]
+    start = _joints(state, arm)
+    goal, _ = _target(arm, start, pose["xyz"], pose["pitch"], pose.get("yaw"), pose.get("roll"))
+    # Omitted angles keep their exact semantics. Also respect an explicitly
+    # repeated current orientation, even if its allowed tracking error is large.
+    if kin.rotation_error(kin.fk(arm, start)[:3, :3], goal[:3, :3]) < 1e-5:
+        return None
+    delta = math.copysign(min(2., limits[1] / 2), pose["pitch"])
+    # Isolate misses from the main solver's IK suggestions. Call the real
+    # Transfer preflight directly, so a failed probe cannot launch more probes.
+    with batch_ik():
+        for pitch in (pose["pitch"] - delta, pose["pitch"] + delta):
+            if not -90 <= pitch <= 90:
+                continue
+            projection = _RouteProjection(source, state)
+            proposal = {**specs, arm: dict(pose, pitch=pitch)}
+            trial = _pair(primitives, start_joints, **proposal, projection=projection, advisory=True,
+                          **dict(checks, handoff=dict(stage="approach", receiver=arm)))
+            if not trial["predicted_reached"] or trial.get("grasp_warnings"):
+                continue
+            q = _joints(projection.state, arm)
+            mm, angle, meets_original = _arrival(arm, q, goal, limits)
+            if meets_original and mm <= 2.:
+                # Compare the same TCP samples as the real Transfer preflight.
+                _, _, error_mm = _receiver_position(arm, q, pose["xyz"])
+                return dict(pitch=pitch, position_error_mm=error_mm,
+                            original_angle_error_deg=round(angle, 3), closure_clear=True)
+    return None
+
+
 def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=None,
-                  contact=None, projection=None, loaded_arms=()):
+                  contact=None, projection=None, loaded_arms=(), receiver_advice=False, probe_pitch=True):
     checks = dict(preview=True, handoff=handoff, scene=scene, contact=contact, loaded_arms=loaded_arms)
-    result = _pair(primitives, start_joints, left, right, projection=projection, **checks)
+    specs = {"left": left, "right": right}
+    giver = receiver_advice and not handoff and transfer_giver(dict(specs, contact=contact))
+    prior = (_RouteProjection(projection, projection.state)
+             if giver and probe_pitch and projection is not None else None)
+    result = _pair(primitives, start_joints, left, right, projection=projection,
+                   candidate_giver=giver, **checks)
+    check = result.get("transfer_check")
+    if probe_pitch and check and not check["within_2_mm"] and not result.get("grasp_warnings"):
+        try:
+            if option := _receiver_option(primitives, start_joints, specs, checks, prior, check["receiver"]):
+                check["optional_pitch"] = option
+        except _PROBE_ERRORS:
+            pass
     if ((result["feasible"] and result["predicted_reached"]) or result.get("slide")
             or (result.get("collision") or {}).get("requires_remeasurement")):
         return result
@@ -1602,7 +1671,6 @@ def _preview_pair(primitives, start_joints, left, right, *, handoff=None, scene=
     # path and obstacle checks, but must never advance the caller's projection.
     source = projection if projection is not None else primitives
     state = projection.state if projection is not None else primitives._last_obs["state"]
-    specs = {"left": left, "right": right}
     collision = result.get("collision") or {}
     entry = collision.get("entry") or {}
     side = collision.get("arm")
@@ -1761,7 +1829,9 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 result = _start_transport(primitives, projected, local_scene, pickup, exit_pose)
             else:
                 result = _preview_pair(primitives, start_joints, **segment, scene=local_scene,
-                                       projection=projected, loaded_arms=loaded_arms)
+                                       projection=projected, loaded_arms=loaded_arms,
+                                       receiver_advice=layout is None and index == len(route) - 1,
+                                       probe_pitch=not any("transfer_check" in row for row in results))
             if not result["feasible"]:
                 summary.update(feasible=False, predicted_reached=False, failed_segment=index,
                                reason=result["reason"])
@@ -1779,6 +1849,8 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 arm = segment["contact"]["arm"]
                 endpoints.append((_joints(projected.state, arm), _opening(projected.state, arm)))
             _segment_warnings(summary, result, f"segment {index}")
+            if "transfer_check" in result:
+                summary["transfer_check"] = result["transfer_check"]
             summary["paired_targets"] += result["paired_targets"]
             summary["approximate"] |= result["approximate"]
             for arm in ARMS:
@@ -1802,7 +1874,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
 
 
 def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, contact=None,
-          projection=None, loaded_arms=(), advisory=False):
+          projection=None, loaded_arms=(), advisory=False, candidate_giver=None):
     stage = (handoff or {}).get("stage")
     receiver = (handoff or {}).get("receiver")
     close_at_target = receiver if stage == "approach" else None
@@ -1883,15 +1955,12 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         return result
 
     if close_at_target is not None:
-        # Check that the receiver can close at the proposed contact before
-        # spending any actions approaching. The real close gets a fresh check.
+        # Check the receiver before spending actions. The real closing sweep is checked again.
         arm = close_at_target
-        planned_tcp = np.asarray(_tcp(arm, targets[-1][arm]))
-        if np.linalg.norm(planned_tcp - specs[arm]["xyz"]) > .002:
+        planned_tcp, within, _ = _receiver_position(arm, targets[-1][arm], specs[arm]["xyz"])
+        if not within:
             return refused("receiver IK misses the requested handoff position by more than 2 mm")
-        closure = {**planned_spans, arm: (0., max(planned_spans[arm]))}
-        issue = _path_issue(primitives, targets[-1], targets[-1], closure, scene=scene,
-                            contact=contact, progress=(1., 1.))
+        issue = _closure_issue(primitives, arm, targets[-1], planned_spans, scene, contact)
         if issue:
             return refused(issue, "receiver closure at target: ")
 
@@ -1930,6 +1999,21 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                       approximate=any(d.get("note") for d in details.values()),
                       joint_targets={a: len(paths[a]) for a in ARMS},
                       paired_targets=len(targets), **errors)
+        # An ordinary reach can tolerate a larger error. Its verdict remains
+        # independent of the predicted precision and clearance for a handoff.
+        if (not misses and candidate_giver and candidate_giver in (scene or {}).get("payloads", {})
+                and contact["arm"] not in loads and not getattr(grip_state, "_uncertain_grips", {})):
+            arm = contact["arm"]
+            try:
+                _, within, mm = _receiver_position(arm, targets[-1][arm], specs[arm]["xyz"])
+                issue = _closure_issue(primitives, arm, targets[-1], planned_spans, scene, contact)
+                check = dict(receiver=arm, position_error_mm=mm, within_2_mm=within,
+                             closure_clear=not issue, path=specs[arm].get("path", "auto"))
+                if issue:
+                    check["closure_issue"] = str(issue)
+                result["transfer_check"] = check
+            except _PROBE_ERRORS:
+                pass
         if warnings:
             result["grasp_warnings"] = warnings
         if stroke and stroke.advice and not misses:

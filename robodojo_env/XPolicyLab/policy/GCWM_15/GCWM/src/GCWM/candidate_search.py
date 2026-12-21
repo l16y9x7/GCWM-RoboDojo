@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from .hosts.robodojo_tools import batch_ik
 from .preview_diagnosis import checked, summarize
+from .preview_search import transfer_giver
 
 
 def _key(value):
@@ -221,6 +222,15 @@ def solve_moves(robot, candidates, *, execute, milestones):
     result["failure"] = None
     if execute:
         result["motion"] = robot.move_both(**first, milestones=milestones)
+        # The first segment consumed the old preview state. If the selected
+        # route still has a receiving endpoint, keep its *forecast* visible
+        # in this reply only. A later move or scene change clears it again.
+        if (search and kind == "route" and len(route) > 1 and result["motion"].reached
+                and "transfer_check" in outcome and (giver := transfer_giver(route[-1]))):
+            search.note_receiver(giver, outcome, source=f"candidate {index} before first move")
     else:
         result["next_move"] = deepcopy(first)
+    if "transfer_check" in outcome:
+        # Keep the check ahead of long motion diagnostics and next_move inputs.
+        return {"selected_index": index, "preview": outcome, **result}
     return result

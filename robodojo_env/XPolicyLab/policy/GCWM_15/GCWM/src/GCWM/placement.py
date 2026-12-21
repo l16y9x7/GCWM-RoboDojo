@@ -319,6 +319,94 @@ def footprint_motion(images, states, wrist, box):
         return unknown
 
 
+def _color_mask(cv2, hsv, hue):
+    h, s, v = cv2.split(hsv)
+    # OpenCV encodes hue on a circle of 180 values. Ignore weak color and shadows.
+    delta = abs((h.astype(np.int16) - int(hue) + 90) % 180 - 90)
+    return (delta <= 6) & (s >= 55) & (v >= 70)
+
+
+def _wrist_hue(cv2, frame, view, points):
+    """Sample only the interior of the projected load, clear of finger edges."""
+    rows, cols, depth = view.project(points)
+    radius = int(min(np.ptp(rows), np.ptp(cols)) / 5)
+    r, c = round(rows[0]), round(cols[0])
+    image = np.asarray(views._rgb(frame))
+    if (image.shape[:2] != view.shape or depth.min() < .005 or radius < 4
+            or min(r, c, view.shape[0] - r, view.shape[1] - c) < radius):
+        return
+    patch = cv2.cvtColor(image[r-radius:r+radius, c-radius:c+radius], cv2.COLOR_RGB2HSV)
+    hue = np.bincount(patch[..., 0].ravel()).argmax()
+    if _color_mask(cv2, patch, hue).mean() >= .8:
+        return hue
+
+
+def _release_color_offset(frames, states, arm, wrist, box):
+    """Look for a discrepancy when the hand hid the load in the original head view.
+
+    The wrist supplies appearance. The expected head pixel comes from the load
+    estimate, so the residual cannot establish identity, displacement or tilt.
+    """
+    try:
+        import cv2
+    except ImportError:
+        return
+    try:
+        center, corners = _corners(wrist, box)
+        points = np.vstack([center, corners])
+        head = sight.head_view()
+        rows, cols, depth = head.project(points)
+        expected = np.array([rows[0], cols[0]])
+        extent = np.array([np.ptp(rows), np.ptp(cols)])
+        if (not np.isfinite(points).all() or depth.min() <= 0 or extent.min() < 8
+                or (expected < extent).any() or (expected + extent >= head.shape).any()):
+            return
+
+        view = sight.wrist_view(states[0][arm + "_ee_pose"])
+        hue = _wrist_hue(cv2, frames[0][f"cam_{arm}_wrist"], view, points)
+        if hue is None:
+            return
+        # Search only nearby, rejecting pre-existing matches and ambiguity.
+        span = extent.max()
+        lower = np.maximum(0, np.floor(expected - 2.5 * span).astype(int))
+        upper = np.minimum(head.shape, np.ceil(expected + 2.5 * span).astype(int))
+        roi = np.s_[lower[0]:upper[0], lower[1]:upper[1]]
+        masks = []
+        for frame in frames:
+            image = np.asarray(views._rgb(frame["cam_head"]))
+            if image.shape[:2] != head.shape:
+                return
+            masks.append(_color_mask(cv2, cv2.cvtColor(image[roi], cv2.COLOR_RGB2HSV), hue))
+        before, after = masks
+        area = extent.prod()
+        old = np.rint(expected - lower).astype(int)
+        h, w = np.ceil(extent / 2).astype(int)
+        footprint = np.s_[old[0]-h:old[0]+h, old[1]-w:old[1]+w]
+        if after[footprint].sum() > .10 * area:
+            return
+        _, labels, stats, centers = cv2.connectedComponentsWithStats(after.astype(np.uint8))
+        plausible = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= .20 * area) + 1
+        if len(plausible) != 1:
+            return
+        i = plausible[0]
+        x, y, w, h, pixels = stats[i]
+        observed = centers[i][::-1] + lower
+        residual = np.linalg.norm(observed - expected)
+        if (not .35 * area <= pixels <= 1.5 * area or not .8 * span <= residual <= 2 * span
+                or x <= 0 or y <= 0 or y + h >= after.shape[0] or x + w >= after.shape[1]
+                or before[labels == i].mean() > .2):
+            return
+        robot = sight.robot_pixels(head, states[1], between=False)
+        if robot[roi][labels == i].mean() > .2 or robot[roi][footprint].mean() > .3:
+            return
+        return dict(camera="cam_head", expected_rc=expected.round(1).tolist(),
+                    observed_rc=observed.round(1).tolist(), residual_px=round(float(residual), 1),
+                    next="Color match differs from expected placement. Check pose after retreat.")
+    except (cv2.error, OSError, KeyError, TypeError, ValueError, IndexError, OverflowError,
+            AttributeError):
+        return
+
+
 def watch_release(robo, before, record, specs):
     """Compare partial openings and the first retreat to the same pre-release frame."""
     after = robo._last_state
@@ -356,11 +444,15 @@ def watch_release(robo, before, record, specs):
                 result = footprint_motion([frame["cam_head"] for frame in frames], states, start.arm(arm), box)
         except (KeyError, IndexError, OSError, ValueError, RuntimeError):
             result = dict(status="uncertain", reason="Release views unavailable.")
+        else:
+            if retreat and result["status"] == "uncertain" and "shift_mm" not in result:
+                cue = _release_color_offset(frames, states, arm, start.arm(arm), box)
+                if cue:
+                    record.summary.setdefault("release_change", {})[arm] = dict(
+                        entity=oid, from_step=start.step, step=after.step, **cue
+                    )
+        # A visual change can be normal settling. Preserve the evidence for
+        # planning without interrupting the caller's next motion.
         record.summary.setdefault("release_observation", {})[arm] = dict(
             entity=oid, cycle=cycle, from_step=start.step, **result
         )
-        if result["status"] == "contradicted":
-            robo._ledger.pause_motion(
-                record.tool, f"Visible change at {oid} during release. Inspect the current view before "
-                "continuing. Check position and orientation after the hand clears.", after.step
-            )

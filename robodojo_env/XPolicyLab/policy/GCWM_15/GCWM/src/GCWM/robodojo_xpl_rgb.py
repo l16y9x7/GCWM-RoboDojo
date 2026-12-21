@@ -2041,6 +2041,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         check.retry_on_open = True
             if verified_exits and (record := motion_record()) is not None:
                 record.summary["verified_exits"] = verified_exits
+            if self._lite_mode and tool == "insert" and before and payload.get("steps_used"):
+                from .insert_flow import observe_insert
+
+                # Use the pre-motion load, and include evidence in the live end
+                # event as well as the Python return. An actual loss takes priority.
+                summary = motion_record().summary
+                if kwargs.get("arm") not in (summary.get("grasp_alerts") or {}):
+                    if hint := observe_insert(self, before, kwargs):
+                        summary["insert_observation"] = hint
+                        result["insert_observation"] = deepcopy(hint)
             if self._lite_mode and before and (self._release_views or any(
                     specs.get(a, {}).get("gripper") == self.OPEN for a in self.ARMS)):
                 from .placement import watch_release
