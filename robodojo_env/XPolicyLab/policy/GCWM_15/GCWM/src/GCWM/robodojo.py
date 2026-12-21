@@ -882,8 +882,8 @@ class RobodojoRobot(RobotBase):
         """Segment an object in the current image of ``camera`` by a text prompt (SAM3).
 
         Args:
-            text_prompt: what to find, e.g. ``"the small red box"``.  Name one
-                object by its visible properties.
+            text_prompt: describe visible color and shape, e.g. ``"small red box"``.
+                Omit position words. Check the match in the image.
             camera: ``"cam_head"`` (default), ``"cam_left_wrist"`` or
                 ``"cam_right_wrist"``.
             min_score: masks scoring below this are reported as not found.
@@ -954,8 +954,8 @@ class RobodojoRobot(RobotBase):
         moves.
 
         Args:
-            text_prompt: one object by its visible properties, e.g. ``"the
-                small red cube on the left"``.
+            text_prompt: describe visible color and shape, e.g. ``"small red cube"``.
+                Omit position words.
             camera: ``"cam_head"`` (default; the whole table),
                 ``"cam_left_wrist"`` or ``"cam_right_wrist"`` (close up, from
                 the gripper: re-measure before a precise grasp).

@@ -210,7 +210,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.preview_transport`
 
-`robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None) -> dict`
+`robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None, relative_to=None, overlay=None) -> dict`
+
+- **2026-12-22 · Lite v127**　带撤手的单手搬运若提前失败，每轮每手最多自动独立估算一次关键点逆解。`goal_preview` 只反映指定方案的预估，保留原始路径结论。落位超差时按需附一张头图投影，`overlay=True` 可主动请求，`False` 关闭附图。局部失败不证明目标无解。见 [`test_endpoints_survive_early_collision_and_filtered_output`](GCWM/tests/test_placement_preview.py)、[`test_rgb_overlay_marks_only_the_outlines_and_legend`](GCWM/tests/test_goal_overlay.py)。
+- **2026-12-22 · Lite v127**　可传 `relative_to` 指定已登记的参照物。路点仍使用世界坐标，图谱另存相对落位意图。参照物平移或偏航后刷新计划，证据失效时撤回旧目标坐标。不会更新真实物体位置、替用户修改动作或新增拦截。见 [`test_relative_goal_tracks_3d_orientation_and_keeps_observations_separate`](GCWM/tests/test_relative_goal.py)、[`test_destination_update_moves_intent_without_moving_source`](GCWM/tests/test_placement_preview.py)。
 
 - **2026-12-22 · Lite v126**　同一目标下，接近或试提通过后仍提示未解决的后续路线。完成整链预检、换目标或几何失效时更新。抓取质量单列提示。见 [`test_delivery_failure_survives_passing_lift_then_pickup_but_clears_on_complete_pass`](GCWM/tests/test_delivery_lookahead.py)。
 
@@ -1457,6 +1460,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.segment(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> Segment`
 
+- **2026-12-22 · v127 提示**　SAM3 文本用画面可见的颜色和形状，省去方位词。保留原始输入与分割阈值。见 [`test_sam3_appearance_guidance_matches_discoverable_docs`](GCWM/tests/test_lite_prompt.py)。
+
 - **2026-12-18 · Lite v125 提示**　明确命中后读取 centroid 和 area_px，避免把返回对象当作掩码或调用沙箱禁用的 help。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **v10 基线** 按可见特征和 `min_score` 分割当前相机画面，返回掩码和原图质心。匹配分数不保证物体身份。
@@ -1467,6 +1472,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.locate`
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
+
+- **2026-12-22 · v127 提示**　移除附带位置的示例，说明按 ID 定位时使用登记名称。图谱和定位行为不变。见 [`test_sam3_appearance_guidance_matches_discoverable_docs`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-22 · v126**　定位没有验证抓取姿态。移除从轮廓短轴推导的 `grasp_yaw` 和顶部下探示例。旧调用若读取该字段，需自行选择夹爪方向。`long_axis_deg` 只表示轮廓长轴。保留高度估计、视角数和不确定性说明，各方向抓取均可规划。见 [`test_locate_describes_geometry_without_prescribing_a_grasp`](GCWM/tests/test_robodojo_colour.py)、[`test_the_geometry_of_a_turned_block`](GCWM/tests/test_robodojo_motion.py)。
 

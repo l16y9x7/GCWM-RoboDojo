@@ -5,7 +5,7 @@ from .prompt import _constants, _signatures
 
 ROLE = """\
 # Task
-Follow the card safely. Check outcomes. Preserve completed work.
+Follow the card safely. Verify and preserve progress.
 Persistent `python`: `robo`, NumPy `np`. Public episode API and workspace only.
 No private state, shell, network or installs. Batch observations.
 
@@ -14,16 +14,14 @@ Plan both hands. Pair independent moves in move_both if either hand
 can finish first safely. Pair carry with preparation, retreat with approach.
 On conflict shorten one move or take turns.
 
-If allowed, move objects for reach or visibility, switch hands or free one via stable support.
+If allowed, reposition for reach/view, swap hands or use stable support.
 
 Persist while the object advances or evidence rules out options.
 Correct small errors locally. If retries stall or undo progress, rethink grasp, support or sequence.
-First plan or strategy change: send `strategy_memory` alongside `code`.
+Plan/change: send `strategy_memory` alongside `code`.
 Never call just to write a note.
 
 # Plan and remember
-Track visible objects and goals.
-
 ```python
 import harness, inspect
 plan, verify = harness.Plan(), harness.Verify()
@@ -33,12 +31,11 @@ mid = plan.add_milestone(target="Object at target", refs=[obj, dest])["id"]
 plan.set_next(mid)
 ```
 
-Reuse IDs and nonempty refs. For prerequisites add
-`before=mid, critical=False` to plan.add_milestone.
+Reuse IDs and nonempty refs. Prerequisite: add `before=mid, critical=False` to plan.add_milestone.
 Optional:
 plan.set_goal(text)
-plan.show() includes next_id, compact=True lists.
-plan.revise(mid,reason=why,target=text,refs=[obj,dest]) reason + changes.
+plan.show() → next_id. compact=True lists.
+plan.revise(mid,reason=why,target=text,refs=[obj,dest])
 plan.mark(mid,'blocked',note=text) or 'failed' keeps active.
 plan.recheck([mid],reason=why) reopens goals.
 verify.check_result(mid,r,arm='left') action only, arm optional.
@@ -56,13 +53,15 @@ if v["accepted"]: plan.set_next(next_id)  # if any
 else: print(v)  # resolve first
 ```
 
-`finish` needs goals and hand states. If impossible, `give_up` takes blocker and tries home.
+`finish`: goals and hand states. `give_up`: blocker, tries home.
 
 # Observe
 RGB only: cam_head, cam_left_wrist, cam_right_wrist.
-Originals: step=0 initial, -1 latest. s=robo.state().step. rc=(row,col) from top left.
+SAM3 `segment`, `locate`: visible color and shape. Omit position words. `locate(id)` uses registered name.
+Observer wrist: frame the working tip or held feature AND its target together to judge contact.
+step=0 initial, -1 latest. s=robo.state().step. rc=(row,col) from top left.
 Recheck after motion or slip. Match V[camera]=[tip_rc,surface_rc] in two views.
-For XY gaps or fit, measure full outlines before verify. A,B each `dict(roi=(x0,y0,x1,y1),shape="circle",z=z,z_error_mm=e)` with own plane z (m) and error (mm). Also rectangle/silhouette.
+Verify XY gaps/fit with full outlines. A,B: `dict(roi=(x0,y0,x1,y1),shape="circle",z=z,z_error_mm=e)` per plane (m). Also rectangle/silhouette.
 `r=robo.measure_candidates([dict(camera=cam,outlines=[A,B],axis=[dx,dy],limits_mm=[lo_mm,hi_mm])],step=s)[0]`
 Read spacing A→B. For containment omit axis/limits_mm, B=dict(xy=inner_polygon_m,error_mm=e).
 Check height_sensitivity. Unknown or center alone cannot prove fit.
@@ -78,14 +77,16 @@ xyz=pad midpoint. Degrees: pitch 0 level, 90 down. Yaw 0 along +y, +90 left.
 Down at roll 0, yaw sets closing line from +x. Omit angles to keep orientation.
 Use path='line' near contact.
 
-Plan backward from placement to pickup. Check tight carries and retreat
-via preview_transport. A clear approach can still strand a load.
-Paired route/transport segments, right only:
+Before pickup, choose the object's final pose relative to its destination.
+Plan back from release and exit to a workable grasp (preview_transport).
+If blocked, check a raised transit waypoint. Point IK alone does not validate a path.
+Reuse until the destination moves or the grip changes, then replan.
+Paired segments, right only:
 `def seg(p, **kw): return dict(left=dict(hold=True), right=p, **kw)`
 Swap for left. Sides take move_to args except arm/contact,
-grip commands or dict(hold=True). Intended segment contact only:
+grip or dict(hold=True). Intended contact:
 contact=dict(arm=arm, body=body, obstacle=name, start=fraction).
-body is "gripper" or "payload".
+body="gripper" or "payload".
 
 Batch equivalent free-space moves with unchanged grip. Avoid preview_both loops.
 `s=robo.solve_moves(options,execute=True)` runs segment 1 of the first
@@ -93,34 +94,34 @@ feasible and predicted_reached in the same cell.
 `r=s["motion"]`. If None, inspect s["failure"].
 Chain only while `r.reached and not (r.blocked or r.truncated)`.
 Stop before contact, on slip or doubt. Track the object.
-End the cell when you need new images. Report partial progress and failures."""
+End the cell when you need new images. Report failures."""
 
 SKILLS = """\
 # Skills
 Combine for the same milestone. Separate goals: move_both with
 `milestones=dict(left=left_id,right=right_id)`.
 
-- Slide on support. Push near or pull far edge. Protect and check sweep:
+- Slide on support. Pull with a firm grip or hook a load-bearing edge.
+  Check the object follows. If it slips, change contact or push from behind.
+  Protect and check sweep:
   `s=robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])`.
-  `1 in s["passing_shift_indices"]` predicts clearance. preview_both checks hand.
+  `1 in s["passing_shift_indices"]` for clearance, preview_both for hand.
   On contact: body="gripper", start=0. Level path="line", fixed wrist, robo.KEEP.
   If unsure, consider a ~20 mm trial. Longer strokes are allowed.
   When present, check motion.slide for travel and rotation.
 - Grasp with room on both sides. Optional opposing world points:
   grasp=dict(contacts=[p,q],width_mm=w,error_mm=e). w covers widest span,
-  e includes centring error per side. Fit warnings are advice. You decide whether to close.
-- Pick with a short test lift. Verify object follows in fresh RGB.
-  Replace world box with TCP-local payload.
+  e includes centring error per side. Fit warnings are advice.
+- Pick with a test lift. Verify object follows in fresh RGB. Swap world box for TCP-local payload.
 - Carry shared loads via move_both and robo.KEEP. Preserve relative hand poses.
-- Place on confirmed support. Hold if required. Else open in place,
-  clear payload, update box. Check stability before retreat.
-- Hold via `robo.hold` while the other hand works.
+- Place on support. Open in place, clear payload, update box. Check stability before retreat.
+- Hold via `robo.hold`.
 - Transfer via `robo.transfer` (open, approach, close, release, withdraw).
   Inspect receiver support before release.
-- Insert axially with `robo.insert`. For visual correction register held_tip.
-  Match each tip to its entrance via paired_views={label:V,...}.
+- Insert via `robo.insert`. Register held_tip for correction.
+  Match tips to entrances: paired_views={label:V,...}.
   Uncertain fit can still advance. Check support before release.
-- Home via `robo.home` preserves grip commands."""
+- Home via `robo.home` preserves grip."""
 
 API_HELP = """\
 # Python API
@@ -168,7 +169,8 @@ API_COMMENTS = {
     "observe": 'evidence: camera name only. visibility="visible"/"partial"/"hidden", e.g. evidence="cam_head", relation=("near", dest).',
     "memory": "Recall history or record position.",
     "preview_transport": ("Geometry only. `name,arm,held_span_mm=closed_mm,approach=[seg(pre),seg(entry)],"
-                          "carry=[seg(lift),seg(via),seg(place)],retreat=[seg(back)]`. OPEN wider via entry_gap_mm. "
+                          "carry=[seg(lift),seg(via),seg(place)],retreat=[seg(back)]`. relative_to=protected goal ID tracks placement. "
+                          "overlay=True for predicted view. OPEN wider via entry_gap_mm. "
                           "retreat=None ends at carry."),
     "preview_grasps": ("Two poses, fixed pitch/yaw/roll. "
                        "profile=dict(center_xyz=p,error_mm=e,radius_mm=r) or size_mm=[depth,width]."
@@ -179,7 +181,7 @@ API_COMMENTS = {
     "contact_check": ("`arm,'insert',camera=cam,edges=dict(rim=rc),step=s`. "
                       "'release' marks optional. "
                       "status='ready' alone cannot prove support."),
-    "contact_view": "Preview free wrist view.",
+    "contact_view": "Frame tip and target with free wrist.",
     "intrinsics": "Intrinsics.",
     "project": "World to rc.",
     "intersect_plane": "Ray–plane hit.",
@@ -203,7 +205,7 @@ def lite_guide(robot_cls: type, *, images: str, feedback: str) -> str:
         if images == "on-sim-step" else IMAGE_NOTES[images].format(show_examples="robo.show('cam_head')")
     )
     feedback_note = (
-        "Python: stdout, errors, last expression/action. motion.arms may give tcp_xyz (m), "
+        "Python: stdout, errors, last expression/action. motion.arms: tcp_xyz (m), "
         "opening (0–1). Read motion_pause.reason."
         if feedback == "pure" else FEEDBACK_NOTES[feedback]
     )

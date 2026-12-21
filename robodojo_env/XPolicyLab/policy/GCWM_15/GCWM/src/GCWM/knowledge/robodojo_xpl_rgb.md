@@ -21,11 +21,11 @@ refusals too. Match stationary features in order using original top-left
 `rc=(row, col)` pixels.
 
 ### robo.segment
-  Args  One visible object. `min_score` filters masks.
+  Args  Describe visible color and shape for SAM3. Omit position words. `min_score` filters masks.
   Returns  Check `.found`, `.score`, `.centroid` and visual identity.
 
 ### robo.locate
-  Args  As for `segment`, starting from `camera`.
+  Args  As for `segment`, starting from `camera`. An object ID uses its registered name.
   Returns  `.found` confirms only a mask. Check `.note` and `.center_xyz` (may be None). Prefer `views >= 2`. `.bbox=(x0,y0,x1,y1)` crops `image[y0:y1,x0:x1]`. Centre assumes table support and includes protrusions. `.top_z` may be a rim. `.long_axis_deg` describes the footprint's long side from +x. Recheck cached height after motion.
 
 ### robo.back_project

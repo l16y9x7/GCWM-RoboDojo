@@ -37,6 +37,17 @@ def test_lite_only_changes_guide_and_keeps_live_signatures():
     assert len(prefixes) == 1
 
 
+def test_sam3_appearance_guidance_matches_discoverable_docs():
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    advice = next(line for line in guide.splitlines() if "SAM3" in line)
+    assert "`segment`" in advice and "`locate`" in advice
+    assert "registered name" in advice
+    cls = get_adapter("robodojo_xpl_rgb").robot_cls
+    for text in (advice, cls.segment.__doc__, cls.locate.__doc__):
+        assert "visible color and shape" in text and "Omit position words" in text
+        assert "on the left" not in text
+
+
 def test_slide_trial_is_optional_in_the_delivered_guide():
     guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
     slide = guide.split("- Slide on support.", 1)[1].split("- Grasp", 1)[0]

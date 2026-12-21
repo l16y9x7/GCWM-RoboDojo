@@ -986,6 +986,11 @@ class ArmToolkit:
         if getattr(self.robo, "_lite_mode", False):
             output = history_excerpt(output, archive=getattr(self, "_history_index", None))
         extra["stdout"] = _trim(output)
+        if search and search.goal_previews and "episode_finished" not in extra:
+            shown = extra["stdout"] + extra.get("value", "")
+            notes = [note for note in search.goal_previews.values() if repr(note) not in shown]
+            if notes:
+                extra["goal_preview"] = notes
         if (search and getattr(self.robo, "_lite_mode", False)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra and "exception" not in extra):

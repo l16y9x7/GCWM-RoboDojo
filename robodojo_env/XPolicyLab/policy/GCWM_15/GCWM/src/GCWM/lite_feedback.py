@@ -203,6 +203,7 @@ def prioritize(payload, notice):
         "placement_check",
         *(("scene_memory",) if revisit else ()),
         "transfer_check",
+        "goal_preview",
         "transport_comparison",
         "handoff_hint",
         "grasp_warnings",

@@ -152,6 +152,7 @@ class SceneMemory:
         self._grasp_offer = None
         self._section_hints = {}
         self._transport_intent = None
+        self._placement_keys = set()
         self._delivery_checks = {}
         self._other_pickups = set()
         self.guards = {}
@@ -327,6 +328,11 @@ class SceneMemory:
             self.entity(kwargs.get("text_prompt"))
 
     def _write(self, kind, changes, *, call=None, observed=None, **data):
+        if self.lite_mode and self._placement_keys and changes:
+            # Refresh dependent targets in the same snapshot as their reference.
+            from .relative_goal import refresh
+
+            refresh(self, changes)
         index = len(self._events) + 1
         now = time()
         event = dict(
@@ -580,6 +586,11 @@ class SceneMemory:
                     advice="Bounds changed after a conflict. Only the current shapes are active. Check exposed edges.",
                 )
 
+    @staticmethod
+    def _center_disagrees(box, fact):
+        error = (fact.get("error_mm") or 0.0) / 1000
+        return dist(box["center"][:2], fact["center"][:2]) > max(0.005, error + box["margin"])
+
     def _check_center(self, name):
         oid = self.lookup(name)
         if not oid:
@@ -597,8 +608,7 @@ class SceneMemory:
         if not box or not fact or fact["status"] not in ("measured", "candidate"):
             self._notices.pop(oid, None)
             return
-        error = (fact.get("error_mm") or 0.0) / 1000
-        if dist(box["center"][:2], fact["center"][:2]) > max(0.005, error + box["margin"]):
+        if self._center_disagrees(box, fact):
             self._notices[oid] = dict(
                 entity=name,
                 event=fact["event_id"],
@@ -945,6 +955,14 @@ class SceneMemory:
     def _goal_key(self):
         goal = self._goals.get(self._current, {})
         return self._current, goal.get("target"), goal.get("refs")
+
+    def remember_placement(self, name, relative_to, center, axes) -> bool:
+        """Bind an explicit desired object pose, never a measurement or motion grant."""
+        if not self.lite_mode or not isinstance(name, str) or not isinstance(relative_to, str):
+            return False
+        from .relative_goal import remember
+
+        return remember(self, name, relative_to, _vec(center), axes)
 
     def remember_transport(self, request, source_box):
         """Keep the last requested placement, not a feasibility decision or contact grant."""
@@ -2037,6 +2055,15 @@ class SceneMemory:
                     )
                     self.boxes[name] = box
                     changes["proxy/" + name] = dict(entity=oid, status="observed_motion", **box)
+                    if self.lite_mode and isinstance(slide.get("yaw_deg"), int | float):
+                        # Slide reports increments. Keep the observed heading separate
+                        # from the registered collision shape and its world extents.
+                        prior = self._facts.get("proxy/" + name, {})
+                        yaw = prior.get("tracked_yaw_deg", box.get("shape", {}).get("yaw_deg", 0.))
+                        changes["proxy/" + name]["tracked_yaw_deg"] = yaw + slide["yaw_deg"]
+                        if "shape" not in box and prior.get("size"):
+                            changes["proxy/" + name]["tracked_size"] = prior.get(
+                                "tracked_size", prior["size"])
         event = self._write(
             record.tool,
             changes,

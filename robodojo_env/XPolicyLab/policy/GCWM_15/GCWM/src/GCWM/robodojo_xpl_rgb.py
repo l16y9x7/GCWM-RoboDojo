@@ -592,7 +592,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return result
 
     def preview_transport(self, name: str, arm: str, *, held_span_mm=None, approach, carry,
-                          retreat=None, next_approach=None, gap_mm=None) -> dict:
+                          retreat=None, next_approach=None, gap_mm=None, relative_to=None, overlay=None) -> dict:
         """Preview one protected box with preview_routes segments and explicit contacts.
         held_span_mm is expected closed width (legacy gap_mm). Set wider entry_gap_mm
         on OPEN and supply grasp on the next KEEP entry. Only the exact first
@@ -606,6 +606,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         in air, approach giver payload, close receiver before giver release, then
         withdraw giver from receiver payload. Geometry only. Verify real grip,
         receiver support before release, contacts and withdrawal.
+
+        Lite, single delivery with retreat: relative_to is a protected destination
+        name. Pass world poses as usual. Remember the planned object's position
+        and rotation relative to that box. A changed reference updates intent
+        in memory, never your commands. Replan using the new target.
+        On early failure, goal_preview can check end poses independently.
+        IK estimates do not check paths or predict actual contact. overlay=True
+        requests a head-view projection, False suppresses it. By default only
+        show a first placement miss. Predictions cannot verify success.
         """
         from .transport_search import receiver_plan, suggest_exchange
 
@@ -659,10 +668,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 if search:
                     search.note_pace(result, f"preview {search.checked}")
                 suggest_exchange(self, kwargs, result, search)
-            return result
         finally:
             if search:
                 search.seconds += time.monotonic() - start
+        if self._lite_mode and not (search and search.explicit_grasp_search):
+            from .placement_preview import annotate_transport
+
+            return annotate_transport(self, kwargs, result, relative_to, overlay)
+        return result
 
     def payload_world(self, arm: str, center, size, margin: float = 0., *, yaw_deg=0., parts=None) -> dict:
         """Attach a current world box to the measured wrist, without moving.
@@ -3832,8 +3845,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         agreed.  Nothing moves.
 
         Args:
-            text_prompt: one object by its visible properties, e.g. ``"the
-                small red cube on the left"``.
+            text_prompt: describe visible color and shape, e.g. ``"small red cube"``.
+                Omit position words. An object ID uses its registered name.
             camera: ``"cam_head"`` (default; the whole table),
                 ``"cam_left_wrist"`` or ``"cam_right_wrist"`` (close up, from
                 the gripper).

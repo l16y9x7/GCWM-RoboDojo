@@ -83,6 +83,9 @@ class PreviewSearch:
         self.transport_passed = False
         self.transport_checks = []
         self.transport_solution = None
+        # Per-cell planning notes survive unprotecting the pickup in this cell.
+        self.goal_previews = {}
+        self.goal_probes = set()
         self.handoff_hint = None
         self.handoff_object = None
         self.handoff_giver = None
