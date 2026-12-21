@@ -71,21 +71,23 @@ near the centre and check clearance for both fingers.
    with `contact=dict(arm=arm, obstacle=name, body="gripper", start=fraction)`.
    Allow contact only near the end of entry. Use `start=0` only when already
    touching. Keep clear of the table.
-3. Test a short level line (at most 20 mm) at fixed wrist orientation and
-   gap with `robo.KEEP`. For a supported stroke, name the registered object
+3. Use a level line at fixed wrist orientation and gap with `robo.KEEP`.
+   When contact response is unclear, consider a short first stroke of about
+   20 mm. Longer strokes are allowed. For a supported stroke, name the registered object
    and use `body="gripper", start=0` once at its edge. The host checks the
    finger gap and the moving box against both arms, including the other
    hand's load. An already open hand gets the same checks with `OPEN`.
    Index 0 in a layout report only describes staying in place.
-4. Check `motion.slide` in the action feedback. The host compares the two
+4. Check `motion.slide` when present. The host compares the two
    head views. Read `travel_mm` and `yaw_deg` when available. A returned
    `center` and `size` mean the box was updated using measured travel and
    cumulative rotation. If another action ends the call, see `motion.previous_slide`.
-   For an uncertain trial, use `robo.locate(name)` with the same registered
-   name. Two agreeing live views can confirm travel and refresh the box.
-   A `protect` edit alone cannot establish follow-through. Recompute the remaining
-   shift from the observed position. On drift, stall or unresolved uncertainty, back away and
-   establish new contact before a fresh trial. Check the settled pose and
+   `followed` and `confirmed` both describe travel during that stroke.
+   Without a reliable track, the next sweep may use a local prediction.
+   The absolute object position remains unverified. When the position matters,
+   two agreeing live views via `robo.locate(name)` can refresh the box.
+   A `protect` edit alone cannot establish follow-through. On measured drift
+   or stall, back away and establish new contact. Check the settled pose and
    measure any required edge distances separately.
 
 ### Carry with both hands

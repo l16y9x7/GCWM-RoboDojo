@@ -4,7 +4,9 @@ import pytest
 
 from GCWM.hosts import slide_guard
 
-from .test_slide_motion import slide_rig  # noqa: F401
+from . import test_slide_motion
+
+slide_rig = test_slide_motion.slide_rig
 
 
 def _command(arm, point, gripper=0):
@@ -43,8 +45,10 @@ def test_inside_finger_cannot_cross_a_narrow_part_as_a_retreat(slide_rig, arm, d
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-def test_repeat_open_and_small_height_change_cannot_hide_a_slide(slide_rig, direction):
+def test_repeat_open_and_small_height_change_cannot_hide_a_slide(slide_rig, direction, monkeypatch):
     robot, scene = slide_rig
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="drift", measured_xy=[.008, .014], yaw_deg=7.))
     assert robot.move_to([.25, -.18, .795], arm="right", pitch=90, yaw=0, roll=0).reached
     robot.protect("part", [.297, -.18 + direction * .034, .785], [.04] * 3, margin=0)
     robot.protect("wall", [.297, -.18 + direction * .067, .785], [.04, .01, .04], margin=0)
@@ -64,8 +68,10 @@ def test_repeat_open_and_small_height_change_cannot_hide_a_slide(slide_rig, dire
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-def test_short_retreat_preserves_unverified_slide_until_clear(slide_rig, direction):
+def test_short_retreat_preserves_unverified_slide_until_clear(slide_rig, direction, monkeypatch):
     robot, scene = slide_rig
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="stalled", measured_xy=[0., 0.], yaw_deg=0.))
     assert robot.move_to([.25, -.18, .795], arm="right", pitch=90, yaw=0, roll=0).reached
     robot.protect("part", [.297, -.18 + direction * .034, .785], [.04] * 3, margin=0)
 
@@ -73,7 +79,7 @@ def test_short_retreat_preserves_unverified_slide_until_clear(slide_rig, directi
         return _command("right", [.25, -.18 + direction * distance, .795])
 
     assert robot.move_both(**move(.015)).reached
-    # The test images carry no motion evidence. Moving out is permitted in
+    # The object stalled. Moving out is permitted in
     # several steps, but reversing after a partial departure is not a new trial.
     steps = [move(.010), move(0.), move(-.020)]
     assert robot.preview_routes([steps])["routes"][0]["predicted_reached"]
@@ -102,14 +108,17 @@ def _closed_contact(slide_rig, arm, direction, offset=.035):
 
 
 @pytest.mark.parametrize("arm,direction", [("left", -1), ("right", 1)])
-def test_inner_pull_needs_trial_and_follow_evidence(slide_rig, arm, direction):
+def test_inner_pull_trial_is_optional_and_stall_is_protected(slide_rig, arm, direction, monkeypatch):
     robot, scene = slide_rig
     move = _closed_contact(slide_rig, arm, direction)
-    _blocked(robot, scene, arm, move(.04), "short stroke")
+    preview = robot.preview_both(**move(.04))
+    assert preview["predicted_reached"] and "slide_advice" in preview
     route = robot.preview_routes([[move(.015), move(.030)]])["routes"][0]
-    assert not route["feasible"]
+    assert route["predicted_reached"] and route["slide_segments"] == [0, 1]
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="stalled", measured_xy=[0., 0.], yaw_deg=0.))
     assert robot.move_both(**move(.015)).reached
-    assert robot._ledger.records[-1].summary["slide"]["status"] == "uncertain"
+    assert robot._ledger.records[-1].summary["slide"]["status"] == "stalled"
     _blocked(robot, scene, arm, move(.030), "not verified")
     # Retrace the trial without crossing its origin or authorizing a retry.
     assert robot.move_both(**move(.008)).reached
@@ -127,8 +136,12 @@ def test_verified_inner_pull_can_continue(slide_rig, monkeypatch):
     for distance in (.015, .130):
         assert robot.move_both(**move(distance)).reached
         assert robot._ledger.records[-1].summary["slide"]["status"] == "followed"
-    # Retracing the full long stroke could now push through the opposite wall.
-    _blocked(robot, scene, "right", move(.015), "short stroke")
+    # Reversing the full stroke may contact the opposite wall. Classify it
+    # as a new stroke to sweep, not a withdrawal or a mandatory trial.
+    reverse = robot.preview_routes([[move(.015)]])["routes"][0]
+    assert reverse["slide_segments"] == [0] and "slide_advice" in reverse
+    robot.protect("wall", [.27, -.19, .798], [.02, .012, .04], margin=0)
+    _blocked(robot, scene, "right", move(.015), "wall")
 
 
 def test_closed_outer_edge_withdrawal_needs_no_trial(slide_rig):

@@ -104,8 +104,9 @@ Combine for the same milestone. Separate goals: move_both with
   `s=robo.preview_layouts(name, [edge_segment], shifts_xy=[(dx,dy)])`. Require
   `1 in s["passing_shift_indices"]` for that shift and preview_both for the hand.
   Once touching, use contact=dict(arm=arm, obstacle=name,
-  body="gripper", start=0). Test up to 20 mm level with path="line", fixed wrist
-  and robo.KEEP. Check motion.slide for travel and rotation before continuing.
+  body="gripper", start=0). Use level path="line", fixed wrist and robo.KEEP.
+  If unsure how it will move, consider a ~20 mm trial. Longer strokes are allowed.
+  When present, check motion.slide for travel and rotation.
 - Grasp with bilateral clearance. Final sized approach:
   grasp=dict(contacts=[p,q], width_mm=w, error_mm=e) with opposing world points.
   w covers the widest span along closure. e includes centring error per side.

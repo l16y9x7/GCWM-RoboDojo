@@ -271,34 +271,116 @@ def _locate_fit(robot, monkeypatch, **changes):
                         lambda text_prompt, **kw: dict(result, text_prompt=text_prompt))
 
 
-def test_slide_trial_must_be_observed_before_a_continuation(slide_rig, monkeypatch):
+def test_slide_continuation_keeps_predictions_local(slide_rig):
     robot, scene = slide_rig
     _setup(robot)
     trial, continuation = _segment(-.25), _segment(-.20)
-    assert "short stroke" in robot.preview_both(**continuation)["reason"]
-    combined = robot.preview_routes([[trial, continuation], [trial]])["routes"]
-    assert combined[0]["failed_segment"] == 1 and combined[1]["feasible"]
-    assert robot.move_to(**trial["right"], arm="right", contact=trial["contact"]).reached
     before = scene.step_count
-    robot.protect("other", [-.34, -.2, .79], [.025]*3)
-    for y in (-.231, -.246, -.230):
-        _panel(robot, y)
-        assert "not verified" in robot.preview_both(**continuation)["reason"]
-        assert robot.move_both(**continuation).steps_used == 0
-        blocked = robot.move_to(**continuation["right"], arm="right", contact=trial["contact"])
-        assert blocked.steps_used == 0
-        assert scene.step_count == before
-    _panel(robot, -.216)
-    # The exact expected centre alone is still just a prediction.
-    assert not robot.preview_both(**continuation)["predicted_reached"]
-    assert robot.move_both(**continuation).steps_used == 0
-    _locate_fit(robot, monkeypatch)
-    assert robot.locate("panel").views == 2
-    assert robot.preview_both(**continuation)["predicted_reached"]
+    strokes = robot._backend.toolkit._primitives._slides
+    direct = robot.preview_both(**continuation)
+    assert direct["predicted_reached"] and "Optional" in direct["slide_advice"]
+    assert "20 mm" in direct["slide_advice"]
+    combined = robot.preview_routes([[trial, continuation], [continuation, _segment(-.15)]])["routes"]
+    assert all(row["slide_segments"] == [0, 1] and row["predicted_reached"] for row in combined)
+    assert "slide_advice" not in combined[0]
+    assert combined[1]["slide_advice"] == direct["slide_advice"]
+    assert not strokes and scene.step_count == before
+    assert robot.move_to(**trial["right"], arm="right", contact=trial["contact"]).reached
+    assert not strokes["panel"].verified
+    assert "next" not in robot._ledger.records[-1].summary["slide"]
+    assert "slide_advice" not in robot.preview_both(**continuation)
     assert robot.move_both(**continuation).reached
-    # A fresh trial cannot borrow the preceding stroke's evidence.
-    _panel(robot, -.166)
-    assert robot.move_both(**_segment(-.18)).steps_used == 0
+    assert robot.move_both(**_segment(-.15)).reached
+    assert not strokes["panel"].verified
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.231)
+
+
+def test_followup_sweep_uses_projected_endpoint_but_never_commits_it(slide_rig):
+    robot, scene = slide_rig
+    _setup(robot)
+    # The obstacle lies beyond either individual shift, within their sum.
+    robot.protect("barrier", [.43, -.128, .785], [.02, .01, .04], margin=0)
+    first, second = _segment(-.21), _segment(-.16)
+    rows = robot.preview_routes([[first, second], [first]])["routes"]
+    assert rows[0]["failed_segment"] == 1 and "barrier" in rows[0]["reason"]
+    assert rows[1]["predicted_reached"]
+    assert robot.move_both(**first).reached
+    before = scene.step_count
+    assert "barrier" in robot.preview_both(**second)["reason"]
+    layout = robot.preview_layouts("panel", [first], shifts_xy=[[0, .05]])
+    assert layout["layouts"][0]["center_source"] == "projected_from_hand"
+    assert layout["layouts"][1]["sweep"]["blockers"] == ["barrier"]
+    plain = robot.preview_layouts("panel", [dict(left=first["left"], right=first["right"])],
+                                  shifts_xy=[[0, .05]])
+    assert plain["layouts"][0]["center"][1] == pytest.approx(-.231)
+    assert "center_source" not in plain["layouts"][0]
+    assert robot.move_both(**second).steps_used == 0
+    assert scene.step_count == before
+    robot.unprotect("barrier")
+    layout = robot.preview_layouts("panel", [first], shifts_xy=[[0, .05]])
+    assert 1 in layout["passing_shift_indices"]
+    assert layout["layouts"][1]["center"][1] == pytest.approx(-.126, abs=.002)
+    assert robot.move_both(**second).reached
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.231)
+
+
+@pytest.mark.parametrize("obstacle_y, clear", [(-.083, False), (-.031, True)])
+def test_unobserved_motion_then_multileg_preview_accumulates_each_shift_once(slide_rig, obstacle_y, clear):
+    robot, scene = slide_rig
+    _setup(robot)
+    robot.protect("barrier", [.43, obstacle_y, .785], [.02, .01, .04], margin=0)
+    assert robot.move_both(**_segment(-.21)).reached
+    before = scene.step_count
+    # Start at the predicted -.176 m. The two route endpoints place the
+    # panel near -.131 m and -.086 m, never -.031 m or the initial -.231 m.
+    first, second = _segment(-.165), _segment(-.120)
+    both, short = robot.preview_routes([[first, second], [first]])["routes"]
+    assert both["predicted_reached"] is clear and short["predicted_reached"]
+    if not clear:
+        assert both["failed_segment"] == 1 and "barrier" in both["reason"]
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.231)
+    assert scene.step_count == before
+
+
+def test_relative_follow_after_missing_track_does_not_invent_absolute_pose(slide_rig, monkeypatch):
+    robot, _ = slide_rig
+    _setup(robot)
+    assert robot.move_both(**_segment(-.22)).reached
+
+    def track(before, after, box, delta, **kwargs):
+        # The visual search starts near the predicted object, not its original box.
+        assert box["center"][1] == pytest.approx(-.186, abs=.002)
+        return dict(status="followed", measured_xy=delta, yaw_deg=1.)
+
+    monkeypatch.setattr(slide_guard, "observe_slide", track)
+    assert robot.move_both(**_segment(-.175)).reached
+    report = robot._ledger.records[-1].summary["slide"]
+    assert report["status"] == "followed" and report["travel_mm"][1] == pytest.approx(45., abs=2.)
+    assert "center" not in report and "next" not in report
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.231)
+    stroke = robot._backend.toolkit._primitives._slides["panel"]
+    assert not stroke.verified and stroke.pose.yaw_deg == 1.
+    _locate_fit(robot, monkeypatch, center_xyz=[.2, -.141, .785], long_axis_deg=1.)
+    robot.locate("panel")
+    assert stroke.verified
+    assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.141)
+
+
+@pytest.mark.parametrize("reply_lost", [True, False])
+def test_incomplete_slide_still_prevents_silent_retry(slide_rig, reply_lost):
+    robot, scene = slide_rig
+    _setup(robot)
+    assert robot.move_both(**_segment(-.25)).reached
+    prior = robot._backend.toolkit._primitives._slides["panel"]
+    prior.completed = False
+    if reply_lost:
+        # begin stores the requested delta before any feedback arrives.
+        prior.delta[1] = .050
+    before = scene.step_count
+    reason = robot.preview_both(**_segment(-.20))["reason"]
+    assert "incomplete or reply missing" in reason and "uncertain" not in reason
+    assert robot.move_both(**_segment(-.20)).steps_used == 0
+    assert before == scene.step_count
 
 
 @pytest.mark.parametrize("fields", [
@@ -316,8 +398,12 @@ def test_predicted_box_never_replaces_current_slide_evidence(slide_rig, monkeypa
     _locate_fit(robot, monkeypatch, **fields)
     robot.locate("panel")
     _panel(robot, -.216)
-    assert robot.move_both(**_segment(-.20)).steps_used == 0
-    assert scene.step_count == before
+    stroke = robot._backend.toolkit._primitives._slides["panel"]
+    assert not stroke.verified
+    contradicted = "center_xyz" in fields or "long_axis_deg" in fields
+    assert (stroke.status in ("drift", "stalled")) is contradicted
+    assert robot.move_both(**_segment(-.20)).reached is not contradicted
+    assert (scene.step_count == before) is contradicted
 
 
 def test_live_locate_reuses_center_without_a_second_protect(slide_rig, monkeypatch):
@@ -379,13 +465,16 @@ robo.protect('panel', [.2,-.216,.785], [.64,.04,.04], margin=0)
 b = slide(-.20)
 """})
     assert "False" in reply.result["stdout"]
-    assert reply.result["motion"]["blocked"]
-    assert scene.step_count - before == 1
+    assert not reply.result["motion"]["blocked"]
+    assert scene.step_count - before > 1
+    assert not robot._backend.toolkit._primitives._slides["panel"].verified
 
 
-def test_wait_preserves_slide_feedback(slide_rig, tmp_path):
+def test_wait_preserves_slide_feedback(slide_rig, tmp_path, monkeypatch):
     robot, _ = slide_rig
     _setup(robot)
+    monkeypatch.setattr(slide_guard, "observe_slide", lambda *a, **kw: dict(
+        status="stalled", measured_xy=[0., 0.], yaw_deg=0.))
     tools = ArmToolkit(robot, workspace=tmp_path / "work", feedback="pure", images="none")
     reply = tools.execute_tool("python", {"code": """
 a = robo.move_both(dict(hold=True), dict(xyz=[.2,-.25,.795], path='line'),
@@ -395,10 +484,10 @@ robo.wait(1)
     motion = reply.result["motion"]
     assert motion["action"] == "wait"
     assert motion["previous_slide"]["object"] == "panel"
-    assert motion["previous_slide"]["status"] == "uncertain"
+    assert motion["previous_slide"]["status"] == "stalled"
 
 
-@pytest.mark.parametrize("status", ["followed", "stalled", "drift"])
+@pytest.mark.parametrize("status", ["followed", "confirmed", "stalled", "drift", "contradicted"])
 def test_slide_uses_current_frames_and_reports_measured_travel(slide_rig, monkeypatch, status):
     robot, scene = slide_rig
     _setup(robot)
@@ -407,7 +496,7 @@ def test_slide_uses_current_frames_and_reports_measured_travel(slide_rig, monkey
     def observe(before, after, box, delta, *, states):
         observations.append((before[0, 0, 1], after[0, 0, 1]))
         assert delta == pytest.approx([0, .015], abs=.002)
-        return dict(status=status, measured_xy=[0, .014 if status == "followed" else 0], yaw_deg=0)
+        return dict(status=status, measured_xy=[0, .014 if status in ("followed", "confirmed") else 0], yaw_deg=0)
 
     monkeypatch.setattr(slide_guard, "observe_slide", observe)
     initial = scene.step_count
@@ -418,7 +507,7 @@ def test_slide_uses_current_frames_and_reports_measured_travel(slide_rig, monkey
     record = robot._ledger.records[-1]
     report = _motion_outcome(record, measurements=True)["slide"]
     assert report["status"] == status
-    if status == "followed":
+    if status in ("followed", "confirmed"):
         assert robot.scene()["obstacles"]["panel"]["center"][1] == pytest.approx(-.217)
         assert robot.preview_both(**_segment(-.20))["predicted_reached"]
     else:
@@ -429,5 +518,5 @@ def test_slide_uses_current_frames_and_reports_measured_travel(slide_rig, monkey
     approach = _segment(-.25)
     approach["contact"]["start"] = .4
     assert robot.move_both(**approach).reached
-    assert "short stroke" in robot.preview_both(**_segment(-.20))["reason"]
+    assert "slide_advice" in robot.preview_both(**_segment(-.20))
     assert robot.preview_both(**_segment(-.235))["predicted_reached"]

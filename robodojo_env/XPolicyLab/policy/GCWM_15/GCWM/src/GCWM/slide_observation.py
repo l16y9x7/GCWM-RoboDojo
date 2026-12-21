@@ -8,6 +8,15 @@ from . import views
 from .hosts import robodojo_sight as sight
 
 
+def slide_outcome(status):
+    """Translate the tracker's motion labels into the graph's evidence states."""
+    if status in ("followed", "confirmed"):
+        return "confirmed"
+    if status in ("drift", "stalled", "contradicted"):
+        return "contradicted"
+    return "uncertain"
+
+
 def _track(cv2, view, images, states, polygon, z):
     # Only track visible features of the original footprint. Do not count moving
     # fingers as evidence for an object that may have stayed on the table.
@@ -50,7 +59,7 @@ def matches_stroke(travel, shift):
 
 
 def observe_slide(before, after, box, delta_xy, *, states=None):
-    """Estimate displacement in world metres on the box top plane, or defer to remeasurement."""
+    """Estimate planar displacement in metres when the images support a reliable track."""
     uncertain = {"status": "uncertain"}
     try:
         import cv2

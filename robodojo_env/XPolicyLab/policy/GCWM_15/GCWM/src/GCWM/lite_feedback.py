@@ -154,13 +154,16 @@ def action_note(result, last, *, precision_arms=(), handoff_contact=None, handof
                 contact_required=giver in precision_arms,
                 inconclusive=stage == "close" and marker[3],
             )
-    if isinstance(motion.get("slide"), dict) and motion["slide"].get("status") != "confirmed":
-        slide = motion["slide"]
-        return dict(
-            object_state=slide.get("status", "unknown"),
-            frame_step=frame,
-            next=slide.get("next", "Check actual object travel."),
-        )
+    slide = motion.get("slide")
+    if isinstance(slide, dict):
+        from .slide_observation import slide_outcome
+
+        if slide_outcome(slide.get("status")) == "contradicted":
+            return dict(
+                object_state=slide["status"],
+                frame_step=frame,
+                next=slide.get("next", "Check actual object travel."),
+            )
     if motion.get("action") == "insert" and last.summary.get("seating_confirmed") is not True:
         return dict(
             frame_step=frame,

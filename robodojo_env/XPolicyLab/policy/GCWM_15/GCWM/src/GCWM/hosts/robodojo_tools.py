@@ -1723,15 +1723,22 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
         local_scene = scene
         if layout is not None:
             support, delta = layout["support"], layout["shifts_xy"][i]
-            local_scene, sweep = shifted_scene(scene, support, delta)
+            origin_scene = scene
+            prior = getattr(primitives, "_slides", {}).get(support)
+            if prior and prior.unanchored and not pickup and len(route) == 1:
+                origin_scene = slide_guard.layout_origin(
+                    scene, prior, route[0], state, _loads(primitives, scene, loaded_arms))
+            local_scene, sweep = shifted_scene(origin_scene, support, delta)
             box = local_scene["obstacles"][support]
             geometry.append(dict(shift_xy=delta, center=box["center"], sweep=sweep,
                                  head=head_resolution(box)))
+            if i == 0 and origin_scene is not scene:
+                geometry[-1]["center_source"] = "projected_from_hand"
         projected = _RouteProjection(primitives, state)
         if layout is not None:
             # A generic layout compares endpoint work poses. A Slide with a
             # named contact additionally translates the part from the real scene.
-            projected.slide_layout = (scene, dict(geometry[-1], support=support)
+            projected.slide_layout = (origin_scene, dict(geometry[-1], support=support)
                                       if not pickup and len(route) == 1 else None)
         summary = dict(feasible=True, predicted_reached=True, approximate=False, paired_targets=0)
         endpoints = []
@@ -1764,6 +1771,10 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 break
             if obstacle in projected._slides and projected._slides[obstacle] is not previous_slide:
                 summary.setdefault("slide_segments", []).append(index)
+                if "slide_advice" in result:
+                    summary.setdefault("slide_advice", result["slide_advice"])
+                if index + 1 < len(route):
+                    local_scene = projected._slides[obstacle].forecast(local_scene)
             if _slide_goal is not None:
                 arm = segment["contact"]["arm"]
                 endpoints.append((_joints(projected.state, arm), _opening(projected.state, arm)))
@@ -1783,6 +1794,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
                 slide_guard.checked_edge(route, endpoints, scene, measured_joints(primitives._last_obs), _slide_goal))
         if not summary["predicted_reached"]:
             summary.pop("pace_option", None)
+            summary.pop("slide_advice", None)
         results.append(summary)
     if layout is not None:
         return {"routes": results, "layout_geometry": geometry}
@@ -1920,6 +1932,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                       paired_targets=len(targets), **errors)
         if warnings:
             result["grasp_warnings"] = warnings
+        if stroke and stroke.advice and not misses:
+            result["slide_advice"] = stroke.advice
         if paces := {a: d["pace"] for a, d in details.items() if "pace" in d}:
             result["pace"] = paces
         if not (misses or warnings or handoff or contact or stroke) and len(acting) == 1:
@@ -1941,6 +1955,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         elif not misses:
             projection.advance(targets[-1], grips, acting)
             if stroke:
+                stroke.projected = True
                 projection._slides[stroke.name] = stroke
             elif contact:
                 slide_guard.clear_departed(projection, scene, contact, targets[-1], planned_spans)

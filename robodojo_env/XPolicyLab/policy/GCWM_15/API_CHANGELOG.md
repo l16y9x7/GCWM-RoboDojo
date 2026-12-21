@@ -98,6 +98,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-21 · v126**　无跟随证据时使旧位置和上一段跟随结论失效，不生成新的失败、风险或复测通知。确认本段跟随也不推算缺失的绝对坐标。见 [`test_unobserved_slide_retires_previous_success_without_inventing_a_failure`](GCWM/tests/test_lite_placement.py)。
 - **2026-12-20 · Lite v126**　持物期间保留试提的远端滞后观测及来源步号，结束抓持后不沿用。该信息只影响可选调速建议。见 [`test_trial_lag_is_visible_after_another_action_and_never_pauses`](GCWM/tests/test_lift_flow.py)。
 
 - **2026-12-19 · Lite v126**　旧卡片只保留完成结论，后续轮廓矛盾容易丢失。图谱在 `goal/M*` 分开保存完成来源、数值支持和时刻明确的轮廓估计。仅匹配唯一的物体对和间距要求，重复警告合并，旧快照不变。见 [`test_later_outline_warning_survives_plan_sync_and_compression_without_mutating_old_claim`](GCWM/tests/test_completion_memory.py)、[`test_no_association_by_proximity_or_repeated_limits`](GCWM/tests/test_completion_memory.py)。
@@ -418,6 +419,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
 
+- **2026-12-21 · v126**　替代旧的强制复测。贴边推拉完成后无可用跟踪时可继续，仍核对沿途扫掠、实测异常和未完成动作。见 [`test_incomplete_slide_still_prevents_silent_retry`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-20 · Lite v126 · 回包消歧**　与双臂共用动作反馈。试提异常时提示先检查物体两端，依赖检查结果的动作可在 Python 里按 `ready` 分支。见 [`test_reached_is_independent_of_object_outcome`](GCWM/tests/test_lite_decision_feedback.py)。
 
 - **2026-12-20 · Lite v126**　保留所有数值速度。可选 `speed='auto'` 按接触、负载、姿态与近桌净空确定插值密度，原碰撞与到位判断不变。见 [`test_numeric_slow_motion_is_not_replaced`](GCWM/tests/test_motion_pace.py)。
@@ -468,7 +470,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **v115 · 2026-12-13** 受保护路径以前把闭爪经验估宽也用于实测关节。现在有明确关节反馈时，按读数与目标覆盖的整个行程计算指段外边界。无法确认反馈约定时保留保守范围。指垫可按实测平面复核，单点深度规则保留。[`test_measured_joints_resolve_clearance_but_unmarked_or_unknown_sources_do_not`](GCWM/tests/test_hand_envelope.py)、[`test_first_collision_identifies_local_hand_section_and_world_pose`](GCWM/tests/test_hand_envelope.py)。
 - **回归约束** 预接近至闭爪不擅自翻腕，预检通过后仍须满足实测容差。[`test_bottle_pick_preserves_roll_from_pregrasp_to_closure`](GCWM/tests/test_robodojo_motion.py)、[`test_measured_arrival_respects_strict_angle_after_passing_preflight`](GCWM/tests/test_robodojo_motion.py)。 [`test_missing_entry_geometry_stops_both_arms_before_motion`](GCWM/tests/test_robodojo_colour.py)、[`test_small_grasp_and_checked_free_waypoint_work_without_relaxing_final_entry`](GCWM/tests/test_robodojo_colour.py)。
 
-- **v119 · Slide** 单臂移动也要检查物体路径和上一次试移结果，不能通过切换接口跳过复测。[`test_slide_trial_must_be_observed_before_a_continuation`](GCWM/tests/test_slide_motion.py)。
+- **v119 · Slide** 单臂移动也要检查物体路径和上一次试移结果，不能通过切换接口跳过复测。[`test_slide_continuation_keeps_predictions_local`](GCWM/tests/test_slide_motion.py)。
 
 - **v119 追加修复**　全开时重复 `OPEN` 与保持开度采用相同检查。按受力指相对接触面的沿程变化判断撤手，内侧指横穿薄条须拦截，沿原路分段退开仍可执行。[`test_repeat_open_and_small_height_change_cannot_hide_a_slide`](GCWM/tests/test_slide_contact.py)、[`test_inside_finger_cannot_cross_a_narrow_part_as_a_retreat`](GCWM/tests/test_slide_contact.py)、[`test_short_retreat_preserves_unverified_slide_until_clear`](GCWM/tests/test_slide_contact.py)。
 
@@ -478,6 +480,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
 
+- **2026-12-21 · v126**　替代内壁试移硬限制。20 mm 仅作首推建议。`followed` 和 `confirmed` 均表示跟随，实测停滞或偏转仍需处理。见 [`test_inner_pull_trial_is_optional_and_stall_is_protected`](GCWM/tests/test_slide_contact.py)。
 - **2026-12-20 · Lite v126 · 决策反馈**　原有到位结果与物体跟随证据分开。试提单独记录未检查、证据不足、运动一致或疑似滞后。夹距改变仍按既有规则报告。见 [`test_follow_is_distinct_from_grip_and_motion`](GCWM/tests/test_lite_grip_feedback.py)。
 
 - **2026-12-20 · Lite v126 · 回包消歧**　到位字段仍仅描述机械臂。夹距变化、物体远端滞后或推拉未确认时，优先展示物体状态和复核建议。原停顿与动作权限保持不变。见 [`test_reached_is_independent_of_object_outcome`](GCWM/tests/test_lite_decision_feedback.py)。
@@ -497,7 +500,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 - **2026-12-17 · v125 修复**　两侧均可用 `entry_gap_mm`。`tcp_reached` 仅汇总有 Move 回包的手，无位姿回包返回 None。夹爪、物体结果与整段执行状态仍分开读。见 [`test_arm_arrival_is_separate_from_gripper_and_object_outcomes`](GCWM/tests/test_v125_decision_contract.py)。
 
-- **2026-12-16 · v125**　内壁外拉试移后需要跟随证据。可沿原路径短退，不能越过入口或穿过对面。Lite 同步跟踪另一手的持物异常与本手的释放变化。见 [`test_inner_pull_needs_trial_and_follow_evidence`](GCWM/tests/test_slide_contact.py)。
+- **2026-12-16 · v125**（v126 已调整）　内壁外拉试移后需要跟随证据。可沿原路径短退，不能越过入口或穿过对面。Lite 同步跟踪另一手的持物异常与本手的释放变化。见 [`test_inner_pull_trial_is_optional_and_stall_is_protected`](GCWM/tests/test_slide_contact.py)。
 
 - **2026-12-16 · Lite v124 提示**　同轮串联时每段都用本次实际结果 `r.reached and not (r.blocked or r.truncated)`。允许正常到位后继续。部分到位、受阻或截断均停止，报告实际进展。接触前或出现滑移、需要新图时结束连续动作。见 [`test_lite_conditional_moves_use_actual_feedback`](GCWM/tests/test_lite_prompt.py)。
 
@@ -759,6 +762,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-21 · Lite v126**　固定提示与试推建议同步。接触响应不明确时可先试推约 20 mm，允许更长行程。有跟踪结果时查看位移和转角。见 [`test_slide_trial_is_optional_in_the_delivered_guide`](GCWM/tests/test_lite_prompt.py)。
+- **2026-12-21 · v126**　长距离新接触可行时用 `slide_advice` 提供可选试移建议。继续检查实际接触、手腕、碰撞与到位。见 [`test_slide_continuation_keeps_predictions_local`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-20 · Lite v126 · 决策反馈**　同一端点单手抓持存疑时，可为独立的另一手单独预检。候选失效、共同载荷或证据不足时不拆分。见 [`test_stationary_option_does_not_guess_a_safe_load_split`](GCWM/tests/test_lite_transport_options.py)。
 
 - **2026-12-20 · Lite v126**　Lite 在单臂慢速路线通过后，可返回 `pace_option`。仅在较快轨迹复查通过后提示该段预计目标数，失败时保留原预检。见 [`test_advice_dropped_if_faster_sweep_fails`](GCWM/tests/test_motion_pace.py)。
@@ -835,6 +840,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_routes(candidates: list) -> dict`
 
+- **2026-12-21 · v126**　多段推拉只在候选内更新预计包围盒，逐段检查扫掠。后续动作不依赖尚未取得的视觉证据。见 [`test_followup_sweep_uses_projected_endpoint_but_never_commits_it`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-20 · Lite v126 · 决策反馈**　同一端点的独立动作可在工具返回时附加 stationary_option。场景改变、预检额度耗尽或已运动时不继续试算。见 [`test_no_stale_preview_or_change_to_failed_plan`](GCWM/tests/test_lite_transport_options.py)。
 
 - **2026-12-20 · Lite v126**　原先只报告各段执行目标数。整条路线可行时可选报最值得提速的一段，后段受阻不推荐前段加速。见 [`test_no_faster_segment_suggested_when_a_later_stage_fails`](GCWM/tests/test_motion_pace.py)。
@@ -894,7 +900,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **v115 · 2026-12-13** 双臂预检和分段路线共用同一诊断。若指段受阻且存在相对边界，最多增加一次侧向对中的本段预检。只在维持原夹距、接触点和其他约束后通过的情况下返回 `collision.entry.centered_xyz`（世界米）。原候选仍为失败，须重验修改后的完整路线。 [`test_centering_suggestion_passes_recheck_without_changing_contacts`](GCWM/tests/test_entry_clearance.py)。 [`test_no_centering_suggestion_when_other_checks_fail`](GCWM/tests/test_entry_clearance.py)。
 - **回归约束** 一个候选提前失败不影响其他候选，张爪扫掠须从上一段预测开度继续。[`test_route_stops_at_first_precision_miss_and_checks_other_candidates`](GCWM/tests/test_scene_motion.py)、[`test_route_preview_chains_pose_and_jaw_sweep_from_one_observation`](GCWM/tests/test_scene_motion.py)。 [`test_unusable_or_stale_route_cannot_authorize_preshape`](GCWM/tests/test_robodojo_colour.py)、[`test_small_grasp_and_checked_free_waypoint_work_without_relaxing_final_entry`](GCWM/tests/test_robodojo_colour.py)。
 
-- **v119 · Slide** 候选内的试移不会凭预测到位获得续推许可，其他候选和实际状态不变。[`test_slide_trial_must_be_observed_before_a_continuation`](GCWM/tests/test_slide_motion.py)。
+- **v119 · Slide** 候选内的试移不会凭预测到位获得续推许可，其他候选和实际状态不变。[`test_slide_continuation_keeps_predictions_local`](GCWM/tests/test_slide_motion.py)。
 
 <a id="robo-preview_layouts"></a>
 
@@ -902,6 +908,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_layouts(support: str, route: list, shifts_xy=None, *, last_n: int = 1, arm: str | None = None, pickup: dict | None = None) -> dict`
 
+- **2026-12-21 · v126**　同一手贴边续推时，布局预检沿用动作预检的起始位置。上段无跟踪且登记中心未变时，按手部位移估算起点，在布局 0 标为 `center_source=projected_from_hand`。普通布局仍使用登记中心。见 [`test_followup_sweep_uses_projected_endpoint_but_never_commits_it`](GCWM/tests/test_slide_motion.py)、[`test_slide_sweep_agrees_in_layout_preview_and_dispatch`](GCWM/tests/test_slide_motion.py)。
 - **2026-12-18 · Lite v125 提示**　末段双手都有位置目标时，明确指定随底座移动的手，支持只平移其中一侧。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-17 · v125 修复**　`passing_indices` 保留原位下标 0。新增 `baseline_feasible`、`passing_shift_indices` 和 `any_shift_feasible`，位移沿用原下标，从 1 开始。另支持 `pickup.held_span_mm`。见 [`test_only_baseline_passes_without_a_feasible_shift`](GCWM/tests/test_v125_outcome_fields.py)、[`test_shift_indices_keep_original_positions_and_require_both_checks`](GCWM/tests/test_v125_outcome_fields.py)。
@@ -915,7 +922,7 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 - **v119 · Slide** 单段贴边推拉的 `sweep` 计入对侧机械臂和载荷。只有原位通过时，明确说明平移不可行。普通布局比较保留原语义。[`test_slide_only_allows_contact_with_the_chosen_object`](GCWM/tests/test_slide_motion.py)。
 
-- **v119 追加修复**　贴边布局还会检查工作臂自身。移动物体扫掠和继续移动的测量依据分别判断，应选择通过的非零位移索引。[`test_slide_cannot_cross_own_base_even_with_clear_endpoints`](GCWM/tests/test_slide_geometry.py)、[`test_slide_trial_must_be_observed_before_a_continuation`](GCWM/tests/test_slide_motion.py)。
+- **v119 追加修复**（v126 已调整）　贴边布局还会检查工作臂自身。移动物体扫掠和继续移动的测量依据分别判断，应选择通过的非零位移索引。[`test_slide_cannot_cross_own_base_even_with_clear_endpoints`](GCWM/tests/test_slide_geometry.py)、[`test_slide_continuation_keeps_predictions_local`](GCWM/tests/test_slide_motion.py)。
 
 <a id="robo-preview_focus"></a>
 
@@ -1672,6 +1679,7 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `python(code: string, image_return?: all|final|none)`
 
+- **2026-12-21 · v126**　默认回包省略没有实测值的推拉与试提占位信息。保留原始 Python 返回、轨迹数、恢复提示和实际异常。见 [`test_empty_tracks_do_not_hide_other_evidence_or_interrupted_motion`](GCWM/tests/test_lite_decision_feedback.py)。
 - **2026-12-21 · Lite v126**　输入缺失、非字符串、空白分别提示 `python_input_error`，不创建虚假单元，赋值等无输出操作仍然生效。重复源码仅引用同窗口可见的完整内容。长历史回查只在成功交付且位于请求末尾时索引可还原代码，重试、混合结果、归档原文和其他已缓存消息不变。见 [回查和输入测试](GCWM/tests/test_lite_recall_display.py)。
 
 - **2026-12-20 · Lite v126 · 决策反馈**　已归档的长历史回查按轮次识别代码及结果，列出相邻暂停与后续动作到位的出处。原记录仍可查询，历史像素和接触授权不复用。见 [`test_retry_pointers_preserve_method_without_asserting_support`](GCWM/tests/test_lite_history.py)。

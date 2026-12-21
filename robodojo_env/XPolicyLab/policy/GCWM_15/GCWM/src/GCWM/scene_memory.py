@@ -1933,6 +1933,8 @@ class SceneMemory:
             risks.append((mid, "handoff", subject))
         slide = s.get("slide") or {}
         if slide.get("object"):
+            from .slide_observation import slide_outcome
+
             name = slide["object"]
             self._disturb(name, changes)
             oid = (
@@ -1942,11 +1944,16 @@ class SceneMemory:
             )
             self._invalidate(oid, changes, "slide")
             self._handled_object(mid, oid)
-            status = {"followed": "confirmed", "drift": "contradicted",
-                      "stalled": "contradicted"}.get(slide.get("status"), "uncertain")
-            self._outcome(changes, oid, "slide_followed", dict(status=status, reason=slide.get("status")),
-                          next="Check motion and upright support before continuing the stroke.")
-            if slide.get("status") == "followed" and _vec(slide.get("center")):
+            status = slide_outcome(slide.get("status"))
+            # No track invalidates the old pose without establishing a failure.
+            if status == "contradicted":
+                self._outcome(changes, oid, "slide_followed",
+                              dict(status=status, reason=slide["status"]),
+                              next=slide.get("next") or "Check actual object travel.")
+                risks.append((mid, "slide " + slide["status"], oid))
+            elif status == "confirmed":
+                self._outcome(changes, oid, "slide_followed", dict(status=status))
+            if status == "confirmed" and _vec(slide.get("center")):
                 if self.catalog is None or self.lookup(name) == oid:
                     changes["position/" + oid] = dict(
                         entity=oid,
@@ -1960,8 +1967,6 @@ class SceneMemory:
                     )
                     self.boxes[name] = box
                     changes["proxy/" + name] = dict(entity=oid, status="observed_motion", **box)
-            else:
-                risks.append((mid, "slide not confirmed", oid))
         event = self._write(
             record.tool,
             changes,

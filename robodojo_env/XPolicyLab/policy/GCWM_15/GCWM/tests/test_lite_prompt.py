@@ -37,6 +37,15 @@ def test_lite_only_changes_guide_and_keeps_live_signatures():
     assert len(prefixes) == 1
 
 
+def test_slide_trial_is_optional_in_the_delivered_guide():
+    guide, _ = build_prompt_parts(TaskCard("rgb", "sample", 0, "", []), lite_mode=True)
+    slide = guide.split("- Slide on support.", 1)[1].split("- Grasp", 1)[0]
+    assert "consider a ~20 mm trial" in slide and "Longer strokes are allowed" in slide
+    assert "up to 20 mm" not in slide
+    assert "When present, check motion.slide" in slide
+    assert "passing_shift_indices" in slide and "preview_both" in slide
+
+
 def test_lite_comments_match_every_live_method_and_property():
     cls = get_adapter("robodojo_xpl_rgb").robot_cls
     signatures = _signatures(cls, "robo", compact=True, include_on_demand=True)

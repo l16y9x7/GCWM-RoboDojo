@@ -185,9 +185,39 @@ def _project(row, notices, warnings):
     return row
 
 
+def _motion_display(motion):
+    """Suppress empty tracker reports, keeping the motion outcome and any recovery."""
+    shown = motion.copy()
+    for key in ("slide", "previous_slide"):
+        track = motion.get(key)
+        if (isinstance(track, dict) and track.get("status") == "uncertain"
+                and track.keys() <= {"object", "status", "step", "next"}):
+            if track.get("next"):
+                shown[key] = {k: v for k, v in track.items() if k != "status"}
+            else:
+                del shown[key]
+    if isinstance(motion.get("earlier_issues"), list):
+        shown["earlier_issues"] = [_motion_display(row) if isinstance(row, dict) else row
+                                   for row in motion["earlier_issues"]]
+    return shown
+
+
 def compact_feedback(payload):
     """Return a display copy, never change the ledger's original feedback."""
     result = dict(payload)
+    if isinstance(payload.get("motion"), dict):
+        result["motion"] = _motion_display(payload["motion"])
+    if isinstance(payload.get("lift_follow"), dict):
+        tracks = {
+            side: track for side, track in payload["lift_follow"].items()
+            if not (isinstance(track, dict)
+                    and track.get("status") in ("not_checked", "insufficient_evidence")
+                    and track.keys() <= {"status", "camera", "close_step", "lift_step"})
+        }
+        if tracks:
+            result["lift_follow"] = tracks
+        else:
+            del result["lift_follow"]
     if isinstance(payload.get("preview_history"), list):
         result["preview_history"] = [project_history(row) for row in payload["preview_history"]]
     if isinstance(payload.get("milestone_notices"), list):

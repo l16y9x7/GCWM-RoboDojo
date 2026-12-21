@@ -11,10 +11,12 @@ from GCWM.hosts.robodojo_cell import Cell
 from GCWM.placement import check_spacing
 from GCWM.play import play_episode
 
+from . import test_flat_release
 from .test_distance_review import gap
-from .test_flat_release import placement  # noqa: F401
 from .test_lite_review import _actor, _only_actor
 from .test_scene_play import _Loopback
+
+placement = test_flat_release.placement
 
 TASK = "Place the rod and tube beside the base with 1.5-5.5 cm edge gaps. Cap behind it with a 2-6 cm edge gap."
 ITEM = dict(id=2, target="Tube centered right of base", refs=["O1", "O2"], status="active")
@@ -284,6 +286,28 @@ def test_motion_expires_only_the_affected_seat_hint_in_the_same_cell():
     assert "outcome/O1/seated" in mem.read("O1", before)["facts"]
 
 
+@pytest.mark.parametrize("status", ["followed", "confirmed"])
+def test_unobserved_slide_retires_previous_success_without_inventing_a_failure(status):
+    ledger = _ledger()
+    mem = ledger.memory
+    key = "outcome/O1/slide_followed"
+    for step, report in enumerate([dict(status=status, center=[0.1, 0.2, 0.3]),
+                                   dict(status="uncertain")], start=1):
+        r = ledger.open("move_both", {}, stateful=True)
+        r.ok, r.env_steps = True, 1
+        r.summary = dict(step=step, reached=True, slide=dict(report, object="tube"))
+        ledger.commit(r)
+        if step == 1:
+            assert mem._facts[key]["status"] == "confirmed"
+            assert mem._facts["position/O1"]["center"] == report["center"]
+            snapshot = mem.version
+        assert "slide_followed" not in str(mem.notice())
+        assert "O1" not in mem._object_risks
+    assert key not in mem._facts
+    assert mem._facts["position/O1"]["status"] == "needs_review"
+    assert mem.read("O1", snapshot)["facts"][key]["status"] == "confirmed"
+
+
 def test_slide_and_seat_results_have_separate_scopes():
     ledger = _ledger()
     mem = ledger.memory
@@ -292,6 +316,8 @@ def test_slide_and_seat_results_have_separate_scopes():
     r.summary = dict(step=1, slide=dict(object="tube", status="drift"))
     ledger.commit(r)
     assert mem._facts["outcome/O1/slide_followed"]["status"] == "contradicted"
+    assert "drift" in str(mem.notice())
+    assert "drift" in mem._object_risks["O1"]["reason"]
     mem._start_grasp({}, "left", "O2", 2, True, .4)
     r = ledger.open("contact_check", dict(arm="left"), stateful=False)
     r.summary = dict(arm="left", purpose="release", step=1, status="ready",

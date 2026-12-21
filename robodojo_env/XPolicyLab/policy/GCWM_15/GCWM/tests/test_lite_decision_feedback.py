@@ -91,13 +91,53 @@ def test_reached_is_independent_of_object_outcome(issue):
     if issue == "lag":
         d["lift_observation"] = {"right": {"lag_px": 6, "lift_step": 3}}
     if issue == "slide":
-        motion["slide"] = {"status": "uncertain"}
+        motion["slide"] = {"status": "drift"}
     if issue == "insert":
         motion["action"] = "insert"
     note = action_note(d, last)
     assert (
         note["frame_step"] == 3 and note["next"] and motion["reached"] and "motion_pause" not in d
     )
+
+
+@pytest.mark.parametrize("status", ["followed", "confirmed", "uncertain"])
+def test_slide_success_or_missing_evidence_never_requests_recovery(status):
+    slide = dict(status=status, object="part")
+    if status != "uncertain":
+        slide.update(travel_mm=[18, 1], yaw_deg=0)
+    payload = dict(motion=dict(step=3, reached=True, slide=slide))
+    raw = deepcopy(payload)
+    assert action_note(payload, NS(kwargs={}, summary={})) is None
+    wire = json.loads(_tool_result_text(ArmResult(payload), lite=True))
+    assert wire["motion"]["reached"]
+    if status == "uncertain":
+        assert "slide" not in wire["motion"]
+    else:
+        assert wire["motion"]["slide"] == slide
+    assert payload == raw
+
+
+def test_empty_tracks_do_not_hide_other_evidence_or_interrupted_motion():
+    empty = dict(status="uncertain", object="part")
+    partial = dict(empty, next="Recover contact.")
+    track = dict(status="insufficient_evidence", close_step=1, lift_step=2, camera="cam_head")
+    payload = dict(
+        lift_follow=dict(left=track, right=dict(track, near_tracks=0, far_tracks=2)),
+        motion=dict(step=6, reached=True, previous_slide=dict(empty, step=4),
+                    slide=dict(empty, travel_mm=[0, 0]),
+                    earlier_issues=[dict(step=2, reached=False, blocked=True, slide=partial)]),
+    )
+    raw = deepcopy(payload)
+    wire = json.loads(_tool_result_text(ArmResult(payload), lite=True))
+    assert wire["lift_follow"] == {"right": payload["lift_follow"]["right"]}
+    assert "previous_slide" not in wire["motion"]
+    assert wire["motion"]["slide"] == payload["motion"]["slide"]
+    stopped = wire["motion"]["earlier_issues"][0]
+    assert stopped["blocked"] and not stopped["reached"]
+    assert stopped["slide"] == dict(object="part", next=partial["next"])
+    assert payload == raw
+    payload["lift_follow"] = {"right": dict(track, status="not_checked")}
+    assert "lift_follow" not in json.loads(_tool_result_text(ArmResult(payload), lite=True))
 
 
 def test_old_lift_does_not_label_later_motion_or_release_as_slipping():
