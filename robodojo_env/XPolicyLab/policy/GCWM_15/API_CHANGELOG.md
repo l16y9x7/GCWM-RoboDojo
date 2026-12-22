@@ -98,6 +98,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-22 · Lite v127**　`pick_history` 返回同一物体最近四次有明确意图的抓取。按手和抓持周期关联入位、闭爪、试提跟随及掉件证据，历史快照保留当时的判断。见 [`test_untagged_closure_uses_intent_for_history_only`](GCWM/tests/test_pick_memory.py)。
+
 - **2026-12-22 · Lite v127 Bug 修复**　落位意图仅记录到位预检通过的方案。单次失败的重试线索与已选择方案分开，目标变化后失效。见 [`test_standalone_retry_survives_failed_sweep_until_goal_changes`](GCWM/tests/test_transport_intent.py)。
 
 - **2026-12-21 · v126**　无跟随证据时使旧位置和上一段跟随结论失效，不生成新的失败、风险或复测通知。确认本段跟随也不推算缺失的绝对坐标。见 [`test_unobserved_slide_retires_previous_success_without_inventing_a_failure`](GCWM/tests/test_lite_placement.py)。
@@ -144,6 +146,15 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 有操作记录时，`operations` 按时间顺序返回截至该快照的最近六条记录。零步拒绝保留记录，释放进度不变。无异常且经实测确认撤离的手可结束 `releasing`，记为 `withdrawn`。只有实测全开才记为 `fully_open`。见 [`test_refusal_has_history_but_does_not_change_progress`](GCWM/tests/test_scene_graph.py)、[`test_dispute_wins_over_release_progress`](GCWM/tests/test_scene_graph.py)、[`test_verified_exit_and_final_open_belong_to_the_same_graph_object`](GCWM/tests/test_release_cleanup.py)。
 
 **回归约束**　新证据不能改写旧决策。别名只用于关系和冲突归属，历史读取与当前证据分开记录。见 [`test_snapshots_and_decisions_are_causal`](GCWM/tests/test_scene_memory.py) 和 [`test_explicit_proxy_and_custom_fit_are_advisory`](GCWM/tests/test_scene_memory.py)。
+
+<a id="robo-preview_pick"></a>
+
+### `robo.preview_pick`
+
+`robo.preview_pick(name: str, arm: str, *, grasp_part: str, approaching_direction: str, closing_axis: str = 'across', center_xyz=None, width_mm=None, axis_deg=None, error_mm=None) -> dict`
+
+- **2026-12-22 · Lite v127**　用局部夹取点、沿闭合线的宽度、接近侧和部位长轴生成预接近与直线入位两段候选。按指定闭合线比较等价腕姿和小角度倾斜，复用现有路径预检。根据手指外形计算桌面余量并标注仅指尖可及的方案。模型可将 `candidates[i]` 作为搬运预检的 `approach`，也可以自行选择动作。
+- **回归约束**　预检不运动、不登记抓持，不用整物尺寸替代指定局部，不解除其他障碍。见 [`test_pick_returns_replayable_entry_and_remembers_only_actual_closure`](GCWM/tests/test_preview_pick.py)、[`test_named_part_does_not_inherit_whole_object_or_protection`](GCWM/tests/test_preview_pick.py)、[`test_preview_pick_keeps_other_obstacles_and_motion_authority`](GCWM/tests/test_preview_pick.py)。
 
 <a id="robo-preview_grasps"></a>
 
@@ -438,7 +449,9 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.move_to`
 
-`robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+`robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None, pick: dict | None = None) -> Move`
+
+- **2026-12-22 · Lite v127**　`move_to` 和 `move_both` 单侧入位可附带 `pick`，记录目标、部位、接近方向和闭合线。只用于跟踪尝试，不改变几何、接触证据或闭爪权限。见 [`test_failed_or_unknown_entry_cannot_label_a_later_close`](GCWM/tests/test_pick_memory.py)。
 
 - **2026-12-22 · Lite v127**　单臂持物直线进给或明确载荷接触后，有相邻图像支持时给出末端滞后提示。对侧静止载荷可维持起点已有的支撑接触。见 [`test_contact_move_carries_tip_lag_without_changing_permissions`](GCWM/tests/test_fit_feedback.py)。
 
@@ -649,6 +662,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.grasp_check`
 
 `robo.grasp_check(arm, *, step=None, camera=None, pads=None, depth=None, aligned=None, cancel=False, grasp=None) -> dict`
+
+- **2026-12-22 · Lite v127 Bug 修复**　实测夹距塌缩后重新定宽入位时，读取新端点的指垫证据。原位部分松爪仍保留旧抓持周期。见 [`test_new_sized_pick_uses_current_pad_report_after_collapse`](GCWM/tests/test_pick_reentry.py)。
 
 - **2026-12-22 · Lite v126**　取消抓取质量对入位和闭爪的强制授权。宽度、深度、对中和标注有疑问时返回 `grasp_warnings`，`ready` 只描述复核结果。取消、未做或未通过复核均可尝试。单臂、双臂、分段和搬运预检继续核对实际开合扫掠、碰撞与关节限位。见 [`test_lite_close_requires_consistent_geometry`](GCWM/tests/test_lite_motion.py)、[`test_lite_distinguishes_geometry_from_grasp_and_stationary_commands`](GCWM/tests/test_lite_prompt.py)。
 
@@ -1450,6 +1465,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.measure`
 
 `robo.measure(pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict`
+
+- **2026-12-22 · Lite v127**　`record=(obj,grasp_part)` 明确选定两条对边时，保留当前多视角实测共同可见段的中间截面，供 `preview_pick` 复用。单平面假设、冲突、复测失败或运动后均不自动提供抓点。见 [`test_pick_reuses_only_current_selected_stereo_edges`](GCWM/tests/test_preview_pick.py)。
 
 - **2026-12-22 · Lite v127**　单个选定方案实测为 `measured` 后，已发过的检测图可在原有压缩点优先回收。备选比较、有条件估计和不确定测量不触发优先回收，后续重新索图仍返回原编号。见 [`test_only_explicit_stereo_measurements_mark_detector_images_captured`](GCWM/tests/test_vision_api.py)、[`test_measured_picker_retires_at_existing_cuts_only`](GCWM/tests/test_lite_image_reuse.py)。
 

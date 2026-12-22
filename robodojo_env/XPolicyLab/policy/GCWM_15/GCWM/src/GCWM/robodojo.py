@@ -438,7 +438,7 @@ def _move_tolerances(
 
 
 def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
-               speed=1.0, opening=None, entry_gap_mm=None, gap_mm=None, grasp=None,
+               speed=1.0, opening=None, entry_gap_mm=None, gap_mm=None, grasp=None, pick=None,
                position_tol_mm=MOVE_TOL_MM, angle_tol_deg=MOVE_TOL_DEG, _lite=False) -> dict:
     if path not in ("auto", "line", "joint"):
         raise ValueError(f"path must be 'auto', 'line' or 'joint', got {path!r}")
@@ -450,6 +450,10 @@ def _move_args(xyz, gripper=0, pitch=None, yaw=None, roll=None, path="auto", *,
         if spec["gripper"] == 1 and not _lite:
             raise ValueError("Enter with the jaws open. Check the grasp before closing in place.")
         spec["grasp"] = normalize_grasp(grasp)
+    if pick is not None:
+        from .pick_planning import normalize_pick
+
+        spec["pick"] = normalize_pick(pick)
     # Only ordinary moves have phase-aware timing. Insert keeps its own
     # numeric speed and contact corridor.
     if not (isinstance(speed, str) and speed == "auto"):
@@ -1077,6 +1081,7 @@ class RobodojoRobot(RobotBase):
         position_tol_mm: float = MOVE_TOL_MM,
         angle_tol_deg: float = MOVE_TOL_DEG,
         grasp: dict | None = None,
+        pick: dict | None = None,
     ) -> Move:
         """Move one arm's grasp point to a world position, with an orientation.
 
@@ -1111,6 +1116,8 @@ class RobodojoRobot(RobotBase):
             contact: one intentional contact pair for this path. See scene().
             grasp: on final entry, two opposing load-bearing contacts in world metres,
                 upper width and position uncertainty. See grasp_check.
+            pick: optional final-entry intent from preview_pick. Records the chosen
+                part and directions without changing motion or certifying contact.
             position_tol_mm / angle_tol_deg: positive arrival limits, at most
                 10 mm and 5 degrees (the defaults). Tighten for precise contact.
         Returns:
@@ -1123,7 +1130,8 @@ class RobodojoRobot(RobotBase):
         kwargs = dict(arm=arm, **_move_args(
             xyz, gripper, pitch, yaw, roll, path, speed=speed, opening=opening,
             entry_gap_mm=entry_gap_mm, gap_mm=gap_mm,
-            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg, grasp=grasp, _lite=self._lite_mode,
+            position_tol_mm=position_tol_mm, angle_tol_deg=angle_tol_deg,
+            grasp=grasp, pick=pick, _lite=self._lite_mode,
         ))
         if contact is not None:
             kwargs["contact"] = contact

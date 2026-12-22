@@ -187,7 +187,8 @@ class VisionCandidates:
                 result["cameras"].append(camera)
                 selections.append((views[camera], left, right))
             selected.update(k for pair in group for k in pair)
-            result.update(measure_features(selections, plane=plane, pixel_error_px=pixel_error_px))
+            result.update(measure_features(selections, plane=plane, pixel_error_px=pixel_error_px,
+                                           save_section=record is not None))
             if (len(group) == 1 and plane is not None and getattr(robot, "_lite_mode", False)
                     and all(item["kind"] == "contour" for item in selections[0][1:])):
                 from .outline_vision import on_common_plane
@@ -211,11 +212,14 @@ class VisionCandidates:
         if record is not None and out["status"] in {"measured", "conditional"}:
             source = {k: by_id[k][1] for k in sorted(selected)}
             evidence = dict(out, features=source, pixel_error_px=float(pixel_error_px))
+            out.pop("section_xyz", None)  # Stored once, with the selected measurement.
             if plane is not None:
                 evidence["plane"] = {
                     k: np.asarray(plane[k], float).tolist() for k in ("point", "normal")
                 }
             out["record"] = robot._ledger.memory.record_feature(*record, evidence)
+        elif record is not None:
+            robot._ledger.memory.forget_pick_section(*record)
         if not compare and out["status"] == "measured":
             mark_drawings(selected, True)
         return out

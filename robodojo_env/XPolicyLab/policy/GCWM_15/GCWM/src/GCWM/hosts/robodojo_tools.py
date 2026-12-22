@@ -1217,6 +1217,7 @@ def move_pose(
     contact=None,
     loaded_arms=(),
     grasp=None,
+    pick=None,
     _entry_refusal=None,
     _entry_warning=None,
     _approach_grasp=None,
@@ -1973,6 +1974,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         if "xyz" in spec:
             args = dict(spec)
             args.pop("grasp", None)
+            args.pop("pick", None)
             args.pop("_entry_refusal", None)
             args.pop("_entry_warning", None)
             args.pop("_approach_grasp", None)

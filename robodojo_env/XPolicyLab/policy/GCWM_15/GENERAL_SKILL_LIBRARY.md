@@ -23,6 +23,18 @@ release condition, and Transfer changes which hand supports the object. Use
 live world coordinates or Python variables. The agent implements each intent
 using the methods below. These dictionaries require no separate tool call.
 
+For Pick, choose `grasp_part` to support the intended operation and leave other
+contact sites accessible. `approaching_direction` names the source side in world
+coordinates. `closing_axis="across"` closes across the chosen part's long axis.
+Use `robo.preview_pick` with its local measured center, span and heading. For a
+horizontal pinch, `robo.measure(pairs, record=(obj, grasp_part))` can supply these
+from two opposing edges in multiple views at this step. Check the visible edge
+height against the desired contact height. Each
+candidate is a pair of open-jaw moves for `preview_transport(approach=...)` or
+individual `move_both` calls. Inspect actual pad overlap before closing. A
+`tip_only` candidate reaches the part near the end of the fingers. Verify the
+object follows on a test lift. A manual entry can attach the same `pick` intent.
+
 Transfer, Insert and Home each have one executable method with an optional
 `preview=True` path check. Other intents use arm primitives. This robot has
 a fixed base. `move_to` positions an arm and does not move the base.

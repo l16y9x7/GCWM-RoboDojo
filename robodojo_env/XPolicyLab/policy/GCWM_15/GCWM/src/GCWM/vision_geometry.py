@@ -97,7 +97,7 @@ def _line_error(views, xyz, basis, normals, residual, eps):
     return np.abs(np.linalg.pinv(jacobian)) @ bounds
 
 
-def _edges(views, rc, plane, eps):
+def _edges(views, rc, plane, eps, *, save_section=False):
     spans = rc[:, :, 1] - rc[:, :, 0]
     if np.linalg.norm(spans, axis=-1).min() < max(5, 4 * eps):
         raise ValueError("Selected edge too short for the pixel uncertainty")
@@ -120,6 +120,8 @@ def _edges(views, rc, plane, eps):
         ratio = (station - along[:, :, 0]) / (along[:, :, 1] - along[:, :, 0])
         points = segments[:, :, 0] + ratio[..., None] * (segments[:, :, 1] - segments[:, :, 0])
         pair = points.mean(axis=0)
+        if save_section and len(widths) == 1:
+            section = pair.copy()
         pixels = np.stack([geometry.project(v, pair) for v in views])
         projections.append(pixels)
         residual = np.abs(((pixels - rc[:, :, 0]) * normals).sum(axis=-1))
@@ -143,10 +145,13 @@ def _edges(views, rc, plane, eps):
     if np.linalg.norm(projections[-1] - projections[0], axis=-1).min() < 2 * eps:
         raise ValueError("Insufficient common visible span")
     error = max(errors) + max(abs(w - widths[1]) for w in widths)
-    return widths[1], error, dict(overlap_mm=round(float(hi - lo) * 1000, 2))
+    extras = dict(overlap_mm=round(float(hi - lo) * 1000, 2))
+    if save_section and plane is None:
+        extras["section_xyz"] = section.tolist()
+    return widths[1], error, extras
 
 
-def measure_features(selections, *, plane=None, pixel_error_px=2.0):
+def measure_features(selections, *, plane=None, pixel_error_px=2.0, save_section=False):
     """Measure the same ordered pair in each (view, first, second) selection.
 
     A supplied world plane is an assumption. Silhouette centroids may shift with
@@ -182,8 +187,10 @@ def measure_features(selections, *, plane=None, pixel_error_px=2.0):
                 or residuals.min() < 0):
             raise ValueError("Invalid pixel uncertainty")
         eps = max(eps, 0.5) + residuals.max()
-        measure = _edges if metric == "edge_spacing" else _centers
-        width, error, extras = measure(views, rc, plane, eps)
+        if metric == "edge_spacing":
+            width, error, extras = _edges(views, rc, plane, eps, save_section=save_section)
+        else:
+            width, error, extras = _centers(views, rc, plane, eps)
         if not np.isfinite([width, error]).all() or width <= error:
             raise ValueError("Distance unresolved within estimated pixel error")
         conditional = plane is not None or metric == "center_distance"

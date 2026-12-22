@@ -131,6 +131,7 @@ class SceneMemory:
         self._inferred = set()
         self._holds = {}
         self._entry_pose = {}
+        self._pick_entries = {}  # Descriptive intent only. Never a physical hold or permission.
         self._reported_issues = set()
         self.deferred_goals = DeferredGoals()
         self.height_evidence = HeightEvidence()
@@ -290,6 +291,9 @@ class SceneMemory:
             if self._goals.get(mid) != goals.get(mid)
         }
         previous, self._current = self._current, plan.get("next_id")
+        for arm, (_, mid, _) in list(self._pick_entries.items()):
+            if previous != self._current or f"goal/M{mid}" in changes:
+                self._pick_entries.pop(arm)
         self._reported_issues = {mid for mid in self._reported_issues if mid in goals
                                  and goals[mid]["status"] == "active"
                                  and goals[mid]["refs"] == self._goals[mid]["refs"]}
@@ -959,6 +963,18 @@ class SceneMemory:
         self._write("feature", {key: item})
         return dict(status=item["status"], key=key, snapshot_id=self.version)
 
+    def forget_pick_section(self, name, label):
+        """An unsuccessful remeasurement cannot silently supply a previous Pick site."""
+        oid = self.lookup(name) if isinstance(name, str) else None
+        if not oid or not isinstance(label, str):
+            return
+        key = f"feature/{oid}/{label.strip()}"
+        old = self._facts.get(key)
+        if old and "section_xyz" in old["evidence"]:
+            value = {k: v for k, v in old.items() if k not in ("relation_id", "event_id")}
+            value["evidence"] = {k: v for k, v in old["evidence"].items() if k != "section_xyz"}
+            self._write("feature", {key: value})
+
     def grasp_offer_key(self, name, arm):
         return (name, arm, self._current, self.step, self.physical_epoch, self.geometry)
 
@@ -1022,6 +1038,23 @@ class SceneMemory:
         oid = self.lookup(name, part=True)
         self._write("grasp_candidates", {}, entity=oid, arm=arm, suggestion=deepcopy(report))
 
+    def _pick_rows(self, facts, oid, version=None):
+        """Show the latest attempts, including misses, without implying current possession."""
+        rows = []
+        if oid:
+            reads = self._reads if version is None else self._historical_reads
+            for key, fact in reversed(facts.items()):
+                if key.startswith("pick/") and fact["entity"] == oid:
+                    reads.add((version or self.version, fact["relation_id"]))
+                    rows.append(deepcopy(fact["attempt"]))
+                    if len(rows) == 4:
+                        break
+        return rows
+
+    def pick_history(self, name):
+        """Advisory, newest first. A closure alone does not establish object following."""
+        return self._pick_rows(self._facts, self.lookup(name, part=True))
+
     def read(self, name, version=None):
         if not isinstance(name, str) or not name.strip() or name != name.strip():
             raise ValueError("Supply one stable nonempty object name.")
@@ -1044,6 +1077,8 @@ class SceneMemory:
         oid = anchor or self.lookup(name, part=True)
         subset = {}
         for key, fact in facts.items():
+            if key.startswith("pick/"):
+                continue
             owner = facts.get("owner/" + key[6:]) if key.startswith("proxy/") else None
             if oid and (
                 (owner or fact).get("entity") == oid
@@ -1056,6 +1091,8 @@ class SceneMemory:
         result = dict(
             snapshot_id=version or self.version, object_id=oid if subset else None, facts=subset
         )
+        if attempts := self._pick_rows(facts, oid, version):
+            result.update(object_id=oid, pick_history=attempts)
         if version is None and self._grasp_offer:
             proxy, arm = self._grasp_offer[0][:2]
             if name == proxy and (plans := self.offered_grasps(proxy, arm)):
@@ -1633,6 +1670,9 @@ class SceneMemory:
     def _invalidate(self, oid, changes, reason):
         if not oid:
             return
+        for arm, (target, _, _) in list(self._pick_entries.items()):
+            if target == oid:
+                self._pick_entries.pop(arm)
         self._expire_extents(oid, changes)
         for key, fact in self._facts.items():
             if key.startswith(f"outcome/{oid}/") and key not in changes:
@@ -1679,9 +1719,11 @@ class SceneMemory:
                     self._invalidate(fact["entity"], changes, "possible contact in measured region")
 
     def loss(self, arm, step):
+        self._pick_entries.pop(arm, None)
         hold = self._holds.pop(arm, None)
         if hold:
             changes = {"holds/" + arm: None, "load/" + arm: None, "support/" + arm: None}
+            self._pick_update(changes, hold, "lost", step)
             self._operation(changes, arm, hold, "lost", step=step)
             self._invalidate(hold["entity"], changes, "loss")
             event = self._write("confirmed_empty", changes, arm=arm, review_step=step)
@@ -1797,19 +1839,76 @@ class SceneMemory:
                 changes[key] = None
                 self._notices.pop(key, None)
 
+    def _pick_intent(self, record, arm, spec, mid, name, out):
+        """Bind a reached entry to just the next stationary close on this hand."""
+        pending = self._pick_entries.pop(arm, None)
+        s, k = record.summary, record.kwargs
+        steps = record.env_steps if record.env_steps is not None else s.get("steps_used")
+        if (not record.ok or not steps or type(s.get("step")) is not int
+                or s.get("blocked") or s.get("truncated") or s.get("reached") is False
+                or out.get("blocked") or out.get("reached") is False or k.get("handoff")
+                or s.get("slide") or arm in (s.get("grasp_alerts") or {})
+                or arm in (s.get("grasp_changes") or {})):
+            return
+        if "xyz" in spec:
+            pick = spec.get("pick")
+            fields = ("grasp_part", "approaching_direction", "closing_axis")
+            if (record.tool not in ("move_pose", "move_both") or s.get("reached") is not True
+                    or spec.get("gripper") == 1 or not isinstance(pick, dict)
+                    or any(not isinstance(pick.get(f), str) or not pick[f].strip()
+                           for f in ("name", *fields))):
+                return
+            oid = self.lookup(pick["name"], part=True)
+            if not oid or any(h.get("entity") == oid and h["status"] != "releasing"
+                              for h in self._holds.values()):
+                return
+            if arm in self._holds and self._holds[arm]["status"] != "releasing":
+                return
+            description = {f: pick[f] for f in fields}
+        elif pending and spec.get("gripper") == 1:
+            oid, goal, description = pending
+            if mid != goal:
+                return
+        else:
+            return
+        if name and ((k.get("contact") or {}).get("body") != "gripper"
+                     or self.lookup(name, part=True) != oid or name in self._inferred):
+            return
+        if "xyz" in spec:
+            self._pick_entries[arm] = (oid, mid, description)
+        else:
+            return oid, description
+
+    @staticmethod
+    def _pick_key(hold):
+        return f"pick/{hold['cycle']}"
+
+    def _pick_update(self, changes, hold, status, step):
+        key = self._pick_key(hold)
+        if fact := changes.get(key, self._facts.get(key)):
+            old = fact["attempt"]
+            # A later or stale track must not upgrade a suspected loss into a good lift.
+            if old["status"] == "gap_collapse" and status != "lost":
+                return
+            attempt = dict(old, status=status, evidence_step=step)
+            changes[key] = dict(entity=fact["entity"], attempt=attempt)
+
     def _motion(self, record):
         s, k = record.summary, record.kwargs
+        specs = k if record.tool == "move_both" else {k.get("arm"): k}
         self.step = s.get("step") if type(s.get("step")) is int else self.step
         no_steps = record.env_steps == 0 or (record.env_steps is None and s.get("steps_used") == 0)
         if no_steps and not (
             s.get("grasp_alerts") or s.get("grasp_changes") or s.get("steps_used")
         ):
             for arm in ("left", "right"):
+                spec = specs.get(arm) or {}
+                if "xyz" in spec or spec.get("gripper") or not record.ok:
+                    self._pick_entries.pop(arm, None)
                 key = "close/" + arm
                 note = self._notices.get(key, {})
                 if "step" in note and note["step"] != self.step:
                     self._notices.pop(key)
-                    spec = k.get(arm, {}) if record.tool == "move_both" else k if k.get("arm") == arm else {}
                     if spec.get("gripper") == 1 and not s.get("truncated") and s.get("blocked"):
                         self._notices[key] = dict(
                             arm=arm, step=self.step,
@@ -1839,9 +1938,7 @@ class SceneMemory:
         risks = []
         alerts = set(s.get("grasp_alerts") or {}) | set(s.get("grasp_changes") or {})
         for arm in ("left", "right"):
-            spec = (
-                k.get(arm, {}) if record.tool == "move_both" else k if k.get("arm") == arm else {}
-            )
+            spec = specs.get(arm) or {}
             out = (s.get("arms") or {}).get(arm, {})
             repositioned = record.tool in ("insert", "home") and k.get("arm") in (arm, "both")
             acted = "xyz" in spec or bool(spec.get("gripper")) or repositioned
@@ -1857,6 +1954,9 @@ class SceneMemory:
             hand_mid = owners.get(arm, mid)
             name = contact.get("obstacle") if contact.get("arm") == arm else None
             oid = self.owners.get(name) if name not in self._inferred else None
+            pick = None
+            if recheck and (arm in self._pick_entries or spec.get("pick")):
+                pick = self._pick_intent(record, arm, spec, hand_mid, name, out)
             if self.lite_mode and oid and acted:
                 self.height_evidence.forget(oid, self.step)
             if spec.get("gripper") == 1 and name:
@@ -1922,6 +2022,14 @@ class SceneMemory:
                     if tcp := _vec(out.get("tcp_xyz")):
                         pickup["close_tcp_m"] = tcp
                 self._start_grasp(changes, arm, oid, hand_mid, holding, opening, pickup)
+                if pick:
+                    target, description = pick
+                    hold = self._holds[arm]
+                    attempt = dict(description, arm=arm, cycle=hold["cycle"], close_step=self.step,
+                                   status="unconfirmed")
+                    if out.get("gap_mm") is not None:
+                        attempt["close_gap_mm"] = out["gap_mm"]
+                    changes[self._pick_key(hold)] = dict(entity=target, attempt=attempt)
                 if (self.catalog and holding is True and (out.get("gap_mm") or 0) > 0
                         and not prior_hold and not interrupted
                         and not handoff and arm not in alerts and oid and name in self.boxes
@@ -1944,6 +2052,13 @@ class SceneMemory:
                              "or removing its protection. Keep neighbours protected.",
                     )
             hold = self._holds.get(arm)
+            follow = (s.get("lift_follow") or {}).get(arm)
+            if (follow and hold and hold.get("status") == "assumed"
+                    and not hold.get("identity_uncertain") and spec.get("gripper") != -1
+                    and follow.get("close_step") == hold["start"]
+                    and follow.get("lift_step") == self.step
+                    and follow.get("status") in ("motion_consistent", "possible_lag")):
+                self._pick_update(changes, hold, follow["status"], self.step)
             if hold and (lag := (s.get("lift_observation") or {}).get(arm)):
                 # Keep a weak visual finding local to this grasp. It does not
                 # change grasp status, release permission or collision geometry.
@@ -1973,9 +2088,14 @@ class SceneMemory:
                     next="Check grip and orientation before transport. Renew contact measurements.",
                 )
                 alert = (s.get("grasp_alerts") or {}).get(arm) or {}
-                if self.lite_mode and hold and hold.get("entity"):
+                if not isinstance(alert, dict):
+                    alert = {}  # Legacy records only carried warning text.
+                if hold:
                     lost = (alert.get("kind") == "gap_collapse" and alert.get("gap_mm") == 0
                             and alert.get("initial_gap_mm", 0) > 3 and hold.get("closure_stop"))
+                    status = "gap_collapse" if lost else "needs_review"
+                    self._pick_update(changes, hold, status, self.step)
+                if self.lite_mode and hold and hold.get("entity"):
                     self._outcome(changes, hold["entity"], "retained",
                                   dict(status="contradicted" if lost else "uncertain",
                                        reason=alert.get("kind") or cause),

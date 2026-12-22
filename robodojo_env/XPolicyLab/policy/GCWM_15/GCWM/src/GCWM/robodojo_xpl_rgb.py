@@ -489,6 +489,28 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._preapproaches.clear()
         return result
 
+    def preview_pick(self, name: str, arm: str, *, grasp_part: str, approaching_direction: str,
+                     closing_axis: str = "across", center_xyz=None, width_mm=None,
+                     axis_deg=None, error_mm=None) -> dict:
+        """Plan an open-jaw approach to a specific part. No motion or inferred grip.
+
+        Give that part's center_xyz in world metres, span width_mm along closure,
+        per-side error_mm and long axis_deg from +X in XY for 'across'. 'body'
+        can reuse a current whole-object measurement. For a local part, either
+        supply its geometry or select opposing stereo edges with measure(...,
+        record=(name, grasp_part)) at this step. Check the observed edge height.
+        Approach from above, left (-X), right (+X), front (-Y), back or bottom.
+        Choose 'across' the part or a world closing axis 'x', 'y', 'z'.
+
+        Each candidates[i] is [pre, entry] for move_both(**segment), or the
+        approach of preview_transport. Check actual arrival before closing and
+        test lift. For a manual entry, pick=result['intent'] records the choice.
+        """
+        from .pick_planning import preview_pick
+
+        return preview_pick(self, name, _arm(arm), grasp_part, approaching_direction,
+                            closing_axis, center_xyz, width_mm, axis_deg, error_mm)
+
     def preview_grasps(self, name: str, arm: str, *, profile, approach, carry, retreat=None,
                        next_approach=None) -> dict:
         """Search measured sections valid across finger height. Never infer from a guard.
@@ -1103,6 +1125,47 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                 self._dispute_grasp(arm)
             raise
 
+    def _reentered_after_collapse(self, arm):
+        """A sized approach after a measured loss can have new pad evidence."""
+        hold = self._ledger.memory._holds.get(arm)
+        check = self._grasp_checks.get(arm)
+        endpoint = self._positioned.get(arm)
+        if (not hold or hold["status"] != "releasing" or arm in self._pending_open
+                or not self._joint_feedback or arm not in self._disputed_holds or not endpoint
+                or not check or not check.opening_target or check.opening_target >= 1
+                or arm in self._supporting or self._explicit_hold(arm)):
+            return False
+        wrist = self._latest_state().arm(arm)
+        if not joint_gap_mm(wrist.gripper) or not self._at_grasp_endpoint(wrist, endpoint[1]):
+            return False
+        # A close may have no object ID. Match the physical arm and current
+        # cycle, including when the other arm missed a paired waypoint.
+        positioned = reopened = False
+        for record in reversed(self._ledger.records):
+            if not record.stateful:
+                continue
+            summary, args = record.summary, record.kwargs
+            if not record.ok or summary.get("step", -1) <= hold["start"]:
+                break
+            if not record.env_steps:
+                continue
+            alert = (summary.get("grasp_alerts") or {}).get(arm)
+            if alert:
+                return (reopened and alert.get("kind") == "gap_collapse"
+                        and alert.get("gap_mm") == 0 and alert.get("initial_gap_mm", 0) > 3)
+            spec = args.get(arm, {}) if record.tool == "move_both" else (
+                args if args.get("arm") == arm else {})
+            if spec.get("gripper") == self.CLOSE:
+                if not reopened or summary.get("arms", {}).get(arm, {}).get("gap_mm") != 0:
+                    break
+            if not reopened:
+                positioned |= "xyz" in spec
+                if spec.get("gripper") == self.OPEN:
+                    if not positioned or spec.get("opening") != check.opening_target:
+                        break
+                    reopened = True
+        return False
+
     def _post_close_report(self, arm, *, aligned, grasp):
         """Read the live pinch cycle without issuing or revoking a close permit."""
         memory = self._ledger.memory
@@ -1199,7 +1262,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     geometry_required=arm in self._positioned)
             self._preapproaches.clear()
             return {"status": "cancelled", "arm": arm, **not_ready}
-        if self._lite_mode:
+        reentered = self._lite_mode and self._reentered_after_collapse(arm)
+        if self._lite_mode and not reentered:
             report = self._post_close_report(arm, aligned=aligned, grasp=grasp)
             if report:
                 return report
@@ -1267,6 +1331,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             except ValueError as exc:
                 raise GraspEvidenceRequired(arm, step, str(exc)) from exc
         evidence = dict(arm=arm, step=step, camera=camera, pads=list(pads), depth=depth, aligned=True)
+        if reentered and check.geometry_required and grasp is None and check.grasp is None:
+            # Preserve a valid current view even when a sized approach lacks
+            # 3-D contacts. Leave evidence_epoch unset and the fit unverified.
+            record = self._ledger.open("grasp_check", evidence, stateful=False)
+            record.ok = True
+            record.summary = dict(status="needs_review", arm=arm, step=step, basis="visual", ready=False,
+                                  grasp_warnings={arm: "Visual pad report recorded. No measured 3D pad fit."})
+            self._ledger.commit(record)
+            return deepcopy(record.summary)
         warning = self._validate_grasp(arm, check, grasp, step)
         check.disputed_at = None
         check.local_only = False

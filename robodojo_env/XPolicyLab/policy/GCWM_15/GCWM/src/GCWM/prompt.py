@@ -173,7 +173,7 @@ def _signatures(
         if name in {"handoff", "preview_home"}:
             continue  # Compatibility names used by saved cells.
         if compact and not include_on_demand and name in {
-            "memory", "preview_transport", "preview_grasps", "payload_world", "edges", "contours", "measure",
+            "memory", "preview_transport", "preview_grasps", "preview_pick", "payload_world", "edges", "contours", "measure",
             "solve_moves", "measure_candidates",
         }:
             continue  # On-demand scene tools. Keep the shared system prefix stable.
