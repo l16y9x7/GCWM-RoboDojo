@@ -85,6 +85,7 @@ class PreviewSearch:
         self.transport_solution = None
         # Per-cell planning notes survive unprotecting the pickup in this cell.
         self.goal_previews = {}
+        self.placement_checks = {}
         self.transport_height_checked = False
         self.route_advice = None
         self.detour_checked = False

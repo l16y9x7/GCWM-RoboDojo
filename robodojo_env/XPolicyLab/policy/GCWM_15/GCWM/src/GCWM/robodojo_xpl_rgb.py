@@ -876,6 +876,10 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if check_endpoint:
             report.pop("_edge_routes", None)
             return report
+        if self._lite_mode and tool == "preview_both" and not skill and "layout" not in kwargs:
+            from .placement_geometry import placement_preview
+
+            placement_preview(self, kwargs, report)
         if (tool == "preview_both" and (options := report.pop("_edge_routes", None))
                 and search_candidates and not skill and "layout" not in kwargs):
             self._preview_edge_setup(kwargs, options)
@@ -3052,9 +3056,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
         view = self._view(camera, step)
         if self._lite_mode:
-            return self._visual_marks.solve(
+            result = self._visual_marks.solve(
                 self._ledger, "intersect_plane", [(camera, step, view)], (rc, z, point, normal),
                 lambda: geometry.intersect_plane(view, rc, z, point, normal))
+            self._visual_marks.planar_samples(self._ledger, rc, z, camera, step)
+            return result
         return geometry.intersect_plane(view, rc, z, point, normal)
 
     def triangulate(self, observations) -> dict:
@@ -3258,6 +3264,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         rectangle, ellipse, circle (horizontal rim), silhouette (isolated).
         Containment: object then dict(xy=polygon_m,error_mm=e) or dict(rc=vertices,z=z).
         Positive containment_margin_mm means nominally inside. One outline can reuse a current inner region.
+
+        register=[current,target] uses two outlines as above. For a uniform flat face
+        use dict(roi=box,z=z), optionally step=0 on the target. Rotate the current
+        footprint by yaw_delta_deg about pivot_xy_mm, then add delta_xy_mm. A symmetric
+        fit may have no unique yaw. fit_rms_mm measures shape mismatch, not accuracy.
+        placement=[moving,support] estimates offsets, tilt and gap, not stability.
+        Each uses center_xyz (m) + normal or ordered outline_xyz in world m.
+        For the moving face add depth_m along -normal and optional foot_radius_m
+        to compare the foot. Supply source, step, error_mm or radius_m as available.
 
         Give z (m), optional z_error_mm, or object_id for graph height (proxy estimated).
         base_z (m),base_error_mm support stereo height. Outputs: graph_check, second_view

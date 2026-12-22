@@ -181,6 +181,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
 
+**v127** Lite 仅打印候选摘要时，工具回包仍可附带当前位姿的 `placement_check`。更新几何或执行运动后不沿用先前估计。保留候选选择和执行语义。[`test_placement_hint_follows_current_geometry_and_does_not_grant_release`](GCWM/tests/test_outline_registration.py)
+
 - **2026-12-22 · Lite v127 Bug 修复**　按顺序选择首个可行且预计到位的方案。未通过的搬运候选不覆盖原计划，抬升、侧绕和调姿建议不会代替调用者的动作。见 [`test_no_choice_keeps_selected_goal_and_retry_context`](GCWM/tests/test_transport_intent.py)。
 
 - **2026-12-21 · Lite v126**　普通路线包含明确的接收抓取时，所选方案的 `preview.transfer_check` 放在长回包前部。执行首段后，后段仍是运动前的预测。保留搜索顺序、首个可行索引和执行范围。见 [`test_transfer_advice_never_overrules_ordinary_routes_or_solve`](GCWM/tests/test_relay_preview.py)。
@@ -830,6 +832,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+**v127** Lite 登记载荷的张爪可行性只说明手部运动。指定载荷接触且双方都有可辨认的分层结构时，补充动作前的相对倾角、偏心和层间距。该估计不判定稳定支撑。[`test_world_proxy_from_wrist_and_registered_sections_is_advisory`](GCWM/tests/test_placement_geometry.py)
+
 - **2026-12-22 · Lite v127**　仅一臂移动且另一臂关节和夹持指令保持时，静止载荷与原障碍的既有接触按起点复核。新接触、对侧干涉或静止臂偏移仍按原逻辑处理。见 [`test_keep_load_support_during_opposite_motion_only`](GCWM/tests/test_stationary_contacts.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　持物手的载荷或夹爪在直运中受阻时，备选绕行考虑手掌、腕相机和载荷相对位置，用原碰撞与到位检查复核所有路段。原请求保持原判定。见 [`test_carry_can_go_around_a_tall_obstruction_when_lift_fails`](GCWM/tests/test_route_options.py)。
@@ -1214,6 +1218,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.scene() -> dict`
 
+**v127** Lite 显式声明接触但未指定 `part` 时，允许载荷在同一连续平面接触相邻保护余量，或同一指尖原位闭合跨过相邻接缝。指定部件、分离物体、台阶和实体穿透仍沿用原检查。[`test_same_plane_padding_survives_bound_sweeps_and_reordering`](GCWM/tests/test_contact_patch.py) · [`test_live_waypoint_checks_keep_the_same_contact_scope_as_preview`](GCWM/tests/test_contact_patch.py) · [`test_tip_can_close_across_seam_and_settle_in_same_stroke`](GCWM/tests/test_contact_patch.py)
+
 - **v104** 按本局公开观测维护障碍和负载估计，换局清空。预检和执行共用几何，执行中按关节反馈复查。`contact` 例外只对本次指定手、部位、障碍及路径区间有效。
 - **回归约束** 轨迹偏离时在下一指令前复查，接触许可不得扩大范围。[`test_deviation_is_checked_before_next_command`](GCWM/tests/test_scene_motion.py)、[`test_contact_is_limited_to_named_fingers_and_motion_interval`](GCWM/tests/test_robodojo_scene.py)。
 
@@ -1431,6 +1437,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
 
+**v127** `register=[current,target]` 按完整轮廓估计先绕 `pivot_xy_mm` 旋转 `yaw_delta_deg` 再平移 `delta_xy_mm` 的修正量。只有目标可引用历史帧。对称轮廓不指定唯一方向。`placement=[moving,support]` 用平面和可选尺寸计算倾角、偏心和底面边缘间距。两者均为比较估计，不写入验收或抓持状态。[`test_registration_avoids_ambiguous_angle_and_mismatch`](GCWM/tests/test_outline_registration.py) · [`test_comparison_candidates_are_not_permissions_or_graph_updates`](GCWM/tests/test_outline_registration.py)
+
 - **2026-12-22 · Lite v127**　按方向比较尖端和入口的候选可选填 `back_rc`，各视角另标物体轴上的后端点。在原有 `lateral_delta_xyz` 旁附 `axis_fit`，给出倾角及其误差，缺少独立证据时说明原因。见 [`test_axis_fit_reports_transverse_offset_and_tilt_without_grants`](GCWM/tests/test_fit_feedback.py)。
 
 - **2026-12-21 · v126 · 剪影触边**　`shape="silhouette"` 的主轮廓触及 ROI 时，允许在当前图像内仅向触边侧外扩最多 4 像素并重试一次。核对原框内前景重合及新增部分的连通性，保留调用方参数、原图坐标、测量误差与原验收语义。无法确认同一轮廓或仍被裁切时返回 `unknown`。见 [边界对照](GCWM/tests/test_visual_row_feedback.py) 和 [双视角估高](GCWM/tests/test_outline_stereo.py)。
@@ -1584,6 +1592,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `robo.intersect_plane`
 
 `robo.intersect_plane(rc, z=None, camera='cam_head', *, step=-1, point=None, normal=None) -> np.ndarray`
+
+**v127** Lite 在头图重复测量初始标点区域时，可在本轮工具回包附带 `outline_comparison`。标明参考帧和假设高度，不推断目标身份，不改投影返回或已执行动作。[`test_manual_plane_revisit_auto_compares_once_without_motion`](GCWM/tests/test_outline_registration.py)
 
 - **2026-12-18 · Lite v125 Bug 修复**　重复求交按实际像素、平面、标定和视角复用。仅在整轮几何输入都来自更早轮次且未请求新图时提示复用，混合新旧标点时保留新计算。见 [`test_repeat_plane_preserves_shape_calibration_and_inputs`](GCWM/tests/test_visual_reuse.py)、[`test_geometry_reuse_feedback_keeps_work_and_skips_mixed_inputs`](GCWM/tests/test_visual_reuse.py)。
 

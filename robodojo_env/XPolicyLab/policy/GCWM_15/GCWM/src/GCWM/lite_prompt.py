@@ -39,7 +39,8 @@ plan.recheck([mid],reason=why) reopens goals.
 verify.check_result(mid,r,arm='left') action only.
 verify.recent(n=5)
 
-Verify from fresh RGB after release and retreat.
+Verify after release using fresh RGB. Prefer clear frames captured during retreat or on the way home.
+Consider a separate camera move if those views are inconclusive.
 If g=robo.approach_gap(V,axis,step=s) measured, give verify.check
 checks=[dict(measurement_id=g["measurement_id"], min_m=lo, max_m=hi)]
 max_m alone bounds magnitude. For transverse add field="lateral_offset_m".
@@ -74,6 +75,8 @@ World m: +x right in head view, +y away, +z up. Table z=0.765.
 xyz=pad midpoint. Degrees: pitch 0 level, 90 down. Yaw 0 along +y, +90 left.
 Down at roll 0, yaw sets closing line from +x. Omit angles to keep orientation.
 Use path='line' near contact.
+Prefer default speed=1.0 for free moves, stable carries and clear retreats, including in helpers.
+For precision, slow just the short contact segment. Slow earlier if the load is unstable.
 
 Before pickup plan final pose relative to its destination.
 Work back through exit and release to grip (preview_transport).

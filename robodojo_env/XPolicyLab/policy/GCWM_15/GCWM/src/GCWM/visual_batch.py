@@ -20,6 +20,49 @@ class VisualMarks:
         self._cell = None
         self._sources = set()
         self._precision = None
+        self._opening_marks = set()
+        self._plane_marks = {}
+        self._plane_cell = None
+        self._compared = set()
+
+    def planar_samples(self, ledger, rc, z, camera, step):
+        """Small repeated sets of measured pixels can identify a region, never a grasp or a goal."""
+        if ledger.current_cell is None or camera != "cam_head" or z is None:
+            return
+        points = np.asarray(rc, float).reshape(-1, 2)
+        if len(points) > 128:
+            return
+        when = ledger.memory.step if step == -1 else step
+        if when == 0:
+            if len(self._opening_marks) < 256:
+                self._opening_marks.update(map(tuple, points))
+            return
+        if when != ledger.memory.step or len(self._opening_marks) < 4:
+            return
+        if self._plane_cell != ledger.current_cell:
+            self._plane_cell = ledger.current_cell
+            self._plane_marks.clear()
+        key = (when, float(z))
+        if len(self._plane_marks) < 8 or key in self._plane_marks:
+            marks = self._plane_marks.setdefault(key, set())
+            if len(marks) < 128:
+                marks.update(map(tuple, points))
+
+    def planar_hint(self, robot):
+        if not self._plane_marks or self._plane_cell != robot._ledger.current_cell:
+            return
+        from .outline_registration import revisit
+
+        for key, points in self._plane_marks.items():
+            if len(points) < 4:
+                continue
+            try:
+                note = revisit(robot, *key, list(points), list(self._opening_marks), self._compared)
+            except Exception:
+                # Extra commentary cannot invalidate the caller's completed geometry or action.
+                continue
+            if note:
+                return note
 
     def precision(self, cell, cameras, fit, current):
         """Keep one local conditioning diagnostic even if user code only reads xyz."""
@@ -237,7 +280,24 @@ def _axis_fit(robot, views, back_rc, result, step, pixels):
 def _candidate(robot, step, overlay, images, *, views=None, camera=None, marks=None, roi=None,
                boxes=None, direction=None, limit=8, pixel_error_px=2., tolerance=None,
                axial_tolerance=None, refine=False, outlines=None, axis=None, limits_mm=None,
-               back_rc=None, _pending=None):
+               back_rc=None, register=None, placement=None, _pending=None):
+    if register is not None or placement is not None:
+        other = (views, marks, roi, boxes, direction, tolerance, axial_tolerance,
+                 outlines, axis, limits_mm, back_rc)
+        if any(v is not None for v in other) or refine or (register is not None and placement is not None):
+            raise ValueError("Use a separate row for each registration or placement estimate.")
+        if placement is not None:
+            from .placement_geometry import placement_geometry
+
+            if not isinstance(placement, (list, tuple)) or len(placement) != 2 or camera is not None:
+                raise ValueError("Use placement=[moving, support] in world coordinates.")
+            return placement_geometry(*placement, step=step), {}
+        from .outline_registration import register as register_pair
+
+        try:
+            return register_pair(robot, step, register, camera, pixel_error_px, images), {}
+        except (ImportError, RuntimeError) as exc:
+            raise ValueError(f"Outline unavailable: {exc}") from exc
     if back_rc is not None and (views is None or direction is None or outlines is not None):
         raise ValueError("back_rc accompanies views of tip and entry with direction.")
     if outlines is not None:
@@ -345,7 +405,10 @@ def outline_display(row):
 def _input_note(spec):
     """Point out an explicit option the selected branch could not use."""
     controls = ("pixel_error_px", "tolerance", "axial_tolerance", "refine")
-    if spec.get("outlines") is not None:
+    if spec.get("register") is not None or spec.get("placement") is not None:
+        branch, unused = ("Registration", ("limit",)) if spec.get("register") is not None else (
+            "Placement", ("limit", "pixel_error_px"))
+    elif spec.get("outlines") is not None:
         branch, unused = "Outlines", ("limit",)
     elif spec.get("views") is not None:
         branch, unused = "Gap", ("limit", "roi")

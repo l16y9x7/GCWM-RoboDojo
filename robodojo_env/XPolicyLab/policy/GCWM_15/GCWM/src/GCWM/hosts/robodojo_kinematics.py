@@ -616,6 +616,27 @@ class _SceneHit:
     part: int | None = None
 
 
+def _face_patch(pieces, anchor, normal):
+    """Connected tiles on one exposed plane. Padding cannot bridge holes or steps."""
+    _, frame, (_, half) = pieces[anchor]
+    plane = normal @ frame[:3, 3] + half[0] @ np.abs(normal @ frame[:3, :3])
+    remaining = set()
+    for i, pose, (_, size) in pieces:
+        axis = np.abs(normal @ pose[:3, :3])
+        if axis.max() >= 1 - 1e-12 and abs(normal @ pose[:3, 3] + size[0] @ axis - plane) < 1e-9:
+            remaining.add(i)
+    remaining.discard(anchor)
+    connected = {anchor}
+    queue = [anchor]
+    while queue and remaining:
+        _, pose, box = pieces[queue.pop()]
+        neighbors = {i for i in remaining if _box_gaps(pose, box, *pieces[i][1:])[0, 0] <= 1e-9}
+        remaining.difference_update(neighbors)
+        connected.update(neighbors)
+        queue.extend(neighbors)
+    return connected
+
+
 class _SceneSweep:
     """Conservative joint sweep of registered boxes, including rotation about the TCP."""
 
@@ -623,6 +644,8 @@ class _SceneSweep:
         self.scene = scene
         self.contact = contact
         self.contact_part = (contact or {}).get("part")
+        self.closing_in_place = False
+        self._patches = {}
         self.hands = hands
         self.lite_spans = lite_spans
         # Static obstacles already carry the caller's chosen margin. Use the
@@ -727,12 +750,52 @@ class _SceneSweep:
             frame, solid = np.eye(4), tuple(v[index:index+1] for v in self.fixed)
         return _box_gaps(pose, boxes, frame, solid)[0, 0] <= 0
 
+    def _same_patch(self, j, part, pose, boxes, gaps):
+        """Extend an implicit Lite contact only at the original contact surface."""
+        if (self.contact_part is None or "part" in self.contact or self.lite_spans is None
+                or j >= self.registered):
+            return False
+        obstacle = self.scene["obstacles"][self.names[j]]
+        if "recheck_offset" in obstacle or obstacle.get("memory_guard"):
+            return False
+        arm = self.contact["arm"]
+        _, frame, solid = self.precise[j][self.contact_part]
+        if gaps is not None:
+            # An in-place squeeze can straddle a seam. Require a common tip
+            # section on directly adjoining solids, never a chain of neighbors.
+            if not self.closing_in_place:
+                return False
+            tips = np.flatnonzero(gaps <= 0)
+            if any(_HAND_SECTIONS[i] != "finger_tip" for i in tips):
+                return False
+            raw = solids(obstacle, padded=False)
+            return (_box_gaps(pose, boxes, frame, solid)[tips, 0].min() <= 0
+                    and _box_gaps(*raw[self.contact_part][1:], *raw[part][1:])[0, 0] <= 1e-9)
+
+        # A load can meet a support across multiple tiles. Require a separating
+        # face for this load piece over the full swept interval, including
+        # travel but excluding optional margins. Never permit deeper crossing.
+        if _box_gaps(pose, boxes, frame, solid)[0, 0] > 0:
+            return False
+        axes = frame[:3, :3]
+        delta = (pose[:3, 3] + pose[:3, :3] @ boxes[0][0] - frame[:3, 3]) @ axes
+        half = boxes[1][0] - self.scene["payloads"][arm]["margin"]
+        separation = np.abs(delta) - half @ np.abs(pose[:3, :3].T @ axes) - solid[1][0] + obstacle["margin"]
+        axis = int(np.argmax(separation))
+        if separation[axis] < -1e-9:
+            return False
+        face = (axis, np.sign(delta[axis]))
+        if face not in self._patches:
+            self._patches[face] = _face_patch(solids(obstacle, padded=False), self.contact_part,
+                                              axes[:, axis] * face[1])
+        return part in self._patches[face]
+
     def _hit(self, chain, links, travel, t, q=None, step=None):
         identity = np.eye(4)
         poses = {a: chain[a][-1] for a in ARMS}
         permit = self.contact if self.contact and t >= self.contact["start"] else None
 
-        def allowed(a, body, name, part=None):
+        def allowed(a, body, name, part=None, *, index=None, pose=None, boxes=None, gaps=None):
             if not (permit and permit["arm"] == a and permit["body"] == body and permit["obstacle"] == name):
                 return False
             if part is None:
@@ -741,7 +804,8 @@ class _SceneSweep:
             # Coarse swept envelopes may cover unrelated parts before arrival.
             if self.contact_part is None and max(travel.values()) <= SWEEP_RESOLUTION_M:
                 self.contact_part = part
-            return self.contact_part == part
+            return self.contact_part == part or (
+                index is not None and self._same_patch(index, part, pose, boxes, gaps))
 
         def padded(a, boxes):
             return boxes[0], boxes[1] + travel[a]
@@ -800,7 +864,7 @@ class _SceneSweep:
                     gap = gaps.min()
                     if gap <= 0:
                         pair = (a, "gripper", name) if gaps[:4].min() > 0 else None
-                        if allowed(a, "gripper", name, idx):
+                        if allowed(a, "gripper", name, idx, index=j, pose=poses[a], boxes=hand, gaps=gaps):
                             gaps = gaps[:4]
                             gap = gaps.min()
                             if gap > 0:
@@ -836,7 +900,7 @@ class _SceneSweep:
                     else:
                         checks = ((None, gap),)
                     for idx, part_gap in checks:
-                        if part_gap <= 0 and not allowed(a, "payload", name, idx):
+                        if part_gap <= 0 and not allowed(a, "payload", name, idx, index=j, pose=pose, boxes=load):
                             if self._existing_support(a, load_part, j, idx):
                                 continue
                             if backing_off(a, j, idx, pose=pose, boxes=boxes,
@@ -941,14 +1005,22 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
                             joint_feedback=joint_feedback) for a in ARMS}
     # A planned command can span many waypoint sweeps and live rechecks.
     # Only this private, per-route dict persists. Never edit the request.
-    if contact_binding:
-        contact = {**contact_binding, **contact}
     contact = validate_contact(scene, contact)
     t0, t1 = progress
     if not 0 <= t0 <= t1 <= 1:
         raise ValueError("progress must be an ordered interval in [0, 1]")
     sweep = (_SceneSweep(scene, protected, contact, boxes, lite_spans=spans if lite_mode else None)
              if scene and (scene.get("obstacles") or scene.get("payloads")) else None)
+    if sweep and contact and "part" not in contact:
+        if contact_binding:
+            # Keep the first implicit anchor distinct from a caller-selected part.
+            sweep.contact_part = validate_contact(scene, {**contact, **contact_binding})["part"]
+        if sweep.lite_spans is not None and contact["body"] == "gripper":
+            arm = contact["arm"]
+            before, after = spans[arm]
+            # Include the final stationary sample after the jaws reach zero.
+            closing = after < before or (after == 0 and bool(contact_binding))
+            sweep.closing_in_place = closing and same_hold_sample(start[arm], end[arm])
     if sweep and sweep.lite_spans is not None and stationary_load is not None:
         sweep.retain_load(stationary_load, start, end)
     delta = {a: np.subtract(end[a], start[a]) for a in ARMS}

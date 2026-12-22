@@ -2017,6 +2017,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
     targets, block = _checked_segment(
         primitives, start, paths, details, fallbacks, planned_spans, scene, contact, binding,
         stationary)
+    sweep_contact = contact
     if binding:
         contact = {**contact, **binding}
     stroke, issue = slide_guard.prepare(primitives, grip_state, scene, contact, specs,
@@ -2150,7 +2151,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         actual = {a: _joints(state, a) for a in ARMS}
         # A loaded or obstructed arm can lag behind the preflight trajectory.
         window = _settle_progress(_segment(index, len(targets)), contact, origin, state, target)
-        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
+        issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=sweep_contact,
                             progress=window, contact_binding=binding, stationary_load=stationary)
         if stroke and not issue:
             issue = stroke.live_issue(actual, target, spans(state), scene)

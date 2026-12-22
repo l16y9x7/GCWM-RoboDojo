@@ -1047,6 +1047,14 @@ class ArmToolkit:
             printed = extra["stdout"] + extra.get("value", "")
             if marks and (hint := marks.precision_hint(self.robo._ledger.current_cell, printed)):
                 extra["triangulation"] = hint
+            if (marks and not self.robo._ledger.motion_pause and "yaw_delta_deg" not in printed
+                    and (hint := marks.planar_hint(self.robo))):
+                extra["outline_comparison"] = hint
+            if search and search.placement_checks and self.robo._ledger.cell_endpoint is None:
+                from .placement_geometry import placement_hint
+
+                if hint := placement_hint(self.robo, printed):
+                    extra["placement_check"] = hint
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra):

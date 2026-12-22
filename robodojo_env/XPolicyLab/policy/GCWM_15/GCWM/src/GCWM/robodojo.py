@@ -1018,6 +1018,8 @@ class RobodojoRobot(RobotBase):
         stage that needs it, including opening the giver while contact persists.
         Use start=0 only on a short segment already in contact, e.g. withdrawal.
         For a compound guard, part=i identifies one component (zero-based).
+        Without part, Lite can span adjoining pieces under one closing tip or
+        contact padding across a continuous support face.
         Home has no contact exception.
         On a scene conflict, collision gives the arm, body, obstacle, estimated
         padded clearance_mm and path_progress at the flagged segment.
@@ -1159,6 +1161,8 @@ class RobodojoRobot(RobotBase):
         left or right. Set position_tol_mm and angle_tol_deg on that same target.
         Check reason on refusal. joint_targets and paired_targets exclude settling
         and retries. Read result["final_joints"] explicitly for the joint vectors.
+        A feasible opening checks hand motion only. Optional placement_check
+        describes current proxy geometry, not actual support after release.
         """
         return self._preview_pair(left, right, contact=contact)
 
