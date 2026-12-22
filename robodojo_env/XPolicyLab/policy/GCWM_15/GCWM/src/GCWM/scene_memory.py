@@ -6,12 +6,14 @@ A snapshot is an append-only delta; a decision points to the preceding version.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from math import dist, isfinite
 from time import time
 
 from .deferred_goals import DeferredGoals
 from .gripper import MAX_GAP_MM
+from .height_evidence import HeightEvidence
 from .milestone_status import lite_goal_id
 from .scene_catalog import SceneCatalog, SceneInputError
 
@@ -131,6 +133,7 @@ class SceneMemory:
         self._entry_pose = {}
         self._reported_issues = set()
         self.deferred_goals = DeferredGoals()
+        self.height_evidence = HeightEvidence()
         self._recent_spacing = {}
         self._cycle = 0
         self._risks = {}
@@ -152,6 +155,8 @@ class SceneMemory:
         self._grasp_offer = None
         self._section_hints = {}
         self._transport_intent = None
+        self._transport_retry = None
+        self._transport_trial = None
         self._placement_keys = set()
         self._delivery_checks = {}
         self._other_pickups = set()
@@ -285,13 +290,15 @@ class SceneMemory:
             if self._goals.get(mid) != goals.get(mid)
         }
         previous, self._current = self._current, plan.get("next_id")
-        if previous != self._current or (self._transport_intent and self._transport_intent[0] != self._goal_key()):
-            self._grasp_offer = None
-            self._transport_intent = None
         self._reported_issues = {mid for mid in self._reported_issues if mid in goals
                                  and goals[mid]["status"] == "active"
                                  and goals[mid]["refs"] == self._goals[mid]["refs"]}
         self._goals = goals
+        prior = self._transport_intent or self._transport_retry
+        if previous != self._current or (prior and prior[0] != self._goal_key()):
+            self._grasp_offer = None
+            self._transport_intent = None
+            self._transport_retry = None
         self.deferred_goals.prune(goals)
         if changes:
             self._write("plan", changes)
@@ -562,6 +569,7 @@ class SceneMemory:
                 # Save the one-off API introduction for a later registration.
                 self._introduced = False
             self.deferred_goals.publish(self)
+            self.height_evidence.publish(self)
         if self._notices or self._catalog_delta:
             report = dict(snapshot_id=self.version, **deepcopy(self._catalog_delta))
             if self._notices:
@@ -572,6 +580,8 @@ class SceneMemory:
                                                 or "recovery" in note or "grasp_loss_on" in note)
                 ))
                 report["updates"] = notes[:3]
+                if self.lite_mode:
+                    self.height_evidence.delivered(self, report["updates"])
             return report
 
     def note_revised_bounds(self, prior):
@@ -964,21 +974,42 @@ class SceneMemory:
 
         return remember(self, name, relative_to, _vec(center), axes)
 
-    def remember_transport(self, request, source_box):
-        """Keep the last requested placement, not a feasibility decision or contact grant."""
+    @contextmanager
+    def transport_trials(self, *, first_pass=False):
+        """Ordered search selects the first pass. Ranked search commits after comparison."""
+        previous = self._transport_trial
+        self._transport_trial = "first" if first_pass and previous != "compare" else "compare"
+        try:
+            yield
+        finally:
+            self._transport_trial = previous
+
+    def selected_transport(self, result):
+        return (self._transport_trial != "compare" and result.get("feasible") is True
+                and result.get("predicted_reached") is True)
+
+    def remember_transport(self, request, source_box, *, retry=False):
+        """Keep a set-down target for later suggestions, never a contact grant."""
         if self._current is None or not request.get("retreat"):
             return
         from .transport_search import placement_target
 
         target = placement_target(request, source_box)
         key = self._goal_key(), request["object_name"], request["arm"]
+        if retry:
+            # A standalone failed full preflight can still guide a subsequent
+            # lift-only retry. It cannot replace a plan or invalidate grasp options.
+            self._transport_retry = (*key, target) if target else None
+            return
         if self._transport_intent and self._transport_intent[:3] == key and self._transport_intent[3] != target:
             self._grasp_offer = None
+        self._transport_retry = None
         self._transport_intent = (*key, target)
 
     def transport_target(self, name, arm):
-        if self._transport_intent and self._transport_intent[:3] == (self._goal_key(), name, arm):
-            return deepcopy(self._transport_intent[3])
+        prior = self._transport_intent or self._transport_retry
+        if prior and prior[:3] == (self._goal_key(), name, arm):
+            return deepcopy(prior[3])
 
     def offered_grasps(self, name, arm):
         if self._grasp_offer and self._grasp_offer[0] == self.grasp_offer_key(name, arm):
@@ -1321,7 +1352,7 @@ class SceneMemory:
             self._section_hints[name] = (rotation, float(radius) if radius else None,
                                          None if radius else float(profile["size_mm"][1]))
 
-    def transport_result(self, request, result, *, alternative=False):
+    def transport_result(self, request, result, *, alternative=False, relative_to=None):
         """Keep the last alternative per outcome. Geometry never proves a grasp or release."""
         name, arm = request["object_name"], request["arm"]
         if self.lite_mode and name in self._section_hints:
@@ -1337,7 +1368,10 @@ class SceneMemory:
         if self.catalog is None:
             return
         if self.lite_mode and not alternative:
-            self.remember_transport(request, self.boxes.get(name))
+            if self.selected_transport(result):
+                self.remember_transport(request, self.boxes.get(name))
+            elif self._transport_trial is None and relative_to is None and not self._transport_intent:
+                self.remember_transport(request, self.boxes.get(name), retry=True)
         oid = self.owners.get(name) or self.lookup(name, part=True)
         if not oid:
             return
@@ -1534,6 +1568,8 @@ class SceneMemory:
             error_mm=None,
         )
         changes = {"position/" + oid: fact}
+        if self.lite_mode:
+            self.height_evidence.located(oid, step, fact, data.get("top_z"))
         if not valid:
             # Losing the view is not evidence that the old obstruction has gone.
             # Preserve the last bounds for collision checking only, not for grasping.
@@ -1581,6 +1617,8 @@ class SceneMemory:
 
     def _expire_extents(self, oid, changes):
         """Keep the collision boxes, withdraw their use as current grasp estimates."""
+        if self.lite_mode:
+            self.height_evidence.forget(oid, self.step)
         self._expire_plane(oid, changes)
         if not self.catalog:
             return
@@ -1819,6 +1857,8 @@ class SceneMemory:
             hand_mid = owners.get(arm, mid)
             name = contact.get("obstacle") if contact.get("arm") == arm else None
             oid = self.owners.get(name) if name not in self._inferred else None
+            if self.lite_mode and oid and acted:
+                self.height_evidence.forget(oid, self.step)
             if spec.get("gripper") == 1 and name:
                 self._disturb(name, changes)
             if spec.get("gripper") == 1 and self._notices.get("pickup", {}).get("arm") == arm:

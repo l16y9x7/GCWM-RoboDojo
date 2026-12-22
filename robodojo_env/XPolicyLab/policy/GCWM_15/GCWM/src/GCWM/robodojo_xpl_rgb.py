@@ -663,7 +663,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                         search.grasp_attempts.append(deepcopy(kwargs))
                         if carry_failed:
                             search.transport_failure = (search.grasp_attempts[-1], deepcopy(result))
-            ledger.memory.transport_result(kwargs, result, alternative=scope[0] != plan[0])
+            ledger.memory.transport_result(kwargs, result, alternative=scope[0] != plan[0],
+                                           relative_to=relative_to)
             if self._lite_mode and not (search and search.explicit_grasp_search):
                 if search:
                     search.note_pace(result, f"preview {search.checked}")
@@ -671,9 +672,17 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         finally:
             if search:
                 search.seconds += time.monotonic() - start
-        if self._lite_mode and not (search and search.explicit_grasp_search):
+        # A prior grasp search suppresses automatic hints for the rest of this
+        # cell, not an actor's subsequent explicit placement request.
+        if self._lite_mode and (relative_to is not None or overlay is True
+                                or not (search and search.explicit_grasp_search)):
+            from .grasp_angles import advise_transport
             from .placement_preview import annotate_transport
+            from .route_options import advise_transport_height
 
+            if not (search and search.explicit_grasp_search):
+                result = advise_transport_height(self, kwargs, result)
+                result = advise_transport(self, kwargs, result)
             return annotate_transport(self, kwargs, result, relative_to, overlay)
         return result
 
@@ -848,6 +857,11 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if (tool == "preview_both" and (options := report.pop("_edge_routes", None))
                 and search_candidates and not skill and "layout" not in kwargs):
             self._preview_edge_setup(kwargs, options)
+        if (self._lite_mode and not skill and search_candidates and "layout" not in kwargs
+                and tool in ("preview_both", "preview_routes")):
+            from .route_options import advise_route
+
+            advise_route(self, tool, kwargs, report)
         if (not self._withdrawals or skill or not search_candidates or "layout" in kwargs
                 or tool not in ("preview_both", "preview_routes")):
             return report
@@ -2989,11 +3003,16 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             fit = geometry.triangulate(points)
         if copied:
             fit.update(provenance="projection", projected_views=copied)
-        elif self._lite_mode and (search := self._ledger.preview_search) and len(search.fit_points) < 3:
+        elif self._lite_mode:
+            memory = self._ledger.memory
+            memory.height_evidence.triangulated(fit, cameras, memory.step)
+            search = self._ledger.preview_search
+            if not search or len(search.fit_points) >= 3:
+                return fit
             import numpy as np
 
             # Only a cue that a set of features is available. Their roles are unknown.
-            current = self._ledger.memory.step
+            current = memory.step
             if any(step in (-1, current) for _, step, _ in cameras):
                 xyz = np.asarray(fit["xyz"]).reshape(-1, 3)
                 good = np.asarray(fit["consistent"]).reshape(-1)

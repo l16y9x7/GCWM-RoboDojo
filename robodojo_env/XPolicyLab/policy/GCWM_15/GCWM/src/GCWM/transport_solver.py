@@ -414,7 +414,7 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
               (("transfer", zones), ("stage", stage_sites)) if mode not in disabled]
     paired = (item for pair in zip_longest(*extras) for item in pair if item)
     target_tol = last[arm].get("position_tol_mm", MOVE_TOL_MM)
-    with batch_ik():
+    with batch_ik(), robot._ledger.memory.transport_trials():
         for mode, candidate in chain([("direct", plan)], paired):
             row = options[mode]
             if row["checked"] >= 6 or (row["feasible"] and row["checked"] >= 3):
@@ -479,13 +479,14 @@ def compare(robot, plan, *, receiver_grasp_zone, allow_transfer, allow_stage):
     if best:
         robot._preapproaches.extend(staged[best])
     if robot._lite_mode and budget and options["direct"]["checked"]:
-        # Speculative receiver routes must not replace the actor's destination.
-        # Commit the best complete route or, if none passed, the direct failure.
+        # The direct plan describes the final object goal in all three modes.
+        # Keep a failed comparison as evidence only.
         focus = robot._ledger._current_preview_scope()
         memory = robot._ledger.memory
         if memory._current is not None and budget.scope == focus:
             direct = dict(plan, object_name=name)
-            memory.remember_transport(direct, memory.boxes.get(name))
+            if best:
+                memory.remember_transport(direct, memory.boxes.get(name))
             chosen = dict(plans[best], object_name=name) if best else direct
             key, _ = _goal(chosen, memory.boxes.get(name), robot._last_state)
             scope = _coverage(chosen)

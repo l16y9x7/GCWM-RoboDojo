@@ -109,3 +109,50 @@ def draw_goal_overlay(image, view, *, goal, estimate=None, reference=None, withi
     top = canvas.height - key.height if min(rows) < canvas.height - max(rows) else 0
     canvas.paste(key, ((canvas.width - key.width) // 2, top))
     return np.array(canvas)
+
+
+def clearance_profile(side, note, edge, direct, raised, margin):
+    """Side projection of sampled payload envelopes. Never used for collision decisions."""
+    old, new = (1000 * note[k] for k in ("registered_top_m", "observed_top_m"))
+    xs, zs = zip(*direct, *raised, strict=True)
+    x0, x1 = min(*xs, edge) - 10, max(*xs, edge) + 10
+    z0, z1 = min(*zs, old) - 8, max(*zs, new + margin) + 9
+    canvas = Image.new("RGB", (704, 338), (19, 27, 39))
+    pen, font = ImageDraw.Draw(canvas), _font()
+
+    def text(x, y, value, color=_REF, align="left"):
+        if align == "right":
+            x -= round(font.getlength(value))
+        pen.text((x, y), value, font=font, fill=color)
+
+    def px(v):
+        return round(66 + (v - x0) * 604 / (x1 - x0))
+
+    def py(v):
+        return round(259 - (v - z0) * 181 / (z1 - z0))
+
+    text(18, 10, f"FORECAST   /   {side.upper()} LOAD    ·    Z (mm)")
+    text(684, 10, "NOT OBSERVED", (182, 196, 214), "right")
+    for x, label, color in ((20, "Direct", _IK), (142, "Lift first", _GOAL)):
+        pen.line((x, 52, x+28, 52), fill=color, width=3)
+        text(x+36, 42, label, color)
+    name = str(note["obstacle"])[:13]
+    text(684, 42, f"{name}   top {old:.0f} -> {new:.0f} mm", align="right")
+    pen.rectangle((px(edge), py(new), 670, 259), fill=(65, 43, 50))
+    pen.rectangle((px(edge), py(old), 670, 259), fill=(52, 65, 80))
+    for z, color in ((old, (181, 199, 216)), (new, (255, 140, 127))):
+        text(53, py(z)-10, f"{z:.0f}", color, "right")
+        for x in range(66, px(edge)-2, 9):
+            pen.line((x, py(z), x+3, py(z)), fill=color)
+        pen.line((px(edge), py(z), 670, py(z)), fill=color, width=2)
+    pen.line((px(edge), py(new), px(edge), 259), fill=(255, 140, 127), width=2)
+    for series, color in ((direct, _IK), (raised, _GOAL)):
+        line = [(px(x), py(z)) for x, z in series]
+        pen.line(line, fill=color, width=3)
+        for x, y in line[::2] + [line[-1]]:
+            pen.ellipse((x-3, y-3, x+3, y+3), fill=color)
+    pen.line((66, 259, 670, 259), fill=(132, 150, 171))
+    text(67, 266, "Start")
+    text(670, 266, "Travel direction  ->", align="right")
+    text(18, 303, "Padded load bottom vs leading edge   /   side projection", (182, 196, 214))
+    return canvas

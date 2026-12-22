@@ -134,11 +134,15 @@ def annotate_transport(robot, request, result, relative_to=None, overlay=None):
                 matches = memory._fit_boxes(relative_to)
                 if len(matches) == 1:
                     relative_to = matches[0]
-            if memory.remember_placement(name, relative_to, goal["center"], goal["axes"]):
-                reference = reference_box(memory, relative_to)
-                note["relative_to"] = relative_to
-            else:
+            reference = reference_box(memory, relative_to)
+            if reference is None or memory.owners.get(name) == memory.owners.get(relative_to):
                 note["relative_to"] = "unbound; use a separate protected destination"
+                reference = None
+            else:
+                note["relative_to"] = relative_to
+                if not (memory.selected_transport(result)
+                        and memory.remember_placement(name, relative_to, goal["center"], goal["axes"])):
+                    note["intent_saved"] = False
         if misses:
             if search:
                 note["preview"] = search.checked

@@ -46,9 +46,20 @@ def _candidate(robot, candidate):
     return kind, route, first, path, _key(route)
 
 
-def _preview(robot, kind, candidate):
+def _preview(robot, kind, candidate, *, single):
     if kind == "transport":
-        return robot.preview_transport(**candidate)
+        # This search stops at the first passing route. A rejected alternative
+        # is diagnostic only, even when it is the sole candidate.
+        with robot._ledger.memory.transport_trials(first_pass=True):
+            search = robot._ledger.preview_search
+            if not search or not single:
+                return robot.preview_transport(**candidate)
+            previous = search.single_transport
+            search.single_transport = True
+            try:
+                return robot.preview_transport(**candidate)
+            finally:
+                search.single_transport = previous
     if kind == "route":
         return robot.preview_routes([candidate])["routes"][0]
     return robot.preview_both(**candidate)
@@ -69,7 +80,9 @@ def _failure(index, outcome, arm):
     detail = {k: outcome[k] for k in (
         "reason", "failed_stage", "failed_segment", "collision", "grasp_constraints",
         "withdrawal_option", "release_ready", "insert_ready",
-        "scope", "release_checked", "retreat_checked", "receiver", "receiver_transport_checked", "receiver_grip",
+        "route_option", "height_check", "wrist_option", "wrist_scope",
+        "scope", "release_checked", "retreat_checked", "receiver",
+        "receiver_transport_checked", "receiver_grip",
     ) if k in outcome}
     if arm:
         detail.update(failed_arm=arm, change=f"Revise {arm} path or target first.")
@@ -173,7 +186,7 @@ def solve_moves(robot, candidates, *, execute, milestones):
                 if not result["failure"]:
                     result["failure"] = dict(reason="No preview budget left in this cell.")
                 break
-            outcome = _preview(robot, kind, request)
+            outcome = _preview(robot, kind, request, single=len(candidates) == 1)
             result["checked"] += 1
             if outcome.get("feasible") is True and outcome.get("predicted_reached") is True:
                 result.update(selected_index=index, preview=outcome)
@@ -220,6 +233,8 @@ def solve_moves(robot, candidates, *, execute, milestones):
     # The solver never dispatches projected waypoints, automatic alternatives,
     # a second choice after a rejected move, or a later release/closure.
     result["failure"] = None
+    if search and "wrist_option" not in outcome:
+        search.wrist_option = None
     if execute:
         result["motion"] = robot.move_both(**first, milestones=milestones)
         # The first segment consumed the old preview state. If the selected

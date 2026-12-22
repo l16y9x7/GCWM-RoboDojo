@@ -162,7 +162,8 @@ def search_grasps(robot, name, arm, profile, approach, carry, retreat, next_appr
                        or max(budget.layout_blockers.values(), default=0) >= budget.MAX_SAME_BLOCKER):
             result["budget_limited"] = True
             break
-        report = robot.preview_transport(**plan)
+        with robot._ledger.memory.transport_trials():
+            report = robot.preview_transport(**plan)
         result["checked"] += 1
         if report["feasible"] and report["predicted_reached"]:
             if report.get("grasp_warnings"):

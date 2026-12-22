@@ -85,7 +85,13 @@ class PreviewSearch:
         self.transport_solution = None
         # Per-cell planning notes survive unprotecting the pickup in this cell.
         self.goal_previews = {}
+        self.transport_height_checked = False
+        self.route_advice = None
+        self.detour_checked = False
         self.goal_probes = set()
+        self.wrist_probed = False
+        self.wrist_option = None
+        self.single_transport = False
         self.handoff_hint = None
         self.handoff_object = None
         self.handoff_giver = None
@@ -125,12 +131,16 @@ class PreviewSearch:
     def geometry_changed(self):
         """Earlier routes and collisions no longer describe the current pose/scene."""
         self.diagnostics.clear()
+        self.transport_height_checked = False
+        self.route_advice = None
+        self.detour_checked = False
         self.grasp_attempts.clear()
         self.grasp_context = None
         self.transport_failure = None
         self.transport_passed = False
         self.transport_checks.clear()
         self.transport_solution = None
+        self.wrist_option = None
         self.transfer_check = None
         # Keep the cell's conditional handoff advice. Only the route and
         # its timing depend on the old pose.

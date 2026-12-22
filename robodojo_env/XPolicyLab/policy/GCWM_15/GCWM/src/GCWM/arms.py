@@ -986,6 +986,13 @@ class ArmToolkit:
         if getattr(self.robo, "_lite_mode", False):
             output = history_excerpt(output, archive=getattr(self, "_history_index", None))
         extra["stdout"] = _trim(output)
+        if search and "episode_finished" not in extra and not self.robo._ledger.motion_pause:
+            shown = extra["stdout"] + extra.get("value", "")
+            for field, note in (search.route_advice or {}).items():
+                if repr(note) not in shown:
+                    extra[field] = note
+            if getattr(search, "wrist_option", None) and "wrist_option" not in shown:
+                extra["wrist_option"] = search.wrist_option
         if search and search.goal_previews and "episode_finished" not in extra:
             shown = extra["stdout"] + extra.get("value", "")
             notes = [note for note in search.goal_previews.values() if repr(note) not in shown]

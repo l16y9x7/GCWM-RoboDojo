@@ -1804,7 +1804,7 @@ def _start_transport(primitives, projection, scene, pickup, exit_pose):
 
 
 def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_arms=(), layout=None,
-                   _corridor_arms=(), _slide_goal=None):
+                   _corridor_arms=(), _slide_goal=None, _trace=None):
     state = _obs(primitives)["state"]
     results = []
     geometry = []
@@ -1833,6 +1833,9 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             if i == 0 and origin_scene is not scene:
                 geometry[-1]["center_source"] = "projected_from_hand"
         projected = _RouteProjection(primitives, state)
+        if _trace is not None:
+            projected.trace = []
+            _trace.append(projected.trace)
         if layout is not None:
             # A generic layout compares endpoint work poses. A Slide with a
             # named contact additionally translates the part from the real scene.
@@ -2088,6 +2091,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         if projection is None:
             result["final_joints"] = {a: [float(v) for v in targets[-1][a]] for a in ARMS}
         elif not misses:
+            if getattr(projection, "trace", None) is not None:
+                projection.trace.extend(targets)
             projection.advance(targets[-1], grips, acting)
             if stroke:
                 stroke.projected = True

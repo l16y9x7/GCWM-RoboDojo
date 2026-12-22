@@ -376,6 +376,21 @@ class NativeToolkit:
             bridge.subscribe_frames(self._record_bridge_frame)
             self._frame_unsubscribe = bridge.unsubscribe_frames
 
+    def _supplement(self, current, compared, supplemental):
+        if self._memory is None:
+            return
+        obstacles = current["obstacles"]
+        for source, box in self._memory.boxes.items():
+            if "recheck_offset" in box and source in obstacles:
+                obstacles[source]["recheck_offset"] = box["recheck_offset"]
+                compared.append(source)
+        for source, box in self._memory.guards.items():
+            key = f"recheck:{source}"
+            while key in obstacles:
+                key = "recheck:" + key
+            obstacles[key] = dict(obstacles.get(source, box), center=box["center"], memory_guard=True)
+            supplemental.append(key)
+
     def _record_bridge_frame(self, event: dict[str, Any]) -> None:
         # The bridge already owns an independent snapshot. Do not hold its
         # observation lock while compressing three PNGs. At most one frame may
@@ -478,18 +493,7 @@ class NativeToolkit:
                         kwargs["scene"] = current
                     else:
                         kwargs["scene"] = comparison
-                    if self._memory is not None:
-                        obstacles = current["obstacles"]
-                        for source, box in self._memory.boxes.items():
-                            if "recheck_offset" in box and source in obstacles:
-                                obstacles[source]["recheck_offset"] = box["recheck_offset"]
-                                compared.append(source)
-                        for source, box in self._memory.guards.items():
-                            key = f"recheck:{source}"
-                            while key in obstacles:
-                                key = "recheck:" + key
-                            obstacles[key] = dict(obstacles.get(source, box), center=box["center"], memory_guard=True)
-                            supplemental.append(key)
+                    self._supplement(current, compared, supplemental)
                 with tools.preview_ik.solving(self._primitives, name):
                     payload = handler(**kwargs)
                 if self._bounds.record(name, kwargs, payload, self._scene, self._memory) and not getattr(

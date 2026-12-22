@@ -1,7 +1,10 @@
 """Advisory feedback for the actual alternatives checked in a Lite Python cell."""
 
+import json
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import pairwise
+from math import isfinite
 
 
 @dataclass(frozen=True)
@@ -10,6 +13,51 @@ class Check:
     prerequisites: frozenset
     tool: str
     fingertip: dict | None = field(default=None, hash=False)
+    sample: tuple | None = field(default=None, hash=False)
+
+
+def _sample(pair, row):
+    """Only a single moving wrist with an unchanged partner can form a sweep."""
+    for arm, peer in (("left", "right"), ("right", "left")):
+        cmd = pair.get(arm) or {}
+        xyz = cmd.get("xyz")
+        if xyz is None or not (pair.get(peer) or {}).get("hold"):
+            continue
+        try:
+            if len(xyz) != 3 or not all(isfinite(x) for x in xyz):
+                return
+            fixed = dict(pair, **{arm: {k: v for k, v in cmd.items() if k != "xyz"}})
+            signature = json.dumps(fixed, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            return
+        return arm, signature, tuple(xyz), str(row.get("reason") or "")
+
+
+def _sweep_boundary(checks, passed):
+    """Report adjacent samples, never interpolate an IK limit or infer a task goal."""
+    if len(checks) < 3 or not all(c.sample and c.outcome != "arrival_unknown" for c in checks):
+        return
+    arm, fixed, start, _ = checks[0].sample
+    if any(c.sample[:2] != (arm, fixed) or (c.outcome == "passed") != (i < passed)
+           for i, c in enumerate(checks)):
+        return
+    points = [c.sample[2] for c in checks]
+    axes = [i for i in range(3) if any(p[i] != start[i] for p in points)]
+    if len(axes) != 1:
+        return
+    axis = axes[0]
+    values = [p[axis] for p in points]
+    if not (all(a < b for a, b in pairwise(values))
+            or all(a > b for a, b in pairwise(values))):
+        return
+    reason = checks[passed].sample[3].split(" (padded clearance_mm=")[0][:110]
+    if not reason:
+        return
+    good, bad = (f"{v:.6f}" for v in values[passed-1:passed+1])
+    if good != bad:
+        return (f"Last passing {arm} TCP {'xyz'[axis]} sample {good} m. "
+                f"Next sample {bad} m failed ({reason}). "
+                "Earlier passes do not verify the endpoint.")
 
 
 def _category(row):
@@ -67,7 +115,8 @@ def checked(tool, row, route=(), problem=None):
             and row.get("release_ready") is not False and row.get("insert_ready") is not False):
         trial = {k: info[k] for k in ("arm", "checked_tcp_xyz", "axis", "entry_gap_mm",
                                       "tip_margin_mm", "error_mm") if k in info}
-    return Check(outcome, frozenset(requirements), tool, trial)
+    sample = _sample(route[0], row) if tool == "preview_both" and route else None
+    return Check(outcome, frozenset(requirements), tool, trial, sample)
 
 
 def collect(tool, args, results):
@@ -104,7 +153,8 @@ def summarize(checks):
         # Counts are for the whole cell. Never reinterpret a candidate index
         # from another call as the selected route in the caller's current one.
         report["next"] = ("Check selected_index and next_move on each result."
-                          if route_only else "Compare passing previews before another sweep.")
+                          if route_only else _sweep_boundary(checks, passed)
+                          or "Compare passing previews before another sweep.")
         return report
     # The agent may print only reasons from a sweep. Surface a single checked
     # alternative when no regular route passed, never select or run it.

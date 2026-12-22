@@ -1,6 +1,6 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-22 · Lite v126 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-22 · Lite v127 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
@@ -98,6 +98,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-22 · Lite v127 Bug 修复**　落位意图仅记录到位预检通过的方案。单次失败的重试线索与已选择方案分开，目标变化后失效。见 [`test_standalone_retry_survives_failed_sweep_until_goal_changes`](GCWM/tests/test_transport_intent.py)。
+
 - **2026-12-21 · v126**　无跟随证据时使旧位置和上一段跟随结论失效，不生成新的失败、风险或复测通知。确认本段跟随也不推算缺失的绝对坐标。见 [`test_unobserved_slide_retires_previous_success_without_inventing_a_failure`](GCWM/tests/test_lite_placement.py)。
 - **2026-12-20 · Lite v126**　持物期间保留试提的远端滞后观测及来源步号，结束抓持后不沿用。该信息只影响可选调速建议。见 [`test_trial_lag_is_visible_after_another_action_and_never_pauses`](GCWM/tests/test_lift_flow.py)。
 
@@ -168,6 +170,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
 
+- **2026-12-22 · Lite v127 Bug 修复**　按顺序选择首个可行且预计到位的方案。未通过的搬运候选不覆盖原计划，抬升、侧绕和调姿建议不会代替调用者的动作。见 [`test_no_choice_keeps_selected_goal_and_retry_context`](GCWM/tests/test_transport_intent.py)。
+
 - **2026-12-21 · Lite v126**　普通路线包含明确的接收抓取时，所选方案的 `preview.transfer_check` 放在长回包前部。执行首段后，后段仍是运动前的预测。保留搜索顺序、首个可行索引和执行范围。见 [`test_transfer_advice_never_overrules_ordinary_routes_or_solve`](GCWM/tests/test_relay_preview.py)。
 
 - **2026-12-20 · Lite v126 · 决策反馈**　调速和路径选择仍归调用方。保持风险手不动的建议只做几何预检，不替换模型选择，不追加执行。见 [`test_peer_only_option_does_not_replace_selected_move`](GCWM/tests/test_lite_transport_options.py)。
@@ -199,6 +203,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.solve_transport(name: str, arm: str, *, approach, carry, retreat, held_span_mm=None, gap_mm=None, receiver_grasp_zone=None, allow_transfer=True, allow_stage=True) -> dict`
 
+- **2026-12-22 · Lite v127 Bug 修复**　比较期间不写入候选落位意图，排序后只登记选定的搬运方案。见 [`test_ranking_can_reject_a_passed_route_without_changing_prior_plan`](GCWM/tests/test_transport_intent.py)。
+
 - **2026-12-22 · Lite v126**　候选按末段可达性安排试算顺序。整条路径通过后比较预测落点误差和动作成本，保留其他可行项。见 [`test_solver_prefers_more_accurate_full_route_and_retains_other_valid_options`](GCWM/tests/test_delivery_lookahead.py)、[`test_receiver_ik_orders_candidates_without_filtering_or_replacing_path_check`](GCWM/tests/test_delivery_lookahead.py)。
 
 - **2026-12-21 · Lite v126 · 默认展示**　打印整体结果时只列出可行路线名称，保留推荐、首步、成本及警告。索引 `r['plans'][mode]`、导出 JSON 均含完整路径。见 [`test_route_catalogue_print_is_short_but_index_and_json_stay_complete`](GCWM/tests/test_lite_display.py)。
@@ -211,6 +217,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_transport`
 
 `robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None, relative_to=None, overlay=None) -> dict`
+
+- **2026-12-22 · Lite v127 Bug 修复**　带参照的失败方案仍可看投影，标记 `intent_saved=False`。首次通过的完整搬运若和多视角高度证据有冲突，另报 `height_check`。单手方案可按原目标试算其他抓角，`wrist_option.plan` 保留可复查的参数。由近前同方向试探延伸的终点、从局部形状推测的抓面均标为假设，不授权执行。见 [`test_public_replay_candidate_preserves_partial_scope_and_live_state`](GCWM/tests/test_grasp_angles.py)。
 
 - **2026-12-22 · Lite v127**　带撤手的单手搬运若提前失败，每轮每手最多自动独立估算一次关键点逆解。`goal_preview` 只反映指定方案的预估，保留原始路径结论。落位超差时按需附一张头图投影，`overlay=True` 可主动请求，`False` 关闭附图。局部失败不证明目标无解。见 [`test_endpoints_survive_early_collision_and_filtered_output`](GCWM/tests/test_placement_preview.py)、[`test_rgb_overlay_marks_only_the_outlines_and_legend`](GCWM/tests/test_goal_overlay.py)。
 - **2026-12-22 · Lite v127**　可传 `relative_to` 指定已登记的参照物。路点仍使用世界坐标，图谱另存相对落位意图。参照物平移或偏航后刷新计划，证据失效时撤回旧目标坐标。不会更新真实物体位置、替用户修改动作或新增拦截。见 [`test_relative_goal_tracks_3d_orientation_and_keeps_observations_separate`](GCWM/tests/test_relative_goal.py)、[`test_destination_update_moves_intent_without_moving_source`](GCWM/tests/test_placement_preview.py)。
@@ -801,6 +809,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-22 · Lite v127 Bug 修复**　持物手的载荷或夹爪在直运中受阻时，备选绕行考虑手掌、腕相机和载荷相对位置，用原碰撞与到位检查复核所有路段。原请求保持原判定。见 [`test_carry_can_go_around_a_tall_obstruction_when_lift_fails`](GCWM/tests/test_route_options.py)。
+
+- **2026-12-22 · Lite v127 Bug 修复**　登记载荷的自由移动预检可给出 `height_check` 与独立的 `route_option`。单轴同姿扫描若从成功连续转为失败，摘要给出相邻的 TCP 坐标和原因，不推断未测位置。见 [`test_default_lite_reply_shows_boundary_without_motion`](GCWM/tests/test_sweep_feedback.py)。
+
 - **2026-12-21 · Lite v126**　若接收手给出抓点并声明接触静止对侧手的已登记载荷，普通预检可附带 `transfer_check`。接收端误差与闭爪净空不改变普通移动的 `feasible` 和 `predicted_reached`。见 [`test_ordinary_preview_reports_only_transfer_endpoint_geometry`](GCWM/tests/test_relay_preview.py)。
 
 - **2026-12-21 · Lite v126**　若接收误差超过交接要求，`optional_pitch` 可提供小幅俯仰调整。只报告保留抓点和路径、满足原姿态容差且通过接收和闭爪预检的备选。不替换请求，不代为执行。见 [`test_only_offer_pitch_that_passes_real_transfer_within_original_pose_tolerance`](GCWM/tests/test_relay_preview.py)。
@@ -884,6 +896,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-22 · Lite v127 Bug 修复**　对单段直运比较实际登记和测量推算的高度。若结果相反且先抬后移在两者均通过，附载荷下沿的侧视预检图。`route_option.segments` 可供重新规划，保留原 `selected_index` 与 `next_move`。见 [`test_height_risk_and_checked_detour_keep_original_route`](GCWM/tests/test_route_options.py)。
 
 - **2026-12-21 · Lite v126**　只检查候选末段明确给出的接收抓取。多个候选的 `transfer_check.passing_indices` 单列接收端合格的索引，保留普通路线的选择结果。见 [`test_transfer_advice_never_overrules_ordinary_routes_or_solve`](GCWM/tests/test_relay_preview.py)。
 
@@ -1182,6 +1196,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.protect(name: str, center, size, margin: float = 0.01, *, yaw_deg=0.0, parts=None) -> dict`
 
+- **2026-12-22 · Lite v127 Bug 修复**　登记顺序不再影响高度对照。仅按已关联物体提示顶高差，保护盒和原碰撞检查保持不变。见 [`test_measured_boundary_compares_before_or_after_registration`](GCWM/tests/test_height_evidence.py)。
+
 - **2026-12-22 · Lite v126**　静态保护盒相对夹爪的间距曾包含额外 1.5 mm。现在保留保护盒的 `margin`、夹爪实体外包络和整段行程。验算间距 3 mm 时，2 mm 余量通过，4 mm 余量拦截。见 [`test_lite_scene_honors_margin_once_across_a_finger_stroke`](GCWM/tests/test_lite_slide_clearance.py)。
 
 - **2026-12-22 · v126**　可按局部尺寸、绕世界 Z 的角度和局部部件登记刚体，部件之间留空。接触只作用于一个部件，可用 `contact.part` 指定从零开始的编号。Lite 保留旧外框及未确认中心的提示，移除其虚拟碰撞。当前障碍及可靠测量继续参与路径检查。见 [`test_lite_prior_extent_is_advisory_but_current_shape_blocks`](GCWM/tests/test_proxy_guard.py)、[`test_lite_candidate_only_updates_the_notice`](GCWM/tests/test_proxy_guard.py)、[`test_implicit_permission_cannot_jump_across_a_gap_during_one_move`](GCWM/tests/test_oriented_obstacles.py)。
@@ -1473,6 +1489,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.locate(text_prompt: str, camera: str = 'cam_head', min_score: float = 0.2) -> ObjectSight`
 
+- **2026-12-22 · Lite v127 Bug 修复**　多视角观测与保护盒底面和轮廓一致时，可在原中心提示内报告更高的顶面。接触后旧高度不再使用。见 [`test_locate_extends_existing_center_warning_without_overwriting_geometry`](GCWM/tests/test_height_evidence.py)。
+
 - **2026-12-22 · v127 提示**　移除附带位置的示例，说明按 ID 定位时使用登记名称。图谱和定位行为不变。见 [`test_sam3_appearance_guidance_matches_discoverable_docs`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-22 · v126**　定位没有验证抓取姿态。移除从轮廓短轴推导的 `grasp_yaw` 和顶部下探示例。旧调用若读取该字段，需自行选择夹爪方向。`long_axis_deg` 只表示轮廓长轴。保留高度估计、视角数和不确定性说明，各方向抓取均可规划。见 [`test_locate_describes_geometry_without_prescribing_a_grasp`](GCWM/tests/test_robodojo_colour.py)、[`test_the_geometry_of_a_turned_block`](GCWM/tests/test_robodojo_motion.py)。
@@ -1534,6 +1552,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `robo.triangulate`
 
 `robo.triangulate(observations) -> dict`
+
+- **2026-12-22 · Lite v127 Bug 修复**　同一时刻、分布充分的独立边缘点可作为上沿高于登记值的证据。复制的投影、重复点和身份不明的重叠区域不用于高度对照。见 [`test_weak_or_ambiguous_points_are_not_an_object_boundary`](GCWM/tests/test_height_evidence.py)。
 
 - **2026-12-19 · Lite v126 Bug 修复**　单手持物下同轮三角测量得到至少三个不同的一致点并包含当前帧时，工具回包可附一次 `fit_hint`。点的归属由主模型判断，纯历史、复制投影、双持及同轮已运动均不提示。见 [`test_fit_hint_only_once_for_lite_payload`](GCWM/tests/test_rigid_fit.py)、[`test_fit_marks_skip_unusable_contexts`](GCWM/tests/test_rigid_fit.py)。
 
