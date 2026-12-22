@@ -69,6 +69,10 @@ def test_lag_and_periodic_pattern_controls(direction, ratio):
     else:
         assert hint["status"] == "possible_lag" and hint["tracks"] >= 3
         assert hint["observed_px"] == pytest.approx(hint["expected_px"] * ratio, abs=1)
+        assert hint["hand_advance_mm"] == 24.
+        estimate = hint["axial_only_estimate_mm"]
+        assert estimate["load_travel"] == pytest.approx(24 * ratio, abs=2)
+        assert estimate["lag_vs_hand"] == pytest.approx(24 * (1 - ratio), abs=2)
         assert hint["camera"] == "cam_head" and hint["arm"] == "left"
         assert (hint["from_step"], hint["step"]) == (0, 1)
 

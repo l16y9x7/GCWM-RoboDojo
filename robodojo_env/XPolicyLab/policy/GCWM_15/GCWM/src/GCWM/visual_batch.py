@@ -19,6 +19,37 @@ class VisualMarks:
         self._solutions = {}
         self._cell = None
         self._sources = set()
+        self._precision = None
+
+    def precision(self, cell, cameras, fit, current):
+        """Keep one local conditioning diagnostic even if user code only reads xyz."""
+        from .hosts.robodojo_kinematics import IK_POS_TOL_M
+
+        scales = np.asarray(fit["sensitivity_mm_per_px"]).ravel()
+        if cell is None or not scales.size or not np.isfinite(scales).all():
+            return
+        index = int(scales.argmax())
+        scale = float(scales[index])
+        if scale <= IK_POS_TOL_M * 1000:
+            return
+        if self._precision and self._precision[0] == cell and self._precision[1] >= scale:
+            return
+        views = [f"{cam}@{current if step == -1 else step}" for cam, step, _ in cameras]
+        error = float(np.asarray(fit["position_error_mm"]).flat[index])
+        point = np.asarray(fit["xyz"]).reshape(-1, 3)[index]
+        self._precision = (cell, scale, dict(
+            views=views, xyz_mm=(point * 1000).round(1).tolist(),
+            sensitivity_mm_per_px=round(scale, 2), position_error_mm=round(error, 2),
+        ))
+
+    def precision_hint(self, cell, printed):
+        if self._precision and self._precision[0] == cell:
+            _, _, hint = self._precision
+            if "sensitivity_mm_per_px" in printed and "position_error_mm" in printed:
+                return
+            return dict(**hint, note="Most sensitive point in this call. Local 3D error assumes "
+                        "±1 px per axis plus reprojection residuals. For finer corrections "
+                        "prefer wider parallax over relabelling the same views.")
 
     def solve(self, ledger, operation, cameras, inputs, compute):
         """Memoize small pure geometry solves. No image access, evidence IDs or permissions."""
@@ -172,10 +203,43 @@ def _triangulate(robot, views, step):
         return dict(status="unknown", points=points, reason="Check individual correspondences.")
 
 
+def _axis_fit(robot, views, back_rc, result, step, pixels):
+    """Two points on the same part define its axis independently of the wrist."""
+    from . import geometry
+
+    if ("tip_xyz" not in result or "lateral_delta_xyz" not in result
+            or result.get("projected_views")):
+        return dict(reason="Need observed tip and entry in consistent views.")
+    if not isinstance(back_rc, dict) or back_rc.keys() != views.keys():
+        return dict(reason="Provide a rear point in each view of the same tip.")
+    obs = []
+    for name, pair in views.items():
+        rc = np.asarray(back_rc[name], float)
+        if (rc.shape != (2,) or robot._projections.copied(name, rc)
+                or np.max(np.abs(np.subtract(rc, pair[0]))) <= 2 * pixels):
+            return dict(reason="Rear mark needs visible separation from the tip.")
+        obs.append((robot._view(name, step), rc))
+    back = geometry.triangulate(obs)
+    if not back["consistent"]:
+        return dict(reason="Rear marks disagree across views.")
+    span = np.subtract(result["tip_xyz"], back["xyz"])
+    length = np.linalg.norm(span)
+    noise = result["position_errors_m"][0] + geometry.position_uncertainty(
+        [v for v, _ in obs], back["xyz"], back["error_px"], pixels)
+    if noise >= length:
+        return dict(reason="Axis length is within the marking uncertainty.")
+    axis = np.asarray(result["direction"])
+    angle = np.degrees(np.arctan2(np.linalg.norm(np.cross(span, axis)), span @ axis))
+    return dict(tilt_deg=round(float(angle), 2),
+                tilt_error_deg=round(float(np.degrees(np.arcsin(noise / length))), 2))
+
+
 def _candidate(robot, step, overlay, images, *, views=None, camera=None, marks=None, roi=None,
                boxes=None, direction=None, limit=8, pixel_error_px=2., tolerance=None,
                axial_tolerance=None, refine=False, outlines=None, axis=None, limits_mm=None,
-               _pending=None):
+               back_rc=None, _pending=None):
+    if back_rc is not None and (views is None or direction is None or outlines is not None):
+        raise ValueError("back_rc accompanies views of tip and entry with direction.")
     if outlines is not None:
         from .outline_vision import measure_outlines
 
@@ -229,6 +293,11 @@ def _candidate(robot, step, overlay, images, *, views=None, camera=None, marks=N
             projections=robot._projections,
             image_for=(lambda cam: robot.image(cam, step=step)) if refine else None)
         result.pop("_refined_rc", None)
+        if back_rc is not None:
+            try:
+                result["axis_fit"] = _axis_fit(robot, views, back_rc, result, step, pixel_error_px)
+            except _BAD_INPUT as exc:
+                result["axis_fit"] = dict(reason=str(exc))
     result["step"] = step
     result.setdefault("cameras", list(views))
     if boxes is not None and not isinstance(boxes, dict):

@@ -1,7 +1,8 @@
 """Episode-local selections on original RGB frames. No motion or contact grants."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from copy import deepcopy
+from hashlib import sha256
 from numbers import Integral
 
 import numpy as np
@@ -46,8 +47,11 @@ def _pairs(value):
 class VisionCandidates:
     """Retain coordinates, never images. A retired ID never refers to a newer detection."""
 
+    _CAPACITY = 16
+
     def __init__(self):
-        self._batches = deque(maxlen=16)
+        self._batches = OrderedDict()
+        self._empty = deque(maxlen=self._CAPACITY)
         self._serial = 0
         self._drawing = 0
 
@@ -61,9 +65,34 @@ class VisionCandidates:
         robot._show_requests.append((label, None, png))
         return label
 
-    def detect(self, robot, kind, roi, camera, step, limit, overlay, **opts):
+    @staticmethod
+    def _selection(batch):
+        return deepcopy({k: batch[k] for k in ("camera", "step", "roi", "candidates")})
+
+    def measured_overlay(self, name):
+        """Only detector drawings issued before a successful, selected measurement."""
+        return any(b["drawings"].get(name, False) for b in self._batches.values())
+
+    def _detect_batch(self, kind, image, box, camera, index, options):
         from .vision_features import detect_contours, detect_edges
 
+        boundaries = []
+        if kind == "edge":
+            items = detect_edges(image, box, **options)
+        else:
+            items = detect_contours(image, box, boundaries=boundaries, **options)
+        if not items:
+            return None
+        for item in items:
+            self._serial += 1
+            item.update(id=kind[0].upper() + str(self._serial), kind=kind)
+        paths = {}
+        if boundaries:
+            paths = {c["id"]: rc for c, rc in zip(items, boundaries, strict=True)}
+        return dict(camera=camera, step=index, roi=list(box), candidates=items,
+                    boundaries=paths, drawings={})
+
+    def detect(self, robot, kind, roi, camera, step, limit, overlay, **opts):
         if _integer(limit) and getattr(robot, "_lite_mode", False):
             limit = min(limit, 12)
         if not _integer(limit) or not 1 <= limit <= 12:
@@ -79,28 +108,35 @@ class VisionCandidates:
         index = robot._latest_state().step if step == -1 else int(step)
         image = robot.image(camera, step=index)
         box = _roi(roi, image)
-        detect = detect_edges if kind == "edge" else detect_contours
-        boundaries = []
-        if kind == "contour":
-            opts["boundaries"] = boundaries
-        items = detect(image, box, limit=int(limit), **opts)
-        for item in items:
-            self._serial += 1
-            item.update(id=kind[0].upper() + str(self._serial), kind=kind)
-        batch = dict(camera=camera, step=index, roi=list(box), candidates=items)
-        if items:
-            if overlay:
-                batch["overlay"] = self._draw(robot, batch, image)
-            paths = {}
-            if boundaries:
-                paths = {c["id"]: rc for c, rc in zip(items, boundaries, strict=True)}
-            self._batches.append(dict(batch, boundaries=paths))
-        else:
-            batch["reason"] = "No matching features. Check the crop, filter or view."
-        return deepcopy(batch)
+        # Always check delivery and the actual crop. A display request can change
+        # without changing the detection whose labels the model is reading.
+        x0, y0, x1, y1 = box
+        digest = sha256(np.ascontiguousarray(image[y0:y1, x0:x1])).digest()
+        options = dict(opts, limit=int(limit))
+        key = kind, camera, index, box, tuple(sorted(options.items())), digest
+        batch = self._batches.get(key)
+        if batch is not None:
+            self._batches.move_to_end(key)
+        elif key not in self._empty:
+            batch = self._detect_batch(kind, image, box, camera, index, options)
+            if batch is not None:
+                self._batches[key] = batch
+                if len(self._batches) > self._CAPACITY:
+                    self._batches.popitem(last=False)
+            else:
+                # Empty crops must not evict any previously selectable IDs.
+                self._empty.append(key)
+        if batch is None:
+            return dict(camera=camera, step=index, roi=list(box), candidates=[],
+                        reason="No matching features. Check the crop, filter or view.")
+        result = self._selection(batch)
+        if overlay:
+            result["overlay"] = self._draw(robot, batch, image)
+            batch["drawings"][result["overlay"]] = False
+        return result
 
     def boundary(self, name, step):
-        for batch in reversed(self._batches):
+        for batch in reversed(self._batches.values()):
             if batch["step"] == step and name in batch.get("boundaries", {}):
                 return batch["camera"], batch["boundaries"][name]
         raise ValueError("Select a current retained contour ID, not an edge or stale detection.")
@@ -119,9 +155,15 @@ class VisionCandidates:
         ):
             raise ValueError("Record just one chosen proposal with record=(object_id, label).")
         step = robot._latest_state().step
-        by_id = {c["id"]: (b, c) for b in self._batches for c in b["candidates"]}
+        by_id = {c["id"]: (b, c) for b in self._batches.values() for c in b["candidates"]}
         selected = set()
         views = {}
+
+        def mark_drawings(ids, measured):
+            for key in ids:
+                if key in by_id:
+                    drawings = by_id[key][0]["drawings"]
+                    drawings.update(dict.fromkeys(drawings, measured))
 
         def evaluate(value):
             try:
@@ -130,6 +172,7 @@ class VisionCandidates:
                 return dict(step=step, status="unknown", advisory=True, reason=str(exc))
             result = dict(step=step, pairs=group, cameras=[], status="unknown", advisory=True)
             selections = []
+            mark_drawings((key for pair in group for key in pair), False)
             for first, second in group:
                 if first == second or first not in by_id or second not in by_id:
                     return dict(result, reason="Choose two distinct, retained IDs per view.")
@@ -162,7 +205,7 @@ class VisionCandidates:
         if overlay:
             out["overlays"] = [
                 self._draw(robot, batch, robot.image(batch["camera"], step=step), selected)
-                for batch in self._batches
+                for batch in self._batches.values()
                 if any(c["id"] in selected for c in batch["candidates"])
             ]
         if record is not None and out["status"] in {"measured", "conditional"}:
@@ -173,4 +216,6 @@ class VisionCandidates:
                     k: np.asarray(plane[k], float).tolist() for k in ("point", "normal")
                 }
             out["record"] = robot._ledger.memory.record_feature(*record, evidence)
+        if not compare and out["status"] == "measured":
+            mark_drawings(selected, True)
         return out

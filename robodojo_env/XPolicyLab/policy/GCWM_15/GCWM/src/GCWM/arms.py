@@ -1042,6 +1042,11 @@ class ArmToolkit:
                     and not self.robo._show_requests
                     and (hint := marks.reuse_hint(self.robo._ledger.current_cell))):
                 extra["visual_reuse"] = hint
+        if getattr(self.robo, "_lite_mode", False) and "episode_finished" not in extra:
+            marks = getattr(self.robo, "_visual_marks", None)
+            printed = extra["stdout"] + extra.get("value", "")
+            if marks and (hint := marks.precision_hint(self.robo._ledger.current_cell, printed)):
+                extra["triangulation"] = hint
         if (search and search.withdrawal and not (search.feasible_route or search.feasible_skill)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra):

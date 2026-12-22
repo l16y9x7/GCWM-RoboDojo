@@ -274,6 +274,7 @@ class _ContextImage:
     raw_source: tuple[int, str] | None = None
     published: bool = False
     can_reference: bool = False
+    name: str = ""
 
     def milestone_key(self) -> int | str | None:
         context = self.context or {}
@@ -305,6 +306,65 @@ class _ContextImage:
                 milestone[field] = old["milestone"].get(field)
         self.context = {**new, "milestone": milestone}
         return True
+
+
+def _project_view_batch(content, views, seen):
+    """Replace only exact copies whose source is still an image in this request."""
+    projected = content
+    sheets = {}
+    full = []
+    batch = [views.get(id(item)) for item in content]
+    endpoints = {
+        int(m[1]) for p in batch if p and
+        (m := re.fullmatch(r"step_(\d+)_(?:sim_\d+|final)_overview\.jpg", p.name))
+    }
+    for pos, image in enumerate(batch):
+        if image is None:
+            continue
+        note = None
+        if image.raw_source is not None:
+            step, camera = image.raw_source
+            prior = seen.setdefault(camera, [])
+            if image.can_reference:
+                # Across steps the current overview and native label are mandatory.
+                for source in reversed(prior):
+                    if source.sent != image.sent:
+                        continue
+                    origin = source.raw_source[0]
+                    if origin == step:
+                        note = f"Same RGB as {camera} at step {step} above."
+                        break
+                    if (origin < step and step in endpoints
+                            and source.annotation and image.annotation):
+                        note = (f"\nSame RGB as {camera} at step {origin} above. "
+                                f"Use step {step} for geometry.\n")
+                        break
+            if note is None and image.published:
+                full.append(image)
+        elif image.annotation and not image.opening:
+            # Only fold identical inspection sheets and checkpoint images in
+            # this delivery. Keep every decision, label and callback separately.
+            scope = title = None
+            if not image.context and re.fullmatch(r"inspection_\d+\.jpg", image.name):
+                scope, title = "inspection", image.name
+            elif image.milestone_key() is not None:
+                native = (image.context.get("source") or {}).get("native_step")
+                if native is not None:
+                    scope = ("checkpoint", native)
+                    title = f"milestone {image.milestone_key()} in this set"
+            if scope is not None:
+                key = scope, image.sent["image_url"]["url"]
+                if key in sheets:
+                    note = f"\nSame pixels as {sheets[key]} above.\n"
+                else:
+                    sheets[key] = title
+        if note:
+            if projected is content:
+                projected = list(content)
+            projected[pos] = {"type": "text", "text": note}
+    for image in full:
+        seen[image.raw_source[1]].append(image)
+    return projected
 
 
 class _Transcript:
@@ -373,14 +433,27 @@ class _Transcript:
         self._stage = {"role": "user", "content": "\n".join(filter(None, (summary, index, header)))}
         self._archived_turns = end
         self.compactions += 1
-        self._trim_stage_images()
+        self._trim_stage_images(toolkit)
         self._images_trimmed = False
 
-    def _trim_stage_images(self) -> None:
+    def _measured_pickers(self, toolkit) -> set[int]:
+        features = getattr(getattr(toolkit, "robo", None), "_features", None)
+        if not self._reuse_originals or features is None:
+            return set()
+        return {id(p.sent) for p in self._image_parts
+                if p.published and not p.context and p.name.startswith("features_")
+                and features.measured_overlay(p.name)}
+
+    def _trim_stage_images(self, toolkit=None) -> None:
         """Keep paired views together, plus the latest action if the last views were overlays."""
         batches = [m["content"] for m in self.messages if isinstance(m.get("content"), list)
                    and any(p.get("type") == "image_url" for p in m["content"])]
+        # Retire consumed pickers only at an existing prefix cut. Never retire
+        # the newest delivery, or count a numeric re-query as a measurement.
         keep = {id(p) for batch in batches[-2:] for p in batch}
+        if len(batches) >= 2:
+            keep.difference_update(self._measured_pickers(toolkit))
+            keep.update(id(p) for p in batches[-1])
         latest = self._latest_checkpoints()
         last_action = next((p for p in reversed(self._image_parts) if p.action_frame), None)
         self._remove_images([
@@ -418,7 +491,7 @@ class _Transcript:
         from .lite_recall_display import RecallWindow
 
         recall = RecallWindow(self._recall_cache, self._archived_turns)
-        originals = {id(p.sent): p for p in self._image_parts if p.raw_source is not None}
+        originals = {id(p.sent): p for p in self._image_parts}
         seen = {}
         visible_docs = set()
         for index, msg in self._visible_entries():
@@ -444,21 +517,9 @@ class _Transcript:
                     if tool_edits is not None:
                         tool_edits[index] = edits
             if msg.get("role") == "user" and isinstance(content, list):
-                for pos, item in enumerate(content):
-                    image = originals.get(id(item))
-                    if image is None:
-                        continue
-                    key = image.raw_source
-                    prior = seen.setdefault(key, [])
-                    if image.can_reference and any(p.sent == item for p in prior):
-                        if content is msg["content"]:
-                            content = list(content)
-                        content[pos] = {"type": "text", "text":
-                                        f"Same RGB as {key[1]} at step {key[0]} above."}
-                    elif image.published:
-                        prior.append(image)
-                if content is not msg["content"]:
-                    msg = dict(msg, content=content)
+                parts = _project_view_batch(content, originals, seen)
+                if parts is not content:
+                    msg = dict(msg, content=parts)
             yield index, msg
 
     def request_messages(self) -> list[dict[str, Any]]:
@@ -555,7 +616,7 @@ class _Transcript:
                     parts_recorded.append(note)
                     continue
                 recorded_part = {"type": "image_ref"}
-                entry = _ContextImage(sent_part, recorded_part, camera, context,
+                entry = _ContextImage(sent_part, recorded_part, camera, context, name=name,
                                       on_sent=(on_sent or {}).get(name), opening=opening,
                                       action_frame=frames.get(name))
                 if self._reuse_originals and not context and not opening and name not in diagnosed:
@@ -566,8 +627,8 @@ class _Transcript:
                         # Freeze eligibility on arrival. Publishing a whole batch
                         # must never rewrite that batch in the next request.
                         entry.can_reference = any(
-                            p.published and p.raw_source == entry.raw_source and p.sent == sent_part
-                            for p in self._image_parts
+                            p.published and p.raw_source and p.raw_source[1] == match[2]
+                            and p.sent == sent_part for p in self._image_parts
                         )
                 key = entry.milestone_key()
                 if key is not None:
@@ -662,7 +723,7 @@ class _Transcript:
                 discard.append(part)
         return discard
 
-    def enforce_image_limit(self, limit: int) -> int:
+    def enforce_image_limit(self, limit: int, *, toolkit=None) -> int:
         """Make room in batches so a long stage does not rewrite history every turn."""
         parts = self._image_parts
         if len(parts) <= limit:
@@ -687,10 +748,12 @@ class _Transcript:
                     break
                 keep.add(id(part))
             target = max(len(keep), limit * 3 // 5)
+            measured = self._measured_pickers(toolkit)
             for part in reversed(parts):
                 if len(keep) >= target:
                     break
-                keep.add(id(part))
+                if id(part.sent) not in measured:
+                    keep.add(id(part))
             dropped = [part for part in parts if id(part) not in keep]
         self._remove_images(dropped)
         return len(dropped)
@@ -728,18 +791,22 @@ class _Transcript:
             message = self.recorded[index]
             content = message.get("content")
             images = []
+            image_edits = []
             if isinstance(content, list):
-                images = [
-                    {"part": part_index, "image_ref": part["image_ref"]}
-                    for part_index, part in enumerate(content)
-                    if isinstance(part, dict) and part.get("type") == "image_ref"
-                    and projected["content"][part_index].get("type") == "image_url"
-                ]
+                for pos, part in enumerate(content):
+                    if not isinstance(part, dict) or part.get("type") != "image_ref":
+                        continue
+                    wire = projected["content"][pos]
+                    if wire.get("type") == "image_url":
+                        images.append({"part": pos, "image_ref": part["image_ref"]})
+                    elif wire.get("type") == "text":
+                        image_edits.append({"part": pos, "text": wire["text"]})
             messages.append(
                 {
                     "index": index,
                     "role": message.get("role"),
                     "images": images,
+                    **({"image_edits": image_edits} if image_edits else {}),
                     **({"tool_edits": tool_edits[index]} if index in tool_edits else {}),
                 }
             )
@@ -2101,7 +2168,7 @@ def run_openai_agent(
                     image_limit=max_context_images,
                 )
                 pending_callbacks.clear()
-                transcript.enforce_image_limit(max_context_images)
+                transcript.enforce_image_limit(max_context_images, toolkit=arm_toolkit)
             # `finish` only ends the episode when the toolkit actually recorded it: a call whose
             # arguments did not parse never reached the tool, and the agent must see the error.
             if blocked_reason:

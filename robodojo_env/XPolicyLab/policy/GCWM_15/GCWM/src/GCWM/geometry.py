@@ -54,7 +54,14 @@ def intersect_plane(view, rc, z, point, normal):
     return view.pos + rays * depth[..., None]
 
 
-def triangulate(observations):
+def triangulate(observations, *, precision=False):
+    """Fit stationary points, optionally reporting their local sensitivity to image marks.
+
+    sensitivity_mm_per_px: largest single-view 3D response per pixel of mark motion.
+    position_error_mm: first-order envelope for independent row/column errors of
+    ±(1 px + that view's reprojection residual). Neither accounts for a mistaken
+    match, moving object or camera calibration error. No change to consistency.
+    """
     if len(observations) < 2:
         raise ValueError("Supply at least two views of the same point(s)")
     rays = [_rays(view, rc, observation=i) for i, (view, rc) in enumerate(observations)]
@@ -62,7 +69,8 @@ def triangulate(observations):
         raise ValueError("Match the number and order of points in all views")
     # (..., views, 3). Minimise summed squared perpendicular distances to rays.
     d = np.stack(rays, axis=-2)
-    d /= np.linalg.norm(d, axis=-1, keepdims=True)
+    norms = np.linalg.norm(d, axis=-1, keepdims=True)
+    d /= norms
     origins = np.stack([view.pos for view, _ in observations])
     cosine = np.min(np.abs(d @ d.swapaxes(-1, -2)), axis=(-2, -1))
     angle = np.degrees(np.arccos(np.clip(cosine, 0, 1)))
@@ -70,13 +78,30 @@ def triangulate(observations):
         raise ValueError("Insufficient parallax. Use a more separated camera position")
     planes = np.eye(3) - d[..., :, None] * d[..., None, :]
     rhs = (planes @ origins[..., None]).sum(axis=-3)
-    xyz = np.linalg.solve(planes.sum(axis=-3), rhs)[..., 0]
+    matrix = planes.sum(axis=-3)
+    xyz = np.linalg.solve(matrix, rhs)[..., 0]
     errors = np.stack([
         np.linalg.norm(project(view, xyz) - rc, axis=-1) for view, rc in observations
     ], axis=-1)
     # A coarse diagnostic only. Similar rays or wrong correspondences can still fit.
-    return dict(xyz=xyz, error_px=errors, angle_deg=angle,
-                consistent=(angle >= 5) & (errors.max(axis=-1) <= 5))
+    result = dict(xyz=xyz, error_px=errors, angle_deg=angle,
+                  consistent=(angle >= 5) & (errors.max(axis=-1) <= 5))
+    if precision:
+        # Differentiate the same line-distance solve, including off-ray residuals.
+        # Raw pinhole ray directions are affine in (row, column). Normalization
+        # projects each derivative into the plane perpendicular to the unit ray.
+        raw = np.stack([np.stack((-v.rot[:, 1] / v.fy, v.rot[:, 0] / v.fx), axis=1)
+                        for v, _ in observations])
+        derivative = (planes @ raw) / norms[..., None]
+        offset = xyz[..., None, :] - origins
+        # A dx = (d' dᵀ + d d'ᵀ)(x - camera) for each view and pixel coordinate.
+        local = (derivative * np.sum(d * offset, axis=-1)[..., None, None]
+                 + d[..., None] * np.sum(derivative * offset[..., None], axis=-2, keepdims=True))
+        jac = np.linalg.solve(matrix[..., None, :, :], local) * 1000.
+        result["sensitivity_mm_per_px"] = np.linalg.norm(jac, ord=2, axis=(-2, -1)).max(axis=-1)
+        bounds = np.sum(np.abs(jac) * (errors + 1.)[..., None, None], axis=(-3, -1))
+        result["position_error_mm"] = np.linalg.norm(bounds, axis=-1)
+    return result
 
 
 def marks_distinct(observations, pixel_error_px):

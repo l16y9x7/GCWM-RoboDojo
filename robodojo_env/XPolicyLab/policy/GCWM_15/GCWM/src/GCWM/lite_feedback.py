@@ -11,6 +11,9 @@ def endpoint_observations(record):
     step = summary.get("step")
     if step is None or not record.env_steps:
         return {}
+    load = summary.get("load_motion")
+    if load and load.get("step") == step:
+        return {"load_motion": load}
     if record.tool == "insert":
         obs = summary.get("insert_observation")
         if obs and obs.get("step") == step and obs.get("status") == "possible_lag":
@@ -195,6 +198,8 @@ def prioritize(payload, notice):
         "exception",
         "error",
         "insert_observation",
+        "load_motion",
+        "triangulation",
         "release_change",
         "earlier_grip_review",
         "lift_observation",

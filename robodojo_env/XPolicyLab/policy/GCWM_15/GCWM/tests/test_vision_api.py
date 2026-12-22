@@ -2,10 +2,12 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
+from GCWM import vision_features
 from GCWM.hosts.robodojo_cell import Cell
 from GCWM.play import play_episode
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
@@ -13,6 +15,7 @@ from GCWM.scene_memory import SceneMemory
 from GCWM.vision_candidates import VisionCandidates
 
 from .test_scene_play import _Loopback
+from .test_vision_geometry import _camera
 
 # The synthetic bars are frontoparallel to the head camera.
 PLANE = dict(point=[0, 0, 0.8], normal=[0, -0.5, 0.8660254])
@@ -82,6 +85,111 @@ def test_lite_large_limit_returns_the_same_bounded_candidates(method):
         query(BOX, camera="cam_left_wrist", limit=20)
 
 
+@pytest.mark.parametrize("method", ["edges", "contours"])
+def test_detection_reuses_ids_across_display_and_numeric_calls(method):
+    robot = _Robot()
+    robot._lite_mode = True
+    query = getattr(robot, method)
+    detector = "detect_" + method
+    with patch.object(vision_features, detector, wraps=getattr(vision_features, detector)) as run:
+        shown = query(BOX, limit=24)
+        ids = [c["id"] for c in shown["candidates"]]
+        assert len(ids) >= 2
+        measured = robot._features.measured_overlay
+        assert not measured(shown["overlay"])
+        shown["roi"].clear()
+        shown["candidates"][0]["rc"].clear()
+        params = dict(roi=np.array(BOX), step=0, limit=12)
+        data = query(**params, overlay=False)
+        assert "overlay" not in data and "boundaries" not in data
+        assert data["roi"] == list(BOX) and data["candidates"][0]["rc"]
+        assert [c["id"] for c in data["candidates"]] == ids
+        assert len(robot._show_requests) == 1
+        again = query(**params)
+        assert not measured(shown["overlay"]) and not measured(again["overlay"])
+        assert not {"options", "reused", "captured", "drawings", "boundaries"} & again.keys()
+        assert again["candidates"] == data["candidates"]
+        assert again["overlay"] != shown["overlay"]
+        first, second = robot._show_requests
+        assert first[2] == second[2] and run.call_count == 1
+    if method == "contours":
+        assert robot.measure(ids[:2], plane=PLANE)["outline"]["edge_gap_mm"] > 0
+
+
+def test_detection_scope_includes_camera_frame_filter_limit_and_crop():
+    robot = _Robot()
+
+    def first(**opts):
+        return robot.edges(overlay=False, **opts)["candidates"][0]["id"]
+
+    original = first()
+    assert first(roi=[0, 0, 640, 480]) == original
+    others = {
+        first(camera="cam_right_wrist"),
+        first(roi=BOX),
+        first(limit=2),
+        first(direction="vertical"),
+    }
+    robot.now = 1
+    others.add(first())
+    assert len(others) == 5 and original not in others
+    assert first(step=0) == original
+    contours = robot.contours(BOX, overlay=False)
+    rectangles = robot.contours(BOX, shape="rectangle", overlay=False)
+    assert contours["candidates"][0]["id"] != rectangles["candidates"][0]["id"]
+
+
+def test_detection_checks_delivered_pixels_even_on_cache_hit(monkeypatch):
+    robot = _Robot()
+    frame = _image()
+    monkeypatch.setattr(robot, "image", lambda camera, step: frame)
+    original = _columns(robot)
+    frame[170:300, 140:240] = 0
+    changed = _columns(robot)
+    assert len(changed) == 2 and set(changed).isdisjoint(original)
+    frame[170:300, 400:490] = 0
+    with patch.object(vision_features, "detect_edges", wraps=vision_features.detect_edges) as run:
+        assert _columns(robot) == _columns(robot) == []
+        assert run.call_count == 1
+
+    def unavailable(camera, *, step):
+        raise ValueError("not delivered")
+
+    monkeypatch.setattr(robot, "image", unavailable)
+    with pytest.raises(ValueError, match="not delivered"):
+        _columns(robot)
+
+
+def test_only_explicit_stereo_measurements_mark_detector_images_captured(monkeypatch):
+    robot = _Robot()
+    views = {"cam_head": _camera(), "cam_right_wrist": _camera(0.12)}
+    frames = {"cam_head": _image(), "cam_right_wrist": np.roll(_image(), -60, axis=1)}
+    monkeypatch.setattr(robot, "image", lambda camera, step: frames[camera])
+    monkeypatch.setattr(robot, "_view", lambda camera, step: views[camera])
+    measured = robot._features.measured_overlay
+    batches = [robot.edges(camera=cam, direction="vertical") for cam in views]
+    pairs = []
+    for batch in batches:
+        lines = sorted(batch["candidates"], key=lambda x: x["rc"][0][1])
+        pairs.append([line["id"] for line in lines[1:3]])
+    again = robot.edges(direction="vertical")
+    label = again["overlay"]
+    assert not measured(label)
+    assert robot.measure(pairs[0])["status"] == "unknown"
+    plane = dict(point=[0] * 3, normal=[0, 0, 1])
+    assert robot.measure(pairs[0], plane=plane)["status"] == "conditional"
+    comparison = robot.measure({"inner": pairs}, overlay=True)
+    assert comparison["alternatives"]["inner"]["status"] == "measured"
+    assert not any(measured(name) for name in comparison["overlays"])
+    assert not measured(label)
+    assert robot.measure(pairs)["status"] == "measured"
+    assert measured(label)
+    assert all(measured(b["overlay"]) for b in batches)
+    assert not measured(robot.edges(direction="vertical")["overlay"])
+    assert robot.measure(pairs[0])["status"] == "unknown"
+    assert not measured(label)
+
+
 def test_contour_selection_uses_conditional_centers_only():
     r = _Robot()
     found = r.contours(BOX, shape="rectangle", overlay=False)
@@ -104,8 +212,13 @@ def test_candidate_scope_rejects_stale_mixed_evicted_and_undelivered_sources():
     assert r.measure([pair, pair])["status"] == "unknown"
     with pytest.raises(ValueError, match="not delivered"):
         r.contours(BOX, "cam_left_wrist")
-    for _ in range(16):
-        fresh = _columns(r)[:2]
+    for x in range(16):
+        assert _columns(r)[:2] == pair
+        assert not r.edges((x, 0, x + 12, 20))["candidates"]
+    assert r.measure(pair, plane=PLANE)["status"] == "conditional"
+    for x in range(16):
+        batch = r.edges((x, *BOX[1:]), direction="vertical", overlay=False)
+    fresh = [candidate["id"] for candidate in batch["candidates"][:2]]
     assert r.measure(pair, plane=PLANE)["status"] == "unknown"
     assert r.measure(fresh, plane=PLANE)["status"] == "conditional"
     r.now += 1
@@ -185,6 +298,9 @@ def test_lite_actor_selects_features_across_python_calls(tmp_path):
             )
             args = {
                 "code": (
+                    "opts = dict(roi=(120,150,510,320),camera='cam_head',direction='vertical')\n"
+                    "detected, = robo.measure_candidates([opts],step=0)\n"
+                    "assert detected['candidates'] == edges['candidates']\n"
                     "lines = sorted(edges['candidates'],key=lambda x:x['rc'][0][1])\n"
                     "a,b,c,d = [x['id'] for x in lines]\n"
                     "plane = dict(point=[0,0,.80],normal=[0,-.5,.8660254])\n"

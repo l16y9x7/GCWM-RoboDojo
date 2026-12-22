@@ -743,12 +743,31 @@ def _path_issue(primitives, start, target, spans, **checks):
     return None
 
 
-def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.), binding=None):
+def _stationary_load(source, state, scene, acting, spans):
+    """Keep an inactive load's existing support only for this opposite-arm motion."""
+    if len(acting) != 1 or not _lite_mode(source) or not (scene or {}).get("payloads"):
+        return None
+    arm = "right" if acting[0] == "left" else "left"
+    if arm not in scene["payloads"] or arm in getattr(source, "_uncertain_grips", {}):
+        return None
+    opening, target = spans[arm]
+    # An object can hold the jaws apart under the same squeeze. A pending
+    # opening, changed jaw command or a different support pose is not static.
+    held = getattr(source, "_holds", {}).get(arm)
+    prior = held[1] if held else (getattr(source, "_grip_commands", {}) or {}).get(arm, opening)
+    if (not 0. <= opening <= 1. or opening != _opening(state, arm, default=math.nan)
+            or target != prior or (target != opening and target != 0.)):
+        return None
+    return arm, tuple(_joints(state, arm)), target
+
+
+def _observed_issue(primitives, state, target, grips, scene, contact=None, progress=(0., 1.),
+                    binding=None, stationary_load=None):
     """Check the commanded segment, including retained support and jaw targets."""
     actual = {a: _joints(state, a) for a in ARMS}
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
     return _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
-                       progress=progress, contact_binding=binding)
+                       progress=progress, contact_binding=binding, stationary_load=stationary_load)
 
 
 def _path_replacements(fallbacks):
@@ -761,7 +780,8 @@ def _path_replacements(fallbacks):
                 yield dict(zip(arms, choices, strict=True))
 
 
-def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact, binding=None):
+def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact,
+                     binding=None, stationary_load=None):
     """Only replace paths and details after a full synchronized sweep passes."""
     def sweep(candidate):
         touched = {}
@@ -773,7 +793,8 @@ def _checked_segment(primitives, start, paths, details, fallbacks, spans, scene,
         for i, target in enumerate(targets):
             primitives._check_cancelled()
             issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
-                                progress=_segment(i, len(targets)), contact_binding=touched)
+                                progress=_segment(i, len(targets)), contact_binding=touched,
+                                stationary_load=stationary_load)
             if issue:
                 return targets, (issue, f"planned step {i + 1}: ")
             previous = target
@@ -919,6 +940,7 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         return stop(why)
     path = _timed_path(start[arm], _followable(start[arm], ways), speed)
     spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
+    stationary = _stationary_load(primitives, state, scene, (arm,), spans)
     previous = {a: _joints(state, a) for a in ARMS}
     plan = []
     last_depth = initial_depth
@@ -927,7 +949,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
         primitives._check_cancelled()
         target = {**start, arm: q}
         issue = _path_issue(primitives, previous, target, spans, scene=scene, contact=contact,
-                            progress=_segment(i, len(path)), contact_binding=binding)
+                            progress=_segment(i, len(path)), contact_binding=binding,
+                            stationary_load=stationary)
         if issue:
             return stop(issue)
         tip, progress, lateral = measure(q)
@@ -967,7 +990,8 @@ def insert(primitives, *, arm, entry_xyz, direction, depth, tip_offset, speed, t
             spans = {a: (_opening(state, a), grips[a]) for a in ARMS}
             window = _settle_progress(_segment(index - 1, len(plan)), contact, origin, state, target)
             issue = _path_issue(primitives, actual, target, spans, scene=scene, contact=contact,
-                                progress=window, contact_binding=binding)
+                                progress=window, contact_binding=binding,
+                                stationary_load=stationary)
             if issue:
                 return stop(issue)
             if origin is None:
@@ -1262,7 +1286,8 @@ def move_pose(
             if issue := stroke.live_issue(observed, joints, current, scene):
                 return issue
         window = _settle_progress(_segment(i, len(ways)), contact, origin, state, joints)
-        return _observed_issue(primitives, state, joints, commands(), scene, contact, window, binding)
+        return _observed_issue(primitives, state, joints, commands(), scene, contact, window,
+                               binding, stationary)
 
     guarded = _needs_sweep(state, scene, contact)
     if guarded:
@@ -1271,7 +1296,9 @@ def move_pose(
         paths[arm] = ways
         details = {arm: result}
         spans = {a: (_opening(state, a), command) for a, command in commands().items()}
-        targets, block = _checked_segment(primitives, start, paths, details, fallbacks, spans, scene, contact, binding)
+        stationary = _stationary_load(primitives, state, scene, (arm,), spans)
+        targets, block = _checked_segment(primitives, start, paths, details, fallbacks, spans,
+                                          scene, contact, binding, stationary)
         if block:
             return refused(*block)
         ways, result = paths[arm], details[arm]
@@ -1982,9 +2009,12 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 for a in ARMS}
 
     planned_spans = spans(state)
+    stationary = (_stationary_load(grip_state, state, scene, acting, planned_spans)
+                  if goals else None)
     binding = {}
     targets, block = _checked_segment(
-        primitives, start, paths, details, fallbacks, planned_spans, scene, contact, binding)
+        primitives, start, paths, details, fallbacks, planned_spans, scene, contact, binding,
+        stationary)
     if binding:
         contact = {**contact, **binding}
     stroke, issue = slide_guard.prepare(primitives, grip_state, scene, contact, specs,
@@ -2081,7 +2111,8 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
                 # Re-sweep with the same opposing arm, box margins and
                 # gripper spans. Neither geometry nor projection is changed.
                 trial, blocked = _checked_segment(
-                    primitives, start, {**paths, side: faster}, {}, {}, planned_spans, scene, None)
+                    primitives, start, {**paths, side: faster}, {}, {}, planned_spans, scene, None,
+                    None, stationary)
                 if not blocked:
                     result["pace_option"] = dict(
                         arm=side, phase=phase, speed=rate, paired_targets=len(trial),
@@ -2118,7 +2149,7 @@ def _pair(primitives, start_joints, left, right, *, preview, handoff, scene, con
         # A loaded or obstructed arm can lag behind the preflight trajectory.
         window = _settle_progress(_segment(index, len(targets)), contact, origin, state, target)
         issue = _path_issue(primitives, actual, target, spans(state), scene=scene, contact=contact,
-                            progress=window, contact_binding=binding)
+                            progress=window, contact_binding=binding, stationary_load=stationary)
         if stroke and not issue:
             issue = stroke.live_issue(actual, target, spans(state), scene)
         if issue:

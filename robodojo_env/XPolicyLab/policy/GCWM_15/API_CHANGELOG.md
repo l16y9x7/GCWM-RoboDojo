@@ -382,6 +382,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 #### `run_openai_agent`
 
+- **2026-12-22 · Lite v127**　同一消息中同一步完全相同的里程碑图共享一份像素，分别保留里程碑记录和标题。清理历史时优先回收已选定并测量的候选图，不另设到期轮数。见 [`test_identical_checkpoint_pixels_keep_separate_milestones`](GCWM/tests/test_lite_image_reuse.py)、[`test_capacity_cut_prefers_pending_evidence_to_measured_picker`](GCWM/tests/test_lite_image_reuse.py)。
+
 - **2026-12-21 · Lite v126 · 决策展示**　Python 原始返回、图谱、执行权限及固定 Prompt 不变。完整的默认打印按阶段、目的和同轮来源精简，独立的 JSON 导出和未识别的结果不参与这四类重排。见 [显示集成测试](GCWM/tests/test_lite_decision_display.py)。
 - **动作与测量**　`insert` 区分预测和实际步数，`contact_check` 并列显示接触和入座，`grasp_check` 闭爪后突出复核状态。轮廓测量去掉恒真标志，保留误差、判断条件及不同关系间的警告。见 [`test_actual_order_and_scope_reach_the_model`](GCWM/tests/test_lite_decision_display.py)、[`test_axis_pass_cannot_hide_a_full_boundary_warning`](GCWM/tests/test_lite_decision_display.py)。
 - **验收与预检**　`verify.check` 的接受决定不替代证据来源，复测警告只引用本条回包内完全相同的通知。全失败预检按索引合并相同原因，候选差异、部分通过、未检范围及可执行动作保留。摘要中的最后失败与最后结果分开。见 [`test_self_report_warning_is_not_a_second_approval`](GCWM/tests/test_lite_decision_display.py)、[`test_same_goal_conflicting_review_and_new_measurement_survive`](GCWM/tests/test_lite_decision_display.py)、[`test_route_indices_and_collision_differences_stay_exact`](GCWM/tests/test_lite_preview_display.py)、[`test_history_retains_old_failure_and_wire_motion_units`](GCWM/tests/test_lite_decision_display.py)。
@@ -437,6 +439,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_to`
 
 `robo.move_to(xyz: Sequence[float], arm: str = 'right', gripper: int = 0, pitch: float | None = None, yaw: float | None = None, roll: float | None = None, path: str = 'auto', *, speed: float = 1.0, opening: float | None = None, entry_gap_mm: float | None = None, gap_mm: float | None = None, contact: dict | None = None, position_tol_mm: float = 10.0, angle_tol_deg: float = 5.0, grasp: dict | None = None) -> Move`
+
+- **2026-12-22 · Lite v127**　单臂持物直线进给或明确载荷接触后，有相邻图像支持时给出末端滞后提示。对侧静止载荷可维持起点已有的支撑接触。见 [`test_contact_move_carries_tip_lag_without_changing_permissions`](GCWM/tests/test_fit_feedback.py)。
 
 - **2026-12-22 · Lite v126**　抓取几何、持物转腕和到位精度不再单独否决可解动作。实际未到位仍报告 `reached=False`。沿途逆解不可用、关节越限和碰撞仍会停止。见 [`test_lite_pad_fit_is_advice_on_route_and_dispatch`](GCWM/tests/test_lite_motion.py)、[`test_lite_dual_turn_still_rejects_unsafe_paths`](GCWM/tests/test_lite_loaded_turn.py)。
 
@@ -502,6 +506,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.move_both`
 
 `robo.move_both(left: dict, right: dict, *, contact: dict | None = None, milestones: dict[str, int] | None = None) -> DualMove`
+
+- **2026-12-22 · Lite v127**　普通运动中的载荷跟随异常通过 `load_motion` 单列，不改写机械臂到位状态，也不暂停执行。只动一臂时，静止侧仅复用同一部位已有的支撑接触。见 [`test_regular_move_delivers_lag_to_actor_with_reached_unchanged`](GCWM/tests/test_fit_feedback.py)。
 
 - **2026-12-22 · Lite v126**　两臂分别报告抓取提示。里程碑审计只记冲突，重复遇到同一障碍不阻止新的可行请求。保留每轮预检计算预算。见 [`test_lite_audit_records_stale_goal_without_vetoing_close`](GCWM/tests/test_iteration.py)、[`test_lite_repeated_obstacle_does_not_preempt_a_different_move`](GCWM/tests/test_preview_search.py)。
 
@@ -809,6 +815,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_both(left: dict, right: dict, *, contact: dict | None = None) -> dict`
 
+- **2026-12-22 · Lite v127**　仅一臂移动且另一臂关节和夹持指令保持时，静止载荷与原障碍的既有接触按起点复核。新接触、对侧干涉或静止臂偏移仍按原逻辑处理。见 [`test_keep_load_support_during_opposite_motion_only`](GCWM/tests/test_stationary_contacts.py)。
+
 - **2026-12-22 · Lite v127 Bug 修复**　持物手的载荷或夹爪在直运中受阻时，备选绕行考虑手掌、腕相机和载荷相对位置，用原碰撞与到位检查复核所有路段。原请求保持原判定。见 [`test_carry_can_go_around_a_tall_obstruction_when_lift_fails`](GCWM/tests/test_route_options.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　登记载荷的自由移动预检可给出 `height_check` 与独立的 `route_option`。单轴同姿扫描若从成功连续转为失败，摘要给出相邻的 TCP 坐标和原因，不推断未测位置。见 [`test_default_lite_reply_shows_boundary_without_motion`](GCWM/tests/test_sweep_feedback.py)。
@@ -896,6 +904,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-22 · Lite v127**　分段预检与执行复用静止载荷接触判定，逐段核对指令，执行时不随微小偏移移动基准。见 [`test_anchor_is_fixed_across_live_rechecks_and_scoped_to_each_part`](GCWM/tests/test_stationary_contacts.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　对单段直运比较实际登记和测量推算的高度。若结果相反且先抬后移在两者均通过，附载荷下沿的侧视预检图。`route_option.segments` 可供重新规划，保留原 `selected_index` 与 `next_move`。见 [`test_height_risk_and_checked_detour_keep_original_route`](GCWM/tests/test_route_options.py)。
 
@@ -1124,6 +1134,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.insert(target, direction, depth: float | None = None, *, total_depth_m: float | None = None, arm: str = 'right', tip_offset=None, plane_point=None, camera: str = 'cam_head', min_score: float = 0.2, speed: float = 0.25, tolerance: float = 0.003, preview: bool = False, use_held_tip=False, views=None, paired_views=None, step=None, pixel_error_px=2.0, contact: dict | None = None, refine: bool = False) -> dict`
 
+- **2026-12-22 · Lite v127**　插入与单臂移动共用静止侧支撑判断。远端跟随异常时可附手部行程、投影位移及仅沿轴移动假设下的滞后估计，供决策参考。见 [`test_single_arm_moves_and_insertion_share_the_same_support_check`](GCWM/tests/test_stationary_contacts.py)。
+
 - **2026-12-22 · Lite v126**　已有可执行目标时允许直接推进。视觉无法确定修正量时保留原请求，沿途仍检查运动学与碰撞。插入工作手只用实测夹距监测掉件，避免将入口遮挡当作滑移。触发时立即停止推进，不登记入座。见 [`test_lite_uncertain_alignment_uses_requested_axis_and_checks_sweep`](GCWM/tests/test_lite_motion.py)、[`test_lite_measured_insert_reports_drop_without_certifying_seat`](GCWM/tests/test_lite_motion.py)。
 
 - **2026-12-21 · Lite v126**　实际运动后，当前抓持的载荷投影和可见端跟踪均可靠且明显滞后时，返回 `insert_observation`。预计和实测位移均为图像像素。保留 `reached`、原始支撑记录与释放条件，无可靠证据时不下结论。见 [`test_lag_keeps_reached_and_existing_seat_permissions`](GCWM/tests/test_insert_flow.py)、[`test_insert_lag_distinct_from_actuator_result`](GCWM/tests/test_lite_object_feedback.py)。
@@ -1327,6 +1339,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.image(camera: str = 'cam_head', *, resolution: str = 'high', step: int = -1) -> Any`
 
+- **2026-12-22 · Lite v127**　已交付的相同原图可在请求中以文字引用。各端点仍在发送成功后分别获得读取权限，命中候选缓存也须实际读取该帧。见 [`test_previous_rgb_is_reversible_when_current_overview_is_present`](GCWM/tests/test_lite_image_reuse.py)、[`test_detection_checks_delivered_pixels_even_on_cache_hit`](GCWM/tests/test_vision_api.py)。
+
 - **2026-12-18 · Lite v125 提示**　将图片首帧和最新端点的步号写入共用观察说明。仍只能读取已送达图像。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-14 · v118** `show` 同轮预约原图不会改变读取时机。须等对应图像成功送达后才可读取，过滤掉的视角不能据此获得权限。[`test_show_after_motion_never_requests_an_unseen_intermediate_frame`](GCWM/tests/test_views.py)。
@@ -1339,6 +1353,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.show`
 
 `robo.show(camera: str = 'cam_head', *, step: int = -1, sim_step: int | None = None) -> None`
+
+- **2026-12-22 · Lite v127**　扩展同帧引用。跨步仅在同相机原图字节完全相同、原图已发且仍在本次请求内、新步同批附总览时复用。保留当前步号，单独回查、诊断图和像素改变仍发图。见 [`test_endpoint_alias_requires_earlier_same_camera_and_current_overview`](GCWM/tests/test_lite_image_reuse.py)、[`test_previous_rgb_is_reversible_when_current_overview_is_present`](GCWM/tests/test_lite_image_reuse.py)。
 
 - **2026-12-18 · Lite v125 Bug 修复**　原图只有在同一步、同相机、实际图片内容相同且前图已送达并仍在本次上下文时才改用引用。历史图被淘汰后恢复后图。检查点、带诊断图和裁切拼图继续独立发送。见 [`test_lite_retained_original_is_referenced_and_recovers_after_eviction`](GCWM/tests/test_lite_image_reuse.py)、[`test_different_or_undelivered_images_are_kept`](GCWM/tests/test_lite_image_reuse.py)。
 
@@ -1371,6 +1387,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.edges(roi=None, camera='cam_head', *, step=-1, direction='any', limit=8, overlay=True) -> dict`
 
+- **2026-12-22 · v127**　同一张图重复取数曾产生新编号，按标注图选线时可能找不到原编号。按相机、端点、裁剪范围、像素与有效参数复用最近 16 组非空结果，空检测不挤掉已有编号。显式绘图仍可重复请求。见 [`test_detection_reuses_ids_across_display_and_numeric_calls`](GCWM/tests/test_vision_api.py)、[`test_candidate_scope_rejects_stale_mixed_evicted_and_undelivered_sources`](GCWM/tests/test_vision_api.py)。
+
 - **2026-12-18 · Lite v125 提示**　补充水平、竖直和不限方向的取值，避免猜测枚举名。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
 - **2026-12-17 · Lite v125 精简校验**　正整数 `limit` 超过 12 时取 12，未交付原图和非法区域仍拒绝。见 [`test_lite_large_limit_returns_the_same_bounded_candidates`](GCWM/tests/test_vision_api.py)。
@@ -1381,6 +1399,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.contours`
 
 `robo.contours(roi=None, camera='cam_head', *, step=-1, shape='auto', limit=8, overlay=True) -> dict`
+
+- **2026-12-22 · v127**　和 `edges` 一起复用同帧检测结果及内部完整轮廓，返回独立副本。视角、区域、形状筛选或像素改变后重新计算。见 [`test_detection_scope_includes_camera_frame_filter_limit_and_crop`](GCWM/tests/test_vision_api.py)、[`test_detection_reuses_ids_across_display_and_numeric_calls`](GCWM/tests/test_vision_api.py)。
 
 - **2026-12-19 · Lite v126**　将高密度外沿保留在当前图像对应的候选批次中。回包仍为简化显示点，历史编号不能用于新端点。见 [`test_contour_ids_keep_dense_boundary_private_and_scoped_to_frame`](GCWM/tests/test_outline_vision.py)。
 
@@ -1395,6 +1415,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.measure_candidates`
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
+
+- **2026-12-22 · Lite v127**　按方向比较尖端和入口的候选可选填 `back_rc`，各视角另标物体轴上的后端点。在原有 `lateral_delta_xyz` 旁附 `axis_fit`，给出倾角及其误差，缺少独立证据时说明原因。见 [`test_axis_fit_reports_transverse_offset_and_tilt_without_grants`](GCWM/tests/test_fit_feedback.py)。
 
 - **2026-12-21 · v126 · 剪影触边**　`shape="silhouette"` 的主轮廓触及 ROI 时，允许在当前图像内仅向触边侧外扩最多 4 像素并重试一次。核对原框内前景重合及新增部分的连通性，保留调用方参数、原图坐标、测量误差与原验收语义。无法确认同一轮廓或仍被裁切时返回 `unknown`。见 [边界对照](GCWM/tests/test_visual_row_feedback.py) 和 [双视角估高](GCWM/tests/test_outline_stereo.py)。
 
@@ -1429,6 +1451,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure(pairs, *, plane=None, pixel_error_px=2.0, overlay=False, record=None) -> dict`
 
+- **2026-12-22 · Lite v127**　单个选定方案实测为 `measured` 后，已发过的检测图可在原有压缩点优先回收。备选比较、有条件估计和不确定测量不触发优先回收，后续重新索图仍返回原编号。见 [`test_only_explicit_stereo_measurements_mark_detector_images_captured`](GCWM/tests/test_vision_api.py)、[`test_measured_picker_retires_at_existing_cuts_only`](GCWM/tests/test_lite_image_reuse.py)。
+
 - **2026-12-19 · Lite v126 Bug 修复**　共同平面上的 `outline` 同步区分面积质心余量与完整轮廓余量。质心在内时仍报告跨界及临界情况，保留原始中心距。见 [`test_centroid_is_only_a_diagnostic_and_ignores_vertex_density`](GCWM/tests/test_outline_geometry.py)。
 
 - **2026-12-19 · Lite v126**　单视角两条轮廓指定共同平面时，额外在 `outline` 返回最近边界点、边距、包含余量和误差。原中心距离含义不变。见 [`test_contour_ids_keep_dense_boundary_private_and_scoped_to_frame`](GCWM/tests/test_outline_vision.py)。
@@ -1439,6 +1463,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.inspect_views`
 
 `robo.inspect_views(panels: list[dict]) -> dict`
+
+- **2026-12-22 · Lite v127**　同批次中内容完全一样的观察拼图只发送一次像素。每个拼图标题和文件保留，跨批重新索取或像素不同仍发送原图。见 [`test_duplicate_inspection_preserves_both_labels_and_changed_pixels`](GCWM/tests/test_lite_image_reuse.py)。
 
 - **2026-12-18 · Lite v125 提示**　拼图示例在每个面板内单独给 step，支持同一相机不同端点的对照。见 [`test_lite_short_guide_keeps_camera_values_and_query_scope`](GCWM/tests/test_lite_prompt.py)。
 
@@ -1552,6 +1578,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `robo.triangulate`
 
 `robo.triangulate(observations) -> dict`
+
+- **2026-12-22 · Lite v127**　区分像素重投影一致性和位置精度，提供逐点像素敏感度及局部误差估计。仅提取 `xyz` 时，按调用保留一次高敏感点提示。见 [`test_xyz_only_feedback_retains_pixel_sensitivity_one_cell`](GCWM/tests/test_fit_feedback.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　同一时刻、分布充分的独立边缘点可作为上沿高于登记值的证据。复制的投影、重复点和身份不明的重叠区域不用于高度对照。见 [`test_weak_or_ambiguous_points_are_not_an_object_boundary`](GCWM/tests/test_height_evidence.py)。
 

@@ -2109,6 +2109,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
                     if hint := observe_insert(self, before, kwargs):
                         summary["insert_observation"] = hint
                         result["insert_observation"] = deepcopy(hint)
+            if (self._lite_mode and before and tool in ("move_pose", "move_both")
+                    and (kwargs.get("contact") or kwargs.get("loaded_arms"))
+                    and payload.get("steps_used")):
+                from .insert_flow import observe_contact_move
+
+                summary = motion_record().summary
+                if hint := observe_contact_move(self, before, kwargs, summary):
+                    summary["load_motion"] = hint
             if self._lite_mode and before and (self._release_views or any(
                     specs.get(a, {}).get("gripper") == self.OPEN for a in self.ARMS)):
                 from .placement import watch_release
@@ -2998,13 +3006,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if self._lite_mode:
             fit = self._visual_marks.solve(
                 self._ledger, "triangulate", cameras, [rc for _, rc in points],
-                lambda: geometry.triangulate(points))
+                lambda: geometry.triangulate(points, precision=True))
         else:
             fit = geometry.triangulate(points)
         if copied:
             fit.update(provenance="projection", projected_views=copied)
         elif self._lite_mode:
             memory = self._ledger.memory
+            self._visual_marks.precision(self._ledger.current_cell, cameras, fit, memory.step)
             memory.height_evidence.triangulated(fit, cameras, memory.step)
             search = self._ledger.preview_search
             if not search or len(search.fit_points) >= 3:
@@ -3163,6 +3172,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         """Current step, original rc. Choose per row.
         views={cam:rc_rows} → triangulate only, no tolerance/refine. For [tip_rc,surface_rc] per view
         add direction=xyz → gap, supports tolerance, axial_tolerance, refine.
+        Optional back_rc={cam:rear_rc,...} on a gap row estimates rear-to-tip tilt
+        from direction in axis_fit. Use a visible mark on the part axis in every view.
         Measured row → held_tip/insert. camera,marks={name:rc} → contact_check(edges=row).
         Overlay crops use boxes={cam:roi} for views, roi for marks.
         camera,roi[,direction,limit] → edges.

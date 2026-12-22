@@ -655,6 +655,7 @@ class _SceneSweep:
                     half.append(np.asarray(obj["size"]) / 2 + obj["margin"])
             self.fixed = np.array([o["center"] for o in boxes]), np.array(half)
         self.protected = protected
+        self.stationary = {}
         self.loads = {}
         self.load_frames = {}
         self.load_parts = {}
@@ -686,6 +687,45 @@ class _SceneSweep:
         if arm in self.load_parts:
             return tuple((i, pose @ local, boxes) for i, local, boxes in self.load_parts[arm])
         return ((None, self.load_pose(arm, pose), self.loads[arm]),)
+
+    def retain_load(self, anchor, start, end):
+        """One inactive arm, one unchanged command, never an advancing waypoint."""
+        arm, joints, grip = anchor
+        if (arm not in self.loads or self.lite_spans[arm][1] != grip
+                or not (np.array_equal(end[arm], joints) or np.array_equal(end[arm], start[arm]))):
+            return
+        # Keep the original reference through all live rechecks. Opposing
+        # joint errors can cancel at the load. Refine the coarse travel bound
+        # with corner displacement and the same curvature bound as a sweep.
+        delta = np.abs(np.subtract(start[arm], joints))
+        travel = self.reach[arm] @ delta
+        held = self.load_solids(arm, fk(arm, joints))
+        if travel > SWEEP_RESOLUTION_M:
+            curvature = .5 * travel * delta.sum()
+            actual = self.load_solids(arm, fk(arm, start[arm]))
+            for (_, pose, (center, half)), (_, current, _) in zip(held, actual, strict=True):
+                change = current - pose
+                shift = (center + _CORNERS * half) @ change[:3, :3].T + change[:3, 3]
+                if np.linalg.norm(shift, axis=1).max() + curvature > SWEEP_RESOLUTION_M:
+                    return
+        self.stationary[arm] = held
+
+    def _existing_support(self, arm, piece, index, part):
+        """Only this payload solid against the very same fixed solid at the anchor."""
+        if arm not in self.stationary:
+            return False
+        name = self.names[index]
+        obstacle = self.scene["obstacles"][name]
+        if obstacle.get("memory_guard") or "recheck_offset" in obstacle:
+            return False
+        if self.contact and (self.contact["arm"] == arm or self.contact["obstacle"] == name):
+            return False
+        _, pose, boxes = self.stationary[arm][piece or 0]
+        if index in self.precise:
+            _, frame, solid = self.precise[index][part or 0]
+        else:
+            frame, solid = np.eye(4), tuple(v[index:index+1] for v in self.fixed)
+        return _box_gaps(pose, boxes, frame, solid)[0, 0] <= 0
 
     def _hit(self, chain, links, travel, t, q=None, step=None):
         identity = np.eye(4)
@@ -797,6 +837,8 @@ class _SceneSweep:
                         checks = ((None, gap),)
                     for idx, part_gap in checks:
                         if part_gap <= 0 and not allowed(a, "payload", name, idx):
+                            if self._existing_support(a, load_part, j, idx):
+                                continue
                             if backing_off(a, j, idx, pose=pose, boxes=boxes,
                                            margin=self.scene["payloads"][a]["margin"]):
                                 continue
@@ -889,7 +931,7 @@ class _SceneSweep:
 
 def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
                     contact=None, progress=(0., 1.), joint_feedback=False, retained=(),
-                    contact_binding=None, lite_mode=False) -> str | None:
+                    contact_binding=None, lite_mode=False, stationary_load=None) -> str | None:
     """Check both arms along a joint segment, including the swept jaw openings."""
     protected = None
     if avoid:
@@ -907,6 +949,8 @@ def pair_path_issue(start: dict, end: dict, spans=None, *, avoid=(), scene=None,
         raise ValueError("progress must be an ordered interval in [0, 1]")
     sweep = (_SceneSweep(scene, protected, contact, boxes, lite_spans=spans if lite_mode else None)
              if scene and (scene.get("obstacles") or scene.get("payloads")) else None)
+    if sweep and sweep.lite_spans is not None and stationary_load is not None:
+        sweep.retain_load(stationary_load, start, end)
     delta = {a: np.subtract(end[a], start[a]) for a in ARMS}
     n = max(1, math.ceil(max(float(np.max(np.abs(d))) for d in delta.values()) / 0.04))
     step = {a: delta[a] / n for a in ARMS}
