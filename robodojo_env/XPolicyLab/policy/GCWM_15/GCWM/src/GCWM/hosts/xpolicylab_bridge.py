@@ -57,6 +57,7 @@ class Bridge:
         self._action: dict[str, Any] | None = None
         self._finished = False
         self._over: dict[str, Any] | None = None
+        self._verdict_hook = None
         self._status: dict[str, Any] = {}
         self._frame_subscribers: set[Any] = set()
         self._audit: DispatchAudit | None = None
@@ -150,6 +151,14 @@ class Bridge:
                 return [action]
             return [] if self._finished else WAIT
 
+    def set_verdict_hook(self, hook) -> None:
+        """Let the host persist the verdict even while the agent is waiting on a provider."""
+        with self._cv:
+            ended = self._over is not None
+            self._verdict_hook = None if ended else hook
+        if ended and hook is not None:
+            hook()
+
     def episode_end(self, info: dict[str, Any] | None) -> None:
         with self._cv:
             self._over = dict(info or {})
@@ -159,7 +168,10 @@ class Bridge:
             final_step = self._over.get("executed_action_steps", self._over.get("step"))
             if isinstance(final_step, int) and final_step >= 0:
                 self._status["step"] = final_step
+            hook, self._verdict_hook = self._verdict_hook, None
             self._cv.notify_all()
+        if hook is not None:
+            hook()
 
     # -- the tools' side ------------------------------------------------------------------------
 
@@ -261,7 +273,10 @@ class Bridge:
             self._finished = True
             if self._over is None:
                 self._over = {"success": False, "abandoned": True}
+            hook, self._verdict_hook = self._verdict_hook, None
             self._cv.notify_all()
+        if hook is not None:
+            hook()
 
     def verdict(self, timeout_s: float = 300.0, alive: Any = None) -> dict[str, Any] | None:
         """What the client reported at the end of the episode.

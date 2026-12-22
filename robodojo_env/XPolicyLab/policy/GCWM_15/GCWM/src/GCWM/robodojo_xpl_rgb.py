@@ -381,6 +381,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         if hasattr(type(backend), "bind_scene_memory"):
             backend.bind_scene_memory(self._ledger.memory)
         self._held_points = {}
+        self._wrist_views = {}
         self._alignment = {}
         self._insert_pairs = {}
         self._insert_corridors = {}
@@ -3028,8 +3029,26 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         camera = _camera(camera, self.CAMERAS)
         if camera == "cam_head":
             return sight.head_view()
-        arm = self.state(step).arm("left" if camera == "cam_left_wrist" else "right")
-        return sight.wrist_view([*arm.eef_pos, *arm.eef_quat])
+        if getattr(self, "_stop_reason", None) is not None or getattr(self, "_truncated", False) or getattr(self, "_done", False):
+            self._guard()
+        # Cache only immutable recorded views, never the relative alias -1.
+        # A pending observation after an interrupted motion must be captured first.
+        step = int(step)
+        views = getattr(self, "_wrist_views", None)
+        resolve = getattr(getattr(self, "_backend", None), "view_index", None)
+        idx = resolve(step) if callable(resolve) else (step if step >= 0 else None)
+        if views and idx is not None and (step != -1 or getattr(self._last_state, "step", None) == idx):
+            view = views.get((camera, idx))
+            if view is not None:
+                return view
+        state = self.state(step)
+        arm = state.arm("left" if camera == "cam_left_wrist" else "right")
+        view = sight.wrist_view([*arm.eef_pos, *arm.eef_quat])
+        if views is not None and getattr(state, "step", -1) >= 0:
+            if len(views) >= 64:
+                views.pop(next(iter(views)))
+            views[camera, state.step] = view
+        return view
 
     def project(self, xyz, camera="cam_head", *, step=-1) -> np.ndarray:
         """World metres to original (row, col) pixels. Accepts one point or an N×3 batch.
@@ -3049,7 +3068,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         return rc
 
     def intersect_plane(self, rc, z=None, camera="cam_head", *, step=-1, point=None, normal=None) -> np.ndarray:
-        """Original pixel(s) to world xyz on an assumed plane. Supply z in metres or
+        """Original (row, col) or N×2 pixels in one call to world xyz on a shared plane.
+        Supply z in metres or
         point and normal for a tilted plane. Parallel or backward hits raise ValueError.
         """
         from . import geometry

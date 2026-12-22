@@ -85,6 +85,9 @@ class PreviewSearch:
         self.transport_solution = None
         # Per-cell planning notes survive unprotecting the pickup in this cell.
         self.goal_previews = {}
+        self.goal_epoch = None
+        # A rendered candidate outlives the mutable "last attempt per arm" notes.
+        self.forecasts = {}
         self.placement_checks = {}
         self.transport_height_checked = False
         self.route_advice = None
@@ -115,6 +118,50 @@ class PreviewSearch:
         self.fit_probed = False
         self.fit_points = set()
         self.fit_draft = None
+
+    def at_endpoint(self, memory):
+        """Scope automatic placement advice to the observed physical endpoint."""
+        endpoint = memory.physical_epoch, memory.step
+        if endpoint != self.goal_epoch:
+            self.goal_previews.clear()
+            self.goal_epoch = endpoint
+        return endpoint
+
+    def bind_forecast(self, label, memory, caption, *, automatic=True, note=None, route=None):
+        self.forecasts[label] = dict(endpoint=self.at_endpoint(memory), caption=caption,
+                                     automatic=automatic, note=deepcopy(note), route=route)
+
+    def resolve_placement(self, name, arm):
+        """A passing alternative supersedes an automatic illustration for this load only."""
+        self.goal_previews.pop((name, arm), None)
+        for item in self.forecasts.values():
+            note = item["note"]
+            if item["automatic"] and note and (note["object"], note["arm"]) == (name, arm):
+                item["resolved"] = True
+
+    def delivery(self, memory, requested, result):
+        """Bind each overlay to its own numbers, even if later searches changed the summary."""
+        endpoint = self.at_endpoint(memory)
+        images, contexts, notes = [], {}, []
+        for label, camera, pixels in requested:
+            item = self.forecasts.get(label)
+            if item is not None:
+                stale = item["endpoint"] != endpoint
+                replaced = item["route"] is not None and item["route"] is not self.route_advice
+                if replaced or item.get("resolved") or (stale and item["automatic"]):
+                    continue
+                prefix = "Historical, before motion. " if stale else ""
+                contexts[label] = dict(forecast=prefix + item["caption"], automatic=item["automatic"])
+                if not stale and item["note"]:
+                    notes.append(item["note"])
+            images.append((label, camera, pixels))
+        if "episode_finished" not in result:
+            shown = str(result.get("stdout", "")) + str(result.get("value", ""))
+            notes.extend(note for note in self.goal_previews.values() if note not in notes)
+            visible = [note for note in notes if repr(note) not in shown]
+            if visible:
+                result["goal_preview"] = deepcopy(visible)
+        return images, contexts
 
     def clear_handoff_hint(self, name, giver):
         """A comparison for another object or arm cannot resolve this suggestion."""

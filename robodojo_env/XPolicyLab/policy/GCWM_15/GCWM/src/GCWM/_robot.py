@@ -132,7 +132,7 @@ class RobotBase:
         return self._done or bool(self._backend.solved())
 
     def _stop_episode(self, reason: str) -> None:
-        """Make every further motion call raise ``EpisodeFinished``."""
+        """Stop further primitive calls and signal the current policy computation."""
         self._stop_reason = reason
         try:
             self._backend.cancel()
@@ -162,6 +162,11 @@ class RobotBase:
 
     def state(self, step: int = -1) -> Any:
         """Read the recorded proprioceptive state of step ``step`` (``-1`` = latest)."""
+        # Allow host diagnostics to inspect the last sample without reopening a
+        # finished episode or making a backend call from the actor.
+        if (step == -1 and self._truncated and self._stop_reason is None
+                and self._ledger.current_cell is None and getattr(self._last_state, "truncated", False)):
+            return self._last_state
         payload = self._readonly(self.STATE_TOOL, {"step": int(step)})
         state = self._state_from_envelope(payload)
         if step == -1:
@@ -324,6 +329,10 @@ class RobotBase:
         self, tool: str, kwargs: dict[str, Any], *, allow_error_key: str | None = None,
         refine_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        # A read must not restart work after cancellation. The last observation
+        # and recorded images remain available to the host for final reporting.
+        if self._stop_reason is not None or self._truncated or self._done:
+            self._guard()
         record = self._ledger.open(tool, kwargs, stateful=False)
         started = time.perf_counter()
         try:
@@ -343,6 +352,8 @@ class RobotBase:
                 refine_result(payload)
             record.ok = True
             record.summary = self._summary(tool, payload)
+            if tool == "view_env_state" and envelope is not None:
+                self._ledger.mark_snapshot(record, envelope)
             if tool == "scene" and kwargs.get("op") == "protect":
                 obstacles = payload.get("obstacles")
                 box = obstacles.get(kwargs["name"]) if isinstance(obstacles, dict) else None

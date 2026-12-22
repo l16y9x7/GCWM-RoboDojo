@@ -231,6 +231,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None, relative_to=None, overlay=None) -> dict`
 
+- **2026-12-23 · Lite v127**　图片与生成候选的 `goal_preview` 独立留存。运动后撤下旧自动图，显式索取的旧图注明历史时点。同物同手已有可行替代时撤下原失败图。见 [`test_forecast_keeps_original_candidate_after_later_search`](GCWM/tests/test_forecast_delivery.py)、[`test_motion_drops_automatic_forecast_but_dates_manual_one`](GCWM/tests/test_forecast_delivery.py)、[`test_passed_delivery_retires_earlier_auto_goal`](GCWM/tests/test_forecast_delivery.py)。
+
 - **2026-12-22 · Lite v127 Bug 修复**　带参照的失败方案仍可看投影，标记 `intent_saved=False`。首次通过的完整搬运若和多视角高度证据有冲突，另报 `height_check`。单手方案可按原目标试算其他抓角，`wrist_option.plan` 保留可复查的参数。由近前同方向试探延伸的终点、从局部形状推测的抓面均标为假设，不授权执行。见 [`test_public_replay_candidate_preserves_partial_scope_and_live_state`](GCWM/tests/test_grasp_angles.py)。
 
 - **2026-12-22 · Lite v127**　带撤手的单手搬运若提前失败，每轮每手最多自动独立估算一次关键点逆解。`goal_preview` 只反映指定方案的预估，保留原始路径结论。落位超差时按需附一张头图投影，`overlay=True` 可主动请求，`False` 关闭附图。局部失败不证明目标无解。见 [`test_endpoints_survive_early_collision_and_filtered_output`](GCWM/tests/test_placement_preview.py)、[`test_rgb_overlay_marks_only_the_outlines_and_legend`](GCWM/tests/test_goal_overlay.py)。
@@ -394,6 +396,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **回归约束** 不跨目标召回，也不在闭爪来源缺失时写入。[`test_slip_is_saved_and_recalled_only_for_the_acting_arm`](GCWM/tests/test_review_owner.py)、[`test_passive_slip_with_unreliable_closure_is_unassigned`](GCWM/tests/test_review_owner.py)。
 
 #### `run_openai_agent`
+
+- **2026-12-23 · Lite v127**　预测说明与图片共同回收。自动预想图不打断同一条回复中后续的 Python 调用，保留数值。见 [`test_forecast_caption_is_retired_with_image`](GCWM/tests/test_forecast_delivery.py)、[`test_auto_forecast_never_skips_queued_python`](GCWM/tests/test_forecast_delivery.py)。
+
+- **2026-12-23 · Lite v127**　环境截断后不再发下一轮请求。宿主先原子保存终态，再归档诊断，取消且没有真实判定时成功字段保留为空。见 [`test_terminal_observation_needs_no_followup_request`](GCWM/tests/test_recorded_view_runtime.py)、[`test_first_record_precedes_archive_and_archive_failure_is_not_a_verdict`](GCWM/tests/test_episode_result.py)。
 
 - **2026-12-22 · Lite v127**　同一消息中同一步完全相同的里程碑图共享一份像素，分别保留里程碑记录和标题。清理历史时优先回收已选定并测量的候选图，不另设到期轮数。见 [`test_identical_checkpoint_pixels_keep_separate_milestones`](GCWM/tests/test_lite_image_reuse.py)、[`test_capacity_cut_prefers_pending_evidence_to_measured_picker`](GCWM/tests/test_lite_image_reuse.py)。
 
@@ -924,6 +930,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_routes(candidates: list) -> dict`
 
+- **2026-12-23 · Lite v127**　侧视图对应具体路线和高度证据，建议被替换时不再自动发送，Python 修改返回值不影响原建议。见 [`test_clearance_profile_is_tied_to_its_route`](GCWM/tests/test_forecast_delivery.py)。
+
 - **2026-12-22 · Lite v127**　分段预检与执行复用静止载荷接触判定，逐段核对指令，执行时不随微小偏移移动基准。见 [`test_anchor_is_fixed_across_live_rechecks_and_scoped_to_each_part`](GCWM/tests/test_stationary_contacts.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　对单段直运比较实际登记和测量推算的高度。若结果相反且先抬后移在两者均通过，附载荷下沿的侧视预检图。`route_option.segments` 可供重新规划，保留原 `selected_index` 与 `next_move`。见 [`test_height_risk_and_checked_detour_keep_original_route`](GCWM/tests/test_route_options.py)。
@@ -1339,6 +1347,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.state(step: int = -1) -> State`
 
+- **2026-12-23 · Lite v127**　每次显式读取仍查询后台。只合并同一 Python 单元中参数和状态均相同的连续成功日志，按索引取最后一次累计 `count`，缺省为 1。结果中 `calls` 统计实际调用，`call_records` 统计归档行数。见 [`test_changed_state_failed_probe_and_distinct_frame_do_not_share_a_record`](GCWM/tests/test_read_journal.py)、[`test_result_counts_calls_separately_from_compacted_records`](GCWM/tests/test_episode_result.py)。
+
 - **2026-12-20 · Lite v126 · 回包消歧**　`state.frame_step` 与 `state.step` 都指动作端点，可传给图像接口的 `step`。见 [`test_transfer_close_reports_actual_giver_check_and_keeps_motion`](GCWM/tests/test_lite_decision_feedback.py)。
 
 - **v114 基线** 读取指定动作端点的双臂状态。`step=0` 表示初始状态，`-1` 为最新端点。动作步号与实际仿真步数分开记录。
@@ -1580,6 +1590,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `robo.project(xyz, camera='cam_head', *, step=-1) -> np.ndarray`
 
+- **2026-12-23 · v127**　腕图投影按相机和实际记录帧复用位姿。保留单点和 N×3 输入，未完成记录的最新帧先刷新。见 [`test_pending_motion_never_uses_an_old_latest_alias`](GCWM/tests/test_recorded_view_runtime.py)。
+
 - **2026-12-18 · Lite v125 Bug 修复**　同一状态、视角、相机参数和入参可复用投影数值。返回独立副本并重新登记投影来源。见 [`test_repeated_project_still_marks_provenance_and_misses_after_motion`](GCWM/tests/test_visual_reuse.py)。
 
 - **2026-12-16 · v122**　记录当前局公开投影的相机与像素，识别原值和 float32 拷贝。仅跟踪明确回填，不按重投影误差猜测来源。见 [`test_projection_cannot_shrink_uncertainty_on_copy_or_retry`](GCWM/tests/test_projection_provenance.py)。
@@ -1593,6 +1605,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `robo.intersect_plane(rc, z=None, camera='cam_head', *, step=-1, point=None, normal=None) -> np.ndarray`
 
+- **2026-12-23 · Lite v127**　同相机、同帧、同平面多次单点投影可提示 N×2 批量计算。不同高度独立计算，历史腕图不更新当前状态。见 [`test_reuse_recorded_view_separates_arms_steps_and_height`](GCWM/tests/test_recorded_view_runtime.py)、[`test_no_batch_tip_for_mixed_views_heights_frames_or_vectorized_rows`](GCWM/tests/test_visual_batch_tip.py)。
+
 **v127** Lite 在头图重复测量初始标点区域时，可在本轮工具回包附带 `outline_comparison`。标明参考帧和假设高度，不推断目标身份，不改投影返回或已执行动作。[`test_manual_plane_revisit_auto_compares_once_without_motion`](GCWM/tests/test_outline_registration.py)
 
 - **2026-12-18 · Lite v125 Bug 修复**　重复求交按实际像素、平面、标定和视角复用。仅在整轮几何输入都来自更早轮次且未请求新图时提示复用，混合新旧标点时保留新计算。见 [`test_repeat_plane_preserves_shape_calibration_and_inputs`](GCWM/tests/test_visual_reuse.py)、[`test_geometry_reuse_feedback_keeps_work_and_skips_mixed_inputs`](GCWM/tests/test_visual_reuse.py)。
@@ -1605,6 +1619,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `robo.triangulate`
 
 `robo.triangulate(observations) -> dict`
+
+- **2026-12-23 · Lite v127**　同组视角重复输入单点时可提示按对应顺序批量传点，保留标点次序和逐点结果。见 [`test_projection_and_paired_correspondence_tips_preserve_geometry`](GCWM/tests/test_visual_batch_tip.py)。
 
 - **2026-12-22 · Lite v127**　区分像素重投影一致性和位置精度，提供逐点像素敏感度及局部误差估计。仅提取 `xyz` 时，按调用保留一次高敏感点提示。见 [`test_xyz_only_feedback_retains_pixel_sensitivity_one_cell`](GCWM/tests/test_fit_feedback.py)。
 
@@ -1828,6 +1844,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+- **2026-12-23 · Lite v127**　入口、循环及推导式检查已有终止信号，正常计算不设迭代次数上限。批量计算提示按方法每局最多一次，保留原始源码回查。见 [`test_compute_only_loops_cancel_and_live_helpers_survive_across_cells`](GCWM/tests/test_recorded_view_runtime.py)、[`test_batch_tip_works_on_cached_points_and_is_not_repeated`](GCWM/tests/test_visual_batch_tip.py)。
 
 - **2026-12-22 · Lite v126**　同次拦截的原因只显示一次，标明手臂、碰撞部位及障碍名或不可达原因。确定零步时收起重复坐标，保留已执行部分的终点、其它异常和 Python 原始对象。见 [`test_lite_zero_step_stop_shows_only_cause_and_preserves_partial_endpoint`](GCWM/tests/test_lite_display.py)。
 

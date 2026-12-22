@@ -1,10 +1,12 @@
 """Read-only end-pose advice for Lite. No path result, contact or observation is inferred."""
+from copy import deepcopy
 from functools import lru_cache
 
 import numpy as np
 
 from .hosts import robodojo_kinematics as kin
 from .hosts.robodojo_scene import box_axes
+from .preview_search import preview_passed
 from .relative_goal import reference_box
 from .robodojo import MOVE_TOL_DEG, MOVE_TOL_MM
 
@@ -101,7 +103,16 @@ def _draw(robot, arm, goal, estimate, reference, within, automatic):
     robot._drawn_goals.add(key)
     label = f"goal_{arm}_step_{robot._ledger.memory.step}_{len(robot._show_requests) + 1}.jpg"
     robot._show_requests.append((label, None, data))
-    return True
+    return label
+
+
+def goal_caption(note, step):
+    """Keep the forecast interpretable if only the image survives history compression."""
+    errors = ", ".join(f"{k} {v}" for k, v in note.get("point_ik_miss", {}).items())
+    key = f" · preview {note['preview']}" if "preview" in note else ""
+    return (f"Forecast only · step {step}{key} · {note['arm']} {note['object']}. "
+            "Cyan = planned, dashed orange = point IK."
+            + (f" Miss: {errors}." if errors else f" Planned center {note['planned_center_m']} m."))
 
 
 def annotate_transport(robot, request, result, relative_to=None, overlay=None):
@@ -113,6 +124,10 @@ def annotate_transport(robot, request, result, relative_to=None, overlay=None):
             or "xyz" not in request["approach"][-1][arm] or "xyz" not in request["carry"][-1][arm]):
         return result
     early = result.get("failed_stage") in ("approach", "close", "carry")
+    if search:
+        search.at_endpoint(memory)
+        if preview_passed(result):
+            search.resolve_placement(name, arm)
     if search and (not early or explicit):
         search.goal_previews.pop((name, arm), None)
     # One automatic probe per arm per cell. Do not multiply IK by a candidate sweep.
@@ -154,10 +169,14 @@ def annotate_transport(robot, request, result, relative_to=None, overlay=None):
                           "place" not in misses, overlay is None)
             if drawn:
                 note["overlay"] = "planned vs IK only"
+                if search:
+                    note.update(step=memory.step, preview=search.checked)
+                    search.bind_forecast(drawn, memory, goal_caption(note, memory.step),
+                                         automatic=overlay is None, note=note)
             elif overlay is True:
                 note["overlay"] = "unavailable"
         if search and misses:
-            search.goal_previews[(name, arm)] = note
+            search.goal_previews[(name, arm)] = deepcopy(note)
         if explicit or misses:
             return dict(result, goal_preview=note)
     except (ArithmeticError, AttributeError, LookupError, RuntimeError, TypeError, ValueError):

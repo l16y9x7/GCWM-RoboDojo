@@ -299,7 +299,7 @@ def advise_route(robot, tool, kwargs, result):
         if search and (data or chosen is None):
             search.detour_checked = True
         if data:
-            row.update(data)
+            row.update(deepcopy(data))
             if search:
                 search.route_advice = data
             if samples:
@@ -372,3 +372,10 @@ def _show_profile(robot, data, side, start, scene, direct, raised):
     robot._drawn_profiles.add(key)
     label = f"clearance_{side}_step_{robot._ledger.memory.step}_{len(robot._show_requests) + 1}.jpg"
     robot._show_requests.append((label, None, jpeg))
+    if search := robot._ledger.preview_search:
+        search.bind_forecast(
+            label, robot._ledger.memory,
+            f"Forecast only · step {robot._ledger.memory.step} · {side} to {key[-1]} m. "
+            f"{note['obstacle']} top {note['registered_top_m']} m registered, "
+            f"{note['observed_top_m']} m observed.", route=data,
+        )

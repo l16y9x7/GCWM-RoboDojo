@@ -577,7 +577,9 @@ class NativeBackend:
         return self._toolkit.solved()
 
     def episode_over(self) -> bool:
-        return self._toolkit.episode_over()
+        # Offline recording readers may expose only state and image lookups.
+        over = getattr(self._toolkit, "episode_over", None)
+        return bool(over()) if callable(over) else False
 
     def artifact(self, name: str, step: int = -1) -> bytes:
         return self._toolkit.state.load_bytes(name, step=step)
@@ -591,6 +593,17 @@ class NativeBackend:
 
     def recorded_index(self, step: int) -> int:
         return self._toolkit.state.index(step)
+
+    def view_index(self, step: int) -> int | None:
+        """Only resolve an alias when the next state read would use that recording."""
+        if not isinstance(self._toolkit, NativeToolkit):
+            return None
+        if step == -1 and self._toolkit._primitives.endpoint_pending:
+            return None
+        try:
+            return self.recorded_index(step)
+        except IndexError:
+            return None  # let the real state reader report the error
 
     def env_steps(self) -> int | None:
         step = self._toolkit._status().get("step")

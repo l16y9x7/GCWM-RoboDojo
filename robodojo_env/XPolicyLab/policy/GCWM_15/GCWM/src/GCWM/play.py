@@ -26,6 +26,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -45,6 +46,58 @@ from .sandbox import module_note
 
 
 _workspace_lock = threading.Lock()
+
+
+def _atomic_result(path: Path, record: dict[str, Any]) -> None:
+    """Readers must see a whole record, including while the richer one replaces it."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as stream:
+            json.dump(record, stream, indent=2, ensure_ascii=False, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _terminal_record(result: dict[str, Any], archive_status: str) -> dict[str, Any]:
+    """Keep the outcome independent of transcript size and serializability."""
+    keys = (
+        "schema", "system", "backend", "robot", "suite", "task", "seed", "model", "policy_mode",
+        "created_at", "status", "reason", "error", "environment_success", "policy_wall_s",
+        "total_wall_s", "calls", "call_records", "stateful_calls", "env_steps", "env_steps_total",
+        "tool_turns", "archive_errors",
+    )
+    return {**{k: result[k] for k in keys if k in result}, "archive_status": archive_status}
+
+
+@contextmanager
+def _archive_part(result: dict[str, Any], name: str):
+    """A broken diagnostic must not change the verdict or skip later files."""
+    try:
+        yield
+    except Exception as exc:
+        result.setdefault("archive_errors", {})[name] = f"{type(exc).__name__}: {exc}"[:500]
+
+
+def _client_verdict(result: dict[str, Any], bridge: Any) -> None:
+    """Recover an already delivered verdict even when the agent raised while unwinding."""
+    verdict = getattr(bridge, "over", None)
+    if not isinstance(verdict, dict):
+        return
+    count = verdict.get("executed_action_steps", verdict.get("step"))
+    if type(count) is int and count >= 0:
+        result["env_steps_total"] = count
+    # Bridge.abandon() synthesizes success=False on reset without an evaluator verdict.
+    # An actor's deliberate give_up, in contrast, receives an ordinary trial_end.
+    if verdict.get("success") is not True and (verdict.get("abandoned") or verdict.get("cancelled")):
+        result["environment_success"] = None
+        if result["status"] == "completed":
+            result.update(status="cancelled", reason="client cancelled the episode")
+    elif isinstance(verdict.get("success"), bool):
+        result["environment_success"] = verdict["success"]
 
 
 def _reset_workspace(out_dir: Path) -> tuple[Path, list[str]]:
@@ -220,6 +273,7 @@ def play_episode(
     adapter = get_adapter(robot)
     host = adapter.host_module()
     boot_options = dict(boot_options or {})
+    bridge = boot_options.get("bridge")
     lite_mode = bool((openai_options or {}).get("lite_mode", False))
     if lite_mode:
         # Do not inherit a dispatch gate from a previous experiment on this host.
@@ -241,7 +295,7 @@ def play_episode(
         "feedback": feedback,
         "max_turns": max_turns,
         "budget_mode": "calls" if max_turns else "wall",
-        "environment_success": False,
+        "environment_success": None,
         "status": "boot_error",
         "reason": None,
         "error": None,
@@ -286,7 +340,32 @@ def play_episode(
     ledger = Ledger(live_hook=live_call_hook)
     arm_toolkit: ArmToolkit | None = None
     session = ExitStack()
+    path = out_dir / "result.json"
+    listen = getattr(bridge, "set_verdict_hook", None)
+    publish_lock = threading.Lock()
+    finalizing = False
+    verdict_saved = False
+
+    def save_client_verdict():
+        nonlocal verdict_saved
+        # An HTTP response may take longer than the client's trial_end grace period.
+        # Publish from the client thread, outside the bridge lock. Do not race the
+        # normal writer, claim unfinished counts or overwrite a completed report.
+        with publish_lock:
+            if finalizing or path.exists():
+                return
+            brief = _terminal_record(result, "pending")
+            for key in ("calls", "stateful_calls", "env_steps", "tool_turns"):
+                brief.pop(key, None)
+            brief.update(status="completed", total_wall_s=time.perf_counter() - started)
+            _client_verdict(brief, bridge)
+            with _archive_part(result, "client_verdict"):
+                _atomic_result(path, brief)
+                verdict_saved = True
+
     try:
+        if callable(listen):
+            listen(save_client_verdict)
         # Cwd and imports are process-wide. A reset can arrive while the old worker unwinds.
         session.enter_context(_workspace_lock)
         workspace, seeded = _reset_workspace(out_dir)
@@ -364,6 +443,7 @@ def play_episode(
             raise ValueError("the agent needs a base URL (OPENAI_BASE_URL or GCWM_BASE_URL)")
         result["host"]["base_url"] = base_url
         policy_started = time.perf_counter()
+        result["status"] = "error"  # boot is complete, a subsequent exception belongs to the run
         attempts = 0
         generation: dict[str, Any] | None = None
         while True:
@@ -394,6 +474,8 @@ def play_episode(
                 **(openai_options or {}),
             )
             status, returncode = generation["status"], generation["returncode"]
+            if generation.get("archive_errors"):
+                result.setdefault("archive_errors", {}).update(generation["archive_errors"])
             if status == "error":
                 # The provider failed after the retries: judged below like any other provider
                 # failure (planner_error when nothing was solved and finish was never called).
@@ -404,6 +486,7 @@ def play_episode(
                 status == "completed"
                 and generation.get("errors")
                 and not arm_toolkit.turns
+                and getattr(bridge, "over", None) is None
                 and attempts < max_attempts
             ):
                 result["notes"].append(
@@ -431,12 +514,17 @@ def play_episode(
                 f"{len(arm_toolkit.sandbox_flags)} cell(s) raised sandbox audit flags; "
                 "see tool_turns.json"
             )
-        _conclude(backend)
-        result["environment_success"] = bool(backend.solved())
-        if (arm_toolkit.finish or {}).get("status") == "abandoned" and not result["environment_success"]:
+        if getattr(bridge, "over", None) is None:
+            _conclude(backend)
+        if bridge is None:
+            result["environment_success"] = bool(backend.solved())
+        else:
+            _client_verdict(result, bridge)
+        if (result["status"] == "completed" and (arm_toolkit.finish or {}).get("status") == "abandoned"
+                and not result["environment_success"]):
             result["reason"] = arm_toolkit.finish["give_up_review"]["reason"]
         if (
-            status == "completed"
+            result["status"] == "completed"
             and arm_toolkit.turn_budget_exhausted
             and not result["environment_success"]
         ):
@@ -453,7 +541,8 @@ def play_episode(
             # as it stands, like any other.
             result["status"] = "planner_error"
             result["reason"] = "provider error mid-episode"
-        result["env_steps_total"] = backend.env_steps()
+        if "env_steps_total" not in result:
+            result["env_steps_total"] = backend.env_steps()
         if status == "completed" and returncode != 0:
             result["notes"].append(f"the agent loop exited {returncode}")
         if result["generation"].get("errors"):
@@ -462,36 +551,61 @@ def play_episode(
         result["error"] = {"type": type(exc).__name__, "message": str(exc)}
         if result["status"] == "boot_error":
             result["notes"].append("host failed before the agent started")
-        else:
+        elif result["status"] not in ("timeout", "cancelled"):
             result["status"] = "error"
+        _client_verdict(result, bridge)
     finally:
-        session.close()
-        result["calls"] = len(ledger)
+        if callable(listen):
+            listen(None)
+        with publish_lock:
+            finalizing = True
+            _client_verdict(result, bridge)
+        result["calls"] = ledger.total_calls
+        result["call_records"] = len(ledger)
         result["stateful_calls"] = ledger.stateful_calls()
         result["env_steps"] = ledger.env_steps()
         if arm_toolkit is not None:
             result["tool_turns"] = len(arm_toolkit.turns)
-            (out_dir / "tool_turns.json").write_text(
-                json.dumps(arm_toolkit.turns, indent=2, ensure_ascii=False) + "\n"
-            )
-        ledger.write_jsonl(out_dir / "calls.jsonl")
-        (out_dir / "scene_memory.json").write_text(
-            json.dumps(ledger.memory.archive(), ensure_ascii=False, separators=(",", ":"), default=repr) + "\n",
-            encoding="utf-8",
-        )
-        (out_dir / "preview_history.json").write_text(
-            json.dumps(ledger.preview_history.summary(limit=None), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        stop_all(toolkit, daemons)
+        # The client can reclaim the worker while large diagnostics are still being archived.
         result["total_wall_s"] = time.perf_counter() - started
-        (out_dir / "GCWM.json").write_text(
-            json.dumps(result["GCWM"], indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        (out_dir / "result.json").write_text(
-            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        with _archive_part(result, "terminal_record"):
+            _atomic_result(path, _terminal_record(result, "pending"))
+        with _archive_part(result, "workspace"):
+            session.close()
+        with _archive_part(result, "host"):
+            stop_all(toolkit, daemons)
+        if arm_toolkit is not None:
+            with _archive_part(result, "tool_turns.json"):
+                (out_dir / "tool_turns.json").write_text(
+                    json.dumps(arm_toolkit.turns, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+        with _archive_part(result, "calls.jsonl"):
+            ledger.write_jsonl(out_dir / "calls.jsonl")
+        with _archive_part(result, "scene_memory.json"):
+            (out_dir / "scene_memory.json").write_text(
+                json.dumps(ledger.memory.archive(), ensure_ascii=False, separators=(",", ":"), default=repr) + "\n",
+                encoding="utf-8",
+            )
+        with _archive_part(result, "preview_history.json"):
+            (out_dir / "preview_history.json").write_text(
+                json.dumps(ledger.preview_history.summary(limit=None), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        with _archive_part(result, "GCWM.json"):
+            (out_dir / "GCWM.json").write_text(
+                json.dumps(result["GCWM"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+            )
+        result["total_wall_s"] = time.perf_counter() - started
+        with _archive_part(result, "result.json"):
+            _atomic_result(path, result)
+        if "result.json" in result.get("archive_errors", {}):
+            # A failed replacement leaves a valid first record in place. If neither
+            # write succeeded, surface a persistent storage failure to the caller.
+            try:
+                _atomic_result(path, _terminal_record(result, "partial"))
+            except OSError:
+                if not verdict_saved and "terminal_record" in result["archive_errors"]:
+                    raise
     return result
 
 

@@ -89,6 +89,27 @@ class ArmResult:
             self.image_cameras.clear()
             self.image_contexts.clear()
 
+    def defer_to_queued_tools(self) -> None:
+        """Extra illustrations alone must not suppress the actor's other queued calls."""
+        labels = self.result.get("images", [])
+        if len(labels) == len(self.images) == len(self.image_contexts):
+            for i in reversed(range(len(labels))):
+                context = self.image_contexts[i] or {}
+                if context.get("forecast") and context.get("automatic"):
+                    if labels[i].startswith("goal_"):
+                        # The numbers remain visible, but no attachment was delivered.
+                        for note in self.result.get("goal_preview", ()):
+                            if labels[i].startswith(f"goal_{note['arm']}_step_{note.get('step')}_"):
+                                note.pop("overlay", None)
+                    self.on_sent.pop(labels.pop(i), None)
+                    self.images.pop(i)
+                    self.image_contexts.pop(i)
+                    if self.image_cameras:
+                        self.image_cameras.pop(i)
+            if not labels:
+                self.result.pop("images", None)
+        self.drop_sole_contact_guide()
+
     def combine_matching_overviews(self, labels: list[str]) -> None:
         """One identical observation can serve as both action feedback and milestone evidence."""
         redundant = []
@@ -247,6 +268,22 @@ def _blocked_message(names: list[str], what: str) -> str:
     )
 
 
+def _poll_cell_loops(tree):
+    """Cooperative cancellation at Python loop boundaries, without tracing host calls.
+
+    Instrument only the compiled tree. Keep the original code, line numbers and
+    inspect.getsource for helpers, including helpers reused by later cells.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.While, ast.AsyncFor)):
+            call = ast.Call(ast.Name("__gcwm_poll__", ast.Load()), [], [])
+            node.body.insert(0, ast.copy_location(ast.Expr(call), node))
+        elif isinstance(node, ast.comprehension):
+            call = ast.Call(ast.Name("__gcwm_poll__", ast.Load()), [], [])
+            node.ifs.insert(0, ast.copy_location(call, node.iter))
+    ast.fix_missing_locations(tree)
+
+
 class ArmToolkit:
     """The agent's tools around one robot (a :class:`RobotBase`)."""
 
@@ -311,6 +348,22 @@ class ArmToolkit:
             pass
         self._cell_index = 0
         self._cell_sources = CellSources() if getattr(robo, "_lite_mode", False) else None
+        self._next_poll = 0.
+        if self._cell_sources and isinstance(robo, RobotBase):
+            self._builtins["__gcwm_poll__"] = self._poll_episode
+
+    def _poll_episode(self):
+        """Check existing stop signals. No limit on points, iterations or live reads."""
+        robot = self.robo
+        if robot._stop_reason is not None or robot._truncated or robot._done:
+            robot._guard()
+        now = time.monotonic()
+        if now >= self._next_poll:
+            self._next_poll = now + .05
+            over = getattr(robot._backend, "episode_over", None)
+            if callable(over) and over() is True:
+                raise EpisodeFinished("cancelled")
+        return True
 
     def _display(self, image: Any) -> None:
         """Attach an image (numpy array, PIL image or PNG bytes) to this turn's result."""
@@ -406,6 +459,8 @@ class ArmToolkit:
                         result = self._python(str(code))
                 else:
                     result = ArmResult({"error": f"unknown tool: {name}"})
+            except EpisodeFinished as exc:
+                result = ArmResult({"episode_finished": exc.reason})
             except MotionPaused as exc:
                 # Final hold or reviewed home can be stopped by the same guards as Python.
                 extra = {} if self.robo._ledger.drop_interrupted else {"error": str(exc) or "Motion paused."}
@@ -630,6 +685,7 @@ class ArmToolkit:
                 "kwargs": r.kwargs,
                 "ok": r.ok,
                 "error": r.error,
+                **({"count": r.count} if getattr(r, "count", 1) > 1 else {}),
                 **{k: v for k, v in r.summary.items() if k != "eef_pos"},
             }
             for r in records
@@ -743,6 +799,11 @@ class ArmToolkit:
         from . import views
 
         requested = self.robo._take_show_requests()
+        ledger = getattr(self.robo, "_ledger", None)
+        search = getattr(ledger, "preview_search", None)
+        forecasts = {}
+        if search and (search.forecasts or search.goal_previews):
+            requested, forecasts = search.delivery(ledger.memory, requested, result)
         attached: list[str] = []
         image_return = getattr(self, "_image_return_override", None)
         policy = {"all": "on-sim-step", "final": "on-motion", "none": "none"}.get(
@@ -752,12 +813,11 @@ class ArmToolkit:
         capture = getattr(getattr(self.robo, "_backend", None), "_capture", None)
         on_sent = {}
         overview_sources = {}
-        review_contexts = {}
+        review_contexts = forecasts
         review_images = {}
         pause = result.get("motion_pause") or {}
         needs_evidence_view = pause.get("kind") in EVIDENCE_PAUSES
         pending_endpoint_cameras = set()
-        ledger = getattr(self.robo, "_ledger", None)
         endpoint_frame = None
 
         def attach(label, data, camera=None):
@@ -929,6 +989,10 @@ class ArmToolkit:
         try:
             with (source as filename, contextlib.redirect_stdout(stdout),
                   contextlib.redirect_stderr(stderr)):
+                if sources and isinstance(self.robo, RobotBase):
+                    self._next_poll = 0.
+                    self._poll_episode()
+                    _poll_cell_loops(tree)
                 tail: ast.Expr | None = None
                 if tree.body and isinstance(tree.body[-1], ast.Expr):
                     tail = tree.body.pop()  # type: ignore[assignment]
@@ -993,11 +1057,6 @@ class ArmToolkit:
                     extra[field] = note
             if getattr(search, "wrist_option", None) and "wrist_option" not in shown:
                 extra["wrist_option"] = search.wrist_option
-        if search and search.goal_previews and "episode_finished" not in extra:
-            shown = extra["stdout"] + extra.get("value", "")
-            notes = [note for note in search.goal_previews.values() if repr(note) not in shown]
-            if notes:
-                extra["goal_preview"] = notes
         if (search and getattr(self.robo, "_lite_mode", False)
                 and not self.robo._ledger.motion_pause
                 and "episode_finished" not in extra and "exception" not in extra):
@@ -1038,6 +1097,9 @@ class ArmToolkit:
                 if search.stopped and "common_entry" in summary:
                     search.stopped["next"] = summary["next"]
             marks = getattr(self.robo, "_visual_marks", None)
+            if (marks and "exception" not in extra and not (search and search.stopped)
+                    and (hint := marks.batch_hint(self.robo._ledger.current_cell))):
+                extra["visual_batch"] = hint
             if (marks and "exception" not in extra and not self._displayed
                     and not self.robo._show_requests
                     and (hint := marks.reuse_hint(self.robo._ledger.current_cell))):

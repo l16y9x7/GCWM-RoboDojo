@@ -39,9 +39,8 @@ plan.recheck([mid],reason=why) reopens goals.
 verify.check_result(mid,r,arm='left') action only.
 verify.recent(n=5)
 
-Verify after release using fresh RGB. Prefer clear frames captured during retreat or on the way home.
-Consider a separate camera move if those views are inconclusive.
-If g=robo.approach_gap(V,axis,step=s) measured, give verify.check
+Verify release with fresh RGB from retreat or homing. Move camera separately if unclear.
+Measured g=robo.approach_gap(V,axis,step=s) → verify.check
 checks=[dict(measurement_id=g["measurement_id"], min_m=lo, max_m=hi)]
 max_m alone bounds magnitude. For transverse add field="lateral_offset_m".
 Report loss with ok=False.
@@ -58,8 +57,8 @@ else: print(v)  # resolve first
 RGB only: cam_head, cam_left_wrist, cam_right_wrist.
 SAM3 `segment`, `locate`: visible color and shape. Omit position words. `locate(id)` uses registered name.
 Observer wrist: frame working tip or held feature AND its target.
-step=0 initial, -1 latest. s=robo.state().step. rc=(row,col) from top left.
-Recheck after motion or slip. Match V[camera]=[tip_rc,surface_rc] in two views.
+step=0 initial, -1 latest. s=robo.state().step. rc=(row,col), top left.
+Recheck after motion/slip. Two views: V[camera]=[tip_rc,surface_rc].
 XY fit, full outlines A,B: `dict(roi=(x0,y0,x1,y1),shape="circle",z=z,z_error_mm=e)` per plane (m). Also rectangle/silhouette.
 `r=robo.measure_candidates([dict(camera=cam,outlines=[A,B],axis=[dx,dy],limits_mm=[lo_mm,hi_mm])],step=s)[0]`
 Spacing A→B. Containment: omit axis/limits_mm, B=dict(xy=inner_polygon_m,error_mm=e).
@@ -71,17 +70,15 @@ Check RGB order. Single view needs plane=dict(point=xyz,normal=n). Advisory only
 
 MOTION = """\
 # Move
-World m: +x right in head view, +y away, +z up. Table z=0.765.
-xyz=pad midpoint. Degrees: pitch 0 level, 90 down. Yaw 0 along +y, +90 left.
+World m: +x head-view right, +y away, +z up. Table z=0.765.
+xyz=pad midpoint. Degrees: pitch 0 level, 90 down. Yaw 0 +y, +90 left.
 Down at roll 0, yaw sets closing line from +x. Omit angles to keep orientation.
-Use path='line' near contact.
-Prefer default speed=1.0 for free moves, stable carries and clear retreats, including in helpers.
-For precision, slow just the short contact segment. Slow earlier if the load is unstable.
+Default speed=1.0 even in helpers for free moves, stable carries and clear exits.
+Slow only near contact (path='line') unless unstable.
 
 Before pickup plan final pose relative to its destination.
-Work back through exit and release to grip (preview_transport).
-If blocked try a higher via. Check paths beyond point IK.
-Reuse until destination moves or the grip changes.
+Work back: exit, release, grip (preview_transport). Check paths beyond IK.
+Blocked? Try higher via. Reuse until destination moves or the grip changes.
 Right only:
 `def seg(p, **kw): return dict(left=dict(hold=True), right=p, **kw)`
 Swap for left. Side: move_to args except arm/contact, grip or dict(hold=True).
@@ -98,7 +95,7 @@ End the cell when you need new images. Report failures."""
 
 SKILLS = """\
 # Skills
-Combine for the same milestone. Separate goals: move_both with
+Combine for same milestone. Split goals: move_both
 `milestones=dict(left=left_id,right=right_id)`.
 
 - Slide on support. Pull by grip or hook a load-bearing edge.
@@ -132,9 +129,9 @@ inspect.getdoc(method). help is disabled."""
 # Signatures come from the adapter. Keep these one-line descriptions specific to Lite.
 API_COMMENTS = {
     "task": "Instructions.",
-    "state": "Both arm states.",
+    "state": "Both arms.",
     "image": "Delivered RGB.",
-    "sim_frames": "In-motion frames.",
+    "sim_frames": "During motion.",
     "show": "Queue original RGB.",
     "artifact": "Endpoint PNG bytes.",
     "camera_meta": "Camera geometry.",
@@ -150,18 +147,18 @@ API_COMMENTS = {
     "locate": "RGB geometry.",
     "scene": "Guards and loads.",
     "protect": "World box. Local parts=[dict(center=p,size=d)] keep gaps.",
-    "unprotect": "Remove world box.",
+    "unprotect": "Remove box.",
     "payload": "Gripper-local box.",
     "clear_payload": "Remove released load.",
     "move_to": "Move pad center. OPEN sets entry_gap_mm.",
     "hold": "Start or end support.",
     "preview_both": "Test paired move.",
     "solve_moves": "move_both dicts, routes or preview_transport kwargs → selected_index (0-based).",
-    "preview_focus": "Label previews.",
+    "preview_focus": "Label search.",
     "preview_history": "No args: current focus. target spans milestones.",
     "preview_layouts": "0 baseline. Group IDs in a list. arm='left'/'right'/'both'.",
     "preview_routes": "1–4 routes of 1–4 segments. First pass → selected_index, next_move.",
-    "move_both": "Pair moves. dict(hold=True) stays still. KEEP needs xyz.",
+    "move_both": "Stay: dict(hold=True). KEEP needs xyz.",
     "transfer": "One handoff stage.",
     "set_gripper": "In place. gap_mm or opening needs gripper=robo.OPEN.",
     "wait": "Hold arms and grips.",
@@ -185,9 +182,9 @@ API_COMMENTS = {
                       "status='ready' alone cannot prove support."),
     "contact_view": "Frame tip and target with free wrist.",
     "intrinsics": "Intrinsics.",
-    "project": "World to rc.",
-    "intersect_plane": "Ray–plane hit.",
-    "triangulate": "Stationary points [(cam1, rc1, step), (cam2, rc2, step)].",
+    "project": "World xyz (N×3) → rc.",
+    "intersect_plane": "Batch N×2 rc on one plane.",
+    "triangulate": "Static points [(cam1,rc1,step),(cam2,rc2,step)].",
     "approach_gap": "`V,axis,step=s` → gap_m ± error_m, lateral_delta_xyz when measured.",
     "check_projection": "Pixel residuals.",
     "inspect_views": "Tile `[dict(camera=cam,step=s,bbox=roi,marks=[rc])]` → shown.",

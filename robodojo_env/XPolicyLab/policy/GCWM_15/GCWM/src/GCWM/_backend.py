@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -200,9 +200,18 @@ class CallRecord:
     env_steps: int | None = None
     error: str | None = None
     summary: dict[str, Any] = field(default_factory=dict)
+    # Only repeated, identical state reads share an index. Keep these fields
+    # outside summary, which is also consumed by the controller and model.
+    count: int = 1
+    first_elapsed_s: float | None = None
+    last_started_at: float | None = None
+    last_elapsed_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         record = asdict(self)
+        if self.count == 1:
+            for key in ("count", "first_elapsed_s", "last_started_at", "last_elapsed_s"):
+                del record[key]
         record["kwargs"] = {k: _jsonable(v) for k, v in self.kwargs.items()}
         record["summary"] = {k: _jsonable(v) for k, v in self.summary.items()}
         return record
@@ -234,12 +243,17 @@ def motion_failure(record: CallRecord) -> str | None:
 
 
 class Ledger:
-    """Append-only record of every library call in an episode."""
+    """Dense journal. Identical reads may share one row, never an action or measurement ID."""
 
     def __init__(
         self, live_hook: Callable[[str, CallRecord, dict[str, Any]], None] | None = None
     ) -> None:
         self._records: list[CallRecord] = []
+        self._repeated_reads = 0
+        self._last_snapshot: tuple | None = None
+        self._snapshot: tuple | None = None
+        self._deferred_start: CallRecord | None = None
+        self._read_update: CallRecord | None = None
         self._live_hook = live_hook
         self.audit = None
         self._context: dict[str, Any] = {}
@@ -262,6 +276,11 @@ class Ledger:
         self.bind_action: Callable | None = None
 
     @property
+    def total_calls(self) -> int:
+        """Primitive count including all reads, distinct from the number of journal rows."""
+        return len(self._records) + self._repeated_reads
+
+    @property
     def current_cell(self) -> int | None:
         return self._context.get("cell")
 
@@ -270,6 +289,7 @@ class Ledger:
         bind_action: Callable | None = None, **context: Any,
     ) -> None:
         """Attach runtime context (for example the current Python cell)."""
+        self._flush_reads()
         self._context = {key: value for key, value in context.items() if value is not None}
         self.memory.begin_cell()
         self.cell_endpoint = None
@@ -417,6 +437,67 @@ class Ledger:
             # Telemetry must never change primitive behaviour.
             pass
 
+    def _recorded_view(self, record: CallRecord) -> bool:
+        return (self.memory.lite_mode and self.current_cell is not None
+                and self._context.get("tool") == "python"
+                and record.tool == "view_env_state" and not record.stateful
+                and len(record.kwargs) == 1 and type(record.kwargs.get("step")) is int)
+
+    def mark_snapshot(self, record: CallRecord, envelope: dict[str, Any]) -> None:
+        """Compare actual recorded endpoints, never just repeated requests for step=-1."""
+        if (not self._recorded_view(record) or type(envelope.get("step")) is not int
+                or envelope["step"] < 0 or not isinstance(envelope.get("state"), dict)):
+            return
+        try:
+            # Plain recorded values only. Never compare arbitrary arrays, or
+            # retain the backend's mutable state by reference.
+            frame = json.dumps((envelope, record.summary), allow_nan=False, separators=(",", ":"))
+        except Exception:
+            return  # Non-serializable telemetry is kept as a separate record.
+        # A first latest-state read can itself set memory.step at commit.
+        live_step = envelope["step"] if record.kwargs["step"] == -1 else self.memory.step
+        self._snapshot = (self.memory.physical_epoch, live_step, frame)
+
+    def _publish_reads(self) -> None:
+        # The live reader uses the latest event per index. Emit cumulative
+        # checkpoints, not fictitious extra calls or a new protocol phase.
+        if self._read_update is not None:
+            self._emit("end", self._read_update)
+            self._read_update = None
+
+    def _flush_reads(self) -> None:
+        self._publish_reads()
+        if self._deferred_start is not None:
+            self._emit("start", self._deferred_start)
+            self._deferred_start = None
+        self._last_snapshot = self._snapshot = None
+
+    def _merge_read(self, record: CallRecord) -> bool:
+        stamp = self._snapshot if record.ok and not record.error and not record.env_steps else None
+        self._snapshot = None
+        if self._deferred_start is not None:
+            if (stamp is not None and stamp == self._last_snapshot
+                    and record is self._records[-1] and self._deferred_start.index == record.index):
+                # No memory commit for the discarded tentative row. Its index
+                # belongs to the next distinct call, including a measurement.
+                self._deferred_start = None
+                self._records.pop()
+                first = self._records[-1]
+                if first.count == 1:
+                    first.first_elapsed_s = first.elapsed_s
+                first.count += 1
+                first.elapsed_s += record.elapsed_s
+                first.last_started_at = record.started_at
+                first.last_elapsed_s = record.elapsed_s
+                self._repeated_reads += 1
+                self._read_update = first
+                if first.count & (first.count - 1) == 0 or first.count % 1024 == 0:
+                    self._publish_reads()
+                return True
+            self._flush_reads()  # Changed frame or error gets its own start and end.
+        self._last_snapshot = stamp
+        return False
+
     def __len__(self) -> int:
         return len(self._records)
 
@@ -452,12 +533,19 @@ class Ledger:
             ok=False,
             stateful=stateful,
         )
+        continuing = (self._last_snapshot is not None and self._deferred_start is None
+                      and self._recorded_view(record) and self._records[-1].kwargs == kwargs)
+        if not continuing:
+            self._flush_reads()
         self._records.append(record)
         if tool == "locate":
             self.memory.begin_measurement(record)
         if stateful or tool.startswith("preview_"):
             self.memory.decision(record, self.current_cell, self._current_preview_scope(), milestones)
-        self._emit("start", record)
+        if continuing:
+            self._deferred_start = replace(record, summary={})
+        else:
+            self._emit("start", record)
         return record
 
     def projection_changed(self):
@@ -469,6 +557,8 @@ class Ledger:
 
     def commit(self, record: CallRecord) -> None:
         """Publish the final state of a call to the optional live hook."""
+        if self._merge_read(record):
+            return
         estimates_changed = record.ok and (
             record.tool == "hold" or (record.tool == "scene" and record.kwargs.get("op") != "scene")
         )
@@ -521,6 +611,7 @@ class Ledger:
         return sum(record.env_steps or 0 for record in self._records)
 
     def write_jsonl(self, path: str | Path) -> None:
+        self._flush_reads()
         location = Path(path)
         location.parent.mkdir(parents=True, exist_ok=True)
         with location.open("w", encoding="utf-8") as handle:

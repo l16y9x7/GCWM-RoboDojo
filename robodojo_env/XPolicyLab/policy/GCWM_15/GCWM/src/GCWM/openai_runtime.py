@@ -664,12 +664,13 @@ class _Transcript:
                     recorded_part["context"] = entry.context
                     recorded_part["camera"] = camera
                 review = (context or {}).get("grasp_review")
+                forecast = (context or {}).get("forecast")
                 label = (captions or {}).get(name)
-                if key is not None or caption_views or review or label:
+                if key is not None or caption_views or review or label or forecast:
                     caption = (
                         _milestone_caption(entry.context, reported_reviews)
                         if key is not None and entry.context is not None
-                        else label or review or _view_caption(name)
+                        else label or review or forecast or _view_caption(name)
                     )
                     entry.annotation = {"type": "text", "text": caption}
                     parts_sent.append(entry.annotation)
@@ -1277,7 +1278,11 @@ def run_openai_agent(
         return budget_s - (time.perf_counter() - started)
 
     def over() -> bool:
-        return bool(should_stop is not None and should_stop())
+        robot = getattr(arm_toolkit, "robo", None)
+        return bool((should_stop is not None and should_stop()) or
+                    (lite_mode and (getattr(robot, "_truncated", False)
+                                    or getattr(robot, "_done", False)
+                                    or getattr(robot, "_stop_reason", None) is not None)))
 
     cache_unreported = False
 
@@ -1894,6 +1899,7 @@ def run_openai_agent(
             wait(max(0.0, min(60.0, 2.0 * attempt, remaining())))
 
     last_prompt = 0
+    archive_errors = {}
     try:
         while True:
             if remaining() <= 0:
@@ -1959,6 +1965,12 @@ def run_openai_agent(
                 finish_reason=choice.get("finish_reason"),
                 usage=usage,
             )
+            # Account for a late answer, but never dispatch its tools after trial_end.
+            if over():
+                break
+            if remaining() <= 0:
+                status, returncode = "timeout", None
+                break
             if not calls:
                 if tool_choice == "required":
                     warnings.append(
@@ -2001,6 +2013,8 @@ def run_openai_agent(
             mixed_give_up = len(calls) > 1 and any(_requests_give_up(call) for call in calls)
             stopped_call = None
             for index, call in enumerate(calls):
+                if over() or remaining() <= 0:
+                    break
                 function = call.get("function") or {}
                 name = function.get("name") or ""
                 call_id = call.get("id") or f"call_{requests}_{index}"
@@ -2061,7 +2075,7 @@ def run_openai_agent(
                         if lite_mode and index + 1 < len(calls) and result.ok and result.images:
                             # All pictures wait for the last tool. A guide alone
                             # could otherwise skip later calls or be obsolete.
-                            result.drop_sole_contact_guide()
+                            result.defer_to_queued_tools()
                 if pause := result.result.get("motion_pause"):
                     result.result["motion_pause"] = {**pause, "reason": _compact_python_error(pause["reason"])[:600]}
                 # An empty Lite input never entered Python or affected the scene.
@@ -2194,11 +2208,14 @@ def run_openai_agent(
             arm_toolkit.review_give_up = None
         if status == "timeout":
             stop_once()
-        (out_dir / "messages.json").write_text(
-            json.dumps(transcript.recorded, indent=1, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
-        (out_dir / "last_message.md").write_text(last_text or "", encoding="utf-8")
+        for name, render in (
+            ("messages.json", lambda: json.dumps(transcript.recorded, indent=1, ensure_ascii=False, default=str)),
+            ("last_message.md", lambda: last_text or ""),
+        ):
+            try:
+                (out_dir / name).write_text(render(), encoding="utf-8")
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                archive_errors[name] = f"{type(exc).__name__}: {exc}"[:500]
 
     cache_known = bool(totals["prompt"]) and not cache_unreported
     return {
@@ -2224,6 +2241,7 @@ def run_openai_agent(
         "tool_calls": tool_calls,
         "tool_requests": tool_requests,
         "errors": errors,
+        **({"archive_errors": archive_errors} if archive_errors else {}),
         "warnings": warnings,
         "compactions": transcript.compactions,
         "max_turns_hit": False,

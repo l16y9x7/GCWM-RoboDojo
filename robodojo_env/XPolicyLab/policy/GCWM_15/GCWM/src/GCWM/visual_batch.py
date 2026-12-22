@@ -8,6 +8,14 @@ import numpy as np
 from .measurements import measure_gap
 
 
+_BATCH_AT = 8
+_BATCH_TIPS = {
+    "project": "Batch xyz (N×3) in one robo.project call per camera and step.",
+    "intersect_plane": "Batch rc (N×2) in one robo.intersect_plane call per camera, step and plane.",
+    "triangulate": "Batch matching rc rows (N×2 per view, same order) in one robo.triangulate call.",
+}
+
+
 class VisualMarks:
     """Keep the original pixels behind a selected result, scoped to one robot and endpoint."""
 
@@ -19,6 +27,8 @@ class VisualMarks:
         self._solutions = {}
         self._cell = None
         self._sources = set()
+        self._point_groups = {}
+        self._batch_tips_sent = set()
         self._precision = None
         self._opening_marks = set()
         self._plane_marks = {}
@@ -100,33 +110,61 @@ class VisualMarks:
         if endpoint != self._endpoint:
             self._endpoint = endpoint
             self._solutions.clear()
+            self._point_groups.clear()
         cell = ledger.current_cell
         if self._cell != cell:
             self._cell = cell
             self._sources.clear()
+            self._point_groups.clear()
         key = self._solve_key(operation, cameras, inputs, endpoint[1])
-        if key is None:
+        if key is None or any(step not in (-1, endpoint[1]) for _, step, _ in cameras):
             self._sources.add(None)
-            return compute()
-        if key in self._solutions:
+            result = compute()
+        elif key in self._solutions:
             source, result = self._solutions[key]
             self._sources.add(source)
-            return deepcopy(result)
-        self._sources.add(cell)
-        result = compute()
-        if len(self._solutions) >= 256:
-            self._solutions.pop(next(iter(self._solutions)))
-        self._solutions[key] = cell, deepcopy(result)
+            result = deepcopy(result)
+        else:
+            self._sources.add(cell)
+            result = compute()
+            if len(self._solutions) >= 256:
+                self._solutions.pop(next(iter(self._solutions)))
+            self._solutions[key] = cell, deepcopy(result)
+        if cell is not None and key is not None and operation not in self._batch_tips_sent:
+            self._track_points(*key)
         return result
+
+    def _track_points(self, operation, calibration, args):
+        """Only suggest combining distinct single points that share all other arguments."""
+        count = len(calibration) if operation == "triangulate" else 1
+        points = args[:count]
+        if not points or any(p is None or len(p[0]) != 1 for p in points):
+            return
+        group = operation, calibration, args[count:]
+        if group not in self._point_groups and len(self._point_groups) >= 64:
+            return
+        seen = self._point_groups.setdefault(group, set())
+        if len(seen) < _BATCH_AT:
+            seen.add(points)
+
+    def batch_hint(self, cell):
+        """One short suggestion per method per episode, including memoized scalar calls."""
+        if cell is None or self._cell != cell:
+            return
+        for (method, _, _), seen in self._point_groups.items():
+            if len(seen) >= _BATCH_AT and method not in self._batch_tips_sent:
+                self._batch_tips_sent.add(method)
+                return _BATCH_TIPS.get(method)
 
     @staticmethod
     def _solve_key(operation, cameras, inputs, current):
         # Camera order matters: triangulation reports residuals in that order.
         calibration = []
         for name, step, view in cameras:
-            if step not in (-1, current) or not hasattr(view, "pose"):
+            if not isinstance(step, (int, np.integer)) or not hasattr(view, "pose"):
                 return None
-            calibration.append((str(name), view.shape, view.fx, view.fy, view.cx, view.cy,
+            calibration.append((str(name), current if step == -1 else int(step),
+                                view.shape, view.fx, view.fy, view.cx, view.cy,
                                 view.pose.tobytes()))
         args = []
         for value in inputs:
