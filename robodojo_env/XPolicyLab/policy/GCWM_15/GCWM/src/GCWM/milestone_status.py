@@ -38,6 +38,22 @@ def lite_goal_id(current, statuses):
     return choices[0] if len(choices) == 1 else None
 
 
+def next_after(current, remaining, parents):
+    """Default successor and whether to resume a prerequisite chain. Preserve plan order."""
+    parent = parents.get(current)
+    if parent not in remaining:
+        return next(iter(remaining), None), False
+    seen = set()
+    while parent not in seen:
+        seen.add(parent)
+        child = next((mid for mid in remaining if parents.get(mid) == parent), None)
+        if child is None:
+            return parent, True
+        parent = child
+    # A malformed cyclic plan has no well-defined successor.
+    return None, False
+
+
 def reopen_milestones(plan, items, detail, *, select=True):
     """A manual correction takes priority. Automatic expiry preserves unrelated work."""
     select = select or plan.get("next_id") is None

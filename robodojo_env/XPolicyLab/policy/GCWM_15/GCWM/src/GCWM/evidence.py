@@ -338,6 +338,9 @@ class MilestoneRecorder:
                     observation = milestone["evidence"] if kind == "verify.check" else reason
                     memory = self.robo._ledger.memory
                     memory.deferred_goals.report(memory, milestone["id"], observation or issue)
+                    verification = milestone.get("verification") or {}
+                    if kind == "verify.check" and verification.get("ok") is False:
+                        memory.retry.report(memory, milestone["id"], verification.get("arm"))
                 if lite and kind == "plan.mark":
                     self.robo._ledger.memory.reported_issue(milestone["id"])
                 elif (kind == "verify.check" and not capture_error and milestone["evidence"]

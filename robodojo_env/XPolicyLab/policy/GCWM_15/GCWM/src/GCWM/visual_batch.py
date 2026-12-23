@@ -29,6 +29,7 @@ class VisualMarks:
         self._sources = set()
         self._point_groups = {}
         self._batch_tips_sent = set()
+        self._stereo_at = self._change_cell = None
         self._precision = None
         self._opening_marks = set()
         self._plane_marks = {}
@@ -81,6 +82,11 @@ class VisualMarks:
         scales = np.asarray(fit["sensitivity_mm_per_px"]).ravel()
         if cell is None or not scales.size or not np.isfinite(scales).all():
             return
+        if "change" not in self._batch_tips_sent and np.asarray(fit["consistent"]).all():
+            times = [current if step == -1 else step for _, step, _ in cameras]
+            if self._stereo_at is not None and min(times) > self._stereo_at:
+                self._change_cell = cell
+            self._stereo_at = max(self._stereo_at or 0, max(times))
         index = int(scales.argmax())
         scale = float(scales[index])
         if scale <= IK_POS_TOL_M * 1000:
@@ -155,6 +161,11 @@ class VisualMarks:
             if len(seen) >= _BATCH_AT and method not in self._batch_tips_sent:
                 self._batch_tips_sent.add(method)
                 return _BATCH_TIPS.get(method)
+        if self._change_cell == cell and "change" not in self._batch_tips_sent:
+            self._batch_tips_sent.add("change")
+            return ("Same feature across moves? robo.measure_candidates([dict(before=A,after=B,"
+                    "axis=direction,arm=side)],step=s). A,B each [(cam,rc,step),...] "
+                    "with 2+ views, or one fixed camera for pixel shift. Axis and arm optional.")
 
     @staticmethod
     def _solve_key(operation, cameras, inputs, current):
@@ -442,6 +453,8 @@ def outline_display(row):
 
 def _input_note(spec):
     """Point out an explicit option the selected branch could not use."""
+    if any(k in spec for k in ("observations", "before", "after")):
+        return None
     controls = ("pixel_error_px", "tolerance", "axial_tolerance", "refine")
     if spec.get("register") is not None or spec.get("placement") is not None:
         branch, unused = ("Registration", ("limit",)) if spec.get("register") is not None else (
@@ -493,6 +506,19 @@ class _OutlineResult(_DisplayRow):
         super().__init__(row, note)
 
 
+class _ComparisonResult(dict):
+    def __repr__(self):
+        from .view_comparison import compact
+
+        return repr(compact(self)) if "points" in self else dict.__repr__(self)
+
+
+class _ChangeResult(dict):
+    def __repr__(self):
+        return repr({k: np.round(v, 3).tolist() if k.endswith(("_mm", "_px", "_deg")) else v
+                     for k, v in self.items() if k != "evidence_id"})
+
+
 def measure_candidates(robot, candidates, step, overlay=False):
     """Only the caller can select a hypothesis. A row is never an action or approval."""
     if type(step) is not int or step < 0:
@@ -500,8 +526,9 @@ def measure_candidates(robot, candidates, step, overlay=False):
     current = robot.state().step
     if step != current:
         raise ValueError(f"Use the current numbered image endpoint as step. Got {step}, current {current}. "
-                         "Re-mark on the current image. For historical pixels use intersect_plane "
-                         "or triangulate at the original step.")
+                         "Re-mark moving features on the current frame. "
+                         "For static points use observations=[(camera, rc, original_step), ...] "
+                         "inside each candidate, or intersect_plane / triangulate at the original step.")
     if type(overlay) is not bool:
         raise ValueError("overlay must be a bool")
     rows, panels, images, observations = [], {}, {}, []
@@ -512,7 +539,18 @@ def measure_candidates(robot, candidates, step, overlay=False):
         rows.append(row)
         try:
             pending = []
-            result, crops = _candidate(robot, step, overlay, images, _pending=pending, **spec)
+            if isinstance(spec, dict) and ("before" in spec or "after" in spec):
+                from .visual_progress import change
+
+                result, crops = change(robot, step, **spec)
+                if lite and isinstance(getattr(robot, "_visual_marks", None), VisualMarks):
+                    robot._visual_marks._batch_tips_sent.add("change")
+            elif isinstance(spec, dict) and "observations" in spec:
+                from .view_comparison import compare
+
+                result, crops = compare(robot, step, **spec)
+            else:
+                result, crops = _candidate(robot, step, overlay, images, _pending=pending, **spec)
         except _BAD_INPUT as exc:
             row["reason"] = str(exc)
             if lite and getattr(exc, "outline_hint", None):
@@ -524,29 +562,31 @@ def measure_candidates(robot, candidates, step, overlay=False):
         if pending:
             observations.append((row, pending[0]))
         if overlay:
-            for cam, (box, rc) in crops.items():
+            for source, (box, rc) in crops.items():
                 try:
-                    key = (cam, None if box is None else tuple(box))
+                    cam, at = source if isinstance(source, tuple) else (source, step)
+                    label = f"{cam}@{at}" if isinstance(source, tuple) else cam
+                    key = (cam, at, None if box is None else tuple(box))
                     pts = np.array(rc, dtype=float, ndmin=2)
                     if pts.ndim != 2 or pts.shape[1] != 2 or not np.all(np.isfinite(pts)):
                         raise ValueError("Expected finite (row,col) points.")
                     # Shared landmarks have one label per crop. Candidate indices
                     # still refer to the caller's original correspondence order.
                     labels, owners = panels.setdefault(key, ({}, []))
-                    owners.append(row)
-                    row.setdefault("overlay", {})[cam] = [
+                    owners.append((row, label))
+                    row.setdefault("overlay", {})[label] = [
                         labels.setdefault(tuple(pt), len(labels)) for pt in pts.tolist()]
                 except _BAD_INPUT as exc:
-                    row.setdefault("overlay_errors", {})[cam] = str(exc)
-    tiles = [dict(camera=cam, step=step, bbox=box, marks=list(labels))
-             for (cam, box), (labels, _) in panels.items()]
+                    row.setdefault("overlay_errors", {})[label] = str(exc)
+    tiles = [dict(camera=cam, step=at, bbox=box, marks=list(labels))
+             for (cam, at, box), (labels, _) in panels.items()]
     for i in range(0, len(tiles), 6):
         info = robot.inspect_views(tiles[i:i+6])
         for issue in info.get("unavailable", ()):
             panel = tiles[i + issue["panel"] - 1]
             cam = panel["camera"]
-            for row in panels[cam, panel["bbox"]][1]:
-                row.setdefault("overlay_errors", {})[cam] = issue["reason"]
+            for row, label in panels[cam, panel["step"], panel["bbox"]][1]:
+                row.setdefault("overlay_errors", {})[label] = issue["reason"]
     if isinstance(candidates, (tuple, list)) and any(
         isinstance(spec, dict) and spec.get("outlines") is not None for spec in candidates
     ):
@@ -569,6 +609,10 @@ def measure_candidates(robot, candidates, step, overlay=False):
         for index, row in enumerate(rows):
             if "containment_margin_mm" in row:
                 rows[index] = _OutlineResult(row, notes.get(index))
+            elif "sources" in row and "points" in row:
+                rows[index] = _ComparisonResult(row)
+            elif "delta_xyz_mm" in row or "delta_rc_px" in row:
+                rows[index] = _ChangeResult(row)
             elif index in notes:
                 rows[index] = _DisplayRow(row, notes[index])
     return rows

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .lite_summary import _json, _records
 
-_PRELOADED = {"robo", "np", "numpy", "math", "time", "display", "log"}
+_PRELOADED = {"robo", "np", "numpy", "math", "time", "display", "log", "recall"}
 _FUNCTION = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 
 
@@ -38,6 +38,27 @@ def _hint(node):
     return f"dict({fields})" if fields else ""
 
 
+def _recipe(node):
+    """Definition-time source of short numeric helpers. Never stringify live defaults."""
+    if not isinstance(node, ast.FunctionDef) or node.decorator_list:
+        return ""
+    # The source is already public to this actor. Exclude arbitrary strings,
+    # comments, docstrings and code that might be confused with a new instruction.
+    safe_literals = {"line", "auto", "joint", "left", "right", "pitch", "yaw", "roll",
+                     "cam_head", "cam_left_wrist", "cam_right_wrist"}
+    for part in ast.walk(node):
+        if isinstance(part, ast.Constant) and not (
+            isinstance(part.value, (int, float)) or part.value is None
+            or isinstance(part.value, str) and part.value in safe_literals
+        ):
+            return ""
+    try:
+        text = ast.unparse(node)
+    except (ValueError, RecursionError, OverflowError):
+        return ""
+    return text if len(text.encode("utf8", "replace")) <= 360 else ""
+
+
 class CellSources:
     """Make inspect.getsource work for policy helpers without reading mutable files."""
 
@@ -46,9 +67,13 @@ class CellSources:
         self._suffix = f"@{uuid4().hex}>"
         self._sources = {}
         self._hints = {}
+        self._recipes = {}
 
     def hint(self, code):
         return self._hints.get((code.co_filename, code.co_firstlineno, code.co_name), "")
+
+    def recipe(self, code):
+        return self._recipes.get((code.co_filename, code.co_firstlineno, code.co_name), "")
 
     def display(self, text):
         return text.replace(self._suffix, ">")
@@ -63,6 +88,8 @@ class CellSources:
                 key = filename, first.lineno, getattr(node, "name", "<lambda>")
                 # Multiple anonymous functions can share the same source line.
                 self._hints[key] = "" if key in self._hints else _hint(node)
+                if isinstance(node, ast.FunctionDef) and node.end_lineno - node.lineno < 12:
+                    self._recipes[key] = _recipe(node)
             lines = StringIO(code, newline=None).readlines()
             if not lines[-1].endswith("\n"):
                 lines[-1] += "\n"
@@ -111,7 +138,7 @@ def _fit(items, budget):
     return " ".join(kept)
 
 
-def _recent(messages):
+def _recent(messages, definitions=None):
     """Only prioritize references. A transcript alone never creates a binding."""
     seen = {}
     turns = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
@@ -130,6 +157,8 @@ def _recent(messages):
             for part in ast.walk(tree):
                 if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load):
                     seen[part.id] = i
+                if definitions is not None and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    definitions.add(part.name)
     return seen
 
 
@@ -164,12 +193,30 @@ def _index(functions, variables, messages):
     return "\n".join(lines)
 
 
-def workspace_index(toolkit, messages=None) -> str:
+def _restore(recipes, recent, budget=520):
+    """Show complete archived definitions only for helpers active at the cut."""
+    selected = []
+    visible = set()
+    used = _recent(recent, visible)
+    for name in sorted(used, key=used.get, reverse=True):
+        source = recipes.get(name)
+        if not source or name in visible or len(source.encode()) + 1 > budget:
+            continue
+        selected.append(source)
+        budget -= len(source.encode()) + 1
+        if len(selected) == 3:
+            break
+    if not selected:
+        return ""
+    return "Existing helper source (globals may change)\n" + "\n".join(selected)
+
+
+def workspace_index(toolkit, messages=None, *, recent=None) -> str:
     """Show live bindings with optional call hints at a Lite history cut."""
     namespace = getattr(toolkit, "_globals", None)
     if type(namespace) is not dict:
         return ""
-    functions, variables = [], []
+    functions, variables, recipes = [], [], {}
     important = {"plan", "verify", "ids"}
     sources = getattr(toolkit, "_cell_sources", None)
     for name, value in reversed(namespace.items()):
@@ -190,7 +237,13 @@ def workspace_index(toolkit, messages=None) -> str:
                     params = "..."
                 hint = sources.hint(value.__code__) if sources and messages else ""
                 functions.append((number, name, params, hint))
+                if (recent and sources and name == value.__code__.co_name
+                        and (body := sources.recipe(value.__code__))):
+                    recipes[name] = body
                 continue
         variables.append(name)
     variables.sort(key=lambda name: name not in important)
-    return _index(functions, variables, messages)
+    index = _index(functions, variables, recent or messages)
+    if recipes and (extra := _restore(recipes, recent)):
+        return index + "\n" + extra
+    return index

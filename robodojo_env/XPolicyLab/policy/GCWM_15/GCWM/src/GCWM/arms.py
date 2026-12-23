@@ -348,6 +348,10 @@ class ArmToolkit:
             pass
         self._cell_index = 0
         self._cell_sources = CellSources() if getattr(robo, "_lite_mode", False) else None
+        if self._cell_sources:
+            from .lite_history import HistoryIndex
+            self._history_index = HistoryIndex({})
+            self._globals["recall"] = self._lite_recall = self._history_index.recall
         self._next_poll = 0.
         if self._cell_sources and isinstance(robo, RobotBase):
             self._builtins["__gcwm_poll__"] = self._poll_episode

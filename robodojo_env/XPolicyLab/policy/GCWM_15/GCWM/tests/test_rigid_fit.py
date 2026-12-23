@@ -32,7 +32,8 @@ def test_two_points_keep_unconstrained_twist_and_preserve_handedness():
 
 
 @pytest.mark.parametrize("arm", ["left", "right"])
-def test_rigid_points_preserve_offset_and_check_load(station, arm):
+@pytest.mark.parametrize("execute", [True, "route"])
+def test_rigid_points_preserve_offset_and_check_load(station, arm, execute):
     robot, _, env = station
     sign = 1 if arm == "right" else -1
     robot._lite_mode = True
@@ -59,11 +60,13 @@ def test_rigid_points_preserve_offset_and_check_load(station, arm):
     np.testing.assert_allclose(cmd["xyz"], dest, atol=1.e-8)
     assert np.linalg.norm(np.mean(goal, axis=0)-cmd["xyz"]) > .03
     robot.protect("barrier", dest, [.08]*3)
-    blocked = robot.solve_moves([spec], execute=True)
+    blocked = robot.solve_moves([spec], execute=execute)
     assert blocked["motion"] is None and env.step_count == before
     robot.unprotect("barrier")
-    executed = robot.solve_moves([spec], execute=True)
+    executed = robot.solve_moves([spec], execute=execute)
     assert executed["motion"].reached and env.step_count > before
+    if execute == "route":
+        assert executed["motions"] == [executed["motion"]] and executed["completed_segments"] == 1
     with pytest.raises(ValueError, match="current step"):
         robot.solve_moves([spec], execute=True)
 

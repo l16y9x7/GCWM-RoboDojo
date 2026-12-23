@@ -217,5 +217,6 @@ def prioritize(payload, notice):
         "withdrawal_recommendation",
         "motion",
         "preview_summary",
+        "plan_ahead",
     )
     return {k: payload[k] for k in first if k in payload} | payload

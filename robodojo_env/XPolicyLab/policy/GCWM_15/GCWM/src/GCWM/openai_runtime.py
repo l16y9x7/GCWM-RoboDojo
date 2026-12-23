@@ -397,8 +397,22 @@ class _Transcript:
         self.compactions = 0
         self._archived_turns = 0
         self.strategy_memory: tuple[int, str] | None = None
+        self.strategy_basis = ()
         self._stage: dict[str, str] | None = None
         self._images_trimmed = False
+
+    def record_lite_plan(self, memory, before, result, turn, code, note):
+        """A plan edit may persist before a later Python error. A failed note must not replace a good one."""
+        from .lite_lookahead import change, window
+        from .lite_summary import STRATEGY_FIELD
+
+        after = window(memory)
+        if ahead := change(before, after, memory, cell=result.result.get("cell")):
+            result.result["plan_ahead"] = ahead
+        if (isinstance(note, str) and note.strip() and len(note) <= STRATEGY_FIELD["maxLength"]
+                and result.ok and result.result.get("cell") and isinstance(code, str) and code.strip()):
+            self.strategy_memory = (turn, note.strip())
+            self.strategy_basis = before or after
 
     def trim_lite_history(self, prompt_tokens: int, *, toolkit=None) -> None:
         """Freeze a stage at an existing prefix break, or in long uninterrupted runs."""
@@ -415,8 +429,9 @@ class _Transcript:
         # The parallel audit record contains private reasoning and host metadata.
         # Use only messages already shown to the actor, never that record.
         old = self.messages[turns[0]:turns[end]]
-        summary = build_summary(old, toolkit=toolkit, strategy=self.strategy_memory)
-        index = workspace_index(toolkit, old)
+        summary = build_summary(old, toolkit=toolkit, strategy=self.strategy_memory,
+                                strategy_basis=self.strategy_basis)
+        index = workspace_index(toolkit, old, recent=self.messages[turns[end]:])
         header = ""
         if toolkit is not None:
             from .lite_history import HistoryIndex
@@ -425,8 +440,18 @@ class _Transcript:
             public = _public_history(old)
             with path.open("x", encoding="utf-8") as out:
                 json.dump(public, out, ensure_ascii=False)
-            toolkit._history_index = self._archive = HistoryIndex(public)
+            archive = getattr(toolkit, "_history_index", None)
+            if not isinstance(archive, HistoryIndex):
+                archive = toolkit._history_index = HistoryIndex({})
+            archive.rows = public
+            self._archive = archive
+            lookup = ""
+            bound = getattr(toolkit, "_lite_recall", None)
+            if bound is not None and getattr(toolkit, "_globals", {}).get("recall") is bound:
+                lookup = ("recall(2,5) pairs code+feedback by R. recall(match='move_both') searches "
+                          "the archive. full=True returns decoded args/result. ")
             header = (f"Reload R1–R{end} (old dicts stay stale): "
+                      f"{lookup}"
                       f"h=json.load(open('{path.name}', encoding='utf-8'))['R1'] (replace R1). "
                       "json.loads(h['calls'][i]['arguments']) has code/optional strategy_memory, "
                       "json.loads(h['results'][i]) has output. Views: robo.show(camera, step=n).")
@@ -1157,6 +1182,7 @@ def run_openai_agent(
     has_give_up = any(tool["function"]["name"] == "give_up" for tool in tools)
     if lite_mode:
         from .lite_summary import STRATEGY_FIELD
+        from .lite_lookahead import window as plan_window
 
         for tool in tools:
             if tool["function"]["name"] == "python":
@@ -2045,16 +2071,18 @@ def run_openai_agent(
                         recorder.review_notice = notices.append
                     # The note belongs to the actor. Never pass it to Python, the graph or motion checks.
                     note = None
+                    memory = (getattr(getattr(arm_toolkit.robo, "_ledger", None), "memory", None)
+                              if lite_mode and name == "python" else None)
+                    start_plan = plan_window(memory) if memory is not None else ()
                     if lite_mode and name == "python" and arguments and "strategy_memory" in arguments:
                         arguments = arguments.copy()
                         note = arguments.pop("strategy_memory")
                     result = _execute_with_deadline(
                         arm_toolkit, name, arguments or {}, remaining(), stop_once
                     )
-                    if (isinstance(note, str) and note.strip() and len(note) <= STRATEGY_FIELD["maxLength"]
-                            and result.ok and result.result.get("cell")
-                            and isinstance(arguments.get("code"), str) and arguments["code"].strip()):
-                        transcript.strategy_memory = (request_rounds, note.strip())
+                    if lite_mode and name == "python":
+                        transcript.record_lite_plan(memory, start_plan, result, request_rounds,
+                                                    (arguments or {}).get("code"), note)
                     decision = result.result.get("give_up_review") or {}
                     if name == "give_up" and decision.get("stop_in_place") is True:
                         blocked_reason = decision["reason"]

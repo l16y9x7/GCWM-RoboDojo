@@ -254,6 +254,17 @@ def preview_transport(
         if held:
             report["scope"] = "held_transfer"
 
+    batch = tools._BATCH_IK.get()
+    keys = {}
+    if batch and next_approach is None and not held and not _corridor_arms:
+        # Prefix ends at the *failed* leg. Other endpoints are interchangeable
+        # only after matching both arms, the held span, and the simulated close.
+        keys = batch.failures.transport_keys(
+            primitives, start_joints, projected, scene, loaded_arms, object_name=object_name,
+            arm=arm, gap_mm=gap_mm, approach=approach, carry=carry, retreat=retreat)
+        if cached := batch.failures.lookup(primitives, keys):
+            return cached
+
     def stop(stage, index, reason, **details):
         report.pop("pace_option", None)
         # A fit warning on a completed segment did not cause this failure.
@@ -270,6 +281,8 @@ def preview_transport(
             reason=reason,
             **details,
         )
+        if keys:
+            batch.failures.remember(keys, report)
         return False
 
     def check(stage, route):

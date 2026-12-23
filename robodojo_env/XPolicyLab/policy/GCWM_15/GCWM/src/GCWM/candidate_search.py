@@ -6,6 +6,7 @@ import time
 from copy import deepcopy
 
 from .hosts.robodojo_tools import batch_ik
+from .move_sequence import public_segments, run_moves
 from .preview_diagnosis import checked, summarize
 from .preview_search import transfer_giver
 
@@ -28,22 +29,14 @@ def _candidate(robot, candidate):
     else:
         kind, source = "route", candidate
     route, raw = robot._parse_route(source)
-    # Preserve the public units and omitted defaults (e.g. entry_gap_mm).
-    # xyz can be a generator. Snapshot its validated values, never reread it.
-    public = []
-    for leg, parsed in zip(raw, route, strict=True):
-        spec = dict(leg)
-        for arm in robot.ARMS:
-            spec[arm] = {k: parsed[arm].get(k, v) for k, v in leg[arm].items()}
-        public.append(deepcopy(spec))
-    first = public[0]
+    public = public_segments(robot, raw, route)
     if kind == "move":
-        return kind, route, first, first, _key(route)
+        return kind, route, public, public[0], _key(route)
     path = dict(source, segments=public) if isinstance(source, dict) else public
     if kind == "transport":
         request = dict(candidate, approach=path)
-        return kind, route, first, request, _key({"retreat": None, **request})
-    return kind, route, first, path, _key(route)
+        return kind, route, public, request, _key({"retreat": None, **request})
+    return kind, route, public, path, _key(route)
 
 
 def _preview(robot, kind, candidate, *, single):
@@ -147,12 +140,25 @@ def _failure_groups(failures):
     return list(groups.values())
 
 
+def validate_execution(execute):
+    if type(execute) is not bool and not (type(execute) is str and execute == "route"):
+        raise ValueError("execute must be True or False, or 'route' for all explicit segments")
+
+
+def dispatch(robot, segments, *, execute, milestones):
+    """Dispatch only the chosen public commands, never the simulated transport stages."""
+    if execute == "route":
+        return run_moves(robot, segments, milestones=milestones)
+    if execute:
+        return {"motion": robot.move_both(**segments[0], milestones=milestones)}
+    return {"next_move": deepcopy(segments[0])}
+
+
 def solve_moves(robot, candidates, *, execute, milestones):
-    """Check preferred options in order and dispatch at most one public move."""
+    """Check preferred options in order and dispatch only on explicit request."""
     if not isinstance(candidates, tuple | list) or not candidates:
         raise ValueError("Supply ordered move dicts, routes or preview_transport kwargs.")
-    if type(execute) is not bool:
-        raise ValueError("execute must be True or False")
+    validate_execution(execute)
     search = robot._ledger.preview_search
     failed_arms = set()
     seen = set()
@@ -164,7 +170,7 @@ def solve_moves(robot, candidates, *, execute, milestones):
                   checked=0, skipped=skipped, failure=None)
     with batch_ik() as ik:
         for index, candidate in enumerate(candidates):
-            kind, route, first, request, key = _candidate(robot, candidate)
+            kind, route, public, request, key = _candidate(robot, candidate)
             skip = None
             if key is not None and (kind, key) in seen:
                 skip = "duplicate"
@@ -230,21 +236,19 @@ def solve_moves(robot, candidates, *, execute, milestones):
                     search.seconds += time.monotonic() - start
         return result
 
-    # The solver never dispatches projected waypoints, automatic alternatives,
-    # a second choice after a rejected move, or a later release/closure.
+    # A rejected move ends execution. Never try a different candidate from
+    # the changed state. For transport, public contains only the approach.
     result["failure"] = None
     if search and "wrist_option" not in outcome:
         search.wrist_option = None
-    if execute:
-        result["motion"] = robot.move_both(**first, milestones=milestones)
+    result.update(dispatch(robot, public, execute=execute, milestones=milestones))
+    if execute is True:
         # The first segment consumed the old preview state. If the selected
         # route still has a receiving endpoint, keep its *forecast* visible
         # in this reply only. A later move or scene change clears it again.
         if (search and kind == "route" and len(route) > 1 and result["motion"].reached
                 and "transfer_check" in outcome and (giver := transfer_giver(route[-1]))):
             search.note_receiver(giver, outcome, source=f"candidate {index} before first move")
-    else:
-        result["next_move"] = deepcopy(first)
     if "transfer_check" in outcome:
         # Keep the check ahead of long motion diagnostics and next_move inputs.
         return {"selected_index": index, "preview": outcome, **result}

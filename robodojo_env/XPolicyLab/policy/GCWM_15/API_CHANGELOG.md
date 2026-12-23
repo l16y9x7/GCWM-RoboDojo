@@ -1,6 +1,6 @@
 # GCWM_15 接口变更记录
 
-更新于 2026-12-22 · Lite v127 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
+更新于 2026-12-23 · Lite v127 与共享执行层 · [按版本查看开发与评测日志](DEVELOPMENT_AND_EVALUATION_LOG.md)
 
 改动前先查接口和**回归约束**。改动后在相应接口下追加日期、版本、触发原因、旧行为与新行为，列出应当拦截和仍应放行的例子，附对应测试。同一执行分支影响多个入口时，一并更新。纯缺陷修复沿用当前版本。修正旧规则时说明替代关系，保留原记录。
 
@@ -98,6 +98,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.memory(name: str, *, proxies=(), center_xyz=None, error_mm=None, cameras=(), step=None, snapshot_id=None) -> dict`
 
+- **2026-12-23 · Lite v127**　重复尝试会覆盖旧入位信息。现在分周期记录夹距、开度和异常来源，具名查询仅返回关联记录。未绑定的记录仅作为目标历史，闭合到零、自报或接触意向均不证明抓持结果。见 [`test_zero_opening_is_not_a_loss_or_an_authorization`](GCWM/tests/test_attempt_receipts.py)、[`test_pick_description_is_intent_not_physical_evidence`](GCWM/tests/test_attempt_receipts.py)。
+
+- **2026-12-23 · Lite v127**　以往只保存带抓取意图的历史。现在独立记录最近一次失败尝试的入位、实测夹距和失败阶段。有明确对象才关联到该物体。缺失身份时只在对应手和里程碑内反馈，不把自报失败当成掉件。见 [`test_untagged_attempt_stays_with_the_hand_and_milestone`](GCWM/tests/test_recovery_memory.py)。
+
 - **2026-12-22 · Lite v127**　`pick_history` 返回同一物体最近四次有明确意图的抓取。按手和抓持周期关联入位、闭爪、试提跟随及掉件证据，历史快照保留当时的判断。见 [`test_untagged_closure_uses_intent_for_history_only`](GCWM/tests/test_pick_memory.py)。
 
 - **2026-12-22 · Lite v127 Bug 修复**　落位意图仅记录到位预检通过的方案。单次失败的重试线索与已选择方案分开，目标变化后失效。见 [`test_standalone_retry_survives_failed_sweep_until_goal_changes`](GCWM/tests/test_transport_intent.py)。
@@ -153,6 +157,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.preview_pick(name: str, arm: str, *, grasp_part: str, approaching_direction: str, closing_axis: str = 'across', center_xyz=None, width_mm=None, axis_deg=None, error_mm=None) -> dict`
 
+- **2026-12-23 · Lite v127**　明确失败对象重新定位后可参考与旧物心的相对位移，按姿态未变的假设给出入位参考。不沿用旧世界落点，不自动重试。见 [`test_only_fresh_measurement_can_translate_an_old_entry`](GCWM/tests/test_recovery_memory.py)。
+
 - **2026-12-22 · Lite v127**　用局部夹取点、沿闭合线的宽度、接近侧和部位长轴生成预接近与直线入位两段候选。按指定闭合线比较等价腕姿和小角度倾斜，复用现有路径预检。根据手指外形计算桌面余量并标注仅指尖可及的方案。模型可将 `candidates[i]` 作为搬运预检的 `approach`，也可以自行选择动作。
 - **回归约束**　预检不运动、不登记抓持，不用整物尺寸替代指定局部，不解除其他障碍。见 [`test_pick_returns_replayable_entry_and_remembers_only_actual_closure`](GCWM/tests/test_preview_pick.py)、[`test_named_part_does_not_inherit_whole_object_or_protection`](GCWM/tests/test_preview_pick.py)、[`test_preview_pick_keeps_other_obstacles_and_motion_authority`](GCWM/tests/test_preview_pick.py)。
 
@@ -179,7 +185,11 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 ### `robo.solve_moves`
 
-`robo.solve_moves(candidates: list, *, execute: bool = False, milestones=None) -> dict`
+`robo.solve_moves(candidates: list, *, execute: bool | Literal['route'] = False, milestones=None) -> dict`
+
+- **2026-12-23 · Lite v127**　多个候选仅改变失败段之后的路线时，同批复用确定的失败投影。起始状态、物体、握持、场景或先前路段不同则重算。保留独立报告、顺序、取消检查和原执行选择。见 [`test_failed_lift_shared_only_with_identical_prefix`](GCWM/tests/test_failed_prefix.py)、[`test_prefix_retains_peer_feedback_exact_numbers_and_cancellation`](GCWM/tests/test_failed_prefix.py)。
+
+- **2026-12-23 · v127**　默认只读，`True` 仍只执行首段。显式 `'route'` 才连续执行首个通过预检的候选。搬运计划只派发实际提供的接近段，不派发模拟抓取和后续阶段。未到位时返回该段结果，不切换候选。见 [`test_batch_route_executes_only_explicit_approach`](GCWM/tests/test_solve_moves.py)、[`test_batch_route_stops_at_first_missed_endpoint`](GCWM/tests/test_solve_moves.py)。
 
 **v127** Lite 仅打印候选摘要时，工具回包仍可附带当前位姿的 `placement_check`。更新几何或执行运动后不沿用先前估计。保留候选选择和执行语义。[`test_placement_hint_follows_current_geometry_and_does_not_grant_release`](GCWM/tests/test_outline_registration.py)
 
@@ -230,6 +240,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_transport`
 
 `robo.preview_transport(name: str, arm: str, *, held_span_mm=None, approach, carry, retreat=None, next_approach=None, gap_mm=None, relative_to=None, overlay=None) -> dict`
+
+- **2026-12-23 · Lite v127**　批量比较时依据实际失败阶段给建议，区分共同起点冲突、抬升和后续路段。起点冲突本身不剔除其他路线。见 [`test_transport_comparison_does_not_redirect_failed_lift_to_destination`](GCWM/tests/test_failed_prefix.py)。
 
 - **2026-12-23 · Lite v127**　图片与生成候选的 `goal_preview` 独立留存。运动后撤下旧自动图，显式索取的旧图注明历史时点。同物同手已有可行替代时撤下原失败图。见 [`test_forecast_keeps_original_candidate_after_later_search`](GCWM/tests/test_forecast_delivery.py)、[`test_motion_drops_automatic_forecast_but_dates_manual_one`](GCWM/tests/test_forecast_delivery.py)、[`test_passed_delivery_retires_earlier_auto_goal`](GCWM/tests/test_forecast_delivery.py)。
 
@@ -523,6 +535,13 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 - **v119 追加修复**　全开时重复 `OPEN` 与保持开度采用相同检查。按受力指相对接触面的沿程变化判断撤手，内侧指横穿薄条须拦截，沿原路分段退开仍可执行。[`test_repeat_open_and_small_height_change_cannot_hide_a_slide`](GCWM/tests/test_slide_contact.py)、[`test_inside_finger_cannot_cross_a_narrow_part_as_a_retreat`](GCWM/tests/test_slide_contact.py)、[`test_short_retreat_preserves_unverified_slide_until_clear`](GCWM/tests/test_slide_contact.py)。
 
 <a id="robo-move_both"></a>
+
+### `robo.run_moves`
+
+`robo.run_moves(segments: list, *, milestones=None, stop_if=None) -> dict`
+
+- **2026-12-23 · v127**　将原先需自己编写的连续动作循环封装成可选调用。按给定顺序执行 `move_both` 参数，支持夹爪、双臂和模型给出的段间判断。保留每段原始反馈，累计步数，同一对手臂只计一次。见 [`test_run_moves_keeps_explicit_grip_and_lift_in_one_cell`](GCWM/tests/test_run_moves.py)。
+- **回归约束**　不猜测下一段，不改变单步接口和既有掉件中断。允许调用方自行决定是否依据接触证据结束。见 [`test_run_moves_preserves_actual_interruptions`](GCWM/tests/test_run_moves.py)、[`test_run_moves_stops_only_at_callers_condition`](GCWM/tests/test_run_moves.py)。
 
 ### `robo.move_both`
 
@@ -929,6 +948,8 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 ### `robo.preview_routes`
 
 `robo.preview_routes(candidates: list) -> dict`
+
+- **2026-12-23 · Lite v127**　同批多段路线如果在相同的中间段已经失败，可复用该段的失败报告。每个候选独立返回，末段、布局变化、轨迹采样和滑动预检仍分别计算。见 [`test_rejected_intermediate_leg_reused_with_independent_reports`](GCWM/tests/test_failed_prefix.py)。
 
 - **2026-12-23 · Lite v127**　侧视图对应具体路线和高度证据，建议被替换时不再自动发送，Python 修改返回值不影响原建议。见 [`test_clearance_profile_is_tied_to_its_route`](GCWM/tests/test_forecast_delivery.py)。
 
@@ -1447,6 +1468,10 @@ v120 按工具使用的名称建节点，改名或拆分保护盒可能让同一
 
 `robo.measure_candidates(candidates: list, *, step: int, overlay: bool = False) -> list`
 
+- **2026-12-23 · v127**　新增 `before`、`after` 同序特征对照，可传 `axis` 和 `arm`。避免用机械臂位移代替物体进展，单固定视角仅比较像素，不同机位缺少视差或对应点矛盾则保留未知。结果不改变执行权限。见 [`test_fixed_camera_only_reports_pixels_and_rejects_moved_viewpoint`](GCWM/tests/test_visual_progress.py)、[`test_stationary_feature_when_hand_moves_is_not_mistaken_for_axial_progress`](GCWM/tests/test_visual_progress.py)。
+
+- **2026-12-23 · v127**　新增 `observations` 分支，静止特征可跨历史帧和相机比较。联合计算三角化、各视角对的重投影残差和可选平面交点。历史结果只供规划，不能覆盖当前证据。见 [`test_historical_same_camera_combines_all_views_and_planes_without_evidence`](GCWM/tests/test_view_comparison.py)、[`test_pair_cannot_hide_conflicting_third_observation_or_shift_neighbor`](GCWM/tests/test_view_comparison.py)。
+
 **v127** `register=[current,target]` 按完整轮廓估计先绕 `pivot_xy_mm` 旋转 `yaw_delta_deg` 再平移 `delta_xy_mm` 的修正量。只有目标可引用历史帧。对称轮廓不指定唯一方向。`placement=[moving,support]` 用平面和可选尺寸计算倾角、偏心和底面边缘间距。两者均为比较估计，不写入验收或抓持状态。[`test_registration_avoids_ambiguous_angle_and_mismatch`](GCWM/tests/test_outline_registration.py) · [`test_comparison_candidates_are_not_permissions_or_graph_updates`](GCWM/tests/test_outline_registration.py)
 
 - **2026-12-22 · Lite v127**　按方向比较尖端和入口的候选可选填 `back_rc`，各视角另标物体轴上的后端点。在原有 `lateral_delta_xyz` 旁附 `axis_fit`，给出倾角及其误差，缺少独立证据时说明原因。见 [`test_axis_fit_reports_transverse_offset_and_tilt_without_grants`](GCWM/tests/test_fit_feedback.py)。
@@ -1763,6 +1788,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 
 `verify.check(milestone, *, ok, evidence, panels=None, observation='', checks=None)`
 
+- **2026-12-23 · Lite v127**　主模型自报目标未达成时，单一匹配的抓持尝试可随本轮反馈返回。没有身份依据时保留手臂与里程碑归属，双手有歧义时不强行指派。验收结果和运动权限不变。见 [`test_actor_failure_receives_a_trial_but_no_new_restriction`](GCWM/tests/test_recovery_memory.py)。
+
 - **2026-12-22 · Lite v126**　保留自验失败和未完成状态，取消自验失败触发的动作暂停。见 [`test_lite_runtime_keeps_the_actual_report_when_actor_changes_goal`](GCWM/tests/test_lite_deferred_goals.py)。
 
 - **2026-12-20 · Lite v126 · 决策反馈**　负验收与主动切换使用相同的延期机制。未选中的目标和历史负验收不触发新提醒，不改变验收标准。见 [`test_negative_report_for_secondary_goal_does_not_invent_a_switch`](GCWM/tests/test_lite_deferred_goals.py)。
@@ -1844,6 +1871,8 @@ Slide 复测可用对应整件的别名。若新测量与此前的跟随判断�
 ### `python`
 
 `python(code: string, image_return?: all|final|none)`
+
+- **2026-12-23 · Lite v127**　以往压缩后经常要逐轮找函数和回包。现在原切点按近期引用补全短函数源码，`recall(3, 7)` 按原调用配对代码与反馈，`recall(match='O1')` 检索已归档记录，`full=True` 读取完整数据。大范围打印优先显示异常和开度。原文件可直接读取，用户同名变量优先。见 [`test_recall_is_live_across_cuts_and_prefix_unchanged_between`](GCWM/tests/test_lite_working_memory.py)、[`test_broad_printed_index_does_not_drop_middle_rounds_or_hide_python_results`](GCWM/tests/test_lite_working_memory.py)。
 
 - **2026-12-23 · Lite v127**　入口、循环及推导式检查已有终止信号，正常计算不设迭代次数上限。批量计算提示按方法每局最多一次，保留原始源码回查。见 [`test_compute_only_loops_cancel_and_live_helpers_survive_across_cells`](GCWM/tests/test_recorded_view_runtime.py)、[`test_batch_tip_works_on_cached_points_and_is_not_repeated`](GCWM/tests/test_visual_batch_tip.py)。
 

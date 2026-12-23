@@ -14,6 +14,8 @@ class Check:
     tool: str
     fingertip: dict | None = field(default=None, hash=False)
     sample: tuple | None = field(default=None, hash=False)
+    leg: tuple | None = None
+    start_overlap: tuple | None = None
 
 
 def _sample(pair, row):
@@ -116,7 +118,36 @@ def checked(tool, row, route=(), problem=None):
         trial = {k: info[k] for k in ("arm", "checked_tcp_xyz", "axis", "entry_gap_mm",
                                       "tip_margin_mm", "error_mm") if k in info}
     sample = _sample(route[0], row) if tool == "preview_both" and route else None
-    return Check(outcome, frozenset(requirements), tool, trial, sample)
+    # Path progress is local to a leg, not necessarily the live robot pose.
+    index = row.get("failed_segment")
+    leg = (row.get("failed_stage", "route"), index) if isinstance(index, int) else None
+    hit = row.get("collision") or {}
+    overlap = None
+    if (isinstance(hit, dict) and hit.get("path_progress") == 0
+            and (leg or tool in ("move", "preview_both"))
+            and all(hit.get(k) for k in ("arm", "body", "obstacle"))):
+        overlap = hit["arm"], hit["body"], hit["obstacle"]
+    return Check(outcome, frozenset(requirements), tool, trial, sample, leg, overlap)
+
+
+def common_failure(checks):
+    """Locate the repeated bottleneck without claiming later segments were tested."""
+    if len(checks) < 2:
+        return
+    leg = checks[0].leg
+    if any(c.leg != leg for c in checks):
+        if all(c.leg for c in checks):
+            (phase, index), n = Counter(c.leg for c in checks).most_common(1)[0]
+            if n > len(checks) / 2:
+                return f"{n}/{len(checks)} stop at {phase}[{index}]. Compare that leg first."
+        return
+    location = f"{leg[0]}[{leg[1]}]" if leg else "path"
+    hit = checks[0].start_overlap
+    if hit and all(c.start_overlap == hit for c in checks):
+        return (f"Predicted {hit[0]} {hit[1]} overlap with {hit[2]} at {location} start. "
+                "Check starting clearance or intended contact before varying endpoints.")
+    if leg:
+        return f"All stop at {location}. Check that leg before changing later targets."
 
 
 def collect(tool, args, results):
@@ -188,14 +219,14 @@ def summarize(checks):
     elif all(name.startswith("grasp_") for name in counts):
         advice = "Check pad depth, centering and span against measured contacts."
     elif len(counts) == 1:
-        advice = {
+        advice = common_failure(checks) or {
             "collision": "Check the first obstruction and clearance along the path.",
             "unreachable": "Compare another approach, staging position or arm.",
             "arrival_error": "Compare predicted errors against the requested tolerances.",
             "entry_marks": "Review the visible entry and reference point before changing pose.",
         }.get(next(iter(counts)))
     else:
-        advice = None
+        advice = common_failure(checks)
     if advice:
         report["next"] = advice
     return report

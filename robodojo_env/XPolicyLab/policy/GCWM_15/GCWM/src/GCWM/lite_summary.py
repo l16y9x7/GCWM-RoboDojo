@@ -10,9 +10,9 @@ STRATEGY_FIELD = {
     "type": "string",
     "maxLength": 3200,
     "description": (
-        "Replace your strategy note in 2-3 short sentences. Keep the goal, approach, "
-        "ruled-out options, open questions and next action. Plans are tentative. "
-        "Omit when unchanged. Max 800 tokens."
+        "Replace in 2-3 sentences. Keep the current → next milestone plan, clearance, "
+        "grip/pose, hand or support needed later, what failed and when to replan. "
+        "Tentative. Omit if unchanged. Max 800 tokens."
     ),
 }
 
@@ -108,7 +108,23 @@ def _current_evidence(ledger, active, step):
             break
 
 
-def _graph(toolkit, objects):
+def _past_attempts(memory, active, through_cell=None):
+    """Keep provenance even on a shared goal. Never promote a prior pose to a current fit."""
+    read = getattr(memory, "recent_attempts", None)
+    if not read or active is None:
+        return
+    for row in read(active, limit=3):
+        if through_cell is not None and row.get("cell", 0) > through_cell:
+            continue  # Already visible in the live suffix.
+        fields = _fields(row, "entity subject basis prior_mid prior_refs arm cell step stage feedback "
+                             "actor_report gap_mm opening entry_gap_mm pitch yaw roll")
+        # Drop optional angles first. Never clip away an unbound subject or feedback.
+        if len(_short(fields, 211)) > 210:
+            fields = _fields(fields, "entity subject basis prior_mid arm cell stage feedback gap_mm opening")
+        yield "Past grip only " + _short(fields, 210)
+
+
+def _graph(toolkit, objects, through_cell=None):
     """Snapshot the ledger without registering reads, consuming notices or polling the robot."""
     ledger = getattr(getattr(toolkit, "robo", None), "_ledger", None)
     memory = getattr(ledger, "memory", None)
@@ -124,6 +140,9 @@ def _graph(toolkit, objects):
             yield "Last pose risk " + _short(risk)
         yield "Object IDs " + _short(archive["entities"], 410)
         goals = archive["goals"]
+        from .lite_lookahead import chain, split_work, window
+        ahead = window(memory)
+        priority = [g.mid for g in ahead[1:]]
         ordered = sorted(goals, key=lambda m: (m != active, goals[m]["status"] != "active"))
 
         def goal_line(mid):
@@ -139,14 +158,21 @@ def _graph(toolkit, objects):
 
         if active in goals:
             yield goal_line(active)
+        if priority:
+            yield "Default order (adjustable) " + chain(ahead)
+            if roles := split_work(memory):
+                yield roles
         for center in memory.measured_centers(context["objects"])[:2]:
             yield "Estimated center " + _short(center)
         yield from _current_evidence(ledger, active, memory.step)
+        yield from _past_attempts(memory, active, through_cell)
+        for mid in priority:
+            yield goal_line(mid)
         for key in ("recent_blocks", "strategy_history"):
             if context.get(key):
                 yield key + " " + _short(context[key], 260)
         for mid in ordered[:8]:
-            if mid != active:
+            if mid != active and mid not in priority:
                 yield goal_line(mid)
         if reports := context.get("visual_reports"):
             yield "Actor visual reports " + _short(reports, 260)
@@ -154,9 +180,10 @@ def _graph(toolkit, objects):
         yield "Object IDs " + _short(objects, 410)
 
 
-def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) -> str:
+def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None, strategy_basis=()) -> str:
     """Summarise an archived prefix. R counts assistant turns, including multi-call turns."""
     turn = 0
+    cells = 0
     objects = {}
     events = {}
     refs = {}
@@ -171,6 +198,8 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
             continue
         if msg.get("role") == "assistant":
             turn += 1
+            cells += sum(_json(call.get("function")).get("name") == "python"
+                         for call in _records(msg.get("tool_calls")))
             for label in sorted(set(_code_refs(msg))):
                 refs.setdefault(label, []).append(turn)
             continue
@@ -191,6 +220,11 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
                 fields = _fields(loss, "entity arm mid step reason gap_mm before_loss_gap_mm close_gap_mm "
                                        "entry_gap_mm entry_command close_tcp_m")
                 add("Alert", {"lost_pick": fields}, limit=300)
+            elif prior := _json(item.get("previous_attempt")):
+                fields = _fields(prior, "mid arm entity outcome stage trial_lift close_gap_mm "
+                                        "estimated_close_width_mm entry_command")
+                add("Observation", {"previous_attempt": fields},
+                    key=("attempt", prior.get("arm")), limit=235)
             elif item.get("reported_without_matching_loss"):
                 add("Observation", _fields(item, "grasp_loss_on reported_without_matching_loss"))
             elif (item.get("status") == "contradicted" or item.get("closure") == "unconfirmed"
@@ -251,12 +285,15 @@ def build_summary(messages, *, toolkit=None, strategy=None, graph_lines=None) ->
         if len(text.encode("utf-8", "replace")) > 3200:
             text = text.encode("utf-8", "replace")[:3160].decode("utf-8", "ignore") + " [truncated]"
         quoted = json.dumps(text, ensure_ascii=False)
-        lines.append(f"Actor strategy R{source} (unverified) " + quoted)
+        from .lite_lookahead import strategy_label
+        ledger = getattr(getattr(toolkit, "robo", None), "_ledger", None)
+        label = strategy_label(strategy_basis, getattr(ledger, "memory", None))
+        lines.append(f"Actor strategy R{source} ({label}) " + quoted)
 
     # Budget graph and execution evidence independently of the actor's text.
     remaining = 3800
     if graph_lines is None:
-        graph_lines = _graph(toolkit, objects)
+        graph_lines = _graph(toolkit, objects, through_cell=cells)
     for line in graph_lines:
         cost = len(line.encode("utf-8", "replace")) + 1
         if remaining - cost >= 1800:

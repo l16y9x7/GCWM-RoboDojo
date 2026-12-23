@@ -76,6 +76,15 @@ def physical_reason(reason, collision=None):
 def _records(root, opening, pause_reason=None):
     """Byte edits on complete result reprs only. Never rewrite an actor's explicit field print."""
     shared = {}
+    if isinstance(root, ast.Dict):
+        items = {_constant(k): v for k, v in zip(root.keys, root.values)}
+        last, motions = items.get("motion"), items.get("motions")
+        if ("completed_segments" in items and isinstance(motions, ast.List) and motions.elts
+                and _kind(last) == "DualMove" and ast.dump(last) == ast.dump(motions.elts[-1])):
+            # Keep the actual final record in motion, including its failure reason.
+            echo = motions.elts[-1]
+            yield echo.col_offset, echo.end_col_offset, b"'see motion'"
+            motions.elts.pop()  # skip nested edits on this temporary print AST
     for node in ast.walk(root):
         kind = _kind(node)
         if kind is None:

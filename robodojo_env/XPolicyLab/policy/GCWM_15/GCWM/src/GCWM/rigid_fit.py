@@ -358,8 +358,9 @@ def _endpoint(arm, local, target, tol, metrics, report):
 
 def solve_fit(robot, candidates, *, execute, milestones):
     """Use the public preview and move paths. Evaluate every point at the actual IK endpoint."""
-    if type(execute) is not bool:
-        raise ValueError("execute must be True or False")
+    from .candidate_search import dispatch, validate_execution
+
+    validate_execution(execute)
     state = robot.state()
     search = robot._ledger.preview_search
     result = dict(selected_index=None, motion=None, next_move=None, checked=0, skipped={}, failure=None)
@@ -412,9 +413,6 @@ def solve_fit(robot, candidates, *, execute, milestones):
                 if drift + noise > tol:
                     fit["warning"] = "Measurement uncertainty crosses tolerance. Recheck actual features."
                 result.update(failure=None, selected_index=index, preview=report, fit=fit)
-                if execute:
-                    result["motion"] = robot.move_both(**command, milestones=milestones)
-                else:
-                    result["next_move"] = command
+                result.update(dispatch(robot, [command], execute=execute, milestones=milestones))
                 return result
     return result

@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from .grasp_geometry import _FINGERTIP_X_MM, _PAD_X_MM, _number
+from .grasp_recovery import recall
 from .gripper import MAX_GAP_MM, opening_for_gap
 from .hosts import robodojo_kinematics as kin
 from .preview_search import preview_passed
@@ -150,6 +151,8 @@ def preview_pick(robot, name, arm, part, direction, closing, center, width, axis
     result = _PickResult(intent=intent, arm=arm, candidates=[])
     if prior := memory.pick_history(name):
         result["history"] = prior
+    if recovery := recall(memory, memory.lookup(name, part=True)):
+        result["previous_attempt"] = recovery
     if direction not in _DIRECTIONS or (not across and closing not in _AXES):
         result["reason"] = "Enter from above/left/right/front/back/bottom. Close across, x, y or z."
         return result

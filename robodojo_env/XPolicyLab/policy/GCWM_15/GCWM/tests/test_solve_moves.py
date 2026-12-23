@@ -9,6 +9,7 @@ import pytest
 from GCWM.arms import ArmToolkit
 from GCWM.hosts import robodojo_tools
 from GCWM.preview_search import PreviewSearch
+from GCWM.robodojo import DualMove
 from GCWM.robodojo_xpl_rgb import RobodojoOfficialColourRobot
 
 from .test_preview_search import PreviewBackend
@@ -50,7 +51,7 @@ def test_batch_dry_run_keeps_public_commands_and_strict_arrival():
     assert options == old
 
 
-@pytest.mark.parametrize("execute", [1, "False", None])
+@pytest.mark.parametrize("execute", [1, "False", None, "all", "Route"])
 def test_batch_does_not_guess_motion_intent(execute):
     backend = Backend()
     with pytest.raises(ValueError, match="True or False"):
@@ -194,6 +195,59 @@ def test_batch_never_falls_through_after_execution_failure(monkeypatch):
     result = robot.solve_moves([choice, leg(-.3)], milestones=ids, execute=True)
     assert result["motion"].blocked and result["selected_index"] == 0
     assert issued == [dict(choice, milestones=ids)] and backend.candidates == 1
+
+
+@pytest.mark.parametrize("arm", ["left", "right"])
+@pytest.mark.parametrize("kind", ["route", "transport"])
+def test_batch_route_executes_only_explicit_approach(station, arm, kind):
+    robot, _, env = station
+    robot._lite_mode = robot._ledger.memory.lite_mode = True
+    plan = _sized_pick(robot, arm)
+    path = dict(name="entry", segments=plan["approach"])
+    choice = path if kind == "route" else dict(plan, approach=path)
+    before = deepcopy(choice)
+    result = robot.solve_moves([choice], execute="route")
+    assert result["selected_index"] == 0 and result["next_move"] is None
+    assert result["stop"] is None and result["completed_segments"] == 2
+    assert len(result["motions"]) == 2 and result["motion"] == result["motions"][-1]
+    assert env.step_count == result["steps_used"] == sum(m.steps_used for m in result["motions"])
+    assert [r.tool for r in robot._ledger.records if r.stateful] == ["move_both"] * 2
+    assert choice == before and not robot._loaded_arms()
+
+
+def test_batch_route_checks_entire_path_before_any_dispatch(tmp_path):
+    backend = Backend()
+    robot = robot_for(backend)
+    toolkit = ArmToolkit(robot, workspace=tmp_path, images=False, feedback="pure")
+    # First route is reachable only up to the second waypoint.
+    choices = [[leg(-.2), leg(.2)], [leg(-.3), leg(-.4)], [leg(-.5)]]
+    result = toolkit.execute_tool("python", {"code": f"""
+s = robo.solve_moves({choices!r}, execute="route")
+print(s["selected_index"],s["checked"],s["completed_segments"],s["steps_used"],s["stop"])
+"""}).result
+    assert result["stdout"].strip() == "1 2 2 2 None", result
+    assert [m["right"]["xyz"][0] for m in backend.moves] == [-.3, -.4]
+
+
+def test_batch_route_stops_at_first_missed_endpoint(monkeypatch):
+    backend = Backend()
+    robot = robot_for(backend)
+    sent = []
+
+    def move(**kwargs):
+        sent.append(kwargs)
+        ok = len(sent) == 1
+        return DualMove(None, None, ok, False, 3, False, None if ok else "missed")
+
+    monkeypatch.setattr(robot, "move_both", move)
+    path = [leg(-.23), leg(-.26), leg(-.29)]
+    path[1]["right"]["xyz"] = iter(path[1]["right"]["xyz"])
+    result = robot.solve_moves([path, [leg(-.35)]], execute="route", milestones={"right": 5})
+    assert result["selected_index"] == 0 and backend.candidates == 1
+    assert result["stop"] and not result["motion"].reached
+    assert result["completed_segments"] == 1 and result["steps_used"] == 6
+    assert [m["right"]["xyz"][0] for m in sent] == [-.23, -.26]
+    assert all(m["milestones"] == {"right": 5} for m in sent)
 
 
 def test_batch_missing_arrival_is_never_automatic_execution():

@@ -60,7 +60,7 @@ HARNESS_FILES = {
         import json
         from pathlib import Path
         from . import events
-        from .status import find_milestone, milestone_status, milestone_summary, number_milestones, reopen_milestones
+        from .status import find_milestone, milestone_status, milestone_summary, next_after, number_milestones, reopen_milestones
 
         _PATH = Path("harness") / "plan.json"
 
@@ -256,17 +256,12 @@ HARNESS_FILES = {
                 if note:
                     item["last_note"] = str(note)
                 if status == "completed" and data.get("next_id") == item["id"]:
-                    unfinished = [m for m in data["milestones"] if m["status"] != "completed"]
-                    following = next((m for m in unfinished if m["id"] == item.get("before_id")), None)
-                    if following is not None:
-                        while True:
-                            prerequisite = next((m for m in unfinished if m.get("before_id") == following["id"]), None)
-                            if prerequisite is None:
-                                break
-                            following = prerequisite
+                    unfinished = {m["id"]: m for m in data["milestones"] if m["status"] != "completed"}
+                    parents = {m["id"]: m["before_id"] for m in data["milestones"] if "before_id" in m}
+                    successor, resume = next_after(item["id"], unfinished, parents)
+                    following = unfinished.get(successor)
+                    if resume:
                         following["status"] = "active"
-                    else:
-                        following = next(iter(unfinished), None)
                     data["next"] = following["name"] if following else None
                     data["next_id"] = following["id"] if following else None
                 elif reopened or (status == "active" and data.get("next_id") is None):

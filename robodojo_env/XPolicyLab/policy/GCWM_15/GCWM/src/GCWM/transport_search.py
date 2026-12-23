@@ -10,6 +10,7 @@ from .gripper import held_width_mm, opening_for_gap
 from .hosts import robodojo_kinematics as kin
 from .hosts.layout_geometry import attach_pickup
 from .hosts.robodojo_scene import box_axes, solids, world_size
+from .preview_diagnosis import checked, common_failure
 
 
 def hold_advice(sides):
@@ -185,6 +186,8 @@ def _remember_check(robot, search, request, result):
             report["center_error_mm"] = round(float(np.linalg.norm(center - np.asarray(predicted["center"])) * 1000), 3)
     if hit := result.get("collision"):
         report["obstacle"] = hit.get("obstacle")
+        if hit.get("path_progress") == 0:
+            report["collision"] = {k: hit.get(k) for k in ("arm", "body", "obstacle", "path_progress")}
     search.transport_checks.append((search.checked, check, report))
     if search.grasp_attempts:
         # Use the identity of the actual failed plan, even if the actor
@@ -254,8 +257,11 @@ def transport_comparison(rows, *, handoff=False):
     if failed_delivery and not has_relay and not any(g["passed"] for g in variants):
         # After a failed sweep the next decision needs the destination and
         # blocker, not a catalogue of every rejected waypoint.
+        # This comparison replaces the cell's generic preview advice. Don't
+        # send the planner to the destination if the initial lift is blocked.
+        advice = common_failure([checked("transport", report) for _, _, report in rows])
         result = dict(geometry_only=True, variants=variants[-2:],
-                      next="A pickup alone cannot verify delivery. Compare final reach and exit before lifting.")
+                      next=advice or "A pickup alone cannot verify delivery. Compare final reach and exit before lifting.")
         if len(variants) > 2:
             result["more_groups"] = len(variants) - 2
         return result

@@ -25,7 +25,7 @@ import math
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from . import insert_options
 from ._backend import ContactEvidenceRequired, GraspEvidenceRequired, ToolError
@@ -473,6 +473,7 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         the current step, source cameras and optional error_mm to register a
         candidate fit. A bounded multi-view fit may flag a conflicting path.
         It never grants contact or replaces the registered box.
+        Earlier grip attempts, when present, describe past feedback, not current support.
         """
         memory = self._ledger.memory
         if snapshot_id is not None:
@@ -531,7 +532,8 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
             self._ledger.preview_search.explicit_grasp_search = True
         return search_grasps(self, name, _arm(arm), profile, approach, carry, retreat, next_approach)
 
-    def solve_moves(self, candidates: list, *, execute: bool = False, milestones=None) -> dict:
+    def solve_moves(self, candidates: list, *, execute: bool | Literal["route"] = False,
+                    milestones=None) -> dict:
         """Try interchangeable alternatives in preference order at the current pose.
 
         Each candidate is a move_both dict (left, right, optional contact), one
@@ -539,9 +541,15 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         Example: solve_moves([dict(left=hold, right=p) for p in targets], execute=True).
         The first feasible, predicted_reached candidate sets selected_index
         (zero-based) and preview. Without execution next_move is its first segment.
-        execute=True sends that one segment to move_both with milestones and returns
-        its DualMove as motion. No automatic retry or later segment. Check motion
-        and actual task progress. A geometry preview alone cannot verify support.
+        execute=True sends only that segment to move_both with milestones.
+        execute='route' runs the selected route up to the first unsuccessful move.
+        Example: solve_moves([[lift, across], [detour, across]], execute='route').
+        End each route where you want to observe. For transport candidates this
+        executes only the explicit approach segments. The simulated grasp, carry,
+        release and retreat remain predictions. A rigid fit is one move.
+        motion is the last DualMove attempted. Route execution also returns
+        motions, completed_segments, steps_used and stop. No automatic retries.
+        Check actual task progress. Geometry alone cannot verify support.
         No selection leaves motion and next_move None. Inspect failure, skipped
         and optional ik_advice (unverified) or untested_from (search budget).
 
@@ -573,6 +581,25 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
         from .candidate_search import solve_moves
 
         return solve_moves(self, candidates, execute=execute, milestones=milestones)
+
+    def run_moves(self, segments: list, *, milestones=None, stop_if=None) -> dict:
+        """Execute an explicit sequence of move_both dicts, including grip-only sides.
+
+        Example with a planned right entry, closure in place and short test lift:
+        H = dict(hold=True)
+        seq = [dict(left=H, right=p) for p in (entry, dict(gripper=robo.CLOSE), lift)]
+        r = robo.run_moves(seq, stop_if=lambda i, m: i == 1 and m.right.holding is not True)
+        Inspect fresh views after lifting. A completed command does not prove object motion.
+
+        Pass any intended contact per segment. milestones applies to each pair.
+        No search or retries. Ends on missed, blocked or truncated motion, or if
+        stop_if(zero_based_index, DualMove) is true before the next segment.
+        Returns motions in order, motion (last), steps_used (sum), completed_segments
+        and stop (None on normal completion). Normal motion exceptions still apply.
+        """
+        from .move_sequence import sequence
+
+        return sequence(self, segments, milestones=milestones, stop_if=stop_if)
 
     def solve_transport(self, name: str, arm: str, *, approach, carry, retreat, held_span_mm=None,
                         gap_mm=None, receiver_grasp_zone=None, allow_transfer=True, allow_stage=True) -> dict:
@@ -3269,6 +3296,14 @@ class RobodojoOfficialColourRobot(RobodojoRobot):
 
     def measure_candidates(self, candidates: list, *, step: int, overlay: bool = False) -> list:
         """Current step, original rc. Choose per row.
+        observations=[(cam,rc[,step]), ...] compares matching stationary point(s) across
+        recorded views, including the same wrist at different steps. Optional plane=z
+        in metres or dict(point=xyz,normal=xyz). points[i] has the joint xyz, error_px
+        and plane_xyz in sources order. For 3+ views pairs compares two-view fits
+        against all marks. Planning estimates only. No evidence_id for this row.
+        before=[(cam,rc_rows,s0),...], after=[(cam,rc_rows,s1),...] compares the same
+        ordered features. Optional axis=xyz, arm='left' or 'right'. Use two cameras
+        per endpoint for 3D. A fixed single camera gives image motion only.
         views={cam:rc_rows} → triangulate only, no tolerance/refine. For [tip_rc,surface_rc] per view
         add direction=xyz → gap, supports tolerance, axial_tolerance, refine.
         Optional back_rc={cam:rear_rc,...} on a gap row estimates rear-to-tip tilt

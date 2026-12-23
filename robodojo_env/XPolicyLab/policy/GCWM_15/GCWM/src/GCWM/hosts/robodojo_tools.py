@@ -44,6 +44,7 @@ from . import robodojo_kinematics as kin
 from . import robodojo_sight as sight
 from . import slide_guard
 from .dispatch_audit import DispatchRejected
+from .failed_prefix import FailedPrefixes
 from .retention_watch import RetentionWatch
 
 ARMS = kin.ARMS
@@ -476,6 +477,7 @@ class _BatchIK:
     def __init__(self):
         self._probe = None
         self._result = None
+        self.failures = FailedPrefixes()
 
     def record(self, arm, q, xyz, want, start_joints, check_cancelled):
         if self._probe is None:
@@ -1837,6 +1839,8 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
     results = []
     geometry = []
     pickup = (layout or {}).get("pickup")
+    batch = _BATCH_IK.get()
+    failures = batch.failures if batch else FailedPrefixes()
     if layout is not None:
         from .layout_geometry import head_resolution, shifted_scene, support_envelope
 
@@ -1861,6 +1865,16 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
             if i == 0 and origin_scene is not scene:
                 geometry[-1]["center_source"] = "projected_from_hand"
         projected = _RouteProjection(primitives, state)
+        keys = {}
+        # Final legs may request receiver advice. Shifted layouts, slides and
+        # traces also need their own full projection, including all side data.
+        if (len(route) > 1 and layout is None and _trace is None and _slide_goal is None
+                and not _corridor_arms and (batch or len(candidates) > 1)):
+            keys = failures.keys(primitives, start_joints, projected, local_scene, loaded_arms,
+                                 "route", (("route", j, s) for j, s in enumerate(route[:-1])))
+            if cached := failures.lookup(primitives, keys):
+                results.append(cached)
+                continue
         if _trace is not None:
             projected.trace = []
             _trace.append(projected.trace)
@@ -1934,6 +1948,7 @@ def preview_routes(primitives, start_joints, candidates, *, scene=None, loaded_a
         if not summary["predicted_reached"]:
             summary.pop("pace_option", None)
             summary.pop("slide_advice", None)
+            failures.remember(keys, summary)
         results.append(summary)
     if layout is not None:
         return {"routes": results, "layout_geometry": geometry}

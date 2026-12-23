@@ -142,16 +142,29 @@ def update_scene(scene, op, **kwargs):
     return deepcopy(scene)
 
 
-def validate_contact(scene, contact):
-    """A single motion may touch one named object with one specific body."""
-    if contact is None:
-        return None
+def contact_fields(contact):
+    """Parse public contact fields independently of a live collision scene."""
     if not isinstance(contact, dict) or set(contact) - {"part"} != {"arm", "body", "obstacle", "start"}:
         raise ValueError("contact requires arm, body, obstacle and start")
     arm, body = _arm(contact["arm"]), contact["body"]
     name = _name(contact["obstacle"])
     if body not in ("gripper", "payload"):
         raise ValueError("contact body must be gripper or payload")
+    return arm, body, name
+
+
+def contact_start(contact):
+    start = float(contact["start"])
+    if not 0 <= start <= 1:
+        raise ValueError("contact start must be a fraction in [0, 1]")
+    return start
+
+
+def validate_contact(scene, contact):
+    """A single motion may touch one named object with one specific body."""
+    if contact is None:
+        return None
+    arm, body, name = contact_fields(contact)
     if body == "payload" and arm not in (scene or {}).get("payloads", {}):
         raise ValueError(f"no payload registered for {arm}")
     if name == "table":
@@ -165,9 +178,7 @@ def validate_contact(scene, contact):
         raise ValueError(f"unknown protected object {name!r}")
     elif scene["obstacles"][name].get("memory_guard"):
         raise ValueError("Reconcile the measured position and protection before contact")
-    start = float(contact["start"])
-    if not 0 <= start <= 1:
-        raise ValueError("contact start must be a fraction in [0, 1]")
+    start = contact_start(contact)
     result = dict(arm=arm, body=body, obstacle=name, start=start)
     if "part" in contact:
         target = (scene["payloads"][giver] if name in ("left_payload", "right_payload")
